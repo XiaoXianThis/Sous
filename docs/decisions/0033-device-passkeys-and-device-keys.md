@@ -1,6 +1,6 @@
 # 0033 每台设备用自己的 Passkey 解锁；不支持 PRF 的设备用设备密钥
 
-- Status: Accepted
+- Status: Superseded（已退役，见 decisions/README）；桌面启动解锁见 0036
 - Date: 2026-11-13
 
 ## Context

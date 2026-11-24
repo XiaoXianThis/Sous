@@ -1,6 +1,6 @@
 # 0027 对话按话题整理：一份上下文，按话题分轮和显示
 
-- Status: Accepted
+- Status: Partly superseded by 0034
 - Date: 2026-11-09
 
 ## Context

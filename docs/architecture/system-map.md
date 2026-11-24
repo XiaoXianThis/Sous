@@ -1,5 +1,7 @@
 # 系统状态：模块之间怎么配合
 
+> **历史参考**：以下保留旧版模块连线设计；设备令牌、远程机器和兼容主管的连线不适用于当前独立工作区。 现行入口见[本机工作区](../guides/local-workspace.md)及[托管工作区](../guides/hosted-workspace.md)。
+
 设置里的“系统状态”列出系统模块的运行状态和它们之间的往来：每个参与者一行（状态、一句话说明），点开是弹窗。数据来自 core 的 `internal/sysmap`，把记录变成交接的规则在 web 的 `src/lib/coord.ts`（纯函数，有测试）。工作台的“现场”画的是人和事的流转，不是这些模块，见 [dispatch.md](dispatch.md)。决定见 `work/specs/system-map`。
 
 ## 数据：事件日志居中的星形

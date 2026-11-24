@@ -13,11 +13,11 @@ interface Props {
 
 const {
   title,
-  description = 'sous：你的副主厨。一个长期运行、随叫随到的私人 AI 助理，通过 ACP 协议调度 Claude Code、Codex、Cursor、OpenCode、Kiro 等编程 agent。',
+  description = 'Sous：在本机桌面或独立托管工作区管理对话、项目、任务和记忆。默认不启用主管，可选第一方 Sous ACP 主管。',
   ogImage = '/og-placeholder.svg',
 } = Astro.props;
 
-const fullTitle = title === 'sous' ? 'sous — 你的副主厨 · 私人 AI 编程助理与调度中枢' : `${title} · sous`;
+const fullTitle = title === 'sous' ? 'sous — 你的副主厨 · 独立工作区' : `${title} · sous`;
 const canonicalUrl = new URL(Astro.url.pathname, Astro.site).toString();
 const ogImageUrl = new URL(withBase(ogImage), Astro.site).toString();
 ---

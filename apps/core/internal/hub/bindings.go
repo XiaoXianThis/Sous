@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"io"
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -29,8 +31,13 @@ var (
 // key, not supply factories, launch commands, file paths or provider secrets.
 // The empty binding is always available as "none".
 type LocalAgents struct {
-	Default string
-	Choices map[string]AgentFactory
+	Default  string
+	Choices  map[string]AgentFactory
+	Models   LocalModelProfiles
+	AutoWork *autowork.Config
+	// AutoModel resolves the helpers' model for the bound lead, by the
+	// lead's identity; false when the profile no longer matches it.
+	AutoModel func(identity string) (autowork.Model, bool)
 }
 
 type bindingState struct {
@@ -58,17 +65,18 @@ type bindingStatus struct {
 // module. The gate fences the actual cutover against role streams and routes.
 // The outgoing supervisor has its own idle barrier for event-driven workers.
 type agentBindings struct {
-	serial  sync.Mutex
-	gate    sync.RWMutex
-	deps    AgentDeps
-	catalog LocalAgents
-	choices []string
-	state   bindingState
-	notice  string
-	current AgentModule
-	routes  *http.ServeMux
-	root    context.Context
-	cancel  context.CancelFunc
+	serial   sync.Mutex
+	gate     sync.RWMutex
+	deps     AgentDeps
+	catalog  LocalAgents
+	choices  []string
+	state    bindingState
+	notice   string
+	identity atomic.Pointer[string]
+	current  AgentModule
+	routes   *http.ServeMux
+	root     context.Context
+	cancel   context.CancelFunc
 }
 
 func newBindings(ctx context.Context, deps AgentDeps, catalog LocalAgents) (*agentBindings, error) {
@@ -76,40 +84,74 @@ func newBindings(ctx context.Context, deps AgentDeps, catalog LocalAgents) (*age
 		return nil, errors.New("interactive supervisor switching requires an isolated local workspace")
 	}
 	b := &agentBindings{deps: deps, catalog: catalog, choices: []string{"none"}, state: bindingState{Selection: catalog.Default, Generation: 1}}
-	for _, id := range []string{"legacy", "acp"} {
+	for _, id := range []string{leadChoice, "acp"} {
 		if catalog.Choices[id] != nil {
 			b.choices = append(b.choices, id)
 		}
 	}
-	if len(catalog.Choices) != len(b.choices)-1 || !b.valid(catalog.Default) {
+	b.wireAutoWork()
+	if len(catalog.Choices) != len(b.choices)-1 || !b.valid(catalog.Default) || (catalog.Models != nil && !b.valid("acp")) {
 		return nil, errors.New("invalid interactive supervisor catalog")
 	}
 	saved, err := deps.Log.Store.Setting(ctx, bindingKey)
 	if err == nil {
-		if err := json.Unmarshal([]byte(saved), &b.state); err != nil || b.state.Generation == 0 || !b.valid(b.state.Selection) {
+		if err := json.Unmarshal([]byte(saved), &b.state); err != nil || b.state.Generation == 0 {
 			return nil, errors.New("invalid saved supervisor binding")
+		}
+		if b.state.Selection == "legacy" {
+			// Never activate a replacement model implicitly. Keep showing the
+			// notice across restarts until a user explicitly saves a choice.
+			generation := b.state.Generation + 1
+			if generation == 0 {
+				generation = 1
+			}
+			b.state = bindingState{Selection: "none", Generation: generation}
+			b.notice = "兼容主管已停用。工作区数据不受影响；如需 AI 回复，请配置并启用 Sous ACP 主管。"
+		}
+		if !b.valid(b.state.Selection) {
+			return nil, errors.New("invalid saved supervisor binding")
+		}
+		if b.state.Selection == "acp" && b.valid(leadChoice) {
+			return b, b.migrateToLead(ctx)
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
+	} else if b.state.Selection == leadChoice {
+		// The lead is the desktop default once a model profile exists;
+		// without one the workspace opens without a supervisor.
+		if m, mux, err := b.prepare(leadChoice, b.catalog.Choices[leadChoice]); err == nil {
+			b.state.Identity = m.Identity
+			b.current, b.routes = m, mux
+			b.identity.Store(&m.Identity)
+		}
+		return b, nil
+	} else if catalog.Models != nil && b.state.Selection == "acp" {
+		// Selecting ACP by default must not grant network access, even when
+		// there happens to be a profile on disk. Apply it explicitly first.
+		return b, nil
 	}
-	m, mux, err := b.prepare(b.state.Selection)
+	m, mux, err := b.prepare(b.state.Selection, b.catalog.Choices[b.state.Selection])
 	if err != nil || b.state.Identity != m.Identity {
 		// A saved but missing/invalid profile must not break startup or fall
 		// back to a potentially online model. The user can repair or detach.
 		b.notice = "上次的主管配置不可用或已更改。重新应用后才会连接，本机工作区仍可使用。"
 	} else {
 		b.current, b.routes = m, mux
+		b.identity.Store(&m.Identity)
 	}
 	return b, nil
 }
 
 func (b *agentBindings) valid(id string) bool { return id == "none" || b.catalog.Choices[id] != nil }
 
-func (b *agentBindings) prepare(id string) (AgentModule, *http.ServeMux, error) {
+func (b *agentBindings) prepare(id string, factory AgentFactory) (AgentModule, *http.ServeMux, error) {
 	var m AgentModule
 	if id != "none" {
+		if factory == nil {
+			return AgentModule{}, nil, errBindingUnavailable
+		}
 		var err error
-		m, err = b.catalog.Choices[id](b.deps)
+		m, err = factory(b.deps)
 		if err != nil {
 			return AgentModule{}, nil, err
 		}
@@ -168,6 +210,9 @@ func (b *agentBindings) status(ctx context.Context) bindingStatus {
 func (b *agentBindings) statusLocked(ctx context.Context) bindingStatus {
 	v := b.current.status(ctx)
 	v.Generation, v.Selection, v.Choices, v.Notice = b.state.Generation, b.state.Selection, b.choices, b.notice
+	if (v.Selection == "acp" || v.Selection == leadChoice) && v.Module == "" && b.state.Identity == "" && b.notice == "" {
+		v.State = "unconfigured"
+	}
 	return v
 }
 
@@ -184,14 +229,26 @@ func (b *agentBindings) selectAgent(ctx context.Context, request bindingRequest)
 	if before.Generation != next.Generation {
 		return bindingStatus{}, errBindingStale
 	}
-	if before.Selection == next.Selection && before.Notice == "" && !(request.Reconnect && next.Selection == "acp") {
+	if before.Selection == next.Selection && before.Notice == "" && (next.Selection == "none" || (before.Module == next.Selection && !request.Reconnect)) {
 		return before, nil
 	}
-	m, mux, err := b.prepare(next.Selection)
+	return b.applyAgent(ctx, next, b.catalog.Choices[next.Selection], nil)
+}
+
+// applyAgent requires serial. A prepared model file is committed only after
+// the same probe and idle barrier used for a normal supervisor switch.
+func (b *agentBindings) applyAgent(ctx context.Context, next bindingState, factory AgentFactory, save func() (func(bool), error)) (bindingStatus, error) {
+	// A model saved from the desktop form binds the lead: the prepared
+	// model is probed through its own factory, and the lead is assembled
+	// from the saved profile once it is committed.
+	toLead := save != nil && next.Selection == "acp" && b.valid(leadChoice)
+	m, mux, err := b.prepare(next.Selection, factory)
 	if err != nil {
 		return bindingStatus{}, errBindingUnavailable
 	}
-	if m.Probe != nil {
+	// The model form probes the prepared model itself (PreparedLocalModel.
+	// Probe); the ACP module's own probe would start its child process.
+	if m.Probe != nil && !toLead {
 		probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := m.Probe(probe)
 		cancel()
@@ -212,26 +269,53 @@ func (b *agentBindings) selectAgent(ctx context.Context, request bindingRequest)
 	if b.current.PauseIfIdle != nil && !b.current.PauseIfIdle() {
 		return bindingStatus{}, errBindingBusy
 	}
+	resume := func() {
+		if b.current.Resume != nil {
+			b.current.Resume()
+		}
+	}
+	var finish func(bool)
+	if save != nil {
+		finish, err = save()
+		if err != nil {
+			resume()
+			return bindingStatus{}, errBindingUnavailable
+		}
+	}
+	if toLead {
+		if m, mux, err = b.prepare(leadChoice, b.catalog.Choices[leadChoice]); err != nil {
+			finish(false)
+			resume()
+			slog.Warn("cannot assemble the lead from the saved model", "error", err)
+			return bindingStatus{}, errBindingUnavailable
+		}
+		next.Selection = leadChoice
+	}
 	next.Generation++
 	next.Identity = m.Identity
 	encoded, _ := json.Marshal(next)
 	if err := b.deps.Log.Store.SetSetting(ctx, bindingKey, string(encoded)); err != nil {
-		if b.current.Resume != nil {
-			b.current.Resume()
+		if finish != nil {
+			finish(false)
 		}
+		resume()
 		slog.Warn("cannot persist supervisor binding", "error", err)
 		return bindingStatus{}, errBindingUnavailable
 	}
 	// No outgoing workers or role/route calls can start in this window.
 	b.stopCurrent()
 	b.current, b.routes, b.state, b.notice = m, mux, next, ""
+	b.identity.Store(&m.Identity)
+	if finish != nil {
+		finish(true)
+	}
 	b.startCurrent()
 	return b.statusLocked(ctx), nil
 }
 
 func (b *agentBindings) Routes(_ *http.ServeMux, protect func(string, http.HandlerFunc)) {
 	protect("PUT /api/v1/supervisor/binding", func(w http.ResponseWriter, r *http.Request) {
-		if !b.deps.Auth.RequireFresh(w, r) {
+		if !b.deps.Auth.RequireWorkspaceSettings(w, r) {
 			return
 		}
 		var change bindingRequest
@@ -239,23 +323,32 @@ func (b *agentBindings) Routes(_ *http.ServeMux, protect func(string, http.Handl
 		d.DisallowUnknownFields()
 		var extra json.RawMessage
 		if d.Decode(&change) != nil || !errors.Is(d.Decode(&extra), io.EOF) || !b.valid(change.Selection) || change.Generation == 0 {
-			bindingReply(w, 400, map[string]any{"error": map[string]string{"code": "invalid", "message": "请选择本机可用的主管及当前绑定版本"}})
+			bindingErrorReply(w, 400, "invalid", "请选择本机可用的主管及当前绑定版本")
 			return
 		}
 		v, err := b.selectAgent(r.Context(), change)
 		if err != nil {
-			code := "binding_unavailable"
-			if errors.Is(err, errBindingBusy) {
-				code = "binding_busy"
-			}
-			if errors.Is(err, errBindingStale) {
-				code = "binding_stale"
-			}
-			bindingReply(w, 409, map[string]any{"error": map[string]string{"code": code, "message": err.Error()}})
+			writeBindingConflict(w, err)
 			return
 		}
 		bindingReply(w, 200, v)
 	})
+	b.modelRoutes(protect)
+}
+
+func writeBindingConflict(w http.ResponseWriter, err error) {
+	code := "binding_unavailable"
+	if errors.Is(err, errBindingBusy) {
+		code = "binding_busy"
+	}
+	if errors.Is(err, errBindingStale) {
+		code = "binding_stale"
+	}
+	bindingErrorReply(w, http.StatusConflict, code, err.Error())
+}
+
+func bindingErrorReply(w http.ResponseWriter, status int, code, message string) {
+	bindingReply(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 
 func bindingReply(w http.ResponseWriter, status int, v any) {
@@ -323,4 +416,11 @@ func (p bindingRole) Stream(ctx context.Context, req provider.Request, emit func
 	}
 	req.Model = m.Name
 	return m.Provider.Stream(ctx, req, emit)
+}
+
+func (b *agentBindings) autoIdentity() string {
+	if ptr := b.identity.Load(); ptr != nil {
+		return *ptr
+	}
+	return ""
 }

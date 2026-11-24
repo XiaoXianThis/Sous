@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/cloudwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/effects"
@@ -28,6 +29,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localdispatch"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/nodehub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/notify"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/sysmap"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/task"
@@ -58,6 +60,9 @@ type Hub struct {
 	HTTP            *httpapi.Server
 	SandboxDispatch *localdispatch.Queue
 	CloudWork       *cloudwork.Queue
+	AutoWork        *autowork.Service
+	Plans           *plans.Service
+	cloud           *cloudLink // desktop Sous cloud link (cloud_link.go)
 	// WatchdogOn makes a stuck process exit so its service manager restarts
 	// it. The sous-hub command turns it on; tests leave it off.
 	WatchdogOn bool
@@ -160,7 +165,7 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	h.Nodes.Owner, h.Nodes.Fresh = h.Auth.Owner, h.Auth.RequireFresh
 	h.Watchdog = watchdog.New()
 	h.Tasks = task.New(h.Log, h.Nodes)
-	h.Tasks.PlanningOnly = cfg.HostedWorkspace
+	h.Tasks.PlanningOnly = cfg.DirectWorkspace()
 	h.Tasks.ApprovalPolicy = task.ApprovalPolicy{AllowMedium: cfg.ApprovalPolicy.AllowMedium, MaxAIAllowsPerRun: cfg.ApprovalPolicy.MaxAIAllowsPerRun}
 	h.Nodes.MaxAIAllowsPerRun = cfg.ApprovalPolicy.MaxAIAllowsPerRun
 	h.Tasks.Beat = h.Watchdog.Loop("task engine", 5*time.Minute)
@@ -194,7 +199,19 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	}
 	h.Notifier = &notify.Notifier{Log: h.Log, Sender: &notify.Sender{VAPID: vapid, Subject: pushSubject(cfg)}}
 
-	deps := AgentDeps{Config: cfg, Log: h.Log, Tools: tools, Tasks: h.Tasks, Nodes: h.Nodes, Auth: h.Auth}
+	if catalog != nil && catalog.AutoWork != nil && cfg.LocalWorkspace && cfg.LocalDesktopAuth {
+		h.AutoWork = autowork.New(h.Log, *catalog.AutoWork)
+		if err := h.AutoWork.Recover(context.Background()); err != nil {
+			st.Close()
+			return nil, err
+		}
+	}
+	if h.AutoWork != nil {
+		h.Plans = plans.New(h.Log, h.AutoWork)
+	} else {
+		h.Plans = plans.New(h.Log, nil)
+	}
+	deps := AgentDeps{Config: cfg, Log: h.Log, Tools: tools, Tasks: h.Tasks, Nodes: h.Nodes, Auth: h.Auth, AutoWork: h.AutoWork, Plans: h.Plans}
 	if cfg.HostedWorkspace && catalog != nil {
 		_ = st.Close()
 		return nil, errors.New("hosted supervisor is operator-configured")
@@ -206,15 +223,18 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 			return nil, err
 		}
 		h.module = h.bindings.module()
+		if h.AutoWork != nil {
+			h.AutoWork.Identity = h.bindings.autoIdentity
+		}
 	} else if factory != nil {
 		module, err := factory(deps)
 		if err != nil {
 			st.Close()
 			return nil, fmt.Errorf("attach agent module: %w", err)
 		}
-		if cfg.HostedWorkspace && module.Name != "acp" {
+		if cfg.DirectWorkspace() && module.Name != "acp" {
 			_ = st.Close()
-			return nil, errors.New("hosted workspace only supports the bundled ACP supervisor")
+			return nil, errors.New("standalone workspaces only support the bundled ACP supervisor")
 		}
 		h.module = module
 	}
@@ -270,10 +290,8 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		}})
 	}
 	nodeRoutes := h.Nodes.Routes
-	if cfg.HostedWorkspace {
-		nodeRoutes = h.Nodes.HostedPlanningRoutes
-	} else if cfg.LocalWorkspace {
-		nodeRoutes = h.Nodes.WorkspaceRoutes
+	if cfg.DirectWorkspace() {
+		nodeRoutes = h.Nodes.PlanningRoutes
 	}
 	routes := []httpapi.Routes{sysroutes, nodeRoutes, h.Tasks.Routes, h.Triggers.Routes, h.Inspector.Routes, h.capabilityRoutes}
 	if cfg.HostedWorkspace && len(cfg.ExternalMCPClients) > 0 {
@@ -305,9 +323,20 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	} else {
 		routes = append(routes, h.Notifier.Routes(h.module.roleRefs), h.Updates.Routes(st, h.Nodes))
 	}
+	if h.AutoWork != nil {
+		routes = append(routes, h.AutoWork.Routes)
+	}
+	routes = append(routes, h.Plans.Routes)
 	routes = append(routes, h.module.Routes...)
 	if h.bindings != nil {
 		routes = append(routes, h.bindings.Routes)
+		if cfg.LocalWorkspace {
+			if h.cloud, err = newCloudLink(h); err != nil {
+				_ = st.Close()
+				return nil, err
+			}
+			routes = append(routes, h.cloud.routes)
+		}
 	}
 	h.HTTP = httpapi.New(cfg, h.Log, h.Auth, routes...)
 	if h.bindings != nil {
@@ -382,6 +411,14 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 	defer cancel()
 	// Seed Hub domain data before an attached module resumes saved turns.
 	h.Tasks.Start(runCtx)
+	if h.AutoWork != nil {
+		autoDone := make(chan struct{})
+		go func() { defer close(autoDone); h.AutoWork.Run(runCtx) }()
+		defer func() { cancel(); <-autoDone }()
+	}
+	plansDone := make(chan struct{})
+	go func() { defer close(plansDone); h.Plans.Run(runCtx) }()
+	defer func() { cancel(); <-plansDone }()
 	if h.module.Start != nil {
 		h.module.Start(runCtx)
 	}
@@ -390,6 +427,9 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 			cancel()
 			h.module.Wait()
 		}()
+	}
+	if h.cloud != nil {
+		go h.cloud.run(runCtx)
 	}
 	h.Triggers.Start(runCtx)
 	h.Inspector.Start(runCtx)

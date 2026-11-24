@@ -1,0 +1,36 @@
+# Sous cloud service configuration (sous cloud --config cloud.yaml).
+# No secrets here: every *_env names an environment variable (see env.example).
+listen: 0.0.0.0:8790            # inside the compose network; Caddy terminates HTTPS
+public_url: https://cloud.example.com
+data_dir: /data
+trust_proxy: true               # client IPs from Caddy's X-Forwarded-For (rate limits)
+
+mail:
+  mode: smtp                    # "log" prints login codes to the server log (development only)
+  from: "Sous <no-reply@example.com>"
+  host: smtp.example.com
+  port: 587                     # 587 STARTTLS or 465 TLS
+  username: no-reply@example.com
+  password_env: SOUS_CLOUD_SMTP_PASSWORD
+
+github:                         # optional; leave client_id empty to turn GitHub login off
+  client_id: ""
+  client_secret_env: SOUS_CLOUD_GITHUB_SECRET
+
+quota:
+  free_weekly_tokens: 2000000   # per account, Monday 00:00 Beijing time; -1 = unlimited
+  max_output_tokens: 16384
+  requests_per_minute: 60       # per device
+
+models:                         # the first one is the default
+  - id: sous-default            # what desktops ask for
+    kind: openai-chat           # openai-chat | openai-responses | anthropic
+    base_url: https://api.deepseek.com/v1
+    api_key_env: SOUS_CLOUD_UPSTREAM_KEY
+    model: deepseek-chat
+
+inbox:
+  mail_domain: in.example.com   # addresses p-<token>@in.example.com; empty turns mail off
+  mail_secret_env: SOUS_CLOUD_MAIL_SECRET
+  retention_days: 30
+  max_items: 1000

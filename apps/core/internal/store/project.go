@@ -17,6 +17,9 @@ func project(w *Writer, ev event.Event) error {
 		return projectMeeting(w, ev)
 	case event.NotePut, event.NoteDeleted, event.NoteSent:
 		return projectNote(w, ev)
+	case event.SignalReceived, event.SignalTriaged, event.TopicOpened, event.TopicBoard, event.TopicLinked, event.TopicMerged, event.TopicEnd,
+		event.PlanDrafted, event.PlanRevised, event.PlanSubmitted, event.PlanApproved, event.PlanRejected, event.PlanStarted, event.PlanCompleted, event.PlanCommented:
+		return projectPlans(w, ev)
 	case event.ApprovalChecked:
 		return projectApprovalCheck(w, ev)
 	case event.ThreadCreated:

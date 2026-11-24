@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import Shell from './Shell'
+const Welcome = lazy(() => import('./Welcome'))
 import DesktopUnlock from './DesktopUnlock'
 import { desktopPage } from '../lib/desktop-workspace'
 import { ExternalMCPConsent } from './ExternalMCP'
 import { api, request } from '../lib/api'
-import { startSession, stopSession, useUi } from '../lib/app'
+import { startSession, stopSession, ui, useUi } from '../lib/app'
 import { workspacePasskey } from '../lib/workspace-passkey'
 import { DirectWorkspaceContext, SupervisorBindingContext } from '../lib/direct-workspace'
 import type { Me, SupervisorBinding, WorkspaceCapabilities } from '../lib/types'
@@ -16,6 +17,7 @@ export default function DirectWorkspace({ initial }: { initial: Me }) {
   const [capabilities, setCapabilities] = useState<WorkspaceCapabilities | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [skipped, setSkipped] = useState(() => { try { return sessionStorage.getItem('sous.welcomeSkipped') === '1' } catch { return false } })
   const [setupToken, setSetupToken] = useState(() => !initial.has_passkey && location.pathname === '/setup' ? new URLSearchParams(location.hash.slice(1)).get('token') ?? '' : '')
   const lock = useCallback(() => {
     stopSession()
@@ -97,7 +99,12 @@ export default function DirectWorkspace({ initial }: { initial: Me }) {
   if (capabilities) return <DirectWorkspaceContext.Provider value={capabilities}>
     {lockError && <p className="bg-sunken m-0 px-4 py-2 text-sm text-danger" role="alert">{lockError}</p>}
     <SupervisorBindingContext.Provider value={updateBinding}>
-      <Shell onLogout={() => void logout()} />
+      {capabilities.supervisor.state === 'unconfigured' && capabilities.supervisor.choices && !skipped
+        ? <Suspense fallback={null}><Welcome
+            onDone={() => { ui.state.greet = true; ui.state.tab = 'chat'; ui.state.chatOpen = true; ui.emit() }}
+            onSkip={() => { try { sessionStorage.setItem('sous.welcomeSkipped', '1') } catch { /* this page only */ } setSkipped(true) }}
+          /></Suspense>
+        : <Shell onLogout={() => void logout()} />}
     </SupervisorBindingContext.Provider>
   </DirectWorkspaceContext.Provider>
 
@@ -107,7 +114,7 @@ export default function DirectWorkspace({ initial }: { initial: Me }) {
     <main className="h-full grid place-content-center justify-items-center gap-3 p-6 text-center">
       <img src="/icon.svg" alt="" width={54} height={54} className="rounded-[15px] mb-2" />
       <h1 className="m-0 text-2xl font-semibold">Sous {hosted ? '云工作区' : '本机工作区'}</h1>
-      <p className="text-muted text-sm max-w-[360px] m-0">{hosted ? '数据保存在此云工作区。个人电脑关机时仍可登录管理。' : '这是此设备上的独立工作区，不连接中继或云端 Hub。'}</p>
+      <p className="text-muted text-sm max-w-[360px] m-0">{hosted ? '数据保存在此云工作区。个人电脑关机时仍可登录管理。' : '这是此设备上的独立工作区，不连接云端。'}</p>
       {me.logged_in ? (
         error ? <button className="btn" onClick={() => void open()}>重试连接</button> : <p className="text-muted" role="status">正在读取工作区…</p>
       ) : !window.isSecureContext || !window.PublicKeyCredential ? (

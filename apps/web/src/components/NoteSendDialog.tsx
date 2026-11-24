@@ -20,7 +20,6 @@ export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; 
   const targets: Target[] = [
     { id: '', icon: 'chat', name: '主线', desc: 'sous 看得到所有项目' },
     ...projects.map((p) => ({ id: p.id, icon: 'folder', name: p.name, desc: '项目对话：只看这个项目' })),
-    { id: 'meeting', icon: 'meeting', name: '开一个会', desc: '在独立上下文里讨论，之后把纪要发回来' },
   ]
 
   const submit = async () => {
@@ -30,13 +29,7 @@ export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; 
     try {
       const ids = notes.map((n) => n.id)
       const files = joined.attachments.map((a) => a.id)
-      if (target.id === 'meeting') {
-        const main = chat.state.threads.find((t) => t.kind === 'main')
-        if (!main) throw new Error('找不到主线')
-        const { meeting } = await api.createMeeting({ parent_thread_id: main.id, question: text, ...(ids.length && { note_ids: ids }) })
-        ui.state.meeting = meeting.id
-        ui.emit()
-      } else if (target.id === '') {
+      if (target.id === '') {
         const main = chat.state.threads.find((t) => t.kind === 'main')
         if (!main) throw new Error('找不到主线')
         await api.send(main.id, text, { note_ids: ids }, files)
@@ -63,7 +56,7 @@ export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; 
             </button>
           )}
           <div className="min-w-0 flex-1">
-            <DialogTitle className="text-[17px] font-semibold m-0">{target ? (target.id === 'meeting' ? '开会' : `发到${target.name}`) : '发给 sous'}</DialogTitle>
+            <DialogTitle className="text-[17px] font-semibold m-0">{target ? `发到${target.name}` : '发给 sous'}</DialogTitle>
             <div className="text-[13px] text-muted mt-0.5">{notes.length} 条笔记{target ? '，发之前可以改' : '，选一个对话'}</div>
           </div>
           <button className="icon-btn" data-back aria-label="关闭" onClick={close}>

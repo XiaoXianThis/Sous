@@ -386,7 +386,10 @@ async function checkExternalMCP(page: Page, project: string) {
   await page.getByRole('button',{name:'返回任务列表',exact:true}).tap()
   await page.getByRole('button',{name:'返回工作台',exact:true}).tap()
   await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:'设置',exact:true}).tap()
-  await page.getByRole('button',{name:'外部连接',exact:true}).tap()
+  // External connections now live under 通用 → 高级.
+  await page.getByRole('button',{name:'通用',exact:true}).tap()
+  await page.getByRole('tab',{name:'高级',exact:true}).tap()
+  await page.getByRole('tab',{name:'外部连接',exact:true}).tap()
   await page.getByRole('button',{name:'撤销 外部客户端测试 对 云端验收项目 的授权',exact:true}).tap()
   await page.getByText(/已撤销 外部客户端测试/).waitFor()
   const denied=await rpc('tools/list')
@@ -446,8 +449,11 @@ try {
     await barrier
     await route.continue()
   })
-  await Promise.all(pages.map(p=>p.goto(setup)))
-  await Promise.all(pages.map(p=>p.getByRole('heading',{name:'Sous 云工作区'}).waitFor()))
+  await Promise.all(pages.map(async p=>{
+    await p.goto(setup)
+    assert.equal(await p.locator('meta[name="sous-workspace"]').getAttribute('content'),'hosted')
+    await p.getByRole('heading',{name:'Sous 云工作区'}).waitFor()
+  }))
   const finished=pages.map(p=>p.waitForResponse(r=>r.url().endsWith('/register/finish')))
   await Promise.all(pages.map(p=>p.getByRole('button',{name:'为云工作区创建 Passkey'}).click()))
   const results=await Promise.all(finished)
@@ -473,14 +479,15 @@ try {
 
   await page.getByRole('button',{name:'收起键盘',exact:true}).tap()
   await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:'工作台',exact:true}).tap()
-  await page.getByRole('button',{name:'新建或登记项目',exact:true}).click()
+  await page.getByRole('button',{name:'添加项目',exact:true}).filter({visible:true}).first().click()
   const form=page.getByRole('dialog',{name:'登记项目'})
   await form.getByRole('textbox',{name:'名字'}).fill('云端验收项目')
   await form.getByRole('button',{name:'保存',exact:true}).click()
-  await page.getByRole('heading',{name:'云端验收项目',exact:true}).first().waitFor()
-  await page.getByRole('button',{name:'新任务',exact:true}).first().click()
-  await page.getByRole('textbox',{name:'标题',exact:true}).fill('云端验收任务')
-  await page.getByRole('button',{name:'只创建',exact:true}).click()
+  const project=page.getByRole('dialog',{name:'云端验收项目',exact:true})
+  await project.getByRole('button',{name:'新任务',exact:true}).first().click()
+  const taskForm=page.getByRole('dialog',{name:'新任务',exact:true})
+  await taskForm.getByRole('textbox',{name:'标题',exact:true}).fill('云端验收任务')
+  await taskForm.getByRole('button',{name:'创建',exact:true}).click()
   await page.getByText('云端验收任务',{exact:true}).first().waitFor()
   const state=await page.evaluate(async()=>{
     const k='__Host-sous_csrf='
@@ -499,11 +506,11 @@ try {
     },state.thread)
     assert.equal(providerCalls,1)
   }
-  console.log(`Mobile WebUI saved dialogue, project, task and memory without personal Node or Relay${mockACP?' and received the in-service ACP reply':' or a model'}`)
+  console.log(`Independent mobile WebUI saved dialogue, project, task and memory${mockACP?' and received the in-service ACP reply':' without a model'}`)
 
   await stop()
   await start()
-  // On cached HTML, a failing health handshake must never open the Relay UI.
+  // A failed handshake must show the retry screen without leaving this workspace.
   await page.route('**/api/v1/me',async route=>route.fulfill({status:503,contentType:'application/json',body:'{}'}),{times:1})
   await page.goto(origin)
   await page.getByRole('heading',{name:'暂时连不上云工作区'}).waitFor()

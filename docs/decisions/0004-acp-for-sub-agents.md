@@ -1,6 +1,6 @@
 # 0004 子 agent 统一走 ACP
 
-- Status: Accepted
+- Status: Partly superseded by 0036（本机助手不走 ACP）
 - Date: 2026-11-03
 
 ## Context

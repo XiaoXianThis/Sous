@@ -1,22 +1,21 @@
 import { frame, useAnimate } from 'motion/react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { go, ui } from '../lib/app'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { go, openSupervisorSettings, ui } from '../lib/app'
 import { setArchived } from '../lib/projects'
 import type { ProjectCard } from '../lib/workbench'
 import AgentCard from './AgentCard'
-import FileEditor from './FileEditor'
-import FileTree from './FileTree'
 import Icon from './Icon'
 import Locations from './Locations'
 import ProjectChat from './ProjectChat'
 import ResizeHandle from './ResizeHandle'
 import { usePhone } from '../lib/phone'
 import { useStoredWidth } from '../lib/resize'
-import { ArchivedBadge, ProjectTabs, type ProjectTab } from './ProjectCard'
+import { ArchivedBadge, ProjectDetails, ProjectTabs, type ProjectTab } from './ProjectCard'
 import { BackButton } from './PhoneHeader'
-import ShellPanel from './ShellPanel'
 import TaskRow from './TaskRow'
 import TaskView from './TaskView'
+import ProjectTopics, { usePendingSignals } from './ProjectTopics'
+import { focus, type ProjectSection } from '../lib/project-focus'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 
 // The dialog's animations run on Motion (motion.dev), with the curves of the hand-written ones they replace.
@@ -45,14 +44,13 @@ function release(el: HTMLElement, ...props: ('left' | 'top' | 'width' | 'height'
  * A project card opened as a dialog. It grows out of the card and shrinks back
  * into it, and shows the same tab the card showed.
  */
-export default function ProjectModal({ card, from, tab, onTab, file, onFile, taskId, onTask, onClose }: {
+export default function ProjectModal({ card, from, tab, onTab, taskId, onTask, onClose, startWithChat }: {
   card: ProjectCard
   /** Where the card was when it was opened. */
   from: DOMRect | null
+  startWithChat?: boolean
   tab: ProjectTab
   onTab: (t: ProjectTab) => void
-  file: string
-  onFile: (f: string) => void
   /** The task shown on the right of the tasks tab ('' for none). */
   taskId: string
   onTask: (id: string) => void
@@ -66,17 +64,34 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
   const p = card.project
   const phone = usePhone()
   // The project chat is docked on the right and starts closed; the title bar's button opens it.
-  const [chatOpen, setChatOpen] = useState(false)
-  useEffect(() => {
-    // A "private chat" link (a task's Run row) opens the dialog and its chat.
-    if (ui.state.projectChat !== p.id) return
-    setChatOpen(true)
-    ui.state.projectChat = ''
-    ui.emit()
-  }, [p.id, ui.state.projectChat])
+  const [chatOpen, setChatOpen] = useState(!!startWithChat)
   const [chatWidth, setChatWidth, resetChatWidth] = useStoredWidth('sous.projectChatWidth', 400)
   const docked = chatOpen && !phone
   const selectedTask = taskId ? card.listTasks.find((t) => t.task.id === taskId)?.task : undefined
+  // 话题 / 方案 / 收件箱 (topics and plans): a chat card may open the dialog at one of them.
+  const topical = p.id !== 'misc'
+  const focused = focus.state.project === p.id ? focus.state : null
+  const [section, setSection] = useState<ProjectSection | ''>(topical ? (focused?.section ?? '') : '')
+  const [topicId, setTopicId] = useState(focused?.topic ?? '')
+  const [planId, setPlanId] = useState(focused?.plan ?? '')
+  useLayoutEffect(() => {
+    if (focused) Object.assign(focus.state, { project: '', section: '', topic: '', plan: '' })
+    // A card in the chat may point at this project while the dialog is open.
+    return focus.subscribe(() => {
+      const f = focus.state
+      if (f.project !== p.id || !topical) return
+      setSection(f.section)
+      setTopicId(f.topic)
+      setPlanId(f.plan)
+      Object.assign(f, { project: '', section: '', topic: '', plan: '' })
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const inbox = usePendingSignals(p.id, topical)
+  const tabs = (
+    <ProjectTabs tab={tab} onTab={onTab} tasks={card.allTasks.length + card.allAgents.length}
+      {...(topical ? { section, onSection: setSection, inbox } : {})} />
+  )
 
   useLayoutEffect(() => {
     const el = panel.current
@@ -103,23 +118,27 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
   }, [])
 
   function close() {
+    closeThen(onClose)
+  }
+
+  function closeThen(done: () => void) {
     const el = panel.current
     const bd = backdrop.current
     // Once: a second close while one animates does nothing.
     if (closing.current) return
     closing.current = true
-    if (!el || !motion()) return onClose()
+    if (!el || !motion()) return done()
     if (phone) {
       // Slide out to the right, from wherever an edge swipe left it (its CSS transition would smear every frame).
       el.style.transition = 'none'
-      void animate(el, { x: [shiftOf(el), el.offsetWidth] }, POP).then(onClose)
+      void animate(el, { x: [shiftOf(el), el.offsetWidth] }, POP).then(done)
       if (bd) void animate(bd, { opacity: 0 }, POP)
       return
     }
     // Shrinks back into its card.
     const cardEl = document.querySelector<HTMLElement>(`[data-project-card="${CSS.escape(p.id)}"]`)
-    if (!cardEl) return onClose()
-    void animate(el, { ...between(el.getBoundingClientRect(), cardEl.getBoundingClientRect()), borderRadius: [18, 16] }, SHRINK).then(onClose)
+    if (!cardEl) return done()
+    void animate(el, { ...between(el.getBoundingClientRect(), cardEl.getBoundingClientRect()), borderRadius: [18, 16] }, SHRINK).then(done)
     if (bd) void animate(bd, { opacity: 0 }, SHRINK)
   }
 
@@ -134,25 +153,19 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatOpen])
 
-  const files = tab === 'details' && p.id !== 'misc'
+  const details = tab === 'details' && p.id !== 'misc' && !section
   // Phone: the bar's back button steps back one level at a time, like a navigation stack.
   const back = chatOpen
     ? { label: '收起项目对话', go: () => setChatOpen(false) }
     : tab === 'tasks' && taskId
       ? { label: '返回任务列表', go: () => onTask('') }
-      : files && file
-        ? { label: '返回文件列表', go: () => onFile('') }
-        : { label: '返回工作台', go: close }
+      : { label: '返回工作台', go: close }
   // Radix hands Escape (and the phone's edge swipe, through it) to the topmost layer only, so a
   // dialog or menu opened from here closes first. On a phone it steps back one level, like the bar's back button.
   const onEscape = (e: KeyboardEvent) => {
     e.preventDefault()
     ;(phone ? back.go : close)()
   }
-  const shell = tab === 'shell' && p.id !== 'misc'
-  // Once opened, the terminals stay mounted while other tabs show, so their screens survive.
-  const [shellSeen, setShellSeen] = useState(shell)
-  useEffect(() => { if (shell) setShellSeen(true) }, [shell])
 
   return (
     // Mounted while open: the parent unmounts it once the closing animation is done (onClose), so
@@ -199,7 +212,7 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
               </div>
             </div>
             {p.id !== 'misc' && <div className="flex justify-center min-w-0"><Locations locations={card.locations} compact /></div>}
-            <ProjectTabs tab={tab} onTab={onTab} tasks={card.allTasks.length + card.allAgents.length} shell={p.id !== 'misc'} />
+            {tabs}
           </header>
         ) : (
           <header className="flex items-center gap-4 h-[54px] px-5 min-w-0">
@@ -208,8 +221,8 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
               {card.archived && <ArchivedBadge />}
               {p.id !== 'misc' && <div className="min-w-0 overflow-hidden"><Locations locations={card.locations} compact /></div>}
             </div>
-            <div className={`${p.id === 'misc' ? 'w-[220px]' : 'w-[300px]'} flex-none`}>
-              <ProjectTabs tab={tab} onTab={onTab} tasks={card.allTasks.length + card.allAgents.length} shell={p.id !== 'misc'} />
+            <div className={`${p.id === 'misc' ? 'w-[220px]' : 'w-[480px]'} flex-none`}>
+              {tabs}
             </div>
             {p.id !== 'misc' && (card.archived ? (
               <button className="icon-btn" aria-label="激活项目" data-tip="激活，放回工作台" data-tip-pos="bottom" onClick={() => void setArchived(p, false)}>
@@ -237,30 +250,9 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
           </header>
         )}
 
-        {shellSeen && (
-          <div className={shell ? 'min-h-0' : 'hidden'}>
-            <ShellPanel project={p} />
-          </div>
-        )}
-        {shell ? null : files ? (
-          <div className="grid grid-cols-[272px_minmax(0,1fr)] min-h-0 border-t border-line max-[760px]:grid-cols-1">
-            <div className={`overflow-y-auto p-2.5 border-r border-line min-h-0 max-[760px]:border-r-0 max-[760px]:pb-[calc(16px+var(--safe-b))] ${file ? 'max-[760px]:hidden' : ''}`}>
-              <FileTree projectId={p.id} selected={file} onSelect={onFile} />
-            </div>
-            <div className="min-h-0" data-page={phone && file ? '' : undefined}>
-              {file ? (
-                <>
-                  {phone && <button className="sr-only" tabIndex={-1} aria-hidden="true" data-back onClick={() => onFile('')}></button>}
-                  <FileEditor projectId={p.id} path={file} />
-                </>
-              ) : (
-                <div className="grid place-items-center h-full text-muted text-[13px] max-[760px]:hidden">
-                  <span className="grid justify-items-center gap-2"><Icon name="file" size={28} />选一个文件来查看或编辑</span>
-                </div>
-              )}
-            </div>
-          </div>
-        ) : (
+        {section ? (
+          <ProjectTopics project={p.id} section={section} topicId={topicId} planId={planId} onTopic={setTopicId} onPlan={setPlanId} onSection={setSection} />
+        ) : details ? <div className="overflow-y-auto border-t border-line p-5"><ProjectDetails project={p} /></div> : (
           <div className="grid grid-cols-[340px_minmax(0,1fr)] min-h-0 border-t border-line max-[760px]:grid-cols-1">
             <div className={`overflow-y-auto p-2.5 border-r border-line min-h-0 max-[760px]:border-r-0 max-[760px]:px-3 max-[760px]:pb-[calc(16px+var(--safe-b))] grid gap-2 content-start ${taskId ? 'max-[760px]:hidden' : ''}`}>
               <button
@@ -309,7 +301,8 @@ export default function ProjectModal({ card, from, tab, onTab, file, onFile, tas
                 onReset={resetChatWidth}
               />
             )}
-            <ProjectChat project={p} task={selectedTask} onClose={() => setChatOpen(false)} />
+            <ProjectChat project={p} task={selectedTask} onClose={() => setChatOpen(false)}
+              onConfigureSupervisor={phone ? () => closeThen(() => { onClose(); openSupervisorSettings() }) : undefined} />
           </aside>
         )}
       </DialogContent>

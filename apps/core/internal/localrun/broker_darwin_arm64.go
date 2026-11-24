@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -23,13 +25,15 @@ type Options struct {
 	Source, Output string
 	SourceIdentity string
 	Offline        bool
+	Agent          *AgentOptions
 }
 
 type Result struct {
-	Directory string `json:"directory"`
-	ExitCode  int    `json:"exit_code"`
-	Imported  int    `json:"imported_files"`
-	Skipped   int    `json:"excluded_entries"`
+	Directory string            `json:"directory"`
+	ExitCode  int               `json:"exit_code"`
+	Imported  int               `json:"imported_files"`
+	Skipped   int               `json:"excluded_entries"`
+	Agent     *guestwork.Result `json:"agent,omitempty"`
 }
 
 // Run is the single invocation of a private host broker. It must not run
@@ -43,7 +47,11 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if !filepath.IsAbs(o.Source) || filepath.Clean(o.Source) != o.Source || o.Source == "/" {
 		return result, errors.New("请明确选择一个绝对路径，不接受磁盘根目录")
 	}
-	if err := o.validateCommand(); err != nil {
+	if o.Agent == nil {
+		if err := o.validateCommand(); err != nil {
+			return result, err
+		}
+	} else if err := o.Agent.validate(o); err != nil {
 		return result, err
 	}
 	out, err := filepath.Abs(o.Output)
@@ -86,7 +94,12 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		return result, err
 	}
 	defer unlock()
-	if o.ImageArchive != "" {
+	if o.ImageArchive != "" && o.Agent != nil {
+		o.progress("核对助手镜像")
+		if err := importHelperImage(ctx, o.Home, o.ImageArchive); err != nil {
+			return result, err
+		}
+	} else if o.ImageArchive != "" {
 		o.progress("核对固定离线镜像")
 		if err := importImage(ctx, o.Home, o.ImageArchive); err != nil {
 			return result, err
@@ -98,13 +111,27 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("用户选择的项目未导入：%w", err)
 	}
-	if len(before.files) == 0 {
+	// An empty folder is a normal start for an assistant task (a new project).
+	// Manual sandbox runs still need something to work on.
+	if len(before.files) == 0 && o.Agent == nil {
 		return result, errors.New("选中范围内没有可导入的文件，请检查筛选规则")
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute+o.Timeout)
 	defer cancel()
 	id := namePrefix + strings.ToLower(rand.Text()[:10])
-	after, exit, logs, err := guestRun(runCtx, id, before, o.GuestOptions, o.Offline, nil)
+	var after snapshot
+	var exit int
+	var logs []byte
+	if o.Agent == nil {
+		after, exit, logs, err = guestRun(runCtx, id, before, o.GuestOptions, o.Offline, nil)
+	} else {
+		// Agent artifacts have no writeback grant, even through the legacy apply CLI.
+		before.binding = nil
+		r := new(guestwork.Result)
+		after, logs, err = guestRunAgent(runCtx, id, before, o.GuestOptions, *o.Agent, r)
+		exit = r.VerifyExit
+		result.Agent = r
+	}
 	if err != nil {
 		return result, errors.Join(err, ctx.Err())
 	}
@@ -116,7 +143,12 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("已销毁 Guest，但无法保存结果：%w", err)
 	}
-	return Result{Directory: where, ExitCode: exit, Imported: len(before.files), Skipped: before.skipped}, nil
+	result.Directory, result.ExitCode, result.Imported, result.Skipped = where, exit, len(before.files), before.skipped
+	if result.Agent != nil {
+		result.Agent.Directory = filepath.Base(where)
+		result.Agent.Changes = countChanges(before, after)
+	}
+	return result, nil
 }
 
 func samePathOrUnder(candidate, root string) bool {

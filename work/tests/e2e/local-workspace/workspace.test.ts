@@ -23,10 +23,8 @@ const origin = `http://localhost:${bound.port}`
 await new Promise<void>((done) => probe.close(() => done()))
 const config = join(tmp, 'hub.yaml')
 const liveModel = process.env.SOUS_TEST_ACP_MODEL_CONFIG
-const legacy = process.env.SOUS_TEST_LEGACY === '1'
 const acp = !!liveModel || process.env.SOUS_TEST_ACP === '1'
-assert(!(legacy && acp), 'select one supervisor test mode')
-let agentMode = acp ? 'acp' : legacy ? 'legacy' : 'none'
+let agentMode = acp ? 'acp' : 'none'
 const modelConfig = liveModel || join(tmp, 'model.yaml')
 let slowModelStarted = false
 let draftID: string | undefined
@@ -68,8 +66,7 @@ const model = acp && !liveModel ? Bun.serve({ hostname: '127.0.0.1', port: 0, as
   return new Response(sse({ content }) + 'data: [DONE]\n\n', { headers })
 } }) : undefined
 if (model) await writeFile(modelConfig, `kind: openai-chat\nmodel: local-sse-fixture\nbase_url: http://127.0.0.1:${model.port}\n`, { mode: 0o600 })
-const models = legacy ? 'providers:\n  - name: mock\n    kind: mock\nroles:\n  supervisor: mock/echo\n' : ''
-await writeFile(config, `listen: 127.0.0.1:${bound.port}\npublic_url: ${origin}\n${models}`, { mode: 0o600 })
+await writeFile(config, `listen: 127.0.0.1:${bound.port}\npublic_url: ${origin}\n`, { mode: 0o600 })
 let child: ChildProcess | null = null
 
 async function start() {
@@ -135,14 +132,15 @@ try {
       isUserVerified: true, automaticPresenceSimulation: true,
     } })
     await page.goto(setup)
+    assert.equal(await page.locator('meta[name="sous-workspace"]').getAttribute('content'), 'direct')
     await page.getByRole('button', { name: '为本机工作区创建 Passkey' }).click()
     await page.getByRole('textbox', { name: '消息', exact: true }).waitFor()
-    if (!legacy && !acp) await page.getByText('未连接主管。消息会保存', { exact: false }).waitFor()
-    if (acp) await page.getByText('ACP 主管预览', { exact: false }).waitFor()
+    if (!acp) await page.getByText('Sous 还没开始工作。消息会保存', { exact: false }).waitFor()
+    if (acp) assert.equal(await page.getByText('ACP 主管预览', { exact: false }).count(), 0)
     assert(!page.url().includes('token='), 'setup token must disappear after registration')
 
     await page.locator('[title="在线"]').first().waitFor()
-    if (legacy || acp) {
+    if (acp) {
       await page.evaluate(() => new Promise<void>((resolve, reject) => {
         const stream = new WebSocket(`ws://${location.host}/ws?since=0`)
         stream.addEventListener('open', () => resolve(), { once: true })
@@ -162,28 +160,29 @@ try {
     await composer.press('Enter')
     assert.equal((await saved).status(), 202)
     await page.getByText(text, { exact: true }).first().waitFor()
-    if (legacy || acp) {
+    if (acp) {
       await until(() => page.evaluate(async ({ userText, marker, live }) => {
         const { threads } = await (await fetch('/api/v1/threads')).json()
         const main = threads.find((t: { kind: string }) => t.kind === 'main')
         if (!main) return false
         const { messages } = await (await fetch(`/api/v1/threads/${main.id}/messages`)).json()
         return messages.some((m: { role: string; content: string }) => m.role === 'assistant' && m.content.includes(marker) && (live || m.content.includes(userText)))
-      }, { userText: text, marker: liveModel ? '本机推理已连通' : acp ? 'ACP 本机模型链路确认' : '（模拟模型）收到：', live: !!liveModel }), 'the persisted supervisor reply', 90000)
+      }, { userText: text, marker: liveModel ? '本机推理已连通' : 'ACP 本机模型链路确认', live: !!liveModel }), 'the persisted supervisor reply', 90000)
       await page.waitForFunction(() => document.documentElement.dataset.checkedReply === 'yes')
     } else {
       assert.equal(await page.getByText('正在思考', { exact: true }).count(), 0, 'unbound workspace cannot be thinking')
     }
     console.log('Passkey registration, browser chat and persisted acknowledgement OK')
 
-    await page.getByRole('button', { name: '新建或登记项目', exact: true }).click()
+    await page.getByRole('button', { name: '添加项目', exact: true }).filter({ visible: true }).first().click()
     const projectForm = page.getByRole('dialog', { name: '登记项目' })
     await projectForm.getByRole('textbox', { name: '名字' }).fill('本机验收项目')
     await projectForm.getByRole('button', { name: '保存', exact: true }).click()
-    await page.getByRole('heading', { name: '本机验收项目', exact: true }).first().waitFor()
-    await page.getByRole('button', { name: '新任务', exact: true }).first().click()
-    await page.getByRole('textbox', { name: '标题', exact: true }).fill('本机手动任务')
-    await page.getByRole('button', { name: '只创建', exact: true }).click()
+    const project = page.getByRole('dialog', { name: '本机验收项目', exact: true })
+    await project.getByRole('button', { name: '新任务', exact: true }).first().click()
+    const taskForm = page.getByRole('dialog', { name: '新任务', exact: true })
+    await taskForm.getByRole('textbox', { name: '标题', exact: true }).fill('本机手动任务')
+    await taskForm.getByRole('button', { name: '创建', exact: true }).click()
     await page.getByText('本机手动任务', { exact: true }).first().waitFor()
     await page.goto(origin)
     console.log('Create project and task without choosing a machine OK')
@@ -209,8 +208,13 @@ try {
       if (!liveModel) {
         await composer.fill('长回复以便取消')
         await composer.press('Enter')
-        const stopTurn = page.getByRole('button', { name: '停止本轮', exact: true })
+        const actions = page.locator('.chat-composer .composer-send')
+        const stopTurn = actions.getByRole('button', { name: '停止本轮', exact: true })
+        const send = actions.getByRole('button', { name: '发送', exact: true })
         await stopTurn.waitFor()
+        assert.equal(await send.count(), 0)
+        await composer.fill('尚未发送的草稿')
+        await send.waitFor()
         // Do not race cancellation against the prompt reaching the provider.
         for (let i = 0; !slowModelStarted && i < 150; i++) await Bun.sleep(25)
         assert(slowModelStarted, 'slow turn must have started at the model')
@@ -223,6 +227,9 @@ try {
           const {messages} = await (await fetch(`/api/v1/threads/${main.id}/messages`)).json()
           return messages.some((m: {content: string}) => m.content.startsWith('已停止本轮'))
         }), 'the persisted cancellation')
+        await stopTurn.waitFor({ state: 'hidden' })
+        assert.equal(await composer.inputValue(), '尚未发送的草稿')
+        assert(await send.isEnabled())
       }
       agentMode = 'none'
       console.log(liveModel ? 'Real model completed a streamed reply and filed a draft via ACP and MCP' : 'First-party ACP process, streamed output, actual MCP draft, rejected dispatch, replay deduplication and cancel OK')
@@ -232,7 +239,7 @@ try {
     assert.equal(await start(), undefined, 'registered work area must not issue a new setup link')
     await page.reload()
     if (acp) {
-      await page.getByText('未连接主管。消息会保存', { exact: false }).waitFor()
+      await page.getByText('Sous 还没开始工作。消息会保存', { exact: false }).waitFor()
       const task = await page.evaluate(async (id) => {
         const response = await fetch(`/api/v1/tasks/${id}`, { cache: 'no-store' })
         return response.ok ? (await response.json()).task : null
@@ -244,7 +251,7 @@ try {
     await second.goto(origin)
     await second.getByRole('textbox', { name: '消息', exact: true }).waitFor()
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await page.getByRole('button', { name: '账号', exact: true }).click()
+    await page.getByRole('button', { name: '账号与设备', exact: true }).click()
     await page.getByRole('button', { name: '锁定', exact: true }).click()
     await page.getByRole('heading', { name: 'Sous 本机工作区' }).waitFor()
     await second.getByRole('heading', { name: 'Sous 本机工作区' }).waitFor()

@@ -1,6 +1,6 @@
 // WebAuthn sends binary fields as base64url strings in JSON.
 
-export function toBytes(s: string): Uint8Array {
+export function toBytes(s: string): Uint8Array<ArrayBuffer> {
   const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)
   const bin = atob(b64)
   const out = new Uint8Array(bin.length)

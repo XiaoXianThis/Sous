@@ -3,8 +3,9 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { wb } from '../lib/app'
-import type { Mention, Overview, Project } from '../lib/types'
+import { ui, wb } from '../lib/app'
+import { DirectWorkspaceContext } from '../lib/direct-workspace'
+import type { Mention, Overview, Project, SupervisorBinding } from '../lib/types'
 import ChatView from './ChatView'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -20,10 +21,10 @@ function setProjects(projects: Project[]) {
   wb.emit()
 }
 
-async function render() {
+async function render(supervisor: SupervisorBinding = { state: 'unbound', module: 'none' }) {
   await act(async () =>
     root.render(
-      <ChatView
+      <DirectWorkspaceContext.Provider value={{ supervisor }}><ChatView
         label="对话"
         threadId=""
         threads={[]}
@@ -36,7 +37,7 @@ async function render() {
         onSend={async (text, _ids, mentions) => { sent.push({ text, mentions }) }}
         placeholder="说点什么"
         empty={null}
-      />,
+      /></DirectWorkspaceContext.Provider>,
     ),
   )
 }
@@ -74,6 +75,7 @@ afterEach(() => {
   act(() => root.unmount())
   el.remove()
   wb.state.data = null
+  ui.state.settings = ''
 })
 
 describe('@ references', () => {
@@ -157,24 +159,37 @@ describe('@ references', () => {
   })
 })
 
-vi.mock('./ModelSwitch', () => ({ default: ({ placement = 'composer' }: { placement?: string }) => <button data-model-placement={placement}>模型</button> }))
 vi.mock('../lib/phone', () => ({ usePhone: () => phone.value }))
 const phone = vi.hoisted(() => ({ value: false }))
-const ctx = vi.hoisted(() => ({ view: null as null | { segment: number } }))
-vi.mock('./ContextMeter', () => ({
-  ContextPanel: () => <div data-context-panel />,
-  ContextRing: ({ onOpen }: { onOpen: () => void }) => <button aria-label="上下文" onClick={onOpen}>环</button>,
-  useThreadContext: () => [ctx.view, () => {}],
-}))
 
+describe('direct workspace composer', () => {
+  it.each(['unbound', 'unconfigured'] as const)('keeps saving messages with supervisor state %s', async (state) => {
+    await render({ state, module: state === 'unbound' ? 'none' : 'acp' })
+    expect(el.querySelector('[role=status]')?.textContent).toContain('消息会保存')
+    await type('先记下一条')
+    await key('Enter')
+    expect(sent).toEqual([{ text: '先记下一条', mentions: [] }])
+  })
 
-describe('phone composer', () => {
-  it('puts the model in the header and dismisses the keyboard', async () => {
+  it('links a missing model to Settings → 模型 even when no module is running', async () => {
+    await render({ state: 'unconfigured', module: '', selection: 'acp', generation: 1, choices: ['none', 'acp'] })
+    expect(el.querySelector('[role=status]')?.textContent).toContain('还没选模型。消息会保存')
+    expect(el.textContent).not.toContain('主管')
+    const link = [...el.querySelectorAll('button')].find(b => b.textContent === '选模型')!
+    await act(async () => link.click())
+    expect(ui.state.settings).toBe('model')
+  })
+
+  it('does not link an unmanaged workspace to unavailable settings', async () => {
+    await render({ state: 'unconfigured', module: 'acp' })
+    expect(el.textContent).toContain('还没选模型')
+    expect([...el.querySelectorAll('button')].some(b => b.textContent === '选模型')).toBe(false)
+  })
+
+  it('dismisses the phone keyboard', async () => {
     phone.value = true
     try {
       await render()
-      expect(el.querySelector('.chat-head [data-model-placement=header]')).not.toBeNull()
-      expect(el.querySelector('.composer-tools [data-model-placement]')).toBeNull()
       act(() => box().focus())
       expect(el.querySelector('[data-typing]')).not.toBeNull()
       const hide = el.querySelector('[aria-label=收起键盘]') as HTMLButtonElement
@@ -183,40 +198,5 @@ describe('phone composer', () => {
       expect(document.activeElement).not.toBe(box())
       expect(el.querySelector('.kb-hide')).toBeNull()
     } finally { phone.value = false }
-  })
-  it('keeps the desktop model in the composer', async () => {
-    await render()
-    expect(el.querySelector('.composer-tools [data-model-placement=composer]')).not.toBeNull()
-    expect(el.querySelector('.chat-head [data-model-placement]')).toBeNull()
-  })
-})
-
-describe('context ring', () => {
-  const ring = () => el.querySelector('[aria-label=上下文]') as HTMLButtonElement | null
-  for (const isPhone of [false, true]) {
-    it(`sits in the composer right before send (${isPhone ? 'phone' : 'desktop'})`, async () => {
-      phone.value = isPhone
-      ctx.view = { segment: 1200 }
-      try {
-        await render()
-        expect(el.querySelector('.chat-head [aria-label=上下文]')).toBeNull()
-        const r = ring()!
-        const tools = el.querySelector('.composer-tools')!
-        expect(r.closest('.composer-tools')).toBe(tools)
-        expect(tools.lastElementChild!.contains(r)).toBe(true)
-        expect(tools.nextElementSibling!.classList.contains('composer-send')).toBe(true)
-        act(() => r.click())
-        expect(sent).toEqual([])
-        expect(el.querySelector('[data-context-panel]')).not.toBeNull()
-      } finally { phone.value = false; ctx.view = null }
-    })
-  }
-  it('takes no space without context data', async () => {
-    ctx.view = { segment: 0 }
-    try {
-      await render()
-      expect(ring()).toBeNull()
-      expect(el.querySelector('.composer-ring')).toBeNull()
-    } finally { ctx.view = null }
   })
 })

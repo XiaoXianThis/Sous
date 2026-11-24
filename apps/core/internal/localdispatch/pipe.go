@@ -14,12 +14,14 @@ const PipeVersion = 1
 const DesktopAuthVersion = 1
 
 type pipeRequest struct {
-	ID       uint64 `json:"id"`
-	Action   string `json:"action"`
-	Dispatch string `json:"dispatch_id,omitempty"`
-	Lease    string `json:"lease,omitempty"`
-	Outcome  string `json:"outcome,omitempty"`
-	Changes  int    `json:"changes,omitempty"`
+	ID        uint64 `json:"id"`
+	Action    string `json:"action"`
+	Dispatch  string `json:"dispatch_id,omitempty"`
+	Lease     string `json:"lease,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Changes   int    `json:"changes,omitempty"`
+	Project   string `json:"project,omitempty"`
+	Directory string `json:"directory,omitempty"`
 }
 
 type pipeReply struct {
@@ -35,7 +37,7 @@ func (q *Queue) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 }
 
 // ServeDesktop can be called on a nil Queue when only desktop auth is enabled.
-func (q *Queue) ServeDesktop(ctx context.Context, in io.Reader, out io.Writer, grant func(bool) (string, error), lock func()) error {
+func (q *Queue) ServeDesktop(ctx context.Context, in io.Reader, out io.Writer, grant func(bool) (string, error), lock func(), work ...func(context.Context, string, string, string) (any, error)) error {
 	scan := bufio.NewScanner(in)
 	scan.Buffer(make([]byte, 1024), 8192)
 	enc := json.NewEncoder(out)
@@ -54,6 +56,10 @@ func (q *Queue) ServeDesktop(ctx context.Context, in io.Reader, out io.Writer, g
 		var data any
 		var err error
 		switch {
+		case len(work) == 1 && r.Dispatch == "" && r.Lease == "" && r.Outcome == "" && r.Changes == 0 && r.Project != "" && (r.Action == "auto-bind" || (r.Directory == "" && (r.Action == "auto-project" || r.Action == "auto-revoke" || r.Action == "auto-directory" || r.Action == "auto-result"))):
+			data, err = work[0](call, r.Action, r.Project, r.Directory)
+		case r.Project != "" || r.Directory != "":
+			err = errInvalid
 		case r.Action == "desktop-login" && grant != nil && r.Dispatch == "" && r.Lease == "" && r.Changes == 0 && (r.Outcome == "native" || r.Outcome == "debug"):
 			data, err = grant(r.Outcome == "native")
 		case r.Action == "desktop-lock" && lock != nil && r.Dispatch == "" && r.Lease == "" && r.Outcome == "" && r.Changes == 0:
@@ -72,7 +78,11 @@ func (q *Queue) ServeDesktop(ctx context.Context, in io.Reader, out io.Writer, g
 			case errConflict, errBusy, errInvalid, errNotFound:
 				reply.Error = err.Error()
 			default:
-				reply.Error = "无法处理本机执行状态"
+				if r.Action == "auto-project" || r.Action == "auto-bind" || r.Action == "auto-revoke" || r.Action == "auto-directory" || r.Action == "auto-result" {
+					reply.Error = err.Error()
+				} else {
+					reply.Error = "无法处理本机执行状态"
+				}
 			}
 		}
 		if err := enc.Encode(reply); err != nil {

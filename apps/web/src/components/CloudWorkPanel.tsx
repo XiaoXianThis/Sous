@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { cloudWorkDescription } from '../lib/cloud-work-state'
-import { unb64 } from '../trust/bytes'
+import { toBytes as unb64 } from '../lib/base64url'
 import type { CloudCapacityPhase, CloudWork, Task } from '../lib/types'
 
 const isActive = (job: CloudWork | null) => job != null && ['queued', 'running', 'cancel_requested'].includes(job.status)
@@ -118,10 +118,10 @@ export default function CloudWorkPanel({ task }: { task: Task }) {
           <input type="file" multiple aria-label="本次上传的文件" className="max-w-full" onChange={e => { grantID.current = ''; setFiles(Array.from(e.currentTarget.files ?? [])) }} />
           {files.length > 0 && <span className="text-[12px] text-muted break-all">{files.map(f => f.name).join('、')} · {Math.ceil(total / 1024)} KiB</span>}
         </label>}
-        <label className="grid gap-1 text-[13px]">Guest 命令
-          <textarea aria-label="云 Guest 命令" className="input min-h-[88px] font-mono" value={script} onChange={e => { grantID.current = ''; setScript(e.currentTarget.value) }} />
+        <label className="grid gap-1 text-[13px]">安全环境命令
+          <textarea aria-label="云端安全环境命令" className="input min-h-[88px] font-mono" value={script} onChange={e => { grantID.current = ''; setScript(e.currentTarget.value) }} />
         </label>
-        <p className="m-0 text-[12px] text-muted">点击确认将把上述材料和命令交给此云工作区。Guest 无网络；任务说明不会自动变成命令。</p>
+        <p className="m-0 text-[12px] text-muted">点击确认将把上述材料和命令交给此云工作区。安全环境不联网；任务说明不会自动变成命令。</p>
         <button type="submit" className="btn justify-self-start" disabled={!script.trim() || (!base && !files.length)}>{busy ? '正在提交…' : '确认并排队'}</button>
       </fieldset>
     </form>}

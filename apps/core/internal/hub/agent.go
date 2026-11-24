@@ -6,10 +6,12 @@ import (
 	"net/http"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/nodehub"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/task"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
@@ -20,12 +22,15 @@ import (
 type AgentFactory func(AgentDeps) (AgentModule, error)
 
 type AgentDeps struct {
-	Config *config.Hub
-	Log    *eventlog.Log
-	Tools  *tool.Registry
-	Tasks  *task.Engine
-	Nodes  *nodehub.Hub
-	Auth   *auth.Auth
+	Config   *config.Hub
+	Log      *eventlog.Log
+	Tools    *tool.Registry
+	Tasks    *task.Engine
+	Nodes    *nodehub.Hub
+	Auth     *auth.Auth
+	AutoWork *autowork.Service
+	// Plans is the topics-and-plans domain (decision 0034).
+	Plans *plans.Service
 }
 
 // AgentModule is optional. Without its advisors the task engine uses manual
@@ -63,7 +68,7 @@ func (h *Hub) capabilityRoutes(_ *http.ServeMux, protect func(string, http.Handl
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"supervisor": status, "node_pairing": !h.Cfg.DirectWorkspace(), "hosted_workspace": h.Cfg.HostedWorkspace, "external_mcp": h.Cfg.HostedWorkspace && len(h.Cfg.ExternalMCPClients) > 0, "cloud_work": h.CloudWork != nil, "local_sandbox_dispatch": h.SandboxDispatch != nil,
+			"local_auto_work": h.AutoWork != nil, "supervisor": status, "hosted_workspace": h.Cfg.HostedWorkspace, "external_mcp": h.Cfg.HostedWorkspace && len(h.Cfg.ExternalMCPClients) > 0, "cloud_work": h.CloudWork != nil, "local_sandbox_dispatch": h.SandboxDispatch != nil,
 		})
 	})
 }

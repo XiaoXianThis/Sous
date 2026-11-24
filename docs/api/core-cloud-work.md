@@ -1,6 +1,6 @@
 # core-cloud-work：云工作区执行预览
 
-- Provider：`sous hosted-hub`，须由运维显式配置 `cloud_worker_token_file`（静态参考 worker）或 `cloud_controller_token_file`（[托管容量控制](core-cloud-capacity.md)）。无配置则既无路由，也无前端入口；本机和配对工作区不启用。
+- Provider：`sous hosted-hub`，须由运维显式配置 `cloud_worker_token_file`（静态参考 worker）或 `cloud_controller_token_file`（[托管容量控制](core-cloud-capacity.md)）。无配置则既无路由，也无前端入口；仅限托管工作区，不在本机启用。
 - Consumers：WebUI 的任务详情、独立的 `sous cloud-worker`。它与旧 Node、桌面本机沙盒和 ACP 主管的工具桥无关。
 
 ## 所有者接口

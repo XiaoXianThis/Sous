@@ -1,22 +1,24 @@
 ---
 import { withBase } from '../../lib/with-base';
 import BaseLayout from '../../layouts/BaseLayout.astro';
-import { DOC_GROUPS } from '../../lib/docs-nav';
+import { getDocGroups } from '../../lib/docs-nav';
+
+const docGroups = await getDocGroups();
 ---
 
 <BaseLayout
   title="文档中心"
-  description="sous 官方文档中心：按入门、概念、使用指南、参考、开发、架构、FAQ 七大分组组织的完整指南与参考手册。"
+  description="Sous 官方文档：安装本机桌面版、部署独立托管工作区、配置可选主管与试用隔离执行。"
 >
   <section class="border-b border-line bg-canvas py-10 md:py-14">
     <div class="mx-auto max-w-docs px-gutter md:px-gutter-lg space-y-6">
       <div class="max-w-2xl space-y-2.5">
-        <div class="font-mono text-xs uppercase tracking-wider text-accent">DOCUMENTATION · 7 GROUPS · 14 GUIDES</div>
+        <div class="font-mono text-xs uppercase tracking-wider text-accent">DOCUMENTATION · SOUS WORKSPACES</div>
         <h1 class="text-2xl sm:text-3xl md:text-4xl font-semibold tracking-tight text-ink">
           sous 文档中心
         </h1>
         <p class="text-sm sm:text-base text-muted leading-relaxed">
-          按<strong class="text-ink font-medium">入门、概念、使用指南、参考、开发、架构、FAQ</strong>七大分组组织。所有命令、配置文件字段与接口路径均与当前仓库代码核对一致，可直接复制执行。
+          从安装桌面版开始，或了解独立托管、可选主管和两种执行预览。旧配对运行时已退役，旧版资料单独列在历史归档中。
         </p>
       </div>
 
@@ -36,18 +38,18 @@ import { DOC_GROUPS } from '../../lib/docs-nav';
           data-open-search
           class="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-sm bg-panel border border-line hover:border-line-strong text-xs text-muted hover:text-ink font-mono transition-colors duration-fast"
         >
-          <span>全文搜索模态框</span>
+          <span>搜索文档</span>
           <kbd class="px-1.5 py-0.5 rounded-xs bg-sunken border border-line text-[11px]">⌘K</kbd>
         </button>
       </div>
     </div>
   </section>
 
-  <!-- 7 Category Groups -->
+  <!-- Document groups -->
   <section class="py-10 md:py-14 bg-page">
     <div class="mx-auto max-w-docs px-gutter md:px-gutter-lg space-y-10">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6" id="docs-group-grid">
-        {DOC_GROUPS.map((group) => (
+        {docGroups.map((group) => (
           <div
             data-doc-group
             class="rounded-md bg-panel border border-line p-6 flex flex-col justify-between gap-5"
@@ -68,7 +70,7 @@ import { DOC_GROUPS } from '../../lib/docs-nav';
                 {group.items.map((item) => (
                   <li
                     data-doc-card
-                    data-keywords={`${group.title} ${item.title} ${item.description} ${item.repoPath}`.toLowerCase()}
+                    data-keywords={`${group.title} ${item.title} ${item.description} ${item.repoPath ?? ''}`.toLowerCase()}
                   >
                     <a
                       href={withBase(`/docs/${item.slug}/`)}
@@ -83,7 +85,7 @@ import { DOC_GROUPS } from '../../lib/docs-nav';
                         </span>
                       </div>
                       <p class="mt-1 text-xs text-muted leading-relaxed">{item.description}</p>
-                      <div class="mt-2 font-mono text-[11px] text-faint">参考源: {item.repoPath}</div>
+                      {item.repoPath && <div class="mt-2 font-mono text-[11px] text-faint">参考源: {item.repoPath}</div>}
                     </a>
                   </li>
                 ))}

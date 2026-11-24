@@ -15,6 +15,7 @@ var EventGroups = []struct{ Prefix, Group string }{
 	{"inspector.", "巡检"}, {"notify.", "推送"},
 	{"models.", "模型"}, {"mcp.", "MCP"},
 	{"note.", "记事本"}, {"meeting.", "会议"}, {"minutes.", "会议"},
+	{"signal.", "收件箱"}, {"plan.", "方案"},
 }
 
 // GroupOf returns the group of an event type, "" when none matches.

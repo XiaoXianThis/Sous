@@ -21,10 +21,13 @@ Requirements, designs, and tasks: documents about work in progress.
 | [workbench-single-page](workbench-single-page/) | web | 已实现并验收（浏览器） |
 | [multi-machine-sync](multi-machine-sync/) | core, web | 已实现并验收（浏览器） |
 | [long-main-thread](long-main-thread/) | core, web | 已实现并验收（含真实模型） |
+| [supervisor-memory](supervisor-memory/requirements.md) | core, web | 长期记忆改进规格，待评审 |
 | [e2e-review-2026-11](e2e-review-2026-11/) | core, web | 已完成端到端测试（浏览器/CLI），修复任务待排期 |
 | [flexible-workflow](flexible-workflow/) | core, web | 已实现并通过自动测试（含端到端），真实模型验收进行中 |
 | [supervisor-loop](supervisor-loop/) | core, web | 已实现并通过自动测试（含端到端），真实 agent 实测 sous mcp 待做 |
 | [modular-sous](modular-sous/discussion-results.md) | core, desktop, web | 模块化讨论结论、[架构图](modular-sous/architecture.md)、[技术设计](modular-sous/design.md)与[任务](modular-sous/tasks.md)；本机工作区及第一方 ACP 预览，完整发布未验收 |
+| [desktop-out-of-box](desktop-out-of-box/requirements.md) | core, desktop, web | 整客户端开箱验收与[交付任务](desktop-out-of-box/tasks.md)；已被 autopilot-desktop 取代，不再单独推进 |
+| [autopilot-desktop](autopilot-desktop/requirements.md) | core, desktop, web, site | 开箱即用的「项目负责人」：诊断、[方案](autopilot-desktop/design.md)、[话题与方案](autopilot-desktop/topics-and-plans.md)与[分期任务](autopilot-desktop/tasks.md)；P0/P1 主体、T1 和 Sous 云已实现并通过自动测试（含可选的真实 Guest 测试），发布验收、公证、云端部署、Windows/Intel 执行和手机访问待做 |
 | [chat-topics](chat-topics/) | core, web | 已实现并通过自动测试和浏览器验收（mock 主管），真实模型验收待做 |
 | [message-hygiene](message-hygiene/) | core, web | 诊断与方案待拍板（[plan](message-hygiene/plan.md)，统计 SQL 待在 hub 上跑） |
 | [approval-friction](approval-friction/) | core | 已分批实施并自测，见[实施与16条对比](approval-friction/implementation.md)；medium/300额度仍按方案等待观测 |

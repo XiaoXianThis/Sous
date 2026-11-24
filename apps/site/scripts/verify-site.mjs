@@ -21,6 +21,8 @@ const requiredFiles = [
   'docs/approval-mechanism/index.html',
   'docs/connect-machine/index.html',
   'docs/workbench-and-presets/index.html',
+  'docs/hosted-workspace/index.html',
+  'docs/execution-previews/index.html',
   'docs/git-and-schedules/index.html',
   'docs/cli-and-config/index.html',
   'docs/api-and-events/index.html',
@@ -147,8 +149,13 @@ for (const file of htmlFiles) {
   }
   const searchIndex = content.match(/const searchIndex = (\[[\s\S]*?\]);/)?.[1];
   if (!searchIndex) fail(`Missing search index in ${path.relative(buildDir, file)}`);
-  for (const item of JSON.parse(searchIndex)) {
-    verifyLink(item.href, file);
+  const searchItems = JSON.parse(searchIndex);
+  for (const item of searchItems) verifyLink(item.href, file);
+  for (const slug of ['connect-machine', 'presets-and-machines', 'git-and-schedules']) {
+    const archived = searchItems.find((item) => item.href === `${base}docs/${slug}/`);
+    if (archived?.group !== '历史归档' || !archived.title.startsWith('历史：')) {
+      fail(`Legacy route ${slug} must be labeled as history in ${path.relative(buildDir, file)}`);
+    }
   }
   for (const m of content.matchAll(/<meta\s+(?:property="og:image"|name="twitter:image")\s+content="([^"]+)"/g)) {
     verifyLink(m[1], file);

@@ -87,7 +87,7 @@ export default function Schedules({ onClose }: { onClose: () => void }) {
 
   return (
     <Sheet title="定时任务" onClose={onClose}>
-      <p className="text-muted text-[13px] m-0">到时间时，sous 会把说明交给主管去做，比如每天早上汇总进展。也可以直接在对话里说“每天 9 点帮我……”。</p>
+      <p className="text-muted text-[13px] m-0">到时间时，Sous 会按说明去做，比如每天早上汇总进展。也可以直接在对话里说“每天 9 点帮我……”。</p>
 
       {editing ? (
         <form className="grid gap-2.5 border border-dashed border-accent rounded-[14px] p-3" onSubmit={(e) => { e.preventDefault(); void save() }}>

@@ -1,8 +1,15 @@
-// package builds the desktop app with the sous daemon inside:
+// package builds the desktop app with the local Hub and WebUI inside:
 //
-//	macOS:   <out>/sous.app (Contents/MacOS/{sous-desktop,sous}), signed with
-//	         the local "Sous Dev Signing" identity when present, and a zip
+//	macOS:   <out>/sous.app (Contents/MacOS/{sous-desktop,sous[,sous-sandbox]}),
+//	         a zip and a DMG. Signed with the local "Sous Dev Signing"
+//	         identity when present, or with -developer-id (hardened runtime).
 //	Windows: <out>/sous-desktop_<version>_windows_<arch>.zip with both .exe
+//
+// On darwin/arm64 the helper pieces are included by default, found next to
+// the -sous binary (build/core): sous-sandbox, sous-execution-agent-linux-arm64,
+// auto-runtime/{msb,libkrunfw.dylib} (Microsandbox v0.7.16; -fetch-runtime
+// downloads and verifies them) and guest-image/image.tar. -image-mode download
+// ships a download record instead of the image. -helpers=false leaves them out.
 //
 // Usage (in apps/desktop):
 //
@@ -22,39 +29,65 @@ import (
 	"strings"
 )
 
+type helperOptions struct {
+	sandbox, guest, runtimeDir, image string
+	imageMode, imageURL, imageSHA256  string
+	imageDigest                       string
+	developerID, keychain             string
+	dmg                               bool
+}
+
 func main() {
 	goos := flag.String("goos", runtime.GOOS, "darwin or windows")
 	goarch := flag.String("goarch", runtime.GOARCH, "target architecture")
 	sous := flag.String("sous", "", "the sous binary for the same target")
 	out := flag.String("out", "", "output directory")
 	ver := flag.String("version", "dev", "version")
-	page := flag.String("page", os.Getenv("SOUS_PAGE_URL"), "default page URL")
 	debugLogin := flag.Bool("debug-login", false, "allow isolated debug login in alpha builds")
-	sandbox := flag.String("sandbox", "", "optional built Apple Silicon sandbox module (not its runtime)")
 	web := flag.String("web-dir", os.Getenv("SOUS_WEB_DIR"), "built WebUI directory to bundle")
+	helpers := flag.Bool("helpers", true, "darwin/arm64: include the sandbox runner, Guest agent, runtime and helper image")
+	var o helperOptions
+	flag.StringVar(&o.sandbox, "sandbox", "", "built sous-sandbox (default: next to -sous)")
+	flag.StringVar(&o.guest, "guest-agent", "", "built Linux ARM64 Guest agent (default: next to -sous)")
+	flag.StringVar(&o.runtimeDir, "runtime-dir", "", "directory with Microsandbox v0.7.16 msb and libkrunfw.dylib (default: $SOUS_SANDBOX_MSB/$SOUS_SANDBOX_FIRMWARE, else <sous dir>/auto-runtime)")
+	fetch := flag.Bool("fetch-runtime", false, "download msb and libkrunfw.dylib from the official Microsandbox v0.7.16 release into -runtime-dir and verify the pinned SHA-256")
+	flag.StringVar(&o.image, "image", "", "helper image OCI archive (default: $SOUS_SANDBOX_IMAGE_ARCHIVE, else <sous dir>/guest-image/image.tar)")
+	flag.StringVar(&o.imageMode, "image-mode", "bundle", "bundle: put image.tar in the app; download: fetch it on first launch from -image-url")
+	flag.StringVar(&o.imageURL, "image-url", "", "HTTPS URL of the helper image archive for -image-mode download")
+	flag.StringVar(&o.imageDigest, "image-digest", "", "pinned helper image manifest digest (default: digest in image.json next to the archive)")
+	flag.StringVar(&o.imageSHA256, "image-sha256", "", "optional SHA-256 of that archive (the runner always checks the pinned manifest)")
+	flag.StringVar(&o.developerID, "developer-id", os.Getenv("SOUS_DEVELOPER_ID"), "Developer ID Application identity: sign with hardened runtime for notarization")
+	flag.StringVar(&o.keychain, "developer-id-keychain", os.Getenv("SOUS_DEVELOPER_ID_KEYCHAIN"), "keychain holding the Developer ID identity")
+	flag.BoolVar(&o.dmg, "dmg", true, "macOS: also build a DMG with hdiutil")
+	bundleRuntime := flag.Bool("bundle-local-runtime", false, "deprecated: the runtime is bundled by default")
 	flag.Parse()
-	if *sandbox != "" && (*goos != "darwin" || *goarch != "arm64") {
-		log.Fatal("the sandbox module is enabled only on Apple Silicon macOS")
-	}
+	_ = bundleRuntime
 	if *sous == "" || *out == "" || *web == "" {
 		log.Fatal("need -sous, -out and -web-dir (build web first)")
 	}
 	if st, err := os.Stat(filepath.Join(*web, "index.html")); err != nil || !st.Mode().IsRegular() {
 		log.Fatal("WebUI build missing index.html; build web first")
 	}
-	if err := os.MkdirAll(*out, 0o755); err != nil {
-		log.Fatal(err)
-	}
 	if *debugLogin && !strings.Contains(*ver, "-alpha") {
 		log.Fatal("debug login opt-in is only supported by alpha release builds")
 	}
-	ldflags := fmt.Sprintf("-s -w -X main.version=%s -X main.pageURL=%s", *ver, *page)
+	withHelpers := *helpers && *goos == "darwin" && *goarch == "arm64"
+	if !withHelpers && (o.sandbox != "" || o.guest != "") {
+		log.Fatal("the sandbox runner and Guest agent are only for Apple Silicon macOS with -helpers")
+	}
+	if withHelpers {
+		o = resolveHelpers(o, filepath.Dir(*sous), *fetch)
+	}
+	if err := os.MkdirAll(*out, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	ldflags := fmt.Sprintf("-s -w -X main.version=%s", *ver)
 	if *debugLogin {
 		ldflags += " -X main.debugLoginBuild=on"
 	}
 	switch *goos {
 	case "darwin":
-		mac(*out, *sous, *goarch, *ver, ldflags, *web, *sandbox)
+		mac(*out, *sous, *goarch, *ver, ldflags, *web, withHelpers, o)
 	case "windows":
 		windows(*out, *sous, *goarch, *ver, ldflags, *web)
 	default:
@@ -76,7 +109,7 @@ func build(goos, goarch, out, ldflags string) {
 	}
 }
 
-func mac(out, sous, goarch, ver, ldflags, web, sandbox string) {
+func mac(out, sous, goarch, ver, ldflags, web string, helpers bool, o helperOptions) {
 	app := filepath.Join(out, "sous.app")
 	os.RemoveAll(app)
 	macos := filepath.Join(app, "Contents", "MacOS")
@@ -86,18 +119,28 @@ func mac(out, sous, goarch, ver, ldflags, web, sandbox string) {
 	must(copyDir(web, filepath.Join(res, "web")))
 	build("darwin", goarch, filepath.Join(macos, "sous-desktop"), ldflags)
 	copyFile(sous, filepath.Join(macos, "sous"), 0o755)
-	if sandbox != "" {
-		copyFile(sandbox, filepath.Join(macos, "sous-sandbox"), 0o755)
+	if helpers {
+		bundleHelpers(macos, res, o)
 	}
 	icns(filepath.Join(res, "icon.icns"))
 	plist := strings.NewReplacer("{{VERSION}}", strings.TrimPrefix(ver, "v")).Replace(infoPlist)
 	must(os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(plist), 0o644))
-	sign(app)
-	zipName := filepath.Join(out, fmt.Sprintf("sous-desktop_%s_darwin_%s.zip", strings.TrimPrefix(ver, "v"), goarch))
+	if o.developerID != "" {
+		signDeveloperID(app, o)
+	} else {
+		sign(app)
+	}
+	base := fmt.Sprintf("sous-desktop_%s_darwin_%s", strings.TrimPrefix(ver, "v"), goarch)
+	zipName := filepath.Join(out, base+".zip")
 	os.Remove(zipName)
 	run("ditto", "-c", "-k", "--keepParent", app, zipName)
 	fmt.Println(app)
 	fmt.Println(zipName)
+	if o.dmg {
+		dmg := filepath.Join(out, base+".dmg")
+		makeDMG(app, dmg, o)
+		fmt.Println(dmg)
+	}
 }
 
 // icns turns assets/icon.png into the bundle icon (macOS tools only).
@@ -247,9 +290,8 @@ func copyFileErr(src, dst string, mode os.FileMode) error {
 }
 
 func copyFile(src, dst string, mode os.FileMode) {
-	raw, err := os.ReadFile(src)
-	must(err)
-	must(os.WriteFile(dst, raw, mode))
+	must(copyFileErr(src, dst, mode))
+	must(os.Chmod(dst, mode))
 }
 
 func run(name string, args ...string) {

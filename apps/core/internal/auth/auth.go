@@ -219,8 +219,14 @@ func (a *Auth) RequireFresh(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if c, err := r.Cookie(a.cookieName(SessionCookie)); err == nil && c.Value != "" {
 		id := hash(c.Value)
-		if session, ok := a.desktop.session(id); ok && session.native && time.Since(session.created) < FreshLogin {
-			return true
+		if session, ok := a.desktop.session(id); ok {
+			if !session.native {
+				writeError(w, http.StatusForbidden, "debug_scope", "此操作不能在调试工作区进行。请退出调试模式，并用系统身份解锁正常工作区。")
+				return false
+			}
+			if time.Since(session.created) < FreshLogin {
+				return true
+			}
 		}
 		if at, err := a.st.SessionCreated(r.Context(), id); err == nil && time.Since(at) < FreshLogin {
 			return true

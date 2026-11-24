@@ -20,6 +20,6 @@ createRoot(document.getElementById('root')!).render(
   </MotionConfig>,
 )
 
-if (!desktopPage() && 'serviceWorker' in navigator && import.meta.env.PROD) {
+if (!desktopPage() && 'serviceWorker' in navigator && import.meta.env.PROD && import.meta.env.MODE !== 'development') {
   navigator.serviceWorker.register('/sw.js').catch((e) => console.warn('service worker', e))
 }

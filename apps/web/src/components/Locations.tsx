@@ -1,8 +1,7 @@
 import { useState } from 'react'
-import { api } from '../lib/api'
 import { ui } from '../lib/app'
 import { ago } from '../lib/time'
-import type { GitState, RepoResult } from '../lib/types'
+import type { GitState } from '../lib/types'
 import type { Location } from '../lib/workbench'
 import Icon from './Icon'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -131,26 +130,9 @@ export function LocationsChip({ locations }: { locations: Location[] }) {
   )
 }
 
-/** One machine's checkout: where it stands, and bringing it in step. */
+/** A checkout and its last recorded Git status. */
 function Place({ l, onClose, onMachines }: { l: Location; onClose: () => void; onMachines: () => void }) {
-  const [busy, setBusy] = useState('')
-  const [result, setResult] = useState<RepoResult | null>(null)
-  const [error, setError] = useState('')
-  const g = result?.git ?? l.git
-
-  async function act(what: 'sync' | 'wip') {
-    if (!l.project) return
-    setBusy(what)
-    setError('')
-    try {
-      setResult(await (what === 'sync' ? api.repoSync(l.project, l.id) : api.repoWip(l.project, l.id)))
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy('')
-    }
-  }
-
+  const g = l.git
   return (
     <PopoverContent
       aria-label={l.name}
@@ -170,19 +152,9 @@ function Place({ l, onClose, onMachines }: { l: Location; onClose: () => void; o
             {g.fetched_at ? <span className="text-faint text-[12px]">{ago(g.fetched_at)}拉取过远端</span> : null}
           </div>
         ) : (
-          <span className="text-muted">还不知道这里的 git 状态（机器上的 sous 需要更新）</span>
+          <span className="text-muted">没有保存这个位置的 Git 状态</span>
         )}
-        {result && <p className={`m-0 ${result.outcome === 'fast_forwarded' || result.outcome === 'pushed' || result.outcome === 'up_to_date' ? 'text-ok' : 'text-warm'}`}>{result.message}</p>}
-        {error && <p className="m-0 text-danger" role="alert">{error}</p>}
-        <div className="flex gap-1.5 flex-wrap">
-          <button className="btn small" disabled={!l.online || !!busy} onClick={() => void act('sync')} title="拉取远端；能快进就快进，有改动或分叉时什么都不动">
-            <Icon name="download" size={14} />{busy === 'sync' ? '同步中…' : '同步'}
-          </button>
-          <button className="btn small ghost" disabled={!l.online || !!busy} onClick={() => void act('wip')} title="把没提交、没推送的改动推到 origin 的 sous/wip/ 分支，本地不变">
-            <Icon name="branch" size={14} />{busy === 'wip' ? '推送中…' : '存成 WIP 分支'}
-          </button>
           <button className="link text-[12.5px]" onClick={() => { onClose(); onMachines() }}>机器设置</button>
-        </div>
     </PopoverContent>
   )
 }

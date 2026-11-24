@@ -86,7 +86,7 @@ func topicOfMessage(w *Writer, ev event.Event, msgID, role, kind, topicID, title
 		if err := tx.QueryRowContext(ctx, `SELECT kind, meeting_topic FROM threads WHERE id=?`, ev.ThreadID).Scan(&kind, &meetingTopic); err != nil {
 			return "", err
 		}
-		if kind == event.KindMeeting && msgID != meetingTopic {
+		if (kind == event.KindMeeting || kind == event.KindTopic) && meetingTopic != "" && msgID != meetingTopic {
 			topicID = meetingTopic
 		}
 	}
@@ -104,8 +104,11 @@ func topicOfMessage(w *Writer, ev event.Event, msgID, role, kind, topicID, title
 		reopen = 1
 	}
 	_, err := tx.ExecContext(ctx,
-		`UPDATE topics SET updated_at = ?, status = CASE WHEN ? = 1 THEN 'open' ELSE status END WHERE id = ? AND thread_id = ?`,
-		ev.TS, reopen, topicID, ev.ThreadID)
+		`UPDATE topics SET updated_at = ?, status = CASE WHEN ? = 1 THEN 'open' ELSE status END,
+		   stage = CASE WHEN ? = 1 AND project_id != '' AND status = 'closed' THEN 'discussing' ELSE stage END,
+		   close_reason = CASE WHEN ? = 1 AND project_id != '' AND status = 'closed' THEN '' ELSE close_reason END
+		 WHERE id = ? AND thread_id = ?`,
+		ev.TS, reopen, reopen, reopen, topicID, ev.ThreadID)
 	return topicID, err
 }
 

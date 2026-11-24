@@ -27,6 +27,7 @@ type Hub struct {
 	CloudIdleTimeout     time.Duration       `yaml:"-" json:"-"`
 	ExternalMCPClients   []ExternalMCPClient `yaml:"-" json:"-"`
 	// LocalSandboxDispatch is set only for the desktop's private pipe protocol.
+	LocalDesktopDebug    bool           `yaml:"-"` // isolated debug assembly, not dev-login
 	LocalDesktopAuth     bool           `yaml:"-"` // native desktop login via inherited pipes only
 	LocalSandboxDispatch bool           `yaml:"-"`
 	ApprovalPolicy       ApprovalPolicy `yaml:"approval_policy"`
@@ -238,6 +239,9 @@ func (c *Hub) Validate() error {
 	}
 	if c.LocalDesktopAuth && (!c.LocalWorkspace || c.HostedWorkspace) {
 		return fmt.Errorf("native desktop authentication requires a local workspace")
+	}
+	if c.LocalDesktopDebug && !c.LocalDesktopAuth {
+		return fmt.Errorf("desktop debug requires native desktop authentication")
 	}
 	if c.LocalWorkspace {
 		_, port, err := net.SplitHostPort(c.Listen)

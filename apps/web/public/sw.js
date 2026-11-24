@@ -1,6 +1,6 @@
 // sous service worker: keeps the app shell available offline and shows
 // Web Push notifications. The API and the event stream are never cached.
-const CACHE = 'sous-shell-v4'
+const CACHE = 'sous-shell-v5'
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/apple-touch-icon.png', '/theme-init.js']
 
 self.addEventListener('install', (e) => {

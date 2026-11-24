@@ -95,8 +95,12 @@ func TestCaptureRejectsNonRegularAndLinkedInputs(t *testing.T) {
 		t.Fatal("root selection not rejected")
 	}
 	put(t, filepath.Join(p, "too-big"), strings.Repeat("z", MaxFile+1))
-	if _, err := capture(context.Background(), p, nil); err == nil {
-		t.Fatal("read above file limit")
+	snap, err := capture(context.Background(), p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snap.files["too-big"]; ok || snap.skipped == 0 {
+		t.Fatal("a file above the limit must be left on the host")
 	}
 }
 

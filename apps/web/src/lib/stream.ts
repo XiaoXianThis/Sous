@@ -1,8 +1,6 @@
 // The /ws event stream with automatic reconnect from the last seq.
-import type { HubEvent } from './types'
-import { isDirectWorkspace, workspaceJSON, WorkspaceSocket } from './workspace-transport'
-import { isUnlocked } from '../trust/vault'
-import type { Me } from './types'
+import type { HubEvent, Me } from './types'
+import { workspaceJSON, WorkspaceSocket } from './workspace-transport'
 
 export type StreamStatus = 'connecting' | 'online' | 'offline'
 
@@ -34,9 +32,7 @@ export class EventStream {
     this.onStatus('connecting')
     const ws = new WorkspaceSocket(`/ws?since=${this.since()}`)
     this.ws = ws
-    let opened = false
     ws.onopen = () => {
-      opened = true
       this.retry = 0
       this.onStatus('online')
     }
@@ -51,13 +47,10 @@ export class EventStream {
       this.ws = null
       if (this.stopped) return
       this.onStatus('offline')
-      if (isDirectWorkspace()) {
-        // A socket close does not distinguish an expired session from a
-        // stopped Hub. Only an explicit /me response locks the workspace.
-        const me = (await workspaceJSON<Me>('GET', '/api/v1/me', undefined, {}, AbortSignal.timeout(2500)).catch(() => undefined))?.json
-        if (this.stopped) return
-        if (me && !me.logged_in) return this.onUnauthorized()
-      } else if (!opened && !isUnlocked()) return this.onUnauthorized()
+      // Only an explicit /me response distinguishes an expired session from a stopped Hub.
+      const me = await workspaceJSON<Me>('GET', '/api/v1/me', undefined, {}, AbortSignal.timeout(2500)).catch(() => undefined)
+      if (this.stopped) return
+      if (me?.status === 200 && me.json?.logged_in === false) return this.onUnauthorized()
       const delay = Math.min(30000, 1000 * 2 ** this.retry++)
       this.timer = setTimeout(() => this.open(), delay)
     }

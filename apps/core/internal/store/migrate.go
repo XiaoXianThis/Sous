@@ -560,6 +560,84 @@ CREATE TABLE external_mcp_spent_refresh (
 );
 CREATE INDEX external_mcp_refresh_by_grant ON external_mcp_spent_refresh(grant_id);
 `,
+	`CREATE TABLE auto_work_grants (
+  project_id TEXT PRIMARY KEY, directory TEXT NOT NULL, identity TEXT NOT NULL, model TEXT NOT NULL, epoch TEXT NOT NULL,
+  since_seq INTEGER NOT NULL
+ );
+ CREATE TABLE auto_work (
+  id TEXT PRIMARY KEY REFERENCES tasks(id), project_id TEXT NOT NULL, thread_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+  first_seq INTEGER NOT NULL, goal TEXT NOT NULL, verify TEXT NOT NULL, epoch TEXT NOT NULL, model TEXT NOT NULL,
+  state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', result BLOB, created_at INTEGER NOT NULL,
+  UNIQUE(thread_id,first_seq)
+ );
+ CREATE INDEX auto_work_queue ON auto_work(state,created_at);
+ `,
+	// Helper tasks (autopilot-desktop): several per message, any project,
+	// dependencies, confirmation for outside material, git delivery. The
+	// table is rebuilt to replace UNIQUE(thread_id,first_seq).
+	`CREATE TABLE auto_work_next (
+  id TEXT PRIMARY KEY REFERENCES tasks(id), project_id TEXT NOT NULL, thread_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+  first_seq INTEGER NOT NULL, idx INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', goal TEXT NOT NULL,
+  acceptance TEXT NOT NULL DEFAULT '', verify TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'dev', plan_id TEXT NOT NULL DEFAULT '',
+  depends_on TEXT NOT NULL DEFAULT '[]', external INTEGER NOT NULL DEFAULT 0, helper TEXT NOT NULL DEFAULT 'lite',
+  epoch TEXT NOT NULL, model TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', result BLOB,
+  branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '', delivery TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(thread_id,first_seq,idx)
+ );
+ INSERT INTO auto_work_next(id,project_id,thread_id,topic_id,first_seq,goal,verify,epoch,model,state,reason,result,created_at,updated_at)
+  SELECT id,project_id,thread_id,topic_id,first_seq,goal,verify,epoch,model,state,reason,result,created_at,created_at FROM auto_work;
+ DROP TABLE auto_work;
+ ALTER TABLE auto_work_next RENAME TO auto_work;
+ CREATE INDEX auto_work_queue ON auto_work(state,created_at);
+ CREATE INDEX auto_work_project ON auto_work(project_id,created_at);
+ `,
+	// Topics and plans (decision 0034): signals, project topics with a
+	// discussion thread and a board card, topic links, plans.
+	`CREATE TABLE signals (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual',
+  external_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL, attachments TEXT NOT NULL DEFAULT '[]', fingerprint TEXT NOT NULL,
+  urgent INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', kind TEXT NOT NULL DEFAULT '',
+  urgency TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', topic_id TEXT NOT NULL DEFAULT '',
+  received_seq INTEGER NOT NULL, created_at INTEGER NOT NULL, triaged_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+ );
+ CREATE UNIQUE INDEX signals_fingerprint ON signals(project_id, fingerprint);
+ CREATE INDEX signals_status ON signals(status, created_at);
+ CREATE INDEX signals_topic ON signals(topic_id);
+ ALTER TABLE topics ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN stage TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN close_reason TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN heat INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE topics ADD COLUMN discussion_thread_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN board TEXT NOT NULL DEFAULT '';
+ ALTER TABLE topics ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+ CREATE INDEX topics_project ON topics(project_id, updated_at);
+ CREATE TABLE topic_links (
+  from_id TEXT NOT NULL, to_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY(from_id, to_id)
+ );
+ CREATE INDEX topic_links_to ON topic_links(to_id);
+ CREATE TABLE plans (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, topic_id TEXT NOT NULL, previous_id TEXT NOT NULL DEFAULT '',
+  predecessor_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
+  body TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', approved_by TEXT NOT NULL DEFAULT '',
+  approved_via TEXT NOT NULL DEFAULT '', approved_seq INTEGER NOT NULL DEFAULT 0, approved_at INTEGER NOT NULL DEFAULT 0,
+  reject_reason TEXT NOT NULL DEFAULT '', task_ids TEXT NOT NULL DEFAULT '[]', submitted_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+ );
+ CREATE INDEX plans_project ON plans(project_id, updated_at);
+ CREATE INDEX plans_topic ON plans(topic_id);
+ CREATE TABLE plan_topics (plan_id TEXT NOT NULL, topic_id TEXT NOT NULL, PRIMARY KEY(plan_id, topic_id));
+ CREATE INDEX plan_topics_topic ON plan_topics(topic_id);
+ CREATE TABLE plan_comments (
+  id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, section TEXT NOT NULL, idx INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL, created_at INTEGER NOT NULL
+ );
+ CREATE INDEX plan_comments_plan ON plan_comments(plan_id, created_at);
+ `,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never

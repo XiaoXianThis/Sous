@@ -59,12 +59,12 @@ type Thread struct {
 // Threads lists the general threads (not project chats), the main thread
 // first, then most recently updated.
 func (s *Store) Threads(ctx context.Context) ([]Thread, error) {
-	return s.threads(ctx, `WHERE archived = 0 AND project_id = '' AND kind != 'meeting' ORDER BY kind = 'main' DESC, updated_at DESC`)
+	return s.threads(ctx, `WHERE archived = 0 AND project_id = '' AND kind NOT IN ('meeting', 'topic', 'triage') ORDER BY kind = 'main' DESC, updated_at DESC`)
 }
 
 // ProjectThreads lists a project's chats, most recently updated first.
 func (s *Store) ProjectThreads(ctx context.Context, projectID string) ([]Thread, error) {
-	return s.threads(ctx, `WHERE archived = 0 AND project_id = ? AND kind != 'meeting' ORDER BY updated_at DESC`, projectID)
+	return s.threads(ctx, `WHERE archived = 0 AND project_id = ? AND kind NOT IN ('meeting', 'topic', 'triage') ORDER BY updated_at DESC`, projectID)
 }
 
 // AllThreads lists every open thread, project chats included.
@@ -146,6 +146,8 @@ type Message struct {
 	TopicID string `json:"topic_id,omitempty"`
 	// TaskID is the task a report is about.
 	TaskID string `json:"task_id,omitempty"`
+	// Options are the answers of the lead's question card (kind "ask").
+	Options []string `json:"options,omitempty"`
 }
 
 // Messages returns up to limit messages of a thread with seq < before (0 means
@@ -180,6 +182,8 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 			m.Source = &event.MessageSource{}
 			if json.Unmarshal([]byte(source), m.Source) != nil {
 				m.Source = nil
+			} else if m.Kind == event.KindAsk {
+				m.Options, m.Source = m.Source.Options, nil
 			}
 		}
 		if atts != "" {

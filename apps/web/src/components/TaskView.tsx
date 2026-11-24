@@ -13,6 +13,7 @@ import TalkLog from './TalkLog'
 import TaskDetail from './TaskDetail'
 import SandboxDispatchPanel from './SandboxDispatchPanel'
 import CloudWorkPanel from './CloudWorkPanel'
+import AutoWorkResult, { useAutoWork } from './AutoWorkResult'
 import { useDirectWorkspace } from '../lib/direct-workspace'
 import { SheetPageContext } from './Sheet'
 
@@ -25,6 +26,7 @@ export default function TaskView({ id }: { id: string }) {
   const chatState = useChat()
   const wb = useWb()
   const workspace = useDirectWorkspace()
+  const auto = useAutoWork(id, !!workspace?.local_auto_work, chatState.tasksRev)
   const [task, setTask] = useState<Task | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [missing, setMissing] = useState(false)
@@ -101,10 +103,6 @@ export default function TaskView({ id }: { id: string }) {
 
   const info = looks[look]
   const isOpenTask = !!task && task.status !== 'done' && task.status !== 'cancelled'
-  const stuck = !!task && (task.status === 'failed' || task.status === 'blocked')
-  const canDispatch = !workspace && !!task && !['running', 'waiting_approval', 'review'].includes(task.status) && !['merged', 'discarded', 'pr'].includes(task.git_state)
-  const dispatchText = !task ? '' : stuck ? '重试' : task.status === 'queued' ? '重新派发' : task.status === 'done' || task.status === 'cancelled' ? '再做一轮' : '派发'
-  const onlineNodes = (data?.nodes ?? []).filter((n) => n.online)
   const whoAgent = task?.last_agent || task?.agent_pref || ''
   const whoNode = task?.last_node || task?.node_pref || ''
   const latestDiff = [...runs].reverse().find((r) => r.diffstat)
@@ -124,32 +122,13 @@ export default function TaskView({ id }: { id: string }) {
               <h1 className="m-0 flex-1 min-w-0 text-[20px] font-bold tracking-tight leading-[1.3] [overflow-wrap:anywhere]">{task.title}</h1>
               <div className="flex items-center gap-0.5 flex-none -mr-1.5" role="toolbar" aria-label="任务操作">
                 <button className="icon-btn" aria-label="在现场里追踪" data-tip="在现场里追踪" onClick={() => go({view:'system',id:'task:'+task.id})}><Icon name="system" size={16} /></button>
-                {canDispatch && (
-                  <button className="btn small mr-1" onClick={() => void act(() => api.dispatchTask(task.id))}>
-                    <Icon name={stuck ? 'refresh' : 'send'} size={14} stroke={2.2} />{dispatchText}
-                  </button>
-                )}
-                {canDispatch && onlineNodes.length > 1 && (
-                  <label className="icon-btn relative cursor-pointer" data-tip="换一台机器重新派发" data-tip-pos="bottom">
-                    <Icon name="server" size={16} />
-                    <select
-                      className="absolute inset-0 opacity-0 cursor-pointer"
-                      aria-label="换一台机器重新派发"
-                      value=""
-                      onChange={(e) => { const n = e.currentTarget.value; if (n) void act(() => api.dispatchTask(task.id, n)) }}
-                    >
-                      <option value="">选机器…</option>
-                      {onlineNodes.map((n) => <option key={n.id} value={n.id}>{n.name}{n.role === 'server' ? '（服务器）' : ''}</option>)}
-                    </select>
-                  </label>
-                )}
                 {latestDiff && (
                   <a className="icon-btn no-underline" href={`/api/v1/runs/${latestDiff.id}/diff`} target="_blank" rel="noreferrer" aria-label="看改动" data-tip={`看改动 · ${latestDiff.diffstat}`} data-tip-pos="bottom">
                     <Icon name="branch" size={16} />
                   </a>
                 )}
                 {isOpenTask && (
-                  <button className="icon-btn hover:!text-danger" aria-label="取消任务" data-tip="取消任务" data-tip-pos="bottom" onClick={() => { if (confirm('取消这个任务？正在执行的 Run 会被停止，未完成的子任务也会一起取消。')) void act(() => api.cancelTask(task.id)) }}>
+                  <button className="icon-btn hover:!text-danger" aria-label="取消任务" data-tip="取消任务" data-tip-pos="bottom" onClick={() => { if (confirm(auto.work ? '取消这个本机任务？Sous 会停下并清理安全环境。' : '取消这个任务？正在执行的 Run 会被停止，未完成的子任务也会一起取消。')) void act(() => api.cancelTask(task.id)) }}>
                     <Icon name="x" size={16} />
                   </button>
                 )}
@@ -172,7 +151,9 @@ export default function TaskView({ id }: { id: string }) {
           ) : task ? (
             <>
 
-              {workspace?.local_sandbox_dispatch && <SandboxDispatchPanel key={task.id} task={task} />}
+              {auto.error && <p role="alert" className="m-0 text-danger">{auto.error}</p>}
+              {auto.work && <AutoWorkResult key={task.id} id={task.id} work={auto.work} />}
+              {!workspace?.local_auto_work && workspace?.local_sandbox_dispatch && <SandboxDispatchPanel key={task.id} task={task} />}
               {workspace?.hosted_workspace && workspace.cloud_work && <CloudWorkPanel key={`cloud-${task.id}`} task={task} />}
               {showForm && (
                 // The form is a dialog elsewhere; here it is laid flat into the card (.embed).
@@ -197,7 +178,7 @@ export default function TaskView({ id }: { id: string }) {
               {views.length > 0 && <TalkLog taskId={id} />}
 
               {/* Every run of the task, newest first. */}
-              {(views.length > 0 || !workspace?.cloud_work) && <section className="grid grid-cols-[minmax(0,1fr)] gap-3" aria-label="执行记录">
+              {!auto.work && !auto.pending && (views.length > 0 || !workspace?.cloud_work) && <section className="grid grid-cols-[minmax(0,1fr)] gap-3" aria-label="执行记录">
                 {views.length === 0 ? (
                   <div className="flex items-center gap-2 text-muted text-[13px] py-2">
                     <Icon name="clock" size={16} />还没有执行过
@@ -221,6 +202,8 @@ export default function TaskView({ id }: { id: string }) {
           {/* Everything about the task on one line: state, stages, who, where, how it is checked, where it went. */}
           <div className="flex items-center gap-x-3.5 text-[12.5px] text-muted whitespace-nowrap overflow-x-auto [scrollbar-width:none] min-w-0" aria-label="任务信息">
             <span className={`inline-flex items-center gap-1 font-semibold tone-${info.tone}`}><span className="sr-only">状态</span><span className="inline-flex items-center gap-1"><Icon name={info.icon} size={13} stroke={2.2} />{info.text}</span></span>
+            {auto.work && <span className="inline-flex items-center gap-1"><Icon name="terminal" size={13} />安全环境</span>}
+            {!auto.work && <>
             <StageBar stages={stages(task)} inline />
             <span className="inline-flex items-center gap-1" title={`预设 · ${kindText[task.kind]}任务`}><span className="sr-only">预设</span><span className="inline-flex items-center gap-1"><Icon name={kindIcon[task.kind] ?? 'user'} size={13} />{a.title}</span></span>
             {whoAgent && (
@@ -236,6 +219,7 @@ export default function TaskView({ id }: { id: string }) {
               <span className="inline-flex"><Icon name="eye" size={13} /><span className="sr-only">验收</span></span>
               <span >{task.review ? reviewText[task.review] : <span className="text-faint">验收还没定</span>}</span>
             </span>
+            </>}
             {task.branch && (
               <span className="inline-flex items-center gap-1" title={`分支 ${task.branch}`}>
                 <span className="inline-flex"><Icon name="branch" size={13} /><span className="sr-only">分支</span></span>

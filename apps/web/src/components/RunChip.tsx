@@ -1,4 +1,4 @@
-import { go, showProject, ui, wb } from '../lib/app'
+import { go, wb } from '../lib/app'
 import { gitOpText, type RunView } from '../lib/runs'
 import { avatarOf, looks, runLook } from '../lib/status'
 import { Who } from './Avatar'
@@ -22,13 +22,6 @@ export default function RunChip({ view, nodeName }: { view: RunView; nodeName: (
     if (run.task_id) go({ view: 'task', id: run.task_id })
   }
 
-  function privateChat() {
-    if (!run.task_id || !run.project_id) return
-    ui.state.dmTarget[run.project_id] = `run:${run.id}`
-    ui.state.projectChat = run.project_id
-    showProject(run.project_id)
-  }
-
   return (
     <div className="relative justify-self-start max-w-full min-w-0 group/run">
       <button
@@ -48,18 +41,6 @@ export default function RunChip({ view, nodeName }: { view: RunView; nodeName: (
         </span>
         {run.task_id && <Icon name="forward" size={14} className="text-faint flex-none" />}
       </button>
-      {run.task_id && run.project_id && (
-        <button
-          type="button"
-          className="absolute -right-2 -top-2 opacity-0 group-hover/run:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity grid place-items-center w-6 h-6 rounded-full border border-line bg-panel text-muted shadow-soft hover:text-ink"
-          aria-label="私聊"
-          data-tip="私聊"
-          data-tip-pos="bottom"
-          onClick={privateChat}
-        >
-          <Icon name="chat" size={12} />
-        </button>
-      )}
     </div>
   )
 }

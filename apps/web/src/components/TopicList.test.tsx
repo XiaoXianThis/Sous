@@ -220,7 +220,8 @@ describe('a topic a message just started', () => {
   })
 
   it('sent from the main input, leaves its topic folded with only one topic ever expanded', async () => {
-    localStorage.removeItem('sous.chatView')
+    // The main chat is a flat timeline by default; topics are a choice.
+    localStorage.setItem('sous.chatView', 'topics')
     // The rest of the chat (context meter…) reads from the Hub: nothing answers here.
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}))
     vi.spyOn(api, 'topics').mockResolvedValue({ topics: [topic('a'), topic('b')], earlier: { count: 0 } })

@@ -61,6 +61,9 @@ type claimVerifier struct {
 	threadID string
 	replyTo  int64
 	step     int
+	// lead relaxes the id requirement of the lead's short sentences: a
+	// claim without an id stands when the turn holds a matching task.
+	lead bool
 }
 
 func (v *claimVerifier) collect(ctx context.Context, r provider.ToolResult) {
@@ -70,7 +73,9 @@ func (v *claimVerifier) collect(ctx context.Context, r provider.ToolResult) {
 	for _, id := range taskIDPattern.FindAllString(r.Content, -1) {
 		id = strings.ToUpper(id)
 		receipt := taskReceipt{}
-		if t, err := v.s.opt.Log.Store.Task(ctx, id); err == nil {
+		if state, ok := v.taskState(ctx, id); ok {
+			receipt = taskReceipt{Status: state}
+		} else if t, err := v.s.opt.Log.Store.Task(ctx, id); err == nil {
 			receipt = taskReceipt{Status: t.Status, Reason: t.StatusReason}
 		}
 		v.receipts[id] = receipt
@@ -91,6 +96,14 @@ func (v *claimVerifier) check(ctx context.Context, text string) string {
 				continue
 			}
 			seen[id] = true
+			if state, ok := v.taskState(ctx, id); ok {
+				// A lead task: its own state decides, there are no Runs.
+				if (dispatch && !leadStarted(state)) || (complete && !leadDone(state)) {
+					notes = append(notes, "（实际：任务 "+id+"："+leadStateText(state)+"）")
+					slog.Warn("supervisor: unverified dispatch claim", "thread", v.threadID, "reply_to", v.replyTo, "step", v.step, "task_id", id, "verdict", "lead_state", "status", state)
+				}
+				continue
+			}
 			t, err := v.s.opt.Log.Store.Task(ctx, id)
 			receipt, returned := v.receipts[id]
 			verdict := "verified"
@@ -174,10 +187,10 @@ func (v *claimVerifier) check(ctx context.Context, text string) string {
 		if len(missing) > 0 {
 			return strings.Join(missing, "；") + "。"
 		}
-		if dispatch && len(ids) == 0 {
+		if dispatch && len(ids) == 0 && !(v.lead && v.dispatched(ctx)) {
 			return dispatchUnconfirmed
 		}
-		if complete && len(ids) == 0 && (strings.Contains(sentence, "任务") || strings.Contains(strings.ToLower(sentence), "task")) {
+		if complete && len(ids) == 0 && !(v.lead && v.anyDone(ctx)) && (strings.Contains(sentence, "任务") || strings.Contains(strings.ToLower(sentence), "task")) {
 			return "未能确认任务已完成（没有可核验的任务 id）。"
 		}
 		return sentence + strings.Join(notes, "")

@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
@@ -16,12 +20,35 @@ import (
 
 func TestDesktopWorkspaceLogin(t *testing.T) {
 	cfg := config.ForLocalWorkspace(t.TempDir())
-	cfg.LocalDesktopAuth = true
-	h, err := hub.Open(cfg, nil)
+	cfg.LocalDesktopAuth, cfg.LocalDesktopDebug = true, true
+	h, err := hub.OpenLocalWithAgents(cfg, hub.LocalAgents{Default: "none", Choices: map[string]hub.AgentFactory{
+		"acp": func(hub.AgentDeps) (hub.AgentModule, error) {
+			return hub.AgentModule{Name: "acp", Start: func(context.Context) {}, Wait: func() {}, PauseIfIdle: func() bool { return true }, Resume: func() {}}, nil
+		},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = h.Close() })
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		_ = h.Close()
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	h.Started = make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- h.RunOn(ctx, ln) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case <-h.Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("test Hub did not start")
+	}
 	const redeem = "/api/v1/auth/desktop"
 	request := func(method, path, origin, grant string, cookies []*http.Cookie, csrf string) *http.Request {
 		var data bytes.Buffer
@@ -69,9 +96,22 @@ func TestDesktopWorkspaceLogin(t *testing.T) {
 	call(request("GET", "/api/v1/capabilities", "", "", cookies, ""), 200)
 	call(request("POST", "/api/v1/auth/logout", cfg.PublicURL, "", cookies, ""), 403)
 	fresh := httptest.NewRecorder()
-	if h.Auth.RequireFresh(fresh, request("PUT", "/api/v1/supervisor/binding", cfg.PublicURL, "", cookies, cookies[1].Value)) || fresh.Code != 401 {
+	if h.Auth.RequireFresh(fresh, request("PUT", "/api/v1/supervisor/binding", cfg.PublicURL, "", cookies, cookies[1].Value)) || fresh.Code != 403 {
 		t.Fatal("debug session must not authorize a sensitive operation")
 	}
+	put := func(method, path, origin, csrf, body string) *http.Request {
+		r := request(method, path, origin, "", cookies, csrf)
+		r.Body = io.NopCloser(strings.NewReader(body))
+		return r
+	}
+	const binding = "/api/v1/supervisor/binding"
+	const selection = `{"selection":"acp","generation":1}`
+	call(put("PUT", binding, cfg.PublicURL, "", selection), 403)
+	call(put("PUT", binding, "", cookies[1].Value, selection), 403)
+	call(put("PUT", binding, cfg.PublicURL, cookies[1].Value, selection), 200)
+	call(put("PUT", binding, cfg.PublicURL, cookies[1].Value, `{"selection":"legacy","generation":2}`), 400)
+	call(put("POST", "/api/v1/models/providers", cfg.PublicURL, cookies[1].Value, "{}"), 404)
+	call(put("POST", "/api/v1/auth/passkey/register/begin", cfg.PublicURL, cookies[1].Value, "{}"), 403)
 	if has, err := h.Auth.HasPasskey(context.Background()); err != nil || has {
 		t.Fatalf("debug login altered credentials: %v %v", has, err)
 	}
@@ -92,4 +132,17 @@ func TestDesktopWorkspaceLogin(t *testing.T) {
 	h.Auth.LockDesktop()
 	call(request("GET", "/api/v1/capabilities", "", "", cookies, ""), 401)
 	call(request("GET", "/sw.js", "", "", nil, ""), 404)
+}
+
+func TestNormalDesktopCannotMintDebugGrant(t *testing.T) {
+	cfg := config.ForLocalWorkspace(t.TempDir())
+	cfg.LocalDesktopAuth = true
+	h, err := hub.Open(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if _, err := h.Auth.DesktopGrant(false); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("regular desktop must not issue a debug grant: %v", err)
+	}
 }

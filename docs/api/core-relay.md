@@ -1,8 +1,10 @@
 # core-relay：中继协议
 
+> **历史协议（已退役）**：以下描述旧配对运行时，不是当前接口。现行本机和托管工作区使用 [Hub HTTP / WebSocket 直连](core-hub-http.md)。
+
 - Provider: core（`sous-relay`，`internal/relay`）
 - Consumers: core（`sous` 的 `internal/tunnel`）、web（`src/trust/net.ts`）
-- Status: 已实现（0.3.0-alpha2，决策 0030、0033）。以代码为准。
+- 历史实现：（0.3.0-alpha2，决策 0030、0033）。以代码为准。
 
 中继是一个“盲邮局”：转发和存放密文、存放签名文档，不持有任何有用的密钥。它做的校验只是为了让诚实的中继保持整洁；**每个接收方都会自己重新校验**，中继说的话一律不信（格式见 `sous-envelope.md`）。
 

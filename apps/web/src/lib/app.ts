@@ -8,6 +8,9 @@ import { runFromHistory } from './runs'
 import { home, parseRoute, routeHash, type Route } from './route'
 import { EventStream, type StreamStatus } from './stream'
 import type { HubEvent, Inbox, Mention, MessageContext, Overview, Run, Thread } from './types'
+import { notify } from './desktop-bridge'
+import { firstText } from './chat-view'
+import { resetHelpers } from './helper-tasks'
 
 /** A mutable state object plus a version subscribers watch. */
 export class Store<T extends object> {
@@ -67,10 +70,8 @@ interface UIState {
   projectThread: Record<string, string>
   /** A project whose dialog should open (a link to its chat); '' when none. */
   openProject: string
-  /** A project whose docked chat should open (a "private chat" link); '' when none. */
-  projectChat: string
-  /** Who each project chat talks to directly (decision 0028), by project id. */
-  dmTarget: Record<string, string>
+  /** Whether the project dialog should open directly in chat. */
+  openProjectChat: boolean
   /** A topic to show expanded in the chat (a push link the user followed); '' when none. */
   openTopic: string
   /** A topic to bring into view, folded, with a short highlight (one a message just started); '' when none. */
@@ -79,6 +80,8 @@ interface UIState {
   meeting: string
   /** The message a minutes citation asked to show; 0 when none. */
   meetingSeq: number
+  /** The model was just chosen on the welcome page: the chat greets the user. */
+  greet: boolean
 }
 
 export const ui = new Store<UIState>({
@@ -97,12 +100,12 @@ export const ui = new Store<UIState>({
   newTask: '',
   projectThread: {},
   openProject: '',
-  projectChat: '',
-  dmTarget: {},
+  openProjectChat: false,
   openTopic: '',
   revealTopic: '',
   meeting: '',
   meetingSeq: 0,
+  greet: false,
 })
 
 interface WBState {
@@ -180,6 +183,11 @@ async function seedLogs(runs: Run[]) {
   }
 }
 
+export function openSupervisorSettings() {
+  ui.state.settings = 'model'
+  ui.emit()
+}
+
 /** Shows a page of the workbench and records it in the URL. */
 let sheetFocus: HTMLElement | null = null
 
@@ -247,7 +255,7 @@ export async function startSession(onLoggedOut: () => void) {
   chat.emit()
   ui.emit()
   // Establish the history cursor before opening the live stream. Opening
-  // since=0 first replays every stored event over the shared relay tunnel.
+  // since=0 replays every stored event over the socket.
   if (ui.state.current) await openThread(ui.state.current)
   const feed = liveFeed()
   stream = new EventStream(
@@ -300,6 +308,7 @@ export function stopSession() {
   wb.state.live = {}
   wb.state.inbox = null
   seeded.clear()
+  resetHelpers()
   chat.emit()
   ui.emit()
   wb.emit()
@@ -421,8 +430,9 @@ export async function openTopic(id: string) {
 }
 
 /** Opens a project's dialog on the workbench (an @ reference in a message). */
-export function showProject(id: string) {
+export function showProject(id: string, chat = false) {
   ui.state.openProject = id
+  ui.state.openProjectChat = chat
   ui.state.tab = 'work'
   ui.emit()
 }
@@ -474,21 +484,51 @@ export async function sendToProject(projectId: string, title: string, content: s
   return r.topic_id
 }
 
-/** Shows a system notification for a notice while the page is in the background. */
+/** A system notification for a notice or a question (design §2.7); plain replies only count as unread. */
 function maybeNotify(ev: HubEvent) {
-  let body = ''
-  if (ev.type === 'message.assistant' && ev.payload?.kind === 'notice') body = ev.payload.content
-  else if (ev.type === 'approval.requested' && ev.payload.review !== 'ai') body = `需要你审批：${ev.payload.title}`
-  if (!body) return
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
-  if (document.visibilityState === 'visible') return
-  const n = new Notification('sous', { body, tag: ev.id, icon: '/icon.svg' })
-  n.onclick = () => {
-    window.focus()
+  if (ev.type === 'approval.requested' && ev.payload?.review !== 'ai') {
+    notify('ask', 'Sous 需要你审批', ev.payload?.title ?? '', ev.id)
+    return
+  }
+  if (ev.type !== 'message.assistant') return
+  const kind = ev.payload?.kind
+  if (kind !== 'notice' && kind !== 'ask') return
+  const body = firstText(ev.payload.content ?? '') || (kind === 'ask' ? '有件事需要你决定' : '有新消息')
+  notify(kind, kind === 'ask' ? 'Sous 想问你' : 'Sous', body, ev.id, () => {
     if (ev.thread_id) void openThread(ev.thread_id)
+    ui.state.chatOpen = true
+    ui.state.tab = 'chat'
+    ui.emit()
+  })
+}
+/** Answers an ask card: a user message with that text, pointing at the question. */
+export async function replyToAsk(threadId: string, text: string, askId: string) {
+  const t = chat.state.threads.find((x) => x.id === threadId)
+  const context = t?.project_id ? { project_id: t.project_id } : currentContext()
+  await api.send(threadId, text, { ...context, reply_to: askId })
+}
+const SEEN_KEY = 'sous.chatSeen'
+function readSeen(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(SEEN_KEY) ?? '{}') as Record<string, number>
+  } catch {
+    return {}
   }
 }
-
+/** The newest message seq the user has seen, by thread (the unread badge). */
+export const seen = new Store<{ bySeq: Record<string, number> }>({ bySeq: readSeen() })
+export const useSeen = () => seen.use()
+/** Marks a thread read up to seq. */
+export function markSeen(threadId: string, seq: number) {
+  if (!threadId || (seen.state.bySeq[threadId] ?? 0) >= seq) return
+  seen.state.bySeq[threadId] = seq
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(seen.state.bySeq))
+  } catch {
+    /* kept for this page only */
+  }
+  seen.emit()
+}
 /** Follows the URL hash: workbench routes and links from push notifications. */
 export async function followHash(hash: string) {
   ui.state.runSheet = ''

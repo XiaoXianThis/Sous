@@ -19,7 +19,6 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/legacyagent"
 )
 
 func TestLocalWorkspaceWithoutSupervisor(t *testing.T) {
@@ -84,10 +83,14 @@ func TestLocalWorkspaceWithoutSupervisor(t *testing.T) {
 	call("POST", "/api/v1/auth/desktop", "{}", "", "", false, "", 404)
 	call("GET", "/node", "", "", "", false, "", 404)
 	call("POST", "/api/v1/node/pair", "{}", "", "", false, "", 404)
-	call("POST", "/api/v1/nodes/pairing-code", "{}", "", "", true, csrf, 404)
+	call("POST", "/api/v1/nodes/pairing-code", "{}", "", cfg.PublicURL, true, csrf, 404)
+	call("POST", "/api/v1/runs", "{}", "", cfg.PublicURL, true, csrf, 404)
+	call("GET", "/api/v1/projects/id/file", "", "", "", true, "", 404)
+	call("POST", "/api/v1/projects/id/shells", "{}", "", cfg.PublicURL, true, csrf, 404)
+	call("POST", "/api/v1/tasks", `{"title":"No host execution","kind":"general","dispatch":true}`, "", cfg.PublicURL, true, csrf, 409)
 	call("POST", "/api/v1/tasks", `{"title":"Review"}`, "", "", true, "", 403)
 	c := call("GET", "/api/v1/capabilities", "", "", "", true, "", 200)
-	if !strings.Contains(c.Body.String(), `"state":"unbound"`) || !strings.Contains(c.Body.String(), `"node_pairing":false`) {
+	if !strings.Contains(c.Body.String(), `"state":"unbound"`) || strings.Contains(c.Body.String(), `"node_pairing"`) {
 		t.Fatalf("unexpected capabilities: %s", c.Body)
 	}
 	main, err := h.Store.MainThreadID(ctx)
@@ -142,17 +145,11 @@ func TestLocalWorkspaceExclusivityAndRelease(t *testing.T) {
 	defer h.Close()
 }
 
-func TestModuleLifecycleAndLegacyUpgrade(t *testing.T) {
+func TestModuleLifecyclePreservesWorkspace(t *testing.T) {
 	cfg := config.ForLocalWorkspace(t.TempDir())
-	cfg.Providers = []config.Provider{{Name: "mock", Kind: "mock"}}
-	cfg.Roles[config.RoleSupervisor] = "mock/echo"
 	var starts, waits atomic.Int32
-	factory := func(d hub.AgentDeps) (hub.AgentModule, error) {
-		m, err := legacyagent.New(d)
-		start, wait := m.Start, m.Wait
-		m.Start = func(ctx context.Context) { starts.Add(1); start(ctx) }
-		m.Wait = func() { wait(); waits.Add(1) }
-		return m, err
+	factory := func(hub.AgentDeps) (hub.AgentModule, error) {
+		return hub.AgentModule{Name: "acp", Start: func(context.Context) { starts.Add(1) }, Wait: func() { waits.Add(1) }}, nil
 	}
 	h, err := hub.Open(cfg, factory)
 	if err != nil {

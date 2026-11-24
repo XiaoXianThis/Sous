@@ -177,7 +177,8 @@ var readOnlyTools = map[string]bool{
 	"task_list": true, "task_result": true, "thread_search": true, "thread_read": true,
 	"project_read": true, "git_status": true, "memory_search": true, "web_search": true,
 	"web_fetch": true, "current_time": true, "machine_look": true, "mcp_list": true,
-	"schedule_list": true,
+	"schedule_list": true, "task_status": true, "project_list": true,
+	"inbox_list": true, "topic_list": true, "topic_get": true, "plan_get": true,
 }
 
 // hasSideEffects reports whether any call may change something.
@@ -217,6 +218,15 @@ func (s *Supervisor) absorb(ctx context.Context, tr *turnState) absorbed {
 		}
 		text := strings.TrimSpace(plain(m).Content)
 		switch {
+		case tr.lead:
+			// The lead answers everything waiting at once: a message from
+			// any topic joins the turn.
+			fmt.Fprintf(&b, "\n\n【用户刚又发来一条消息（#%d）】\n%s\n【和前面的消息一起理解，按它调整你正在做的事；这一轮只回复一次】", m.Seq, text)
+			tr.upTo = max(tr.upTo, m.Seq)
+			if m.TopicID != tr.topic {
+				tr.merged[m.TopicID] = true
+			}
+			tr.internal = false
 		case m.TopicID == tr.topic && tr.topic != "":
 			fmt.Fprintf(&b, "\n\n【用户在这个话题里补充了一条消息（#%d）】\n%s\n【补充结束：按它调整你正在做的事】", m.Seq, text)
 			tr.upTo = max(tr.upTo, m.Seq)

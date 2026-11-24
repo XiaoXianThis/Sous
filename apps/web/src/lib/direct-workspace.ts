@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { SupervisorBinding, WorkspaceCapabilities } from './types'
 
-/** Null in relay mode; direct workspaces advertise their actual capabilities. */
+/** The workspace supplies its capabilities after authentication. */
 export const DirectWorkspaceContext = createContext<WorkspaceCapabilities | null>(null)
 export const useDirectWorkspace = () => useContext(DirectWorkspaceContext)
 

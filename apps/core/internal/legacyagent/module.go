@@ -55,7 +55,7 @@ func New(d hub.AgentDeps) (hub.AgentModule, error) {
 	m := hub.AgentModule{
 		Name: "legacy", Start: sup.Start, Wait: sup.Wait, Active: sup.Active,
 		PauseIfIdle: sup.PauseIfIdle, Resume: sup.Resume, Available: available, RoleRefs: registry.RoleRefs,
-		Routes:   []httpapi.Routes{registry.Routes(d.Auth.RequireFresh), sup.Routes},
+		Routes:   []httpapi.Routes{registry.Routes(d.Auth.RequireWorkspaceSettings), sup.Routes},
 		Reviewer: role(config.RoleReviewer), Approver: role(config.RoleApprover), Inspector: role(config.RoleInspector),
 	}
 	if !d.Config.MCP.Disabled {

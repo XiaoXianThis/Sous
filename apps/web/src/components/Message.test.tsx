@@ -3,6 +3,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { setPrefs } from '../lib/prefs'
 import type { Message } from '../lib/types'
 import MessageView from './Message'
 
@@ -20,6 +21,8 @@ const box = () => el.querySelector('[data-testid=thinking]')
 const toggle = () => el.querySelector('button[aria-expanded]') as HTMLButtonElement
 
 beforeEach(() => {
+  // Thinking, tool calls and system lines show at the 全部 detail level.
+  setPrefs({ verbosity: 'all' })
   el = document.createElement('div')
   document.body.append(el)
   root = createRoot(el)
@@ -121,9 +124,8 @@ describe('system lines', () => {
   })
 
   it.each([
-    ['notice', '提醒'],
-    ['report', '任务汇报'],
-    ['inspector', '巡检'],
+    ['report', '任务进展'],
+    ['inspector', '检查'],
   ])('folds a %s to one line with its first line as the title', async (kind, label) => {
     await render({ kind: kind as Message['kind'], content: '构建失败了\n\n详细日志在这里' })
     const b = row(`message-${kind}`)

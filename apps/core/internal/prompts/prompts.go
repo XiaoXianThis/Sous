@@ -107,6 +107,8 @@ type Env struct {
 	ThreadKind  string
 	// Project names the project a project chat is scoped to; empty otherwise.
 	Project string
+	// Brief is a project topic's brief (decision 0034); it never changes.
+	Brief string
 }
 
 // Supervisor returns the supervisor's system prompt. It holds nothing that

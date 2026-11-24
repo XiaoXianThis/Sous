@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { showProject, ui, useChat, useWb } from '../lib/app'
+import { go, replyToAsk, showProject, ui, useChat, useWb } from '../lib/app'
+import { answerOf, deliveryText, foldReply, type Delivery } from '../lib/chat-view'
+import { usePrefs } from '../lib/prefs'
 import { attachmentUrl, formatSize, isImage } from '../lib/attachments'
 import { splitMentions } from '../lib/mention'
 import { renderRefs, supersededBy } from '../lib/meetings'
@@ -8,8 +10,8 @@ import type { ToolCall } from '../lib/runs'
 import type { Attachment, Message, ToolNote } from '../lib/types'
 import AgentIcon, { agentTitle } from './AgentIcon'
 import Icon from './Icon'
+import TopicCard, { isTopicCard } from './TopicCards'
 import Markdown, { CopyButton } from './Markdown'
-import NewMeetingDialog from './NewMeetingDialog'
 import { ToolList } from './RunSteps'
 
 // Turns http(s) links in plain text into parts, so PR links are clickable.
@@ -27,8 +29,8 @@ function linkify(text: string): { text: string; url?: string }[] {
 
 const noticeLook: Record<string, { icon: string; text: string }> = {
   notice: { icon: 'bell', text: '提醒' },
-  report: { icon: 'check-circle', text: '任务汇报' },
-  inspector: { icon: 'shield', text: '巡检' },
+  report: { icon: 'check-circle', text: '任务进展' },
+  inspector: { icon: 'shield', text: '检查' },
 }
 
 const triggerIcon: Record<string, string> = { schedule: 'calendar', followup: 'refresh', task: 'refresh', other: 'refresh' }
@@ -257,28 +259,87 @@ export function SystemNote({ message, taskTitle, time }: { message: Message; tas
             <Markdown text={message.content} streaming={live} />
           </Clamp>
         )}
+        {message.kind === 'report' && message.task_id && <button type="button" className="link justify-self-start" onClick={() => go({ view: 'task', id: message.task_id! })}>查看任务</button>}
         {!live && message.content && <CopyButton text={message.content} className="justify-self-start -ml-1.5" />}
       </FoldBody>
     </FoldRow>
   )
 }
 
-/** The supervisor's suggestion to hold a meeting; the user decides. */
-function ProposalCard({ message, time }: { message: Message; time: string }) {
+/** "我来说": the user answers in their own words. */
+const OWN_WORDS = '我来说'
+
+/** A question with buttons (kind "ask"); a click answers with that option. */
+export function AskCard({ message, time }: { message: Message; time: string }) {
+  const chat = useChat()
+  const answered = answerOf(message, chat.messages[message.thread_id] ?? [])
+  const [sent, setSent] = useState('')
+  const [error, setError] = useState('')
+  const chosen = answered ?? sent
+  const options = message.options ?? []
+  async function pick(o: string) {
+    if (o === OWN_WORDS) {
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"]')?.focus()
+      return
+    }
+    setSent(o)
+    setError('')
+    try {
+      await replyToAsk(message.thread_id, o, message.id)
+    } catch {
+      setSent('')
+      setError('没有发出去，请再点一次。')
+    }
+  }
+  return (
+    <article className="card grid grid-cols-[minmax(0,1fr)] gap-2.5 min-w-0 px-4 py-3" data-testid="message-ask">
+      <div className="min-w-0"><Markdown text={message.content} /></div>
+      <div className="flex flex-wrap gap-2" role="group" aria-label="选一个回答">
+        {options.map((o) => (
+          <button key={o} type="button" className={`btn small ${chosen === o ? '' : 'ghost'}`} aria-pressed={chosen === o}
+            disabled={!!chosen && o !== OWN_WORDS} onClick={() => void pick(o)}>{o}</button>
+        ))}
+        {!options.includes(OWN_WORDS) && !chosen && (
+          <button type="button" className="btn small ghost" onClick={() => void pick(OWN_WORDS)}>{OWN_WORDS}</button>
+        )}
+      </div>
+      {error && <p className="m-0 text-[12.5px] text-danger" role="alert">{error}</p>}
+      <time className="text-[11px] text-faint tabular-nums">{chosen ? `已回答：${chosen} · ` : ''}{time}</time>
+    </article>
+  )
+}
+
+/** A reply longer than six lines: the first paragraph, then 展开. */
+export function LongReply({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
+  const { folded, head } = foldReply(text)
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-1 min-w-0">
+      <Markdown text={folded && !open ? head : text} />
+      {folded && (
+        <button type="button" className="justify-self-start inline-flex items-center gap-1 h-7 -ml-1.5 px-1.5 rounded-[8px] border-0 bg-transparent text-[12.5px] text-muted hover:bg-hover hover:text-ink"
+          aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Icon name="chevron" size={12} className={`transition-transform ${open ? 'rotate-180' : ''}`} />{open ? '收起' : '展开'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** A historical supervisor suggestion. */
+function ProposalCard({ message, time }: { message: Message; time: string }) {
   return (
     <article className="card flex items-center gap-2.5 px-3 py-2.5 min-w-0" data-testid="message-meeting_proposal">
       <Icon name="meeting" size={16} className="text-accent flex-none" />
       <span className="min-w-0 flex-1 text-[13px] leading-[1.5] text-ink overflow-hidden text-ellipsis whitespace-nowrap" title={message.content}>sous 建议开个会：{firstLine(message.content)}</span>
       <time className="text-[11.5px] text-faint tabular-nums flex-none">{time}</time>
-      <button className="btn small px-3 flex-none" onClick={() => setOpen(true)}>开会</button>
-      {open && <NewMeetingDialog parentThreadId={message.thread_id} parentTopicId={message.topic_id} initial={message.content} onClose={() => setOpen(false)} />}
     </article>
   )
 }
 
-export default function MessageView({ message }: { message: Message }) {
+export default function MessageView({ message, delivery }: { message: Message; delivery?: Delivery }) {
   const time = new Date(message.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  const { verbosity } = usePrefs()
   const [expandedMinutes, setExpandedMinutes] = useState(false)
   const chat = useChat()
   const wb = useWb()
@@ -327,6 +388,9 @@ export default function MessageView({ message }: { message: Message }) {
   if (message.kind === 'meeting_proposal') {
     return <ProposalCard message={message} time={time} />
   }
+
+  if (message.kind === 'ask') return <AskCard message={message} time={time} />
+  if (isTopicCard(message.kind)) return <TopicCard message={message} time={time} />
 
   if (message.kind === 'silent') {
     return (
@@ -432,6 +496,7 @@ export default function MessageView({ message }: { message: Message }) {
             ),
           )}
         </div>}
+        {delivery && <span className="text-[11px] text-faint px-1" data-testid="delivery" title={delivery === 'done' ? '已处理' : undefined}>{deliveryText[delivery]}</span>}
         <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
           {message.kind === 'dm' && message.delivered && <span className="text-[11px] text-faint px-1">已送达</span>}
           <time className="text-[11px] text-faint px-1 tabular-nums">{time}</time>
@@ -441,21 +506,24 @@ export default function MessageView({ message }: { message: Message }) {
     )
   }
 
-  if (notice) return <SystemNote message={message} time={time} />
+  if (notice && message.kind !== 'notice') return <SystemNote message={message} time={time} />
 
 
   return (
     <article className="grid grid-cols-[minmax(0,1fr)] gap-2 min-w-0 group" data-testid={`message-${message.kind ?? message.role}`}>
-      {message.thinking && <Thinking text={message.thinking} live={!!message.streaming && !message.content} />}
+      {message.kind === 'notice' && <span className="inline-flex items-center gap-1 text-[12px] text-muted"><Icon name="bell" size={12} />提醒</span>}
+      {message.thinking && verbosity === 'all' && <Thinking text={message.thinking} live={!!message.streaming && !message.content} />}
       {message.error ? (
         <div className="flex gap-2 items-start text-[13.5px] text-danger rounded-[12px] bg-[color-mix(in_srgb,var(--danger)_8%,transparent)] px-3 py-2.5">
           <Icon name="alert" size={15} className="mt-[3px] flex-none" />
           <span className="selectable whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</span>
         </div>
       ) : (
-        (message.content || message.streaming) && <Markdown text={message.content} streaming={message.streaming} />
+        (message.content || message.streaming) && (message.streaming
+          ? <Markdown text={message.content} streaming={message.streaming} />
+          : <LongReply text={message.content} />)
       )}
-      {message.tools && message.tools.length > 0 && <SupervisorTools tools={message.tools} />}
+      {message.tools && message.tools.length > 0 && verbosity !== 'brief' && <SupervisorTools tools={message.tools} />}
       {!message.streaming && message.content && (
         <div className="flex items-center gap-0.5 -ml-1.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
           <CopyButton text={message.content} />

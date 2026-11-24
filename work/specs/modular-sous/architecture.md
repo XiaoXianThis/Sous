@@ -1,6 +1,6 @@
 # Sous 新架构图
 
-> 目标态，不是当前部署图。配套：[讨论结果](discussion-results.md) · [技术设计](design.md) · [实施与验收任务](tasks.md)。
+> 目标态，不是当前部署图。旧配对和中继已退役；图中的远程接入仍是目标，不表示已恢复旧中继或已支持个人电脑接入。现状见[当前架构](../../../docs/architecture/README.md)。配套：[讨论结果](discussion-results.md) · [技术设计](design.md) · [实施与验收任务](tasks.md)。
 
 ## 1. 模块、协议与权威状态
 

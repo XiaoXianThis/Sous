@@ -1,0 +1,126 @@
+<div id="sous-task-flow" aria-label="Sous 桌面任务流程">
+  <div class="sous-window">
+    <header class="sous-bar"><b>Sous</b><span>工作台</span><small>交互演示</small></header>
+    <div class="sous-layout">
+      <aside class="sous-chat" aria-label="原对话">
+        <p class="sous-label">示例项目 · 对话</p>
+        <p class="sous-message" data-message hidden>帮我修复失败的测试。</p>
+        <p class="sous-chat-note" data-note aria-live="polite"></p>
+        <div class="sous-reference" data-reference hidden><div><strong>修复失败的测试</strong><span>本机 · 示例项目</span></div><span data-chat-status>准备中</span></div>
+        <form class="sous-compose" data-compose>
+          <label for="sous-demo-prompt">发给 Sous</label>
+          <input id="sous-demo-prompt" value="帮我修复失败的测试。" readonly>
+          <button type="submit" class="sous-primary">发送</button>
+        </form>
+      </aside>
+      <section class="sous-task" aria-labelledby="sous-task-title">
+        <p class="sous-label">示例项目 <span aria-hidden="true">/</span> 任务详情</p>
+        <h2 id="sous-task-title">还没有任务</h2>
+        <div class="sous-steps" aria-label="任务阶段"><span>准备</span><span>执行</span><span>验证与交付</span></div>
+        <div class="sous-content" data-content aria-live="polite"></div>
+        <div class="sous-actions" data-actions></div>
+      </section>
+    </div>
+  </div>
+</div>
+<style>
+  #sous-task-flow { color-scheme: light dark; --window: light-dark(#fff,#1b1d20); --sidebar: light-dark(#f5f6f8,#23262b); --ink: light-dark(#20252b,#edf0f3); --quiet: light-dark(#56616d,#b5bfca); --line: light-dark(#dfe4ea,#3c424a); --accent: light-dark(#194e97,#b4d1ff); --tint: light-dark(#e9f1fc,#263851); --tone-good: light-dark(#265c44,#9de5bc); --fill-good: light-dark(#e7f2ec,#273e35); --tone-bad: light-dark(#863e39,#ffb4ad); --fill-bad: light-dark(#faefed,#442c2c); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; color: var(--ink); }
+  #sous-task-flow *, #sous-task-flow *::before, #sous-task-flow *::after { box-sizing: border-box; }
+  #sous-task-flow .sous-window { background: var(--window); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  #sous-task-flow .sous-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-height: 52px; padding: 8px 21px; border-bottom: 1px solid var(--line); }
+  #sous-task-flow .sous-bar b { font-size: 17px; font-weight: 660; }
+  #sous-task-flow .sous-bar span, #sous-task-flow .sous-bar small, #sous-task-flow .sous-label { color: var(--quiet); font-size: 12px; }
+  #sous-task-flow .sous-bar small { margin-inline-start: auto; }
+  #sous-task-flow .sous-layout { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); }
+  #sous-task-flow .sous-chat, #sous-task-flow .sous-task { padding: 22px; min-width: 0; }
+  #sous-task-flow .sous-chat { background: var(--sidebar); display: flex; flex-direction: column; gap: 14px; }
+  #sous-task-flow p, #sous-task-flow h2, #sous-task-flow h3, #sous-task-flow dl { margin: 0; }
+  #sous-task-flow .sous-message { background: var(--tint); padding: 12px 14px; border-radius: 12px 12px 4px 12px; align-self: end; max-width: 94%; }
+  #sous-task-flow .sous-chat-note { color: var(--quiet); }
+  #sous-task-flow .sous-reference { padding: 10px 12px; background: var(--window); border-radius: 8px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; }
+  #sous-task-flow .sous-reference strong { display: block; font-weight: 600; }
+  #sous-task-flow .sous-reference span { font-size: 12px; color: var(--quiet); }
+  #sous-task-flow .sous-reference [data-chat-status] { color: var(--accent); }
+  #sous-task-flow .sous-task { display: grid; align-content: start; gap: 12px; }
+  #sous-task-flow h2 { font-size: 23px; line-height: 1.25; font-weight: 650; }
+  #sous-task-flow h3 { font-size: 16px; font-weight: 630; }
+  #sous-task-flow .sous-steps { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--quiet); }
+  #sous-task-flow .sous-steps span { background: var(--sidebar); border-radius: 5px; padding: 3px 9px; }
+  #sous-task-flow .sous-steps [aria-current] { background: var(--tint); color: var(--accent); font-weight: 600; }
+  #sous-task-flow .sous-content { min-height: 135px; display: grid; align-content: start; gap: 9px; padding: 13px 0 6px; border-top: 1px solid var(--line); }
+  #sous-task-flow .sous-content p, #sous-task-flow dt { color: var(--quiet); }
+  #sous-task-flow dl { display: grid; gap: 5px; }
+  #sous-task-flow dl div { display: grid; grid-template-columns: 4.5em minmax(0,1fr); gap: 10px; }
+  #sous-task-flow dd { margin: 0; }
+  #sous-task-flow .sous-actions { display: flex; flex-wrap: wrap; gap: 6px 9px; }
+  #sous-task-flow button { font: inherit; font-weight: 550; color: var(--ink); background: var(--sidebar); border: 0; border-radius: 7px; cursor: pointer; padding: 8px 13px; min-height: 44px; text-align: start; }
+  #sous-task-flow button.sous-primary { color: light-dark(#fff,#102649); background: light-dark(#215aaa,#a9caff); }
+  #sous-task-flow .sous-diff { border-radius: 7px; overflow: hidden; }
+  #sous-task-flow .sous-diff code { display: block; padding: 4px 9px; overflow-wrap: anywhere; font: 12px/1.55 ui-monospace, SFMono-Regular, monospace; }
+  #sous-task-flow .sous-before { background: var(--fill-bad); color: var(--tone-bad); }
+  #sous-task-flow .sous-after { background: var(--fill-good); color: var(--tone-good); }
+  #sous-task-flow [hidden] { display: none !important; }
+  #sous-task-flow .sous-chat-note:empty { display: none; }
+  #sous-task-flow .sous-compose { margin-top: auto; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 7px; }
+  #sous-task-flow .sous-compose label { grid-column: 1/-1; font-size: 12px; color: var(--quiet); }
+  #sous-task-flow .sous-compose input { min-width: 0; font: inherit; color: var(--ink); background: var(--window); border: 0; border-radius: 7px; padding: 8px; }
+  @media (max-width: 640px) { #sous-task-flow .sous-layout { grid-template-columns: minmax(0, 1fr); } #sous-task-flow .sous-chat, #sous-task-flow .sous-task { padding: 16px; } }
+</style>
+<script>
+(() => {
+  const root = document.getElementById('sous-task-flow');
+  const ui = selector => root.querySelector(selector);
+  const content = ui('[data-content]');
+  const actions = ui('[data-actions]');
+  const steps = Array.from(root.querySelectorAll('.sous-steps span'));
+  const states = [
+    ['准备中', 0, '我会在示例项目的独立工作区里修复和验证。', '<h3>正在准备本机环境</h3><p>已创建任务。正在启动隔离环境并挂载项目工作区。</p>'],
+    ['执行中', 1, '子 Agent 已开始处理。', '<h3>已复现失败，正在修复</h3><p>项目工作区已挂载。子 Agent 正在修改购物车数量计算。</p>'],
+    ['验证中', 2, '修复已完成，正在验证并保存结果。', '<h3>正在运行测试</h3><p>已重新运行失败的测试，正在验证完整测试集。</p>'],
+    ['已完成', 2, '已修复购物车数量计算，12 项测试通过。改动已保存在任务分支，没有合入当前分支。', '<h3>已完成 · 12 项测试通过</h3><dl><div><dt>改动</dt><dd>cart.js · 1 个文件</dd></div><div><dt>交付</dt><dd>任务分支 sous/fix-cart-tests</dd></div><div><dt>状态</dt><dd>隔离环境已释放 · 未合入当前分支</dd></div></dl>'],
+  ];
+  let timer;
+  const diff = document.createElement('div');
+  diff.className = 'sous-diff';
+  diff.setAttribute('aria-label', 'cart.js 的变更');
+  diff.innerHTML = '<code class="sous-before">− return items.length;</code><code class="sous-after">+ return items.reduce((sum, item) => sum + item.qty, 0);</code>';
+  function render(index) {
+    clearTimeout(timer);
+    const active = index >= 0;
+    const [label, stage, note, body] = states[index] || ['', -1, '', '<p>发送消息后，Sous 会自动处理。</p>'];
+    ui('[data-compose]').hidden = active;
+    ui('[data-message]').hidden = !active;
+    ui('[data-reference]').hidden = !active;
+    ui('#sous-task-title').textContent = active ? '修复失败的测试' : '还没有任务';
+    ui('[data-chat-status]').textContent = label;
+    ui('[data-note]').textContent = note;
+    steps.forEach((step, i) => {
+      if (stage === i) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+    });
+    content.innerHTML = body;
+    actions.replaceChildren();
+    if (active && index < states.length - 1) timer = setTimeout(() => render(index + 1), index === 0 ? 1050 : 1300);
+    if (index === states.length - 1) {
+      const inspect = document.createElement('button');
+      inspect.type = 'button';
+      inspect.textContent = '查看变更';
+      inspect.setAttribute('aria-expanded', 'false');
+      diff.hidden = true;
+      content.append(diff);
+      inspect.addEventListener('click', () => {
+        diff.hidden = !diff.hidden;
+        inspect.textContent = diff.hidden ? '查看变更' : '收起变更';
+        inspect.setAttribute('aria-expanded', String(!diff.hidden));
+      });
+      const replay = document.createElement('button');
+      replay.type = 'button';
+      replay.textContent = '重演';
+      replay.addEventListener('click', () => { render(-1); ui('[data-compose] button').focus(); });
+      actions.append(inspect, replay);
+    }
+  }
+  ui('[data-compose]').addEventListener('submit', event => { event.preventDefault(); render(0); });
+  render(-1);
+})();
+</script>

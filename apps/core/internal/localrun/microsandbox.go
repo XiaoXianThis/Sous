@@ -105,6 +105,12 @@ func verifyBinary(p, want string) error {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != want {
+		// A notarized app re-signs the bundled runtime with its own
+		// Developer ID, which changes the bytes. Accept that copy only when
+		// its signature is valid and from the same team as this program.
+		if sameTeamSignature(p) {
+			return nil
+		}
 		return errors.New("运行时校验失败：仅允许固定的官方 Microsandbox v0.7.16 文件")
 	}
 	return nil
@@ -393,16 +399,20 @@ func runCommand(ctx context.Context, box *msb.Sandbox, o GuestOptions) (int, []b
 // treats all names/metadata as untrusted and never copies to a path chosen by
 // a guest. Excluded entries (and generated dotfiles) are not returned.
 func collect(ctx context.Context, fs *msb.SandboxFSOps, s *snapshot, prefix string, depth int) error {
+	return collectAt(ctx, fs, s, guestProject, prefix, depth)
+}
+
+func collectAt(ctx context.Context, fs *msb.SandboxFSOps, s *snapshot, workspace, prefix string, depth int) error {
 	if depth > maxDepth {
 		return errors.New("产物目录过深")
 	}
-	entries, err := fs.List(ctx, path.Join(guestProject, prefix))
+	entries, err := fs.List(ctx, path.Join(workspace, prefix))
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := path.Base(entry.Path)
-		if entry.Path != name && entry.Path != path.Join(guestProject, prefix, name) {
+		if entry.Path != name && entry.Path != path.Join(workspace, prefix, name) {
 			return errors.New("Guest 返回了意外的产物路径")
 		}
 		if err := s.entry(); err != nil {
@@ -415,14 +425,18 @@ func collect(ctx context.Context, fs *msb.SandboxFSOps, s *snapshot, prefix stri
 		if !safeName(name) || !relative(rel) {
 			return errors.New("Guest 返回了不安全的文件名称")
 		}
-		p := path.Join(guestProject, rel)
+		p := path.Join(workspace, rel)
 		switch entry.Kind {
 		case msb.FsEntryKindDirectory:
-			if err := collect(ctx, fs, s, rel, depth+1); err != nil {
+			if err := collectAt(ctx, fs, s, workspace, rel, depth+1); err != nil {
 				return err
 			}
 		case msb.FsEntryKindFile:
-			if entry.Size > int64(min(MaxFile, maxBytes-s.total)) {
+			if entry.Size > MaxFile {
+				s.skipped++
+				continue
+			}
+			if entry.Size > int64(maxBytes-s.total) {
 				return errors.New("Guest 文件超过产物大小限制")
 			}
 			stream, err := fs.ReadStream(ctx, p)

@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	MaxFile    = 2 << 20
-	maxBytes   = 32 << 20
-	maxEntries = 1024
-	maxDepth   = 16
+	MaxFile    = 8 << 20
+	maxBytes   = 256 << 20
+	maxEntries = 20000
+	maxDepth   = 32
 )
 
 // Identity is host-only authorization state. It never leaves the broker's
@@ -52,7 +52,7 @@ func newSnapshot() snapshot { return snapshot{files: make(map[string][]byte)} }
 func (s *snapshot) entry() error {
 	s.entries++
 	if s.entries > maxEntries {
-		return errors.New("目录条目数量超过预览上限（1024）")
+		return errors.New("目录条目数量超过上限（20000）")
 	}
 	return nil
 }
@@ -79,11 +79,22 @@ func safeName(name string) bool {
 // this preview. This is not secret detection: owners must review their inputs.
 func excluded(name string) bool {
 	name = strings.ToLower(name)
-	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".pem") || strings.HasSuffix(name, ".key") || strings.HasSuffix(name, ".p12") || strings.HasSuffix(name, ".pfx") {
+	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	// Dotfiles are project configuration (.gitignore, .eslintrc) and are
+	// imported, except secrets, VCS metadata and caches.
+	if name == ".env" || strings.HasPrefix(name, ".env.") && !strings.HasSuffix(name, ".example") && !strings.HasSuffix(name, ".sample") && !strings.HasSuffix(name, ".template") {
 		return true
 	}
 	switch name {
-	case "node_modules", "vendor", "dist", "build", "target", "credentials.json", "secrets.json", "id_ed25519", "id_rsa":
+	case ".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".docker", ".kube", ".azure", ".gcloud", ".config",
+		".npmrc", ".netrc", ".pypirc", ".git-credentials", ".htpasswd", ".vault-token", ".terraform", ".terraformrc",
+		".venv", ".tox", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".gradle", ".idea", ".ds_store", ".sous",
+		"node_modules", "vendor", "dist", "build", "target", "venv", "__pycache__", "coverage",
+		"credentials.json", "secrets.json", "service-account.json", "id_ed25519", "id_rsa", "id_ecdsa", "id_dsa":
 		return true
 	}
 	return false
@@ -117,7 +128,7 @@ func (s *snapshot) read(ctx context.Context, name string, r io.Reader) error {
 		return err
 	}
 	if len(data) > left {
-		return fmt.Errorf("文件或目录总大小超过限制：%q（单个 2 MiB，总计 32 MiB）", name)
+		return fmt.Errorf("文件或目录总大小超过限制：%q（单个 8 MiB，总计 256 MiB）", name)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

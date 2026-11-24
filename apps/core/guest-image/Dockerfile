@@ -1,0 +1,38 @@
+# Sous helper image: the Linux environment each helper task runs in.
+# Built by build.sh into an OCI archive; the runner loads it by manifest digest.
+FROM debian:bookworm-slim
+
+ARG NODE_VERSION=22.12.0
+ARG CODEX_VERSION=0.167.0
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl git openssh-client xz-utils unzip \
+      python3 python3-pip python3-venv \
+      build-essential pkg-config \
+      ripgrep jq less procps \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH:-arm64}" in arm64) arch=arm64;; amd64) arch=x64;; *) echo "unsupported arch" >&2; exit 1;; esac; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.xz" -o /tmp/node.tar.xz; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; \
+    (cd /tmp && grep " node-v${NODE_VERSION}-linux-${arch}.tar.xz\$" SHASUMS256.txt | sed "s#node-v${NODE_VERSION}-linux-${arch}.tar.xz#node.tar.xz#" | sha256sum -c -); \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt; \
+    npm install -g "@openai/codex@${CODEX_VERSION}"; \
+    npm cache clean --force; \
+    node --version; codex --version
+
+# The helper runs as an unprivileged user with a writable home.
+RUN useradd --create-home --uid 1000 --shell /bin/bash helper \
+ && mkdir -p /workspace && chown helper:helper /workspace \
+ && git config --system user.name "Sous helper" \
+ && git config --system user.email "helper@sous.local" \
+ && git config --system init.defaultBranch main \
+ && git config --system safe.directory '*'
+
+WORKDIR /workspace

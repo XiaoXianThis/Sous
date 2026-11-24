@@ -11,12 +11,14 @@ import (
 )
 
 type sandboxPipeRequest struct {
-	ID       uint64 `json:"id"`
-	Action   string `json:"action"`
-	Dispatch string `json:"dispatch_id,omitempty"`
-	Lease    string `json:"lease,omitempty"`
-	Outcome  string `json:"outcome,omitempty"`
-	Changes  int    `json:"changes,omitempty"`
+	ID        uint64 `json:"id"`
+	Action    string `json:"action"`
+	Dispatch  string `json:"dispatch_id,omitempty"`
+	Lease     string `json:"lease,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+	Changes   int    `json:"changes,omitempty"`
+	Project   string `json:"project,omitempty"`
+	Directory string `json:"directory,omitempty"`
 }
 
 type sandboxPipeReply struct {

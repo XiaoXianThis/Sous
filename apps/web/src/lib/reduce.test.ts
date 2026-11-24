@@ -1,6 +1,32 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, emptyState, isAnswering, mergeHistory } from './reduce'
-import type { HubEvent } from './types'
+import { applyEvent, editSupervisorModel, emptyState, isAnswering, isSavedSupervisorConnection, mergeHistory, supervisorModelDraft, supervisorModelUpdate } from './reduce'
+import type { HubEvent, SupervisorModelView } from './types'
+
+describe('supervisor model drafts', () => {
+  const view: SupervisorModelView = {
+    configured: true, key_set: true, kind: 'openai-chat', base_url: 'http://localhost:11434/v1/', model: 'saved-model', effort: 'low',
+  }
+
+  it('matches normalized connection addresses for key retention and keeps effort', () => {
+    const draft = editSupervisorModel(supervisorModelDraft(view), { field: 'base_url', value: 'http://localhost:11434/v1' })
+    expect(isSavedSupervisorConnection(view, draft)).toBe(true)
+    expect(supervisorModelUpdate(draft, 4)).toEqual({
+      generation: 4, kind: view.kind, base_url: 'http://localhost:11434/v1', model: view.model, effort: 'low',
+    })
+  })
+
+  it('discards an unapplied key if the endpoint or protocol changes', () => {
+    const draft = editSupervisorModel(supervisorModelDraft(view), { field: 'api_key', value: 'typed-secret' })
+    for (const updated of [
+      editSupervisorModel(draft, { field: 'base_url', value: 'http://localhost:8000/v1' }),
+      editSupervisorModel(draft, { field: 'base_url', value: 'https://models.example.test/v1' }),
+      editSupervisorModel(draft, { field: 'kind', value: 'openai-responses' }),
+    ]) {
+      expect(isSavedSupervisorConnection(view, updated)).toBe(false)
+      expect(supervisorModelUpdate(updated, 4)).not.toHaveProperty('api_key')
+    }
+  })
+})
 
 const ev = (seq: number, type: string, payload: any, thread_id = 't1'): HubEvent => ({
   seq, id: `e${seq}-${type}`, ts: seq * 1000, type, actor: 'x', thread_id, payload,

@@ -52,11 +52,11 @@ export default function TalkLog({ taskId, className = '' }: { taskId: string; cl
         onClick={() => setOpen(!open)}
       >
         <Icon name="users" size={13} />
-        主管 ↔ agent 的沟通{talk ? ` · ${talk.length} 条` : ''}
+        Sous ↔ 助手的沟通{talk ? ` · ${talk.length} 条` : ''}
         <Icon name="chevron" size={11} className={`transition-transform duration-200 ${open ? '' : '-rotate-90'}`} />
       </button>
       {open && (
-        <ol className="m-0 p-0 list-none grid grid-cols-[minmax(0,1fr)] gap-2 rise" aria-label="主管和 agent 的沟通">
+        <ol className="m-0 p-0 list-none grid grid-cols-[minmax(0,1fr)] gap-2 rise" aria-label="Sous 和助手的沟通">
           {error && <li className="text-[12.5px] text-danger">{error}</li>}
           {!talk && !error && <li className="text-[12.5px] text-faint">正在读取…</li>}
           {talk?.length === 0 && <li className="text-[12.5px] text-faint">还没有往来</li>}

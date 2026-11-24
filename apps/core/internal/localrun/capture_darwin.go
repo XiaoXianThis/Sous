@@ -85,7 +85,13 @@ func verifyEntry(parent int, name string, st unix.Stat_t) error {
 }
 
 func (s *snapshot) addFile(ctx context.Context, f *os.File, st unix.Stat_t, name string) error {
-	if st.Size > int64(min(MaxFile, maxBytes-s.total)) {
+	if st.Size > MaxFile {
+		// Large files (datasets, binaries) stay on the host; the helper
+		// sees the rest of the project.
+		s.skipped++
+		return nil
+	}
+	if st.Size > int64(maxBytes-s.total) {
 		return fmt.Errorf("文件或目录总大小超过限制：%q", name)
 	}
 	if err := s.read(ctx, name, f); err != nil {

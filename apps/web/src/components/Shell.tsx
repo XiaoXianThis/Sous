@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect } from 'react'
 import { useTheme } from '../lib/theme'
-import { closeSheet, followHash, go, loadInbox, loadOverview, openThread, ui, useChat, useUi, useWb } from '../lib/app'
+import { closeSheet, followHash, go, loadInbox, loadOverview, openThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
+import { unreadCount } from '../lib/chat-view'
+import { setBadge } from '../lib/desktop-bridge'
 import { useStoredWidth } from '../lib/resize'
 import { usePhone } from '../lib/phone'
 import ChatPanel from './ChatPanel'
@@ -54,8 +56,13 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const view = uiState.route.view
   const [chatWidth, setChatWidth, resetChatWidth] = useStoredWidth('sous.chatWidth', 400)
   useTheme()
+  const seen = useSeen()
+  const unread = chat.threads
+    .filter((t) => !t.project_id && t.kind !== 'meeting')
+    .reduce((n, t) => n + unreadCount(chat.messages[t.id] ?? [], seen.bySeq[t.id] ?? 0), 0)
+  useEffect(() => { setBadge(unread) }, [unread])
   const pending = (wb.inbox?.approvals.filter((a) => a.review === 'user').length ?? 0) + (wb.inbox?.tasks.length ?? 0)
-  const openSettings = (tab = 'machines') => {
+  const openSettings = (tab = 'model') => {
     ui.state.settings = tab
     ui.emit()
   }
@@ -66,7 +73,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   }
   const tabs = [
     { key: 'work', icon: 'grid', text: '工作台', count: pending, on: uiState.tab === 'work' && !uiState.settings, act: () => setTab('work') },
-    { key: 'chat', icon: 'chat', text: '对话', count: 0, on: uiState.tab === 'chat' && !uiState.settings, act: () => setTab('chat') },
+    { key: 'chat', icon: 'chat', text: '对话', count: unread, on: uiState.tab === 'chat' && !uiState.settings, act: () => setTab('chat') },
     { key: 'settings', icon: 'settings', text: '设置', count: 0, on: !!uiState.settings, act: () => openSettings('home') },
   ]
   const tabIndex = Math.max(0, tabs.findIndex((t) => t.on))

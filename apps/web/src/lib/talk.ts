@@ -4,13 +4,13 @@
 export function talkWho(who: string): string {
   switch (who) {
     case 'supervisor':
-      return '主管'
+      return 'Sous'
     case 'user':
       return '你'
     case 'reviewer':
       return '验收'
     case 'sous':
-      return 'sous'
+      return 'Sous'
   }
   return who
 }

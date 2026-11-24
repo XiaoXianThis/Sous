@@ -63,7 +63,7 @@ func writeReportUnder(parent *os.Root, id string, before, after snapshot, exit i
 			return err
 		}
 		_, err = f.Write(data)
-		return errors.Join(err, f.Close())
+		return errors.Join(err, f.Sync(), f.Close())
 	}
 	all := make(map[string]struct{}, len(before.files)+len(after.files))
 	for k := range before.files {
@@ -132,6 +132,15 @@ func writeReportUnder(parent *os.Root, id string, before, after snapshot, exit i
 	}
 	if err := root.Rename("manifest.pending", "manifest.json"); err != nil {
 		return "", err
+	}
+	for _, dir := range []*os.Root{root, parent} {
+		f, err := dir.Open(".")
+		if err != nil {
+			return "", err
+		}
+		if err = errors.Join(f.Sync(), f.Close()); err != nil {
+			return "", err
+		}
 	}
 	ok = true
 	return filepath.Abs(filepath.Join(parent.Name(), out))

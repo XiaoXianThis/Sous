@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
-import { useDirectWorkspace } from '../lib/direct-workspace'
 import { runStatusText as runStatus } from '../lib/status'
 import { useChat } from '../lib/app'
-import { agentChoices, agentUnavailable, isOpen, modeText, nodeLabel, statusText } from '../lib/tasks'
+import { agentChoices, agentUnavailable, isOpen, modeText, statusText } from '../lib/tasks'
 import type { Node, Persona, Project, Run, Task } from '../lib/types'
 import AgentIcon, { agentTitle } from './AgentIcon'
 import Avatar from './Avatar'
@@ -39,7 +38,6 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
   const [projectId, setProjectId] = useState('')
   const [priority, setPriority] = useState(0)
   const [agent, setAgent] = useState('')
-  const [node, setNode] = useState('')
   const [mode, setMode] = useState('')
   const [persona, setPersona] = useState('')
   const [kind, setKind] = useState<Task['kind'] | ''>('')
@@ -88,7 +86,6 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
     setProjectId(t.project_id === 'misc' ? '' : t.project_id)
     setPriority(t.priority)
     setAgent(t.agent_pref)
-    setNode(t.node_pref)
     setMode(t.permission_mode)
     setPersona(t.persona_id)
     setKind(t.kind)
@@ -119,7 +116,7 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
   // The "misc" project stands for "no repository".
   const pid = () => projectId || (projects.some((p) => p.id === 'misc') ? 'misc' : '')
 
-  async function save(dispatch = false) {
+  async function save() {
     if (!title.trim()) {
       setError('标题不能为空')
       return
@@ -127,8 +124,8 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
     await act(async () => {
       if (isNew) {
         const t = await api.createTask({
-          title, detail, project_id: pid(), priority, agent_pref: agent, node_pref: node,
-          permission_mode: mode as Task['permission_mode'], persona_id: persona, dispatch,
+          title, detail, project_id: pid(), priority, agent_pref: agent,
+          permission_mode: mode as Task['permission_mode'], persona_id: persona,
           kind: kind || undefined, place, review, on_fail: onFail, base_branch: baseBranch.trim(), base_from: baseFrom,
         })
         setDirty(false)
@@ -136,13 +133,12 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
         return
       }
       await api.patchTask(id, {
-        title, detail, project_id: pid(), priority, agent_pref: agent, node_pref: node,
+        title, detail, project_id: pid(), priority, agent_pref: agent,
         permission_mode: mode as Task['permission_mode'], persona_id: persona,
         ...(task?.branch ? {} : { place, base_branch: baseBranch.trim(), base_from: baseFrom }),
         review, on_fail: onFail,
       })
       setDirty(false)
-      if (dispatch) await api.dispatchTask(id)
     })
   }
 
@@ -154,8 +150,6 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
   const nodeName = (nid: string) => nodes.find((n) => n.id === nid)?.name ?? '未知机器'
   const purposeText: Record<string, string> = { work: '开发', rebase: 'rebase', deliver: '交付', review: '验收', git: 'git 操作' }
 
-  const local = useDirectWorkspace()
-  const canDispatch = !local && task && !['running', 'waiting_approval', 'review'].includes(task.status) && !['merged', 'discarded', 'pr'].includes(task.git_state)
   const when = (ts: number) => new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
   const badgeCls = task
     ? task.status === 'blocked' || task.status === 'failed'
@@ -220,7 +214,7 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
               agent
               <div className="flex gap-1.5 flex-wrap">
                 {['', ...agents].map((x) => {
-                  const why = agentUnavailable(x, nodes, node)
+                  const why = agentUnavailable(x, nodes, '')
                   return (
                   <button
                     key={x || 'default'}
@@ -327,22 +321,6 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
               </label>
 
               <label className="grid gap-1 text-[13px] text-muted">
-                机器
-                <select className={inputCls} value={node} onChange={(e) => setNode(e.currentTarget.value)}>
-                  <option value="">按项目的优先级</option>
-                  {nodes.filter((n) => n.role !== 'server').length > 0 && (
-                    <optgroup label="开发机">
-                      {nodes.filter((n) => n.role !== 'server').map((n) => <option key={n.id} value={n.id}>{nodeLabel(n, place).text}</option>)}
-                    </optgroup>
-                  )}
-                  {nodes.some((n) => n.role === 'server') && (
-                    <optgroup label="服务器">
-                      {nodes.filter((n) => n.role === 'server').map((n) => <option key={n.id} value={n.id}>{nodeLabel(n, place).text}</option>)}
-                    </optgroup>
-                  )}
-                </select>
-              </label>
-              <label className="grid gap-1 text-[13px] text-muted">
                 权限模式
                 <select className={inputCls} value={mode} onChange={(e) => setMode(e.currentTarget.value)}>
                   <option value="">按项目或全局默认</option>
@@ -353,18 +331,11 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
             <div className="flex gap-3 items-center flex-wrap">
               {isNew ? (
                 <>
-                  {!local && <button className="btn small" type="button" disabled={busy} onClick={() => void save(true)}><Icon name="send" size={14} stroke={2.2} />创建并派发</button>}
-                  <button className="btn small ghost" type="submit" disabled={busy}><Icon name="plus" size={14} />只创建</button>
+                  <button className="btn small ghost" type="submit" disabled={busy}><Icon name="plus" size={14} />创建</button>
                 </>
               ) : (
                 <>
                   {dirty && <button className="btn small ghost" type="submit" disabled={busy}><Icon name="check" size={14} stroke={2.2} />保存</button>}
-                  {canDispatch && (
-                    <button className="btn small" type="button" disabled={busy} onClick={() => void save(true)}>
-                      <Icon name={task?.status === 'failed' || task?.status === 'blocked' ? 'refresh' : 'send'} size={14} stroke={2.2} />
-                      {task?.status === 'failed' || task?.status === 'blocked' ? '重试' : task?.status === 'queued' ? '重新派发' : '派发'}
-                    </button>
-                  )}
                   {task && isOpen(task) && <button className="link danger" type="button" disabled={busy} onClick={() => void cancel()}>取消任务</button>}
                   {task && !isOpen(task) && !task.dismissed && (
                     <button className="link" type="button" disabled={busy} onClick={() => void act(() => api.patchTask(id, { dismissed: true }))}>标记已处理</button>

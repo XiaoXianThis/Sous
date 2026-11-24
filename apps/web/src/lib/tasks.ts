@@ -20,7 +20,7 @@ export const categoryText: Record<string, string> = {
 
 export const pushKindText: Record<string, string> = {
   approval: '需要审批', task_done: '任务完成', task_failed: '任务失败', task_blocked: '任务受阻或排队',
-  report: '主管的主动提醒', inspector: '巡检发现的问题',
+  report: 'Sous 的主动提醒', inspector: '检查发现的问题',
 }
 
 export function isOpen(t: Task): boolean {

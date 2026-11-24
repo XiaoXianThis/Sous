@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,16 +12,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/acpagent"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/brain"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/legacyagent"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localdispatch"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/node"
 )
 
 func runHub(args []string) error {
@@ -31,10 +31,12 @@ func runHub(args []string) error {
 	listen := flags.String("listen", "", "loopback listen address (default 127.0.0.1:8787)")
 	publicURL := flags.String("public-url", "", "matching local browser origin")
 	desktopAuth := flags.Bool("desktop-native-auth", false, "allow desktop system authentication over private inherited pipes")
+	desktopDebug := flags.Bool("desktop-debug-workspace", false, "enable debug login for the isolated desktop-debug workspace")
 	managed := flags.Bool("app-managed", false, "emit one startup record and shut down when stdin closes")
 	agentSwitch := flags.Bool("desktop-agent-switch", false, "enable selection of local supervisor modules from the built-in catalog")
+	autoFlag := flags.Bool("desktop-auto-work", false, "enable packaged local autonomous Guest work")
 	sandboxDispatch := flags.Bool("desktop-sandbox-dispatch", false, "enable workspace requests over the desktop private inherited pipes")
-	agent := flags.String("agent", "none", "none, acp (first-party preview), or legacy")
+	agent := flags.String("agent", "none", "none, acp (ACP supervisor) or, with --desktop-agent-switch, lead (resident first-party lead)")
 	agentConfig := flags.String("agent-config", "", "model YAML for the ACP preview")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -42,11 +44,17 @@ func runHub(args []string) error {
 		}
 		return err
 	}
-	if *agentSwitch && (!*managed || (*agent != "legacy" && *agent != "none") || *agentConfig != "") {
-		return errors.New("desktop agent switch requires --app-managed, a legacy/none default, and no --agent-config")
+	if *agentSwitch && (!*managed || *agentConfig != "" || *cfgFile != "") {
+		return errors.New("desktop agent switch requires --app-managed and the default workspace and model paths")
 	}
 	if *desktopAuth && (!*managed || *cfgFile != "") {
 		return errors.New("desktop native auth requires --app-managed and the default local Hub assembly")
+	}
+	if *desktopDebug && (!*desktopAuth || !*agentSwitch || *home == "" || filepath.Base(filepath.Clean(*home)) != "desktop-debug") {
+		return errors.New("desktop debug requires the managed desktop-debug home")
+	}
+	if *autoFlag && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || !*desktopAuth || !*agentSwitch || !*managed) {
+		return errors.New("automatic local work requires managed Apple Silicon desktop")
 	}
 	if *sandboxDispatch && !*managed {
 		return errors.New("desktop sandbox dispatch requires --app-managed")
@@ -57,19 +65,23 @@ func runHub(args []string) error {
 	var factory hub.AgentFactory
 	switch *agent {
 	case "none":
+	case "lead":
+		if !*agentSwitch {
+			return errors.New("--agent lead requires --desktop-agent-switch")
+		}
 	case "acp":
-		if *agentConfig == "" {
-			return errors.New("--agent acp requires --agent-config")
+		if !*agentSwitch {
+			if *agentConfig == "" {
+				return errors.New("--agent acp requires --agent-config")
+			}
+			var err error
+			factory, err = acpagent.Factory(*agentConfig)
+			if err != nil {
+				return fmt.Errorf("ACP supervisor: %w", err)
+			}
 		}
-		var err error
-		factory, err = acpagent.Factory(*agentConfig)
-		if err != nil {
-			return fmt.Errorf("ACP supervisor: %w", err)
-		}
-	case "legacy":
-		factory = legacyagent.New
 	default:
-		return fmt.Errorf("unknown agent %q (expected none, acp or legacy)", *agent)
+		return fmt.Errorf("unknown agent %q (expected none, acp or lead)", *agent)
 	}
 	if *agent != "acp" && *agentConfig != "" {
 		return errors.New("--agent-config requires --agent acp")
@@ -77,7 +89,7 @@ func runHub(args []string) error {
 	root := *home
 	if root == "" {
 		var err error
-		root, err = node.Root()
+		root, err = sousHome()
 		if err != nil {
 			return err
 		}
@@ -90,8 +102,7 @@ func runHub(args []string) error {
 			return err
 		}
 		cfg.LocalWorkspace = true
-		// In the local entry point network tools and external MCP remain off;
-		// explicitly chosen legacy models can still use configured providers.
+		// The bundled ACP supervisor alone connects to its configured model.
 		cfg.Web.Disabled, cfg.MCP.Disabled = true, true
 	}
 	if *web != "" {
@@ -109,7 +120,7 @@ func runHub(args []string) error {
 		}
 		cfg.PublicURL = "http://localhost:" + port
 	}
-	cfg.LocalDesktopAuth = *desktopAuth
+	cfg.LocalDesktopAuth, cfg.LocalDesktopDebug = *desktopAuth, *desktopDebug
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -124,7 +135,20 @@ func runHub(args []string) error {
 	if err != nil {
 		return err
 	}
-	brainPath, err := filepath.Abs(brain.DataDir(root))
+	if *desktopDebug {
+		// Reject indirection through either desktop-debug or workspace. A
+		// developer may choose the parent directory, but not alias real data.
+		parent, err := filepath.EvalSymlinks(filepath.Dir(filepath.Clean(root)))
+		if err != nil {
+			return err
+		}
+		parent, err = filepath.Abs(parent)
+		if err != nil || data != filepath.Join(parent, "desktop-debug", "workspace") {
+			return errors.New("desktop debug workspace must not redirect to another directory")
+		}
+	}
+	// Keep the retired paired workspace untouched, including on a custom path.
+	brainPath, err := filepath.Abs(filepath.Join(root, "brain", "data"))
 	if err != nil {
 		return err
 	}
@@ -141,21 +165,29 @@ func runHub(args []string) error {
 	}
 	cfg.DataDir = data
 	cfg.LocalSandboxDispatch = *sandboxDispatch
+	var auto *autowork.Config
+	if *autoFlag {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		binDir := filepath.Dir(exe)
+		runner := filepath.Join(binDir, "sous-sandbox")
+		for _, p := range []string{runner, filepath.Join(binDir, "..", "Resources", "sous-execution-agent-linux-arm64")} {
+			st, e := os.Lstat(p)
+			if e != nil || !st.Mode().IsRegular() {
+				return errors.New("packaged local runner or Guest agent missing")
+			}
+		}
+		sum := sha256.Sum256([]byte(root))
+		auto = &autowork.Config{Home: root, Runner: runner, RuntimeHome: fmt.Sprintf("/private/tmp/sous-auto-%d-%x", os.Getuid(), sum[:5])}
+	}
 	var h *hub.Hub
 	if *agentSwitch {
-		// The app's local profile is the only configuration source. Neither
-		// the browser nor the database can name a file or launch program.
-		profile := filepath.Join(root, "supervisor.yaml")
-		h, err = hub.OpenLocalWithAgents(cfg, hub.LocalAgents{Default: *agent, Choices: map[string]hub.AgentFactory{
-			"legacy": legacyagent.New,
-			"acp": func(deps hub.AgentDeps) (hub.AgentModule, error) {
-				acpFactory, err := acpagent.Factory(profile)
-				if err != nil {
-					return hub.AgentModule{}, err
-				}
-				return acpFactory(deps)
-			},
-		}})
+		// The app owns the profile path. The browser can submit typed model
+		// settings, but cannot name another file or launch program.
+		profile := acpagent.DesktopProfile{Home: root}
+		h, err = hub.OpenLocalWithAgents(cfg, desktopAgents(profile, *agent, auto))
 	} else {
 		h, err = hub.Open(cfg, factory)
 	}
@@ -171,6 +203,9 @@ func runHub(args []string) error {
 			if h.SandboxDispatch != nil {
 				record["sandbox_dispatch"] = localdispatch.PipeVersion
 			}
+			if h.AutoWork != nil {
+				record["auto_work"] = 1
+			}
 			if *desktopAuth {
 				record["desktop_auth"] = localdispatch.DesktopAuthVersion
 			}
@@ -183,7 +218,26 @@ func runHub(args []string) error {
 				if *desktopAuth {
 					grant, lock = h.Auth.DesktopGrant, h.Auth.LockDesktop
 				}
-				go func() { _ = h.SandboxDispatch.ServeDesktop(ctx, os.Stdin, os.Stdout, grant, lock); stop() }()
+				var work []func(context.Context, string, string, string) (any, error)
+				if h.AutoWork != nil {
+					work = append(work, func(ctx context.Context, action, id, dir string) (any, error) {
+						switch action {
+						case "auto-project":
+							return h.AutoWork.ProjectName(ctx, id)
+						case "auto-bind":
+							return true, h.AutoWork.Bind(ctx, id, dir)
+						case "auto-revoke":
+							return true, h.AutoWork.Revoke(ctx, id)
+						case "auto-directory":
+							return h.AutoWork.Directory(ctx, id)
+						case "auto-result":
+							return h.AutoWork.ResultDirectory(ctx, id)
+						default:
+							return nil, errors.New("invalid native action")
+						}
+					})
+				}
+				go func() { _ = h.SandboxDispatch.ServeDesktop(ctx, os.Stdin, os.Stdout, grant, lock, work...); stop() }()
 			}
 			return nil
 		}

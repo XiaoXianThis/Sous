@@ -51,9 +51,9 @@ func (h *Hub) WorkspaceRoutes(_ *http.ServeMux, protect func(string, http.Handle
 	protect("POST /api/v1/approvals/{id}/decide", h.decide)
 }
 
-// HostedPlanningRoutes supplies read-only inventory for the workbench. The
-// hosted entry does not register legacy execution, pairing or node admin.
-func (h *Hub) HostedPlanningRoutes(_ *http.ServeMux, protect func(string, http.HandlerFunc)) {
+// PlanningRoutes supplies read-only inventory for standalone workspaces.
+// It does not register legacy execution, pairing or node admin.
+func (h *Hub) PlanningRoutes(_ *http.ServeMux, protect func(string, http.HandlerFunc)) {
 	protect("GET /api/v1/nodes", h.listNodes)
 	protect("GET /api/v1/repos", h.listRepos)
 	protect("GET /api/v1/runs", h.listRuns)

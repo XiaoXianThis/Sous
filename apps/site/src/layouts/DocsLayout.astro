@@ -1,7 +1,9 @@
 ---
 import { withBase } from '../lib/with-base';
 import BaseLayout from './BaseLayout.astro';
-import { DOC_GROUPS, GROUP_LABELS, REPO_URL, type DocGroupKey } from '../lib/docs-nav';
+import { getDocGroups, groupLabel, REPO_URL, type DocGroupKey } from '../lib/docs-nav';
+
+const docGroups = await getDocGroups();
 
 interface Heading {
   depth: number;
@@ -52,7 +54,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
           <span>←</span>
           <span>文档索引</span>
           <span class="text-faint">/</span>
-          <span class="text-accent">{GROUP_LABELS[group]}</span>
+          <span class="text-accent">{groupLabel(group)}</span>
         </a>
         <button
           type="button"
@@ -85,8 +87,8 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
             </div>
           )}
           <div class="space-y-2">
-            <div class="font-mono text-[11px] text-faint">全部章节（7 大类）</div>
-            {DOC_GROUPS.map((g) => (
+            <div class="font-mono text-[11px] text-faint">全部章节</div>
+            {docGroups.map((g) => (
               <div class="space-y-1">
                 <div class="font-medium text-ink">{g.code} · {g.title}</div>
                 <ul class="space-y-1 pl-2 border-l border-line">
@@ -121,7 +123,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
               <a href={withBase('/docs/')} class="font-mono text-xs uppercase tracking-wider text-faint hover:text-ink transition-colors duration-fast">
                 DOCS INDEX
               </a>
-              <span class="font-mono text-[11px] text-faint">7 Groups</span>
+              <span class="font-mono text-[11px] text-faint">{docGroups.length} Groups</span>
             </div>
             <div class="relative">
               <input
@@ -135,7 +137,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
           </div>
 
           <nav aria-label="文档侧边栏" id="docs-sidebar-nav" class="space-y-5">
-            {DOC_GROUPS.map((g) => (
+            {docGroups.map((g) => (
               <div data-sidebar-group class="space-y-1.5">
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-ink px-2">
                   <span class="font-mono text-faint">{g.code}</span>
@@ -174,7 +176,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
           <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-faint mb-3">
             <a href={withBase('/docs/')} class="hover:text-ink">文档</a>
             <span>/</span>
-            <span class="text-accent">{GROUP_LABELS[group]}</span>
+            <span class="text-accent">{groupLabel(group)}</span>
             {updatedAt && (
               <>
                 <span>·</span>
@@ -240,7 +242,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
                 href={withBase(`/docs/${prevDoc.slug}/`)}
                 class="group p-4 rounded-md bg-panel border border-line hover:border-line-strong transition-colors duration-fast flex flex-col gap-1"
               >
-                <span class="font-mono text-xs text-faint">← 上一篇 · {GROUP_LABELS[prevDoc.group]}</span>
+                <span class="font-mono text-xs text-faint">← 上一篇 · {groupLabel(prevDoc.group)}</span>
                 <span class="text-sm font-medium text-ink group-hover:text-accent transition-colors duration-fast">
                   {prevDoc.title}
                 </span>
@@ -262,7 +264,7 @@ const editUrl = `${REPO_URL}/edit/main/apps/site/src/content/docs/${currentSlug}
                 href={withBase(`/docs/${nextDoc.slug}/`)}
                 class="group p-4 rounded-md bg-panel border border-line hover:border-line-strong transition-colors duration-fast flex flex-col gap-1 sm:text-right"
               >
-                <span class="font-mono text-xs text-faint">下一篇 · {GROUP_LABELS[nextDoc.group]} →</span>
+                <span class="font-mono text-xs text-faint">下一篇 · {groupLabel(nextDoc.group)} →</span>
                 <span class="text-sm font-medium text-ink group-hover:text-accent transition-colors duration-fast">
                   {nextDoc.title}
                 </span>

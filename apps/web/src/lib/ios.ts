@@ -43,7 +43,7 @@ function scrollerOf(el: Element | null, stop: Element): HTMLElement | null {
   return null
 }
 
-const noDrag = 'input, textarea, select, [contenteditable="true"], .xterm, [data-no-drag]'
+const noDrag = 'input, textarea, select, [contenteditable="true"], [data-no-drag]'
 const spring = 'transform .34s cubic-bezier(.2,.9,.25,1), opacity .34s'
 
 function settle(el: HTMLElement, done?: () => void) {

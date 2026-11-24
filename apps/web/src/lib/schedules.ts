@@ -85,5 +85,5 @@ export function byRole(rows: UsageRow[]): { role: string; calls: number; input: 
 }
 
 export const roleText: Record<string, string> = {
-  supervisor: '主管', reviewer: '验收', approver: '审批', inspector: '巡检',
+  supervisor: '负责人', reviewer: '验收', approver: '审批', inspector: '检查',
 }

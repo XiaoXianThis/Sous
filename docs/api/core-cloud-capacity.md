@@ -2,7 +2,7 @@
 
 - Provider：常在线 `sous hosted-hub` 的持久队列和容量状态。
 - Consumers：独立 `sous cloud-controller`、托管代次的 `sous cloud-worker`、工作台的只读状态提示。
-- 管理模式须显式配置 `cloud_controller_token_file`，与 `cloud_worker_token_file` 互斥。默认空闲阈值 300 秒，`cloud_idle_seconds` 可配置为 5–3600。启用前必须结束或取消有效的静态运行；完成成果仍可读。此数据库启用托管后不能改回静态共享凭据。仍保持一个工作区一个权威 Hub；每个工作区只有一个未释放实例预留，不在本机或配对工作区启用。
+- 管理模式须显式配置 `cloud_controller_token_file`，与 `cloud_worker_token_file` 互斥。默认空闲阈值 300 秒，`cloud_idle_seconds` 可配置为 5–3600。启用前必须结束或取消有效的静态运行；完成成果仍可读。此数据库启用托管后不能改回静态共享凭据。仍保持一个工作区一个权威 Hub；每个工作区只有一个未释放实例预留，仅限托管工作区，不在本机启用。
 
 ## 租约与控制面
 

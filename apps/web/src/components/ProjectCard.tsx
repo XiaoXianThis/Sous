@@ -4,13 +4,12 @@ import { taskStates } from '../lib/status'
 import { ago, fullTime } from '../lib/time'
 import type { ProjectCard as Card, DeployState } from '../lib/workbench'
 import AgentCard from './AgentCard'
-import FileTree from './FileTree'
 import Icon from './Icon'
+import type { ProjectSection } from '../lib/project-focus'
 import { LocationsChip } from './Locations'
 import TaskRow from './TaskRow'
 
-/** shell is only in the expanded dialog; a card shows it as tasks. */
-export type ProjectTab = 'tasks' | 'details' | 'shell'
+export type ProjectTab = 'tasks' | 'details'
 
 /** The badge an archived project shows next to its name. */
 export function ArchivedBadge() {
@@ -21,25 +20,41 @@ export function ArchivedBadge() {
   )
 }
 
-/** The two views of a project, shared by the card and its expanded dialog. */
-export function ProjectTabs({ tab, onTab, tasks, shell = false }: { tab: ProjectTab; onTab: (t: ProjectTab) => void; tasks: number; shell?: boolean }) {
-  const item = (t: ProjectTab, icon: string, text: string, n?: number) => (
+/** The views of a project, shared by the card and its expanded dialog. The dialog adds 话题 / 方案 / 收件箱 (sections). */
+export function ProjectTabs({ tab, onTab, tasks, section = '', onSection, inbox = 0 }: {
+  tab: ProjectTab
+  onTab: (t: ProjectTab) => void
+  tasks: number
+  section?: ProjectSection | ''
+  onSection?: (s: ProjectSection | '') => void
+  inbox?: number
+}) {
+  const current = section || tab
+  const item = (t: ProjectTab | ProjectSection, icon: string, text: string, n?: number) => (
     <button
+      key={t}
       role="tab"
-      aria-selected={tab === t}
+      aria-selected={current === t}
       className={`flex items-center justify-center gap-1.5 flex-1 h-8 rounded-[10px] border-0 text-[13px] font-medium transition-colors ${
-        tab === t ? 'bg-panel text-ink shadow-soft' : 'bg-transparent text-muted hover:text-ink'
+        current === t ? 'bg-panel text-ink shadow-soft' : 'bg-transparent text-muted hover:text-ink'
       }`}
-      onClick={() => onTab(t)}
+      onClick={() => {
+        if (t === 'tasks' || t === 'details') {
+          onSection?.('')
+          onTab(t)
+        } else onSection?.(t)
+      }}
     >
       <Icon name={icon} size={16} />{text}{n ? <span className="tabular-nums text-faint">{n}</span> : null}
     </button>
   )
   return (
     <div role="tablist" className="flex gap-1 p-1 rounded-[12px] bg-sunken">
+      {onSection && item('topics', 'bulb', '话题')}
+      {onSection && item('plans', 'note', '方案')}
       {item('tasks', 'list', '任务', tasks)}
+      {onSection && item('inbox', 'inbox', '收件箱', inbox)}
       {item('details', 'folder', '详情')}
-      {shell && item('shell', 'terminal', '终端')}
     </div>
   )
 }
@@ -73,8 +88,8 @@ export default function ProjectCard({ card, tab, onTab, onExpand, onOpenTask, on
   card: Card
   tab: ProjectTab
   onTab: (t: ProjectTab) => void
-  /** Open the card as a dialog; file is the file to show there. */
-  onExpand: (file?: string) => void
+  /** Open the card as a dialog. */
+  onExpand: () => void
   onOpenTask: (id: string) => void
   onOpenProject: (id: string) => void
 }) {
@@ -136,16 +151,7 @@ export default function ProjectCard({ card, tab, onTab, onExpand, onOpenTask, on
       <ProjectTabs tab={tab} onTab={onTab} tasks={card.allTasks.length + card.allAgents.length} />
 
       {tab === 'details' ? (
-        <div className="grid gap-2 content-start flex-1 min-h-0">
-          {p.notes && <p className="m-0 text-[12.5px] text-muted line-clamp-2 [overflow-wrap:anywhere]">{p.notes}</p>}
-          {p.id === 'misc' ? (
-            <p className="m-0 text-[13px] text-muted">杂项任务没有自己的目录。</p>
-          ) : (
-            <div className="h-[248px] overflow-y-auto -mx-1 px-1">
-              <FileTree projectId={p.id} selected="" onSelect={(f) => onExpand(f)} />
-            </div>
-          )}
-        </div>
+        <div className="overflow-y-auto flex-1 min-h-0"><ProjectDetails project={p} /></div>
       ) : (
       <div className="grid gap-2 content-start flex-1">
       {card.agents.length > 0 && (
@@ -217,4 +223,12 @@ export default function ProjectCard({ card, tab, onTab, onExpand, onOpenTask, on
         </footer>
     </article>
   )
+}
+
+export function ProjectDetails({ project }: { project: Card['project'] }) {
+  return <div className="grid gap-2 text-[13px] text-muted break-words">
+    {project.notes && <p className="m-0 whitespace-pre-wrap">{project.notes}</p>}
+    {project.repo_url && <p className="m-0 selectable">仓库：{project.repo_url}</p>}
+    {!project.notes && !project.repo_url && <p className="m-0">没有项目说明或仓库地址。</p>}
+  </div>
 }

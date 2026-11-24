@@ -1,5 +1,7 @@
 # 主管的上下文
 
+> **历史参考**：以下记录旧兼容主管的上下文设计，不是当前 ACP 主管的行为契约。 现行入口见[本机工作区](../guides/local-workspace.md)及[托管工作区](../guides/hosted-workspace.md)。
+
 主管每一轮调用模型时发什么，以及一条很长的对话（尤其是主线）怎么一直聊下去。代码在 `apps/core/internal/supervisor`（`context.go`、`compact.go`、`summary.go`），决策见 [0020](../decisions/0020-long-thread-context.md)。
 
 ## 一轮请求

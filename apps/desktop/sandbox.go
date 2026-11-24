@@ -95,7 +95,7 @@ func (s *sandboxHost) open() {
 	w := s.window
 	if w == nil {
 		w = s.app.Window.NewWithOptions(application.WebviewWindowOptions{
-			Name: "sandbox-workbench", Title: "Sous · 本机沙盒", URL: "/sandbox/index.html", Width: 940, Height: 770, MinWidth: 500, MinHeight: 480,
+			Name: "sandbox-workbench", Title: "Sous · 本机安全环境", URL: "/sandbox/index.html", Width: 940, Height: 770, MinWidth: 500, MinHeight: 480,
 		})
 		s.window = w
 		s.loadSetup()

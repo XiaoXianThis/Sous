@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/acp"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -98,7 +99,7 @@ func (b *bridge) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		tools := []map[string]any{}
 		for _, spec := range b.registry.Specs() {
-			if (b.internal && spec.Name == "task_create") || (tool.TurnFrom(b.ctx).ProjectID != "" && spec.Name == "memory_search") {
+			if (b.internal && spec.Name == "task_create") || (tool.TurnFrom(b.ctx).ProjectID != "" && spec.Name == "memory_search") || (spec.Name == "task_execute" && (b.internal || tool.TurnFrom(b.ctx).ProjectID == "")) {
 				continue
 			}
 			tools = append(tools, map[string]any{"name": spec.Name, "description": spec.Description, "inputSchema": spec.Schema})
@@ -134,8 +135,15 @@ func (b *bridge) call(request context.Context, raw json.RawMessage) any {
 		return format("本轮工具调用已达上限", true)
 	}
 	b.calls++
-	if b.internal && call.Name == "task_create" {
+	if b.internal && (call.Name == "task_create" || call.Name == "task_execute") {
 		return format("没有用户输入的自动回合不能创建任务", true)
+	}
+	if call.Name == "task_create" || call.Name == "task_execute" {
+		for _, note := range b.notes {
+			if note.Result != "" && note.Name != call.Name && (note.Name == "task_create" || note.Name == "task_execute") {
+				return format("此回合已登记或委派一项工作，不重复创建", true)
+			}
+		}
 	}
 	known := false
 	for _, spec := range b.registry.Specs() {
@@ -159,7 +167,7 @@ func (b *bridge) call(request context.Context, raw json.RawMessage) any {
 	// Store only operation name and (for drafts) the durable receipt; avoid
 	// storing private lookup results and untrusted raw arguments twice.
 	n := event.ToolNote{Name: call.Name}
-	if call.Name == "task_create" && !res.IsError {
+	if (call.Name == "task_create" || call.Name == "task_execute") && !res.IsError {
 		n.Result = text
 	}
 	if res.IsError {
@@ -198,7 +206,7 @@ func strictArgs(raw json.RawMessage, target any) error {
 	return nil
 }
 
-func registry(d hub.AgentDeps) *tool.Registry {
+func registry(d hub.AgentDeps, auto ...*autowork.Model) *tool.Registry {
 	r := d.Tools.Subset("current_time", "memory_search")
 	// Project chats do not get a global free-text memory search. The current
 	// storage does not carry per-project memory ownership.
@@ -261,6 +269,20 @@ func registry(d hub.AgentDeps) *tool.Registry {
 		}
 		return fmt.Sprintf("已登记待分配任务 %s（未派发）：%s", t.ID, t.Title), nil
 	}})
+	if d.AutoWork != nil && len(auto) == 1 && auto[0] != nil {
+		r.Register(capability{provider.ToolSpec{Name: "task_execute", Description: "Only for the current human project-chat request to actually do work. Automatically delegate to an isolated local agent; goal and verification must stay inside the current project Guest, never name host paths or credentials.", Schema: json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"goal":{"type":"string"},"verify":{"type":"string","description":"Verification shell command for the isolated Linux Guest only"}},"required":["title","goal","verify"],"additionalProperties":false}`)}, func(ctx context.Context, raw json.RawMessage) (string, error) {
+			var in autowork.Intent
+			if err := strictArgs(raw, &in); err != nil {
+				return "", err
+			}
+			id, err := d.AutoWork.Submit(ctx, in, *auto[0])
+			if err != nil {
+				return "", err
+			}
+			return "已提交本机隔离任务 " + id + "；结果会自动回报，原项目不会被写回。", nil
+		}})
+	}
+
 	return r
 }
 

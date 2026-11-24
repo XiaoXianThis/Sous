@@ -1,11 +1,29 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestNativeSandboxAssets(t *testing.T) {
+	handler := sandboxAssets()
+	for _, suffix := range []string{"index.html", "app.js", "style.css"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sandbox/"+suffix, nil))
+		if response.Code != http.StatusOK || response.Body.Len() == 0 {
+			t.Errorf("sandbox %s: status %d, body length %d", suffix, response.Code, response.Body.Len())
+		}
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("unexpected root page: status %d", response.Code)
+	}
+}
 
 func TestNativeSandboxRequestBoundary(t *testing.T) {
 	for _, c := range []struct {

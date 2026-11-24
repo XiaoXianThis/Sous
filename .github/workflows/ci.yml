@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   core:
-    # The Hub runs on Linux; the client must also work on macOS and Windows.
+    # The sous executable ships on Linux, macOS, and Windows.
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +33,10 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: wok run core vet
       - run: wok test core
-      - run: wok build core
+      - name: Build sous
+        env:
+          CGO_ENABLED: '0'
+        run: wok build core
 
   web:
     runs-on: ubuntu-latest

@@ -27,7 +27,7 @@ func hostedFixture(t *testing.T) *config.Hub {
 	cfg.LocalWorkspace, cfg.HostedWorkspace = false, true
 	cfg.WebDir = t.TempDir()
 	cfg.PublicURL = "https://work.sous.test"
-	if err := os.WriteFile(filepath.Join(cfg.WebDir, "index.html"), []byte(`<html><head><meta name="sous-workspace" content="relay" /></head><body>Hello</body></html>`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg.WebDir, "index.html"), []byte(`<html><head><meta name="sous-workspace" content="direct" /></head><body>Hello</body></html>`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return cfg

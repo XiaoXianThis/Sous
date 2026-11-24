@@ -1,119 +1,66 @@
 # sous
 
-**你的副主厨：一个长期运行、随叫随到的私人 AI 助理与多编程 Agent 调度中枢。**
+**你的项目负责人：你在对话里说要做什么，Sous 安排助手去做，做完把成果交回给你。**
 
-你是主厨，只管和它讨论需求、在关键节点拍板；`sous` 自己维护项目与任务、按预设调度你多台电脑和服务器上的 **Claude Code / Codex / Cursor / OpenCode / Kiro** 等编程 agent 并发干活，需要时找你审批，完成后带着结构化验证结果向你汇报，并在手机、电脑、网页与终端上随时可用。
+> *sous* 取自法餐后厨的 *sous-chef*（副主厨）：你是主厨，重要决定由你拍板。
 
-> *sous* 取自法餐后厨的 *sous-chef*（副主厨）：你是主厨，它替你指挥各个岗位。
+## Sous 是什么
 
----
+- **负责人「Sous」**：你只和它对话，可以连发几条消息。它记得你的项目和偏好，自己决定要不要建任务、派给几个助手，只在有结果、需要你决定或遇到阻塞时开口。
+- **助手**：真正动手的是助手（默认 Codex CLI）。每个任务一台一次性的 Linux 虚拟机，里面只有项目的一份副本：能上公网装依赖、跑测试，但碰不到你的电脑、局域网和密钥文件。
+- **成果**：做完的改动放进项目里的一个新 git 分支 `sous/...`，不动你当前的工作区。点「合并」才会合入；不是 git 的文件夹可以一键应用，并且能撤销。
 
-## 结构与工作流示意
+详细说明见[桌面自动工作](guides/desktop-auto-work.md)。
 
-```mermaid
-flowchart LR
-  you([你 · 网页 / 手机 PWA / 桌面版 / 终端 sous chat]) -- 端到端加密 --> relay((sous-relay<br/>盲中继 · 只见密文))
-  relay -- 端到端加密 --> brain[大脑机器 · sous daemon<br/>你指定的常开电脑 · 主管与数据]
-  relay -- 端到端加密 --> node[其他机器 · sous daemon<br/>macOS / Linux / Windows]
-  brain & node -- ACP 协议 + sous mcp --> agents[编程 Agent<br/>Claude Code / Codex / Cursor / OpenCode / Kiro]
-  node -- 独立分支 / 快照 --> repo[(本地 Git Worktree / 项目目录)]
-```
+## 安装
 
-```text
-01 讨论需求          02 拆解与派发            03 Agent 隔离执行         04 分层审批               05 验收与按需交付
-project_read /      task_create 选预设、     机器启动 ACP 会话，       本地底线拦截 → 审批 Agent   解析「## 结果」叫醒主管，
-machine_look /  ──► 机器与执行位置       ──► 通过 sous mcp 实时   ──► 过滤常规操作 → 工作台  ──► 按你的指令执行 commit /
-只读项目顾问 consult (worktree/就地/临时)     报进度、向主管提问        卡片一键「允许 / 拒绝」     merge / push / 开 PR
-```
+从 [GitHub Releases](https://github.com/XiaoXianThis/Sous/releases) 下载：
 
----
+| 电脑 | 下载 | 能做什么 |
+|---|---|---|
+| Apple Silicon Mac | `sous-desktop_<版本>_darwin_arm64.dmg`（或同名 `.zip`） | 全部功能：对话、项目、助手干活和分支交付 |
+| Windows | `sous-desktop_<版本>_windows_amd64.zip` | 只支持聊天、项目和记忆，不能派助手 |
+| Intel Mac、Linux | 命令行 `sous`（用 `sous hub` 在浏览器里打开） | 只支持聊天 |
 
-## 核心能力
+打开 DMG，把 Sous 拖进「应用程序」再打开。启动不需要解锁；只有添加项目文件夹这类敏感操作才会要 Touch ID。macOS 提示无法验证开发者时，见 [macOS 签名与权限](guides/macos-signing-and-permissions.md)。
 
-1. **零信任（决策 0030、0031、0033）**：服务器上只有一个看不到数据、也控制不了任何机器的盲中继；主管在你指定的“大脑机器”上思考，按租约自动选主；每台机器只接受你签名的指令，或你授权范围内的指令。每台设备用本机方式解锁：iPhone 用 Face ID，Android 用指纹，Mac 用触控 ID 或开机密码，Windows 用 PIN。详见 [零信任](architecture/trust.md)。
-2. **统一调度多家编程 Agent（ACP）**：通过标准 Agent Client Protocol 驱动本机已安装并登录的 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Kiro**，也可以在 `~/.sous/node.json` 的 `custom_agents` 中接入任意自定义 ACP agent。常用的「agent + 模型 + 思考强度」可保存为**预设**，由主管按在线电脑自动匹配。
-3. **独立 Worktree 与就地快照隔离**：代码任务可在 `~/.sous/worktrees/<仓库名>/<id>/` 的独立分支（`sous/<标题>-<id>`）中执行，不触碰原工作区；就地任务（`in_place`）自动拍快照并支持一键恢复。任务做完后改动停在分支上，只有你明确发话才执行 `git_commit`、`git_merge`（仅快进）、`git_push` 或 `git_pr`，绝不擅自合并主分支。
-4. **分层自动审批与本地安全底线**：机器本地的底线规则当场拒绝删主目录、格式化磁盘等高危命令；确定性规则识别凭据、外传、改远端、提权、受保护分支等硬信号，一律交你审批；常规操作由审批 agent 判断或按 `auto` 模式放行，需要你拍板的请求直接内嵌在工作台任务卡片上（「允许这一次 / 拒绝」）。
-5. **主管闭环与跨端随叫随到**：子 agent 通过本地 `sous mcp` 实时报进度（`report_progress`）、遇到分歧向主管或你提问（`ask_supervisor`）、结束时提交结构化结果（`report_result`），事件自动叫醒主管继续推进。支持桌面三栏工作台、iOS Liquid Glass 风格的手机 PWA、桌面托盘版与本机终端 `sous chat`；断网期间事件持久化在本地 `outbox.jsonl`，重连后自动对账补发。
+## 第一次打开
 
----
+1. **选一个模型。** 选服务商卡片（OpenAI、Anthropic、DeepSeek、Kimi、通义、智谱、豆包等）并粘贴密钥，或选自动发现的本机 Ollama、LM Studio，或「登录 Sous 云」用赠送额度。Sous 会自动测试，包括能不能调用工具。见[选择模型](guides/models.md)。
+2. **把项目文件夹交给它。** 点「添加项目」，在系统选择器里选中项目文件夹，确认一次授权。
+3. **直接说要做什么**，比如「修复失败的测试」。负责人会派助手去做，完成后在对话里汇报，并弹出系统通知。
 
-## 安装与快速开始
+关掉窗口后 Sous 留在托盘里继续工作。
 
-部署中继和页面、完成首次设置见 [部署](guides/deploy.md)。下面是接入一台电脑。
+## 选择工作区
 
-### 1. 安装
+- **本机工作区**（桌面版或 `sous hub`）：数据保存在这台电脑上，只接受本机连接。见[本机工作区](guides/local-workspace.md)。
+- **独立托管工作区**（`sous hosted-hub`，部署预览）：单所有者 HTTPS 源站，用 Passkey 登录，数据保存在该服务器。见[托管工作区](guides/hosted-workspace.md)。
 
-**桌面版（macOS、Windows）**：从 [GitHub Releases](https://github.com/XiaoXianThis/Sous/releases) 下载 `sous-desktop_<版本>_<系统>_<架构>.zip`，里面带着 `sous`，配对后会在后台自动运行它。
+两种工作区各自保存数据，不同步。对话和所需的项目片段会发给你选的模型服务。Sous 云（可选）只提供账号、模型额度和收件箱，不保存对话和项目，见 [Sous 云服务](guides/cloud-service.md)。旧的配对、中继和兼容主管已退役，旧数据保留在原处，不自动迁移。
 
-**命令行（服务器，或者不想要托盘）**：一键安装脚本会下载对应平台的二进制、校验 `checksums.txt` 并安装到 `~/.local/bin`（已安装则原地更新并重启服务）：
+## 开发者
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/XiaoXianThis/Sous/main/work/scripts/install-sous.sh | sh
-```
-
-Windows PowerShell：
-
-```powershell
-irm https://raw.githubusercontent.com/XiaoXianThis/Sous/main/work/scripts/install-sous.ps1 | iex
-```
-
-### 2. 配对并常驻运行
-
-在网页上打开 **设置 → 机器 → 添加机器**，复制显示的配对命令（10 分钟内有效），在这台电脑上执行：
-
-```sh
-# 配对并指定项目工作空间目录（服务器接入可追加 --role server）
-sous pair https://relay.example.com sous1-abcd… --name 我的笔记本 --workspace ~/Code
-
-sous agents            # 检查本机已安装且已登录的编程 agent
-sous service install   # 注册后台常驻服务（macOS LaunchAgent / Linux systemd 用户服务 / Windows 服务）
-sous service start
-sous status
-sous chat              # 在终端里和 sous 对话、处理审批
-```
-
-详细步骤见 [接入一台电脑或服务器](guides/connect-machine.md)。
-
-### 3. 从源码构建
-
-本仓库遵循 [wokspace](https://wokspace.wxian.cc) 规范，包含 `apps/core`（Go 核心）、`apps/web`（React PWA）、`apps/desktop`（Wails v3 桌面托盘版）和 `apps/site`（Astro 官网与文档站）：
+本仓库遵循 [wokspace](https://wokspace.wxian.cc) 规范，包含 `apps/core`（Go 核心）、`apps/web`（React WebUI）、`apps/desktop`（Wails 桌面版）和 `apps/site`（Astro 官网与文档站）：
 
 ```sh
 git clone https://github.com/XiaoXianThis/Sous.git
 cd Sous
-
-wok ls                          # 查看所有应用及其任务
-wok build web                   # 构建页面 -> build/web/
-wok build core                  # 构建本机 sous 与 sous-relay -> build/core/
-wok run core build-relay-linux  # 交叉编译 Linux 中继 -> build/core/linux-amd64/sous-relay
-wok build desktop               # 打包桌面版（macOS）-> build/desktop/
-wok build site                  # 构建官网与文档站 -> build/site/
+wok ls                 # 查看应用及任务
+wok build core web     # 构建 sous 与 WebUI
+wok build desktop      # 打包桌面版
+wok test --all         # 运行全部测试
 ```
 
----
+带助手的完整 Apple Silicon 包还要先构建沙盒运行器、Guest 代理和助手镜像，步骤见 [`apps/desktop/AGENTS.md`](../apps/desktop/AGENTS.md)。命令行 `sous` 支持[独立签名更新](guides/deploy.md#独立签名更新)。
 
 ## 文档索引
 
-- **使用与运维指南（[guides/README.md](guides/README.md)）**
-  - [部署（中继 + Vercel + 大脑机器）](guides/deploy.md)
-  - [接入一台电脑或服务器](guides/connect-machine.md)
-  - [macOS 签名与隐私权限](guides/macos-signing-and-permissions.md)
-  - [主管 Benchmark：跑分与对照](guides/supervisor-benchmark.md)
-- **系统架构（[architecture/README.md](architecture/README.md)）**
-  - [工作台：项目、预设、任务和机器](architecture/workbench.md)
-  - [主管的上下文](architecture/supervisor-context.md)
-  - [零信任：中继、大脑和机器](architecture/trust.md)
-- **架构决策记录（[decisions/README.md](decisions/README.md)）**
-  - ADR `0001`–`0033`（常驻架构、ACP 子 agent、权限模式、自动审批分层、长上下文、MCP、预设与主管闭环、话题、零信任与去中心化大脑、本机 Passkey 解锁等）
-- **应用间接口契约（[api/README.md](api/README.md)）**
-  - [core-relay](api/core-relay.md) · [sous-envelope](api/sous-envelope.md) · [core-brain-rpc](api/core-brain-rpc.md)
-  - [core-hub-http](api/core-hub-http.md) · [core-hub-node](api/core-hub-node.md) · [core-daemon-ipc](api/core-daemon-ipc.md)
-- **仓库与代理规范**：[AGENTS.md](../AGENTS.md) · [apps/README.md](../apps/README.md)
-
-进行中或已完成的设计规格位于 `work/specs/`；Super-agent 参考对照见 `work/agent/rules/super-agent-reference.md`。
-
----
+- [使用与运维指南](guides/README.md)：桌面自动工作、模型、本机和托管工作区、Sous 云、更新和签名。
+- [系统架构](architecture/README.md)：当前桌面链路和历史设计参考。
+- [应用间接口契约](api/README.md)：Hub HTTP、助手任务、沙盒、话题与方案、Sous 云等。
+- [架构决策记录](decisions/README.md)：历代设计和取舍。
+- [仓库与代理规范](../AGENTS.md) · [应用索引](../apps/README.md)
 
 ## License
 

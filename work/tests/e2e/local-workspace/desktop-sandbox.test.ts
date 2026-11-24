@@ -10,7 +10,8 @@ const setupFile = process.env.SOUS_TEST_DESKTOP_SETUP_FILE
 const project = process.env.SOUS_TEST_DESKTOP_PROJECT
 assert(setupFile && project, 'Use a disposable Desktop workspace and a synthetic project; see README')
 const setup = new URL((await readFile(setupFile, 'utf8')).trim())
-assert.equal(setup.origin, 'http://localhost:8787')
+// The Hub listens on a random loopback port (design §1.1).
+assert.match(setup.origin, /^http:\/\/localhost:\d+$/)
 assert.equal(setup.pathname, '/setup')
 assert(new URLSearchParams(setup.hash.slice(1)).get('token'), 'Expected the isolated Desktop setup URL')
 const original = 'untouched original\n'
@@ -42,8 +43,8 @@ try {
   })
   assert(taskID)
   await page.goto(`${setup.origin}/#/task=${taskID}`)
-  const panel = page.getByRole('region', { name: '本机沙盒' })
-  await panel.getByRole('button', { name: '请求本机沙盒' }).click()
+  const panel = page.getByRole('region', { name: '本机安全环境' })
+  await panel.getByRole('button', { name: '请求本机安全环境' }).click()
   await panel.getByText('刷新请求并选择', { exact: false }).waitFor()
   console.log("Request queued. In Desktop refresh, select the task, authorize the fixture, then run: test \"$(cat note.txt)\" = 'untouched original'; printf 'reviewed in Desktop\\n' > native-result.txt")
   await panel.getByText('1 项变更', { exact: false }).waitFor({ timeout: manualTimeout })

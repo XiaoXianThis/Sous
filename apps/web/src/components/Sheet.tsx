@@ -8,7 +8,7 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from './ui/dialog'
  * is a dialog elsewhere as its own content: `.embed > .backdrop:first-child + .sheet`
  * in app.css flattens it. Sheets opened from there are dialogs again, drawn in
  * <body> by Radix, so no clipped panel cuts them off and, on a phone, they sit
- * above the tab bar. Components with a root of their own (Machines, Memories)
+ * above the tab bar. Components with a root of their own (such as Memories)
  * set this back to false for what they open.
  */
 export const SheetPageContext = createContext(false)

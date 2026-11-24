@@ -1,8 +1,10 @@
 # core-brain-rpc：页面和机器 ↔ 大脑
 
+> **历史协议（已退役）**：以下描述旧配对运行时，不是当前接口。现行本机和托管工作区使用 [Hub HTTP / WebSocket 直连](core-hub-http.md)。
+
 - Provider: core（`internal/brain`，运行在持有租约的大脑机器上）
 - Consumers: web（`src/trust/rpc.ts`、`src/lib/api.ts`）、core（daemon 的设备调用：`sous chat`、`sous mcp`）
-- Status: 已实现（0.3.0-alpha1，决策 0030、0031）
+- 历史实现：（0.3.0-alpha1，决策 0030、0031）
 
 0.2 的 Hub HTTP 接口（`core-hub-http.md`）和 Node 帧协议（`core-hub-node.md`）**语义不变**，但不再暴露在任何网络端口上。现在它们装在加密通道里（`sous-envelope.md`），发往当前持有租约的大脑。
 

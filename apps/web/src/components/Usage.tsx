@@ -77,7 +77,7 @@ export default function UsagePanel({ onClose }: { onClose: () => void }) {
                 </tbody>
               </table>
             )}
-            <p className="text-muted text-[13px] m-0">这里只统计 sous 自己的模型调用（主管、验收、审批、巡检）。编程 agent 的用量在各自的账户里。</p>
+            <p className="text-muted text-[13px] m-0">这里统计 Sous 自己的模型调用（负责人、验收、审批、检查）。助手的用量暂时不在这里。</p>
           </section>
 
           {!!data.by_project?.length && (
@@ -94,7 +94,7 @@ export default function UsagePanel({ onClose }: { onClose: () => void }) {
                   ))}
                 </tbody>
               </table>
-              <p className="text-muted text-[13px] m-0">任务的验收、审批算在任务的项目上；项目对话里主管的调用算在那个项目上。</p>
+              <p className="text-muted text-[13px] m-0">任务的验收、审批算在任务的项目上；项目对话里负责人的调用算在那个项目上。</p>
             </section>
           )}
         </>

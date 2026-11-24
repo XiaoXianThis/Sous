@@ -14,6 +14,7 @@ const docs = defineCollection({
       'development',
       'architecture',
       'faq',
+      'history',
     ]),
     order: z.number(),
     sourceDoc: z.string().optional(),

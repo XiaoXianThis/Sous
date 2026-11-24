@@ -1,8 +1,10 @@
 # core-daemon-ipc：daemon ↔ 本机客户端
 
+> **历史协议（已退役）**：以下描述旧配对运行时，不是当前接口。现行本机和托管工作区使用 [Hub HTTP / WebSocket 直连](core-hub-http.md)。
+
 - Provider: core（`sous daemon`，`internal/node/ipcserver.go`；协议在 `internal/ipc`）
 - Consumers: core（`sous chat`、`sous status`、`sous update`）、desktop（托盘状态、更新）
-- Status: 已实现（M4）。
+- 历史实现：（M4）。
 
 ## 传输
 

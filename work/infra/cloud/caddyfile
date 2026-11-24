@@ -1,0 +1,10 @@
+{$SOUS_CLOUD_DOMAIN} {
+	encode gzip
+	# Model answers can take minutes; do not cut them off.
+	reverse_proxy cloud:8790 {
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}

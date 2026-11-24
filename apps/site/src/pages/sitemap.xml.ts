@@ -1,25 +1,18 @@
 import type { APIRoute } from 'astro';
-import { getCollection } from 'astro:content';
-import { SITE_URL, GROUP_RANK } from '../lib/docs-nav';
+import { SITE_URL, getDocs } from '../lib/docs-nav';
 
 export const GET: APIRoute = async () => {
-  const docs = await getCollection('docs');
-  const sorted = [...docs].sort((a, b) => {
-    const gDiff = GROUP_RANK[a.data.group] - GROUP_RANK[b.data.group];
-    if (gDiff !== 0) return gDiff;
-    return a.data.order - b.data.order;
-  });
-
+  const docs = await getDocs();
   const staticPages = [
-    { path: '/', lastmod: '2026-11-09', priority: '1.0' },
-    { path: '/docs/', lastmod: '2026-11-09', priority: '0.9' },
-    { path: '/changelog/', lastmod: '2026-11-09', priority: '0.8' },
+    { path: '/', lastmod: '2026-11-23', priority: '1.0' },
+    { path: '/docs/', lastmod: '2026-11-23', priority: '0.9' },
+    { path: '/changelog/', lastmod: '2026-11-23', priority: '0.8' },
   ];
 
-  const docPages = sorted.map((entry) => ({
+  const docPages = docs.map((entry) => ({
     path: `/docs/${entry.id}/`,
     lastmod: entry.data.updatedAt || '2026-11-09',
-    priority: '0.8',
+    priority: entry.data.group === 'history' ? '0.3' : '0.8',
   }));
 
   const urls = [...staticPages, ...docPages];

@@ -156,6 +156,9 @@ type MessagePayload struct {
 	// first line of the content).
 	TopicID    string `json:"topic_id,omitempty"`
 	TopicTitle string `json:"topic_title,omitempty"`
+	// Options are the answers a kind "ask" question offers; they are
+	// stored with Source (MessageSource.Options).
+	Options []string `json:"options,omitempty"`
 }
 
 // ToolNote is one tool call of the supervisor as the chat shows it: the
@@ -176,14 +179,21 @@ type MessageToolsPayload struct {
 
 // MessageSource is the agent behind a consult message.
 type MessageSource struct {
-	MeetingID string `json:"meeting_id,omitempty"`
-	Version   int    `json:"version,omitempty"`
-	TaskID    string `json:"task_id,omitempty"`
-	RunID     string `json:"run_id"`
-	Agent     string `json:"agent"`
-	ProjectID string `json:"project_id"`
-	Project   string `json:"project,omitempty"`
-	NodeID    string `json:"node_id,omitempty"`
+	// Options are the answers of a kind "ask" question (no consultant).
+	Options   []string `json:"options,omitempty"`
+	MeetingID string   `json:"meeting_id,omitempty"`
+	Version   int      `json:"version,omitempty"`
+	TaskID    string   `json:"task_id,omitempty"`
+	RunID     string   `json:"run_id"`
+	Agent     string   `json:"agent"`
+	ProjectID string   `json:"project_id"`
+	Project   string   `json:"project,omitempty"`
+	NodeID    string   `json:"node_id,omitempty"`
+	// PlanID and TopicRef name the plan and project topic of a card
+	// (topics and plans); Counts are a triage summary's numbers.
+	PlanID   string         `json:"plan_id,omitempty"`
+	TopicRef string         `json:"topic_ref,omitempty"`
+	Counts   map[string]int `json:"counts,omitempty"`
 }
 
 // ConsultClosedPayload retires a consultant session.
@@ -203,6 +213,8 @@ const (
 	KindStep = "step"
 	// KindConsult is a project consultant's answer, shown as it is.
 	KindConsult = "consult"
+	// KindAsk is the lead's question card; Options are its answers.
+	KindAsk = "ask"
 )
 
 type MemoryPayload struct {

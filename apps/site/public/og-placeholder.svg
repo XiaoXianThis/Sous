@@ -8,15 +8,14 @@
     <path d="M20 44H44" stroke="#E8E3DC" stroke-width="2.4" stroke-linecap="round"/>
   </g>
   <text x="172" y="128" fill="#E8E3DC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="600">sous · 你的副主厨</text>
-  <text x="172" y="156" fill="#9A9287" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16">SOUS-CHEF FOR DEVELOPERS · ACP MULTI-AGENT DISPATCH</text>
+  <text x="172" y="156" fill="#9A9287" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16">SOUS-CHEF · INDEPENDENT WORKSPACE</text>
 
-  <text x="88" y="258" fill="#E8E3DC" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700">你是主厨，只管提想法与拍板；</text>
-  <text x="88" y="328" fill="#D97736" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700">sous 替你指挥各个编程 Agent 干活。</text>
+  <text x="88" y="258" fill="#E8E3DC" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700">把想法、项目和任务，</text>
+  <text x="88" y="328" fill="#D97736" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700">放进一个独立工作区。</text>
 
-  <text x="88" y="406" fill="#A8A095" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="24">长期运行、随叫随到的私人 AI 助理。通过 ACP 协议调度 Claude Code、Codex、</text>
-  <text x="88" y="444" fill="#A8A095" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="24">Cursor、OpenCode、Kiro 在多台电脑的独立 Worktree 中并发执行与分层审批。</text>
+  <text x="88" y="406" fill="#A8A095" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="24">在本机使用 Sous Desktop，或在自己的服务器上试用独立托管。</text>
+  <text x="88" y="444" fill="#A8A095" font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif" font-size="24">默认手动管理，要用 AI 再启用 Sous ACP 主管。</text>
 
   <line x1="88" y1="498" x2="1112" y2="498" stroke="#2E2B26" stroke-width="1.5"/>
-  <text x="88" y="542" fill="#9A9287" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18">Go + SQLite Event Sourcing · WebAuthn Passkey · Worktree Isolation · MIT License</text>
-  <text x="930" y="542" fill="#D97736" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18">https://agent.wxian.cc</text>
+  <text x="88" y="542" fill="#9A9287" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18">Standalone Desktop · Self-hosted Preview · MIT License</text>
 </svg>

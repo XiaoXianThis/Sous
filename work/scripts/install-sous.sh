@@ -1,8 +1,8 @@
 #!/bin/sh
-# Purpose: install or update the sous client (macOS, Linux) from GitHub Releases.
+# Purpose: install or update the sous CLI (macOS, Linux) from GitHub Releases.
 # Usage:   curl -fsSL https://raw.githubusercontent.com/XiaoXianThis/Sous/main/work/scripts/install-sous.sh | sh
-#          ... | sh -s -- pair https://agent.wxian.cc 123456 --name laptop   (install, then run `sous <args>`)
-# Env:     SOUS_VERSION      tag to install, such as v0.1.1 (default: latest)
+#          ... | sh -s -- version   (install, then run `sous <args>`)
+# Env:     SOUS_VERSION      release tag to install, such as vX.Y.Z (default: latest)
 #          SOUS_INSTALL_DIR  where to put the binary (default: where `sous` already is, else ~/.local/bin)
 # Needs:   curl, tar, and shasum or sha256sum. Windows: install-sous.ps1.
 set -eu
@@ -67,15 +67,10 @@ else
   [ "$(sha256 "$tmp/$name")" = "$want" ] || die "checksum mismatch for $name; not installing"
   tar -xzf "$tmp/$name" -C "$tmp" sous
 
-  # Stage next to the target and rename, so a running daemon is replaced atomically.
+  # Stage next to the target and rename to replace the installed file atomically.
   cp "$tmp/sous" "$dir/.sous.new" && chmod 755 "$dir/.sous.new" && mv -f "$dir/.sous.new" "$dir/sous" \
     || die "cannot write $dir/sous"
   echo "installed sous $tag to $dir/sous"
-
-  # An updated binary does nothing until the service restarts.
-  if [ -n "$existing" ] && "$dir/sous" service status 2>/dev/null | grep -q "运行中"; then
-    "$dir/sous" service restart && echo "restarted the sous service"
-  fi
 fi
 
 case ":$PATH:" in
@@ -86,4 +81,4 @@ esac
 if [ "$#" -gt 0 ]; then
   exec "$dir/sous" "$@"
 fi
-echo "next: sous pair <hub-url> <code>   (the Machines panel on the web shows the command)"
+echo "Run sous --help to see available commands."

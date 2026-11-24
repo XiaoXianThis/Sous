@@ -314,7 +314,12 @@ func (s *Supervisor) build(ctx context.Context, thread store.Thread, seg store.S
 		b.head = 0
 		msgs = append(msgs, provider.Text(provider.RoleUser, h))
 	}
-	msgs = append(msgs, toProviderWith(s.opt.Attachments, withoutDMs(s.topicLabels(ctx, clipAnswered(history))), func(c event.MessageContext) string {
+	lead := s.opt.Lead && s.opt.External == nil && !isMeeting(thread)
+	labelled := clipAnswered(history)
+	if !lead {
+		labelled = s.topicLabels(ctx, labelled)
+	}
+	msgs = append(msgs, toProviderWith(s.opt.Attachments, withoutDMs(labelled), func(c event.MessageContext) string {
 		if s.opt.DescribeContext == nil {
 			return ""
 		}
@@ -328,11 +333,15 @@ func (s *Supervisor) build(ctx context.Context, thread store.Thread, seg store.S
 	}
 	if b.lastUser >= 0 {
 		changed, gone := profileDiff(seg.Profile, s.profile(ctx))
+		var topic *prompts.TopicEnv
+		if !lead {
+			topic = s.topicEnv(ctx, tool.TurnFrom(ctx).TopicID)
+		}
 		tail := prompts.Tail(prompts.TurnEnv{
 			Now:      s.opt.Now(),
 			Machines: s.environment(ctx, thread.ID),
 			Memories: s.recall(ctx, history, seg.Profile, changed), ProfileChanged: changed, ProfileGone: gone,
-			Topic: s.topicEnv(ctx, tool.TurnFrom(ctx).TopicID),
+			Topic: topic,
 			DMs:   s.dmLines(ctx, seg.CoversUpTo, history),
 		})
 		m := msgs[b.lastUser]
@@ -346,6 +355,12 @@ func (s *Supervisor) build(ctx context.Context, thread store.Thread, seg store.S
 		}),
 		Messages: msgs,
 		Tools:    append(append(append(s.opt.Tools.Specs(), silentSpec), topicSpecs...), meetingProposeSpec),
+	}
+	if lead {
+		b.req.Tools = s.leadTools(ctx)
+	}
+	if s.opt.System != nil && !isMeeting(thread) {
+		b.req.System = s.opt.System(prompts.Env{ThreadTitle: thread.Title, ThreadKind: thread.Kind, Project: project, Brief: thread.Brief})
 	}
 	if isMeeting(thread) {
 		b.req.System = prompts.Meeting(prompts.MeetingEnv{Title: thread.Title, Project: project, Brief: thread.Brief})

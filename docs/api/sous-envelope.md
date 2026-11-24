@@ -1,8 +1,10 @@
 # sous-envelope：密钥、签名文档和加密通道
 
+> **历史协议（已退役）**：以下描述旧配对运行时，不是当前接口。现行本机和托管工作区使用 [Hub HTTP / WebSocket 直连](core-hub-http.md)。
+
 - Provider: core（`internal/trust`）
 - Consumers: core（tunnel、node、brain、relay）、web（`src/trust/`）
-- Status: 已实现（0.3.0-alpha1，决策 0030）。两端逐字节兼容，测试向量在 `work/tests/fixtures/trust-vectors.json`（Go 生成）和 `trust-vectors-web.json`（页面生成），双方的测试互相验证对方的向量。
+- 历史实现：（0.3.0-alpha1，决策 0030）。两端逐字节兼容，测试向量在 `work/tests/fixtures/trust-vectors.json`（Go 生成）和 `trust-vectors-web.json`（页面生成），双方的测试互相验证对方的向量。
 
 ## 编码与算法
 

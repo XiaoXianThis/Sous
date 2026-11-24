@@ -1,0 +1,8 @@
+# BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile; the
+# context (apps/core) holds local data and secrets that must not be sent.
+.data
+.env
+.env.*
+bin
+dist
+**/.DS_Store

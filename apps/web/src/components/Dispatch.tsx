@@ -438,7 +438,7 @@ export default function Dispatch({ trace, lead }: {
         </button>
       </div>
 
-      {floor.shops.length === 0 && <div className="absolute top-3 left-3 pill pointer-events-none">还没有配对机器，agent 没有地方干活</div>}
+      {floor.shops.length === 0 && <div className="absolute top-3 left-3 pill pointer-events-none">目前没有可显示的机器活动</div>}
 
       {paused > 0 && (
         <button className="absolute bottom-3 left-1/2 -translate-x-1/2 pill shadow-soft" onClick={() => setPaused(0)}>

@@ -13,9 +13,9 @@ Each subdirectory is an independent app that follows its own language's conventi
 
 | app | purpose | stack | depends on |
 |---|---|---|---|
-| core | 中继 sous-relay + 每台电脑的 daemon / CLI、独立本机/托管 Hub | Go, SQLite | 可选提供 `build/web` |
-| web | PWA：聊天、任务、审批、设置；部署到 Vercel | React | core（契约 core-relay、sous-envelope、core-brain-rpc、core-hub-http、core-desktop-sandbox-dispatch、core-external-mcp） |
-| desktop | 桌面版：托盘、已配对页面和本机工作区 | Go, Wails v3 | core（build/core 的 `sous`、可选 `sous-sandbox`；契约 core-daemon-ipc、core-hub-http、core-sandbox-cli、core-desktop-sandbox-dispatch）、web（`build/web`） |
+| core | 独立的本机与托管 Hub、Sous ACP 主管、沙盒与云工作机 | Go, SQLite | 通过 `build/web` 提供工作台 |
+| web | Hub 同源工作台：聊天、项目、任务、记忆、设置 | React | core（契约 core-hub-http、core-desktop-sandbox-dispatch、core-cloud-work、core-external-mcp） |
+| desktop | 桌面本机工作台、原生登录和可选沙盒审阅 | Go, Wails v3 | core（build/core 的 `sous`、可选 `sous-sandbox`；契约 core-hub-http、core-sandbox-cli、core-desktop-sandbox-dispatch）、web（`build/web`） |
 | site | 官网 + 文档站 | Astro, Tailwind CSS | none |
 
 ## App AGENTS.md template

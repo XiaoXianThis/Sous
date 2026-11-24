@@ -1,9 +1,50 @@
 // Pure state transitions for the chat, driven by Hub events. Kept free of the
 // UI so it can be unit tested.
-import { applyJobEvent, type JobView } from './jobs'
 import { applyRunEvent, type RunView } from './runs'
 import { topicOfEvent } from './topics'
-import type { HubEvent, Message, Thread } from './types'
+import type { HubEvent, Message, SupervisorModelUpdate, SupervisorModelView, Thread } from './types'
+
+export const supervisorModelKinds = ['openai-chat', 'openai-responses', 'anthropic-messages'] as const
+
+type SupervisorModelDraft = Omit<SupervisorModelUpdate, 'generation' | 'effort' | 'api_key' | 'helper_model'> & {
+  effort: string
+  api_key: string
+  clearKey: boolean
+}
+
+export function supervisorModelDraft(view: SupervisorModelView): SupervisorModelDraft {
+  return {
+    kind: supervisorModelKinds.find(kind => kind === view.kind) ?? 'openai-chat',
+    base_url: view.base_url ?? '',
+    model: view.model ?? '',
+    effort: view.effort ?? '',
+    api_key: '',
+    clearKey: false,
+  }
+}
+
+type ModelEdit = { [K in keyof SupervisorModelDraft]: { field: K; value: SupervisorModelDraft[K] } }[keyof SupervisorModelDraft]
+
+export function editSupervisorModel(draft: SupervisorModelDraft, { field, value }: ModelEdit): SupervisorModelDraft {
+  if (draft[field] === value) return draft
+  if (field === 'kind' || field === 'base_url') return { ...draft, [field]: value, api_key: '', clearKey: false }
+  if (field === 'clearKey') return { ...draft, clearKey: value, api_key: '' }
+  return { ...draft, [field]: value }
+}
+
+export function isSavedSupervisorConnection(view: SupervisorModelView, draft: SupervisorModelDraft): boolean {
+  const baseURL = (url: string) => url.trim().replace(/\/+$/, '')
+  return view.kind === draft.kind && baseURL(view.base_url ?? '') === baseURL(draft.base_url)
+}
+
+export function supervisorModelUpdate(draft: SupervisorModelDraft, generation: number): SupervisorModelUpdate {
+  return {
+    generation, kind: draft.kind,
+    model: draft.model.trim(), base_url: draft.base_url.trim(),
+    ...(draft.effort.trim() && { effort: draft.effort.trim() }),
+    ...(draft.clearKey ? { api_key: '' } : draft.api_key.trim() ? { api_key: draft.api_key.trim() } : {}),
+  }
+}
 
 export interface ChatState {
   threads: Thread[]
@@ -23,8 +64,6 @@ export interface ChatState {
   schedulesRev: number
   /** Bumped when a Run starts, ends, pauses or resumes; drives the workbench. */
   runsRev: number
-  /** Bumped when a thread's context segment changes (thread.compacted). */
-  contextRev: number
   /** Bumped when a topic may have changed: its messages, its tasks or itself. */
   topicsRev: number
   /** Bumped when a meeting's status or minutes change, so open meeting views reload. */
@@ -34,12 +73,10 @@ export interface ChatState {
   /** Messages the supervisor attached to another topic, by id: the topic they started. */
   moved: Record<string, string>
   runs: Record<string, RunView>
-  /** Installs and logins on machines, by job id. */
-  jobs: Record<string, JobView>
 }
 
 export function emptyState(): ChatState {
-  return { threads: [], messages: {}, lastSeq: 0, notesRev: 0, memoryRev: 0, nodesRev: 0, tasksRev: 0, inboxRev: 0, schedulesRev: 0, runsRev: 0, contextRev: 0, topicsRev: 0, meetingsRev: 0, answering: {}, moved: {}, runs: {}, jobs: {} }
+  return { threads: [], messages: {}, lastSeq: 0, notesRev: 0, memoryRev: 0, nodesRev: 0, tasksRev: 0, inboxRev: 0, schedulesRev: 0, runsRev: 0, topicsRev: 0, meetingsRev: 0, answering: {}, moved: {}, runs: {} }
 }
 
 const DRAFT_SEQ = Number.MAX_SAFE_INTEGER
@@ -111,10 +148,6 @@ export function applyEvent(state: ChatState, ev: HubEvent): boolean {
       else if (ev.type === 'meeting.host') state.threads[i] = { ...t, host: p.host ?? undefined }
     }
     state.meetingsRev++
-    return true
-  }
-  if (applyJobEvent(state.jobs, ev)) {
-    if (ev.type === 'agent.job.ended') state.nodesRev++
     return true
   }
   if (ev.type.startsWith('node.')) {
@@ -195,8 +228,9 @@ export function applyEvent(state: ChatState, ev: HubEvent): boolean {
         context: p.context || undefined,
         source: p.source || undefined,
         tools: p.tools?.length ? p.tools : undefined,
+        ...(Array.isArray(p.options) && p.options.length && { options: p.options.map(String) }),
         ...(topic && { topic_id: topic }),
-        ...(ev.task_id && { task_id: ev.task_id }),
+        ...((ev.task_id || p.task_id) && { task_id: ev.task_id || p.task_id }),
         seq: ev.seq,
         created_at: ev.ts,
       })
@@ -258,9 +292,6 @@ export function applyEvent(state: ChatState, ev: HubEvent): boolean {
     case 'memory.put':
     case 'memory.deleted':
       state.memoryRev++
-      break
-    case 'thread.compacted':
-      state.contextRev++
       break
     case 'message.assistant.delta': {
       const msgs = list(state, ev.thread_id!)

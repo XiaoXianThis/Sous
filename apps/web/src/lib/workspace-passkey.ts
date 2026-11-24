@@ -1,4 +1,4 @@
-import { b64, unb64 } from '../trust/bytes'
+import { fromBytes as b64, toBytes as unb64 } from './base64url'
 import { workspaceJSON } from './workspace-transport'
 
 type EncodedDescriptor = Omit<PublicKeyCredentialDescriptor, 'id'> & { id: string }

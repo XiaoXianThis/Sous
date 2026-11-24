@@ -5,7 +5,7 @@ const descriptions: Record<CloudWork['status'], string> = {
   running: '云工作机已领取，正在准备或执行。',
   cancel_requested: '正在停止，等待云工作机确认回收。',
   cancelled: '已取消。没有发布部分结果。',
-  succeeded: '已保存成果，Guest 已回收。任务不会自动标为完成。',
+  succeeded: '已保存成果，安全环境已回收。任务不会自动标为完成。',
   failed: '命令未成功。可查看已保留的成果。',
   expired: '等待期间授权已过期。请重新确认。',
   stale: '任务状态或内容已经改变。请重新确认。',

@@ -535,7 +535,7 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"days": days, "since": since.UnixMilli(), "usage": rows, "daily": daily, "by_project": byProject})
 }
 
-const workspaceShellMarker = `<meta name="sous-workspace" content="relay"`
+const workspaceShellMarker = `<meta name="sous-workspace" content="direct"`
 
 // HostedShell marks a current WebUI bundle as hosted. No dynamic credentials
 // are put in HTML; a cached shell can discover the correct offline experience.

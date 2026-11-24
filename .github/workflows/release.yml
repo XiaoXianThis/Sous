@@ -1,23 +1,44 @@
 name: release
-# Pushing a tag such as v0.1.0 tests everything, builds the PWA, and
-# publishes sous (Windows, macOS, Linux), sous-relay (Linux), and desktop
-# (Apple Silicon and Windows amd64) to GitHub
-# Releases with goreleaser (apps/core/.goreleaser.yaml). Daemons update
-# themselves from these releases (internal/update), but only after the author
-# signed checksums.txt locally with the offline release key (decision 0030):
+# Pushing a v* tag tests Core, Desktop, and Web and publishes sous (Windows,
+# macOS, Linux) and desktop ZIPs with the web UI (Apple Silicon and Windows
+# amd64) to GitHub Releases via GoReleaser (apps/core/.goreleaser.yaml).
+# `sous update` only installs a release after the author signs checksums.txt
+# locally with the offline release key (decision 0030):
 #   sous release sign --key ~/.config/sous/release-key.json --tag vX.Y.Z checksums.txt
 #   gh release upload vX.Y.Z checksums.txt.sig
 # CI never holds that key.
 #
 # The job runs on macOS so the darwin binaries can be signed with the fixed
 # self-signed identity "Sous Dev Signing" (decision 0026,
-# docs/guides/macos-signing-and-permissions.md). The release CLI and Relay
-# remain pure Go; the Mac desktop shell and sandbox runner use CGO.
+# docs/guides/macos-signing-and-permissions.md). The standalone sous binary
+# is built with CGO disabled; the Mac desktop shell and sandbox runner use CGO.
 # The identity comes from two repository secrets, created with
 # apps/core/scripts/export-signing-cert.sh:
 #   SOUS_SIGN_CERT_P12           the identity as a base64-encoded .p12
 #   SOUS_SIGN_CERT_P12_PASSWORD  the .p12 password
 # Without them the release fails; it never falls back to ad-hoc signatures.
+#
+# The Apple Silicon desktop app carries the helper pieces for automatic work:
+# sous-sandbox, the Linux Guest agent, and msb + libkrunfw.dylib fetched from
+# the official Microsandbox v0.7.16 release and checked against the SHA-256
+# pins in apps/core/internal/localrun/runtime_darwin_arm64.go. The ~400 MB
+# helper image is not built here: the app downloads it on first launch from
+# the URL below. Publishing it is a manual release step:
+#   sh apps/core/guest-image/build.sh build/core/guest-image arm64
+#   cp build/core/guest-image/image.tar sous-helper-image_linux_arm64.tar
+#   gh release upload vX.Y.Z sous-helper-image_linux_arm64.tar
+# (optionally set the repository variable SOUS_HELPER_IMAGE_SHA256 to its
+# SHA-256 before tagging; the runner always checks the pinned manifest).
+# libkrunfw is GPL-2.0; the app's Resources/THIRD-PARTY-NOTICES.txt points
+# at the corresponding source.
+#
+# Optional Developer ID signing and notarization (design.md §9):
+# when the secrets APPLE_DEVELOPER_ID_P12, APPLE_DEVELOPER_ID_P12_PASSWORD,
+# APPLE_SIGNING_IDENTITY ("Developer ID Application: Name (TEAMID)"),
+# APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD (an app-specific password)
+# are all set, the macOS app and DMG are signed with the hardened runtime
+# (msb gets com.apple.security.hypervisor) and notarized. Otherwise the app
+# keeps the "Sous Dev Signing" identity and no notarization runs.
 on:
   push:
     tags: ['v*']
@@ -27,6 +48,7 @@ jobs:
   release:
     runs-on: macos-latest
     env:
+      HAS_DEVELOPER_ID: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_DEVELOPER_ID_P12 != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
       # The certificate the secrets must contain: SHA-1 of "Sous Dev Signing",
       # the same identity local builds use. Public (it is part of every signed
       # binary's designated requirement); change it only when the certificate
@@ -84,6 +106,31 @@ jobs:
             || fail "SOUS_SIGN_CERT_P12 holds certificate $found, expected $SOUS_SIGN_CERT_SHA1 (the identity local builds use)"
           echo "SOUS_SIGN_KEYCHAIN=$kc" >>"$GITHUB_ENV"
           echo "imported \"Sous Dev Signing\" ($found)"
+      - name: Import the Developer ID identity (optional)
+        if: env.HAS_DEVELOPER_ID == 'true'
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -eu
+          kc="$RUNNER_TEMP/sous-developer-id.keychain-db"
+          p12="$RUNNER_TEMP/sous-developer-id.p12"
+          kc_pw=$(openssl rand -hex 24)
+          echo "::add-mask::$kc_pw"
+          umask 077
+          printf '%s' "$APPLE_DEVELOPER_ID_P12" | tr -d ' \t\r\n' | base64 -d >"$p12"
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          security import "$p12" -k "$kc" -f pkcs12 -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$kc" | grep -F "\"$APPLE_SIGNING_IDENTITY\"" >/dev/null \
+            || { echo "::error title=Developer ID::APPLE_DEVELOPER_ID_P12 has no identity named APPLE_SIGNING_IDENTITY"; exit 1; }
+          echo "SOUS_DEVELOPER_ID_KEYCHAIN=$kc" >>"$GITHUB_ENV"
       - uses: actions/setup-go@v5
         with:
           go-version-file: apps/core/go.mod
@@ -115,26 +162,63 @@ jobs:
           ldflags="-s -w -X github.com/XiaoXianThis/Sous/apps/core/internal/version.Version=$GITHUB_REF_NAME"
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$root/darwin/sous" ./cmd/sous
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build -trimpath -o "$root/darwin/sous-sandbox" ./cmd/sous-sandbox
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$root/darwin/sous-execution-agent-linux-arm64" ./cmd/sous-execution-agent
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$root/windows/sous.exe" ./cmd/sous
           sh scripts/sign-darwin.sh "$root/darwin/sous" "$root/darwin/sous-sandbox"
+      - name: Fetch the pinned Microsandbox runtime
+        run: |
+          set -eu
+          pins=apps/core/internal/localrun/runtime_darwin_arm64.go
+          msb_sum=$(sed -n 's/^const runtimeSHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$pins")
+          fw_sum=$(sed -n 's/^const firmwareSHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$pins")
+          [ -n "$msb_sum" ] && [ -n "$fw_sum" ] || { echo "::error title=runtime::cannot read the pins from $pins"; exit 1; }
+          dir="$RUNNER_TEMP/sous-desktop-binaries/auto-runtime"
+          mkdir -p "$dir"
+          base=https://github.com/superradcompany/microsandbox/releases/download/v0.7.16
+          curl -fsSL --retry 3 -o "$dir/msb" "$base/msb-darwin-aarch64"
+          curl -fsSL --retry 3 -o "$dir/libkrunfw.dylib" "$base/libkrunfw-darwin-aarch64.dylib"
+          printf '%s  %s\n%s  %s\n' "$msb_sum" "$dir/msb" "$fw_sum" "$dir/libkrunfw.dylib" | shasum -a 256 -c -
+          chmod 755 "$dir/msb"
       - name: Package and verify desktop applications
         working-directory: apps/desktop
         env:
           SOUS_SIGN: require
+          SOUS_DEVELOPER_ID: ${{ env.HAS_DEVELOPER_ID == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          SOUS_HELPER_IMAGE_SHA256: ${{ vars.SOUS_HELPER_IMAGE_SHA256 }}
         run: |
           set -eu
           root="$RUNNER_TEMP/sous-desktop-binaries"
           out="$GITHUB_WORKSPACE/build/desktop/release"
           web="$GITHUB_WORKSPACE/build/web"
           version="${GITHUB_REF_NAME#v}"
+          image_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/sous-helper-image_linux_arm64.tar"
           set --
           case "$GITHUB_REF_NAME" in v*-alpha*) set -- -debug-login;; esac
           go run ./tools/package -goos darwin -goarch arm64 -sous "$root/darwin/sous" \
-            -sandbox "$root/darwin/sous-sandbox" -out "$out/darwin" -web-dir "$web" -version "$GITHUB_REF_NAME" "$@"
+            -sandbox "$root/darwin/sous-sandbox" -guest-agent "$root/darwin/sous-execution-agent-linux-arm64" \
+            -runtime-dir "$root/auto-runtime" -image-mode download -image-url "$image_url" \
+            -image-sha256 "$SOUS_HELPER_IMAGE_SHA256" \
+            -out "$out/darwin" -web-dir "$web" -version "$GITHUB_REF_NAME" "$@"
           go run ./tools/package -goos windows -goarch amd64 -sous "$root/windows/sous.exe" \
             -out "$out/windows" -web-dir "$web" -version "$GITHUB_REF_NAME" "$@"
           app="$out/darwin/sous.app"
           codesign --verify --deep --strict "$app"
+          test -s "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          test -s "$app/Contents/Resources/auto-runtime-base/msb"
+          test -s "$app/Contents/Resources/auto-runtime-download.json"
+          test -s "$out/darwin/sous-desktop_${version}_darwin_arm64.dmg"
+          if [ -n "$SOUS_DEVELOPER_ID" ]; then
+            # Developer ID: hardened runtime on every executable, hypervisor on msb.
+            for f in MacOS/sous MacOS/sous-sandbox MacOS/sous-desktop Resources/auto-runtime-base/msb; do
+              codesign -dv "$app/Contents/$f" 2>&1 | grep -q 'flags=0x10000(runtime)' \
+                || { echo "::error title=Developer ID::$f lacks the hardened runtime"; exit 1; }
+            done
+            codesign -d --entitlements - "$app/Contents/Resources/auto-runtime-base/msb" 2>&1 | grep -q com.apple.security.hypervisor \
+              || { echo "::error title=Developer ID::msb lacks com.apple.security.hypervisor"; exit 1; }
+            test -s "$out/darwin/sous-desktop_${version}_darwin_arm64.zip"
+            test -s "$out/windows/sous-desktop_${version}_windows_amd64.zip"
+            exit 0
+          fi
           want=$(printf '%s' "$SOUS_SIGN_CERT_SHA1" | tr 'A-F' 'a-f')
           for name in sous sous-sandbox sous-desktop; do
             identifier="cc.wxian.$name"
@@ -147,6 +231,24 @@ jobs:
           done
           test -s "$out/darwin/sous-desktop_${version}_darwin_arm64.zip"
           test -s "$out/windows/sous-desktop_${version}_windows_amd64.zip"
+      - name: Notarize the macOS app (optional)
+        if: env.HAS_DEVELOPER_ID == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -eu
+          dir="$GITHUB_WORKSPACE/build/desktop/release/darwin"
+          version="${GITHUB_REF_NAME#v}"
+          dmg="$dir/sous-desktop_${version}_darwin_arm64.dmg"
+          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait --timeout 1h
+          xcrun stapler staple "$dmg"
+          # Staple the app too and rebuild the ZIP from it.
+          xcrun stapler staple "$dir/sous.app"
+          rm -f "$dir/sous-desktop_${version}_darwin_arm64.zip"
+          ditto -c -k --keepParent "$dir/sous.app" "$dir/sous-desktop_${version}_darwin_arm64.zip"
       # The build hook (scripts/sign-darwin.sh) signs each darwin binary before
       # it is archived, so checksums.txt covers the signed files.
       - uses: goreleaser/goreleaser-action@v6
@@ -177,7 +279,13 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -eq 2 ] || { echo "::error title=macOS signing::expected 2 darwin binaries, found $n"; exit 1; }
+      # The DMG is not in checksums.txt (GoReleaser's extra_files lists ZIPs only).
+      - name: Upload the macOS DMG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" build/desktop/release/darwin/sous-desktop_*_darwin_arm64.dmg --clobber
       - name: Remove the signing keychain
         if: always()
         run: |
           if [ -n "${SOUS_SIGN_KEYCHAIN:-}" ]; then security delete-keychain "$SOUS_SIGN_KEYCHAIN" || true; fi
+          if [ -n "${SOUS_DEVELOPER_ID_KEYCHAIN:-}" ]; then security delete-keychain "$SOUS_DEVELOPER_ID_KEYCHAIN" || true; fi

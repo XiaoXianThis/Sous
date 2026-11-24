@@ -1,6 +1,6 @@
 # 0030 零信任：服务器只当盲中继，Node 只认用户的签名
 
-- Status: Accepted
+- Status: Superseded（已退役，见 decisions/README）；「启动时解锁一次」另被 0036 取代
 - Date: 2026-11-12
 
 ## Context

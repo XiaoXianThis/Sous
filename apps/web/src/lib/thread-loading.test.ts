@@ -19,7 +19,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it('shares a thread load and bounds history requests on the relay tunnel', async () => {
+it('shares a thread load and bounds history requests', async () => {
   Object.assign(chat.state, emptyState())
   ui.state.loaded = {}
   const runs = Array.from({ length: 6 }, (_, i) => ({ id: `history-${i}`, status: 'running' } as Run))

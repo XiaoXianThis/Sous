@@ -1,0 +1,31 @@
+# Sous cloud service behind Caddy (automatic HTTPS). See README.md.
+# Secrets come from ./.env (not committed; copy env.example).
+services:
+  cloud:
+    build:
+      context: ../../../apps/core
+      dockerfile: ../../work/infra/cloud/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./cloud.yaml:/etc/sous/cloud.yaml:ro
+      - cloud-data:/data
+    expose:
+      - "8790"
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [cloud]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SOUS_CLOUD_DOMAIN: ${SOUS_CLOUD_DOMAIN:?set SOUS_CLOUD_DOMAIN in .env}
+    volumes:
+      - ./caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+volumes:
+  cloud-data:
+  caddy-data:
+  caddy-config:

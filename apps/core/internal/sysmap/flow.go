@@ -235,7 +235,7 @@ func moduleOf(pkg string) string {
 	switch pkg {
 	case "httpapi", "auth", "externalmcp":
 		return "httpapi"
-	case "supervisor", "tool", "prompts", "acpagent":
+	case "supervisor", "tool", "prompts", "acpagent", "leadagent", "plans":
 		return "supervisor"
 	case "task", "router":
 		return "task"

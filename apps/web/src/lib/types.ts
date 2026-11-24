@@ -24,21 +24,6 @@ export interface MeetingHost {
   effort?: string
 }
 
-export interface MinutesRow {
-  meeting_id: string
-  version: number
-  content: string
-  status: 'draft' | 'posted'
-  message_id?: string
-  created_at: number
-  posted_at: number
-}
-
-export interface MeetingDetail {
-  meeting: Thread
-  minutes: MinutesRow[]
-}
-
 /** A file sent along with a user message. */
 export interface Attachment {
   id: string
@@ -67,7 +52,9 @@ export interface Message {
    * the inspector's note about a finding; "consult": a project consultant's
    * answer, shown as it is (decision 0022).
    */
-  kind?: 'notice' | 'silent' | 'report' | 'trigger' | 'inspector' | 'step' | 'consult' | 'minutes' | 'meeting_proposal' | 'dm'
+  kind?: 'notice' | 'ask' | 'silent' | 'report' | 'trigger' | 'inspector' | 'step' | 'consult' | 'minutes' | 'meeting_proposal' | 'dm'
+    // Topics and plans (decision 0034): cards in the main chat and in a topic's discussion.
+    | 'triage_summary' | 'plan_review' | 'plan_status' | 'topic_done' | 'signal'
   seq: number
   created_at: number
   /** Set while the reply is still streaming; never sent by the server. */
@@ -86,6 +73,8 @@ export interface Message {
   topic_id?: string
   /** The task a report is about. */
   task_id?: string
+  /** The answers an "ask" message offers as buttons. */
+  options?: string[]
   /** The supervisor has started on it (message.seen); never sent by the server. */
   seen?: boolean
   /** A direct message that went into a running Run was delivered (decision 0028). */
@@ -138,15 +127,10 @@ export interface MessageSource {
   meeting_id?: string
   version?: number
   task_id?: string
-}
-
-/** Who a project chat's message goes to instead of sous (decision 0028). */
-export interface DmTarget {
-  key: string
-  kind: 'run' | 'task' | 'consult'
-  label: string
-  agent?: string
-  id?: string
+  /** A topics-and-plans card's plan, project topic and (triage) numbers. */
+  plan_id?: string
+  topic_ref?: string
+  counts?: Record<string, number>
 }
 
 export interface HubEvent {
@@ -164,13 +148,12 @@ export interface HubEvent {
 export interface Me {
   logged_in: boolean
   has_passkey: boolean
-  dev_login: boolean
   desktop_auth?: boolean
   local_workspace?: boolean
   hosted_workspace?: boolean
 }
 
-export type SupervisorChoice = 'none' | 'legacy' | 'acp'
+export type SupervisorChoice = 'none' | 'acp' | 'lead'
 export interface SupervisorBinding {
   state: 'unbound' | 'unconfigured' | 'configured'
   module: string
@@ -180,12 +163,36 @@ export interface SupervisorBinding {
   notice?: string
 }
 
+export type SupervisorModelKind = 'openai-chat' | 'openai-responses' | 'anthropic-messages'
+
+export interface SupervisorModelView {
+  configured: boolean
+  kind?: string
+  model?: string
+  base_url?: string
+  effort?: string
+  key_set: boolean
+  notice?: string
+}
+
+export interface SupervisorModelUpdate {
+  generation: number
+  kind: SupervisorModelKind
+  model: string
+  base_url: string
+  effort?: string
+  /** Omit to keep a key on the same connection; send an empty string to remove it. */
+  api_key?: string
+  /** The helpers' own model; omitted means the same as the lead's. */
+  helper_model?: string
+}
+
 export interface WorkspaceCapabilities {
   external_mcp?: boolean
   supervisor: SupervisorBinding
-  node_pairing: boolean
   hosted_workspace?: boolean
   local_sandbox_dispatch?: boolean
+  local_auto_work?: boolean
   cloud_work?: boolean
 }
 
@@ -244,15 +251,12 @@ export interface AgentInfo {
   options?: ConfigOption[]
   options_at?: number
   defaults?: Record<string, string>
-  configs?: AgentConfigFile[]
   launch_override?: boolean
   /** From node.json (decision 0024): turned off on this machine, the
    *  machine's default agent, added in custom_agents. */
   disabled?: boolean
   default?: boolean
   custom?: boolean
-  /** The install or login running for it now. */
-  job?: JobStarted
 }
 
 export interface ConfigOption {
@@ -262,50 +266,6 @@ export interface ConfigOption {
   category?: string
   current: string
   values: { value: string; name: string; description?: string; group?: string }[]
-}
-
-export interface AgentConfigFile {
-  id: string
-  path: string
-  format: string
-}
-
-export interface ConfigFile {
-  agent: string
-  file: string
-  path: string
-  format: string
-  exists: boolean
-  content: string
-  sha256: string
-  backup?: string
-}
-
-export type JobKind = 'install' | 'upgrade' | 'login' | 'logout' | 'shell'
-
-export interface JobStarted {
-  job_id: string
-  kind: JobKind
-  agent: string
-  command: string
-}
-
-export interface JobTail extends JobStarted {
-  offset: number
-  data: string
-  running: boolean
-  exit_code?: number
-}
-
-/** A terminal the current login session opened in a project directory. */
-export interface Shell {
-  node_id: string
-  job_id: string
-  root: string
-  command: string
-  started_at: number
-  running: boolean
-  exit_code?: number
 }
 
 export interface Node {
@@ -500,104 +460,6 @@ export interface GitState {
   fetched_at?: number
 }
 
-export interface RepoResult {
-  outcome: 'up_to_date' | 'fast_forwarded' | 'dirty' | 'diverged' | 'no_upstream' | 'pushed' | 'nothing'
-  message: string
-  branch?: string
-  commit?: string
-  git?: GitState
-}
-
-export interface ModelProvider {
-  id: string
-  name: string
-  kind: string
-  base_url: string
-  api_key_env: string
-  models: string[]
-  key_set: boolean
-  env_set: boolean
-  default_url: string
-  created_at: number
-  updated_at: number
-}
-
-export interface ModelRole {
-  provider_id: string
-  model: string
-  effort?: string
-  /** The model's context window in tokens; 0 or missing means 128000. */
-  context_window?: number
-  /** No choice of its own: uses the supervisor's. */
-  inherited?: boolean
-}
-
-/** A thread's context (GET /threads/{id}/context, long-main-thread). */
-export interface ThreadContext {
-  /** 0 before the thread's first turn. */
-  segment: number
-  /** Messages up to this seq are folded into the summary. */
-  covers_up_to: number
-  summary: string
-  profile: string[]
-  reason?: string
-  compacted_at?: number
-  /** Estimated input tokens of the next turn. */
-  used: number
-  window: number
-  soft: number
-  hard: number
-  cache: { calls: number; input_tokens: number; cached_tokens: number; last_input: number }
-}
-
-export interface ModelsView {
-  providers: ModelProvider[]
-  roles: Record<string, ModelRole>
-  role_order: string[]
-  kinds: string[]
-  efforts: string[]
-}
-
-export interface McpKey { name: string; set: boolean }
-
-export interface McpTool {
-  name: string
-  description: string
-  disabled: boolean
-  read_only: boolean
-  /** The name the model sees. */
-  exposed?: string
-}
-
-/** An MCP server as the Hub returns it. Secret values never come back, only their names. */
-export interface McpServer {
-  id: string
-  name: string
-  slug: string
-  transport: 'stdio' | 'http'
-  command: string
-  args: string[]
-  url: string
-  enabled: boolean
-  /** The agent proposed it and the user has not approved it: it does not run. */
-  pending: boolean
-  source: 'user' | 'agent'
-  note: string
-  state: 'off' | 'connecting' | 'ready' | 'error'
-  error?: string
-  tools: McpTool[]
-  disabled_tools: string[]
-  env_keys: McpKey[]
-  header_names: McpKey[]
-  /** Secrets still waiting for a value. */
-  missing: string[]
-}
-
-export interface McpView {
-  servers: McpServer[]
-  stdio_allowed: boolean
-}
-
 export interface Deploy {
   node_id: string
   path: string
@@ -676,29 +538,14 @@ export interface MessageContext {
   task_id?: string
   /** Projects the user referenced with @ in the message. */
   mentions?: Mention[]
+  /** The ask message this one answers (a button on the ask card). */
+  reply_to?: string
 }
 
 /** A project referenced with @; `name` is what the message text shows after the @. */
 export interface Mention {
   project_id: string
   name: string
-}
-
-export interface Quiet {
-  enabled: boolean
-  start: string
-  end: string
-  tz: string
-}
-
-export interface Settings {
-  default_mode: PermissionMode
-  default_agent: string
-  notify: Record<string, boolean>
-  quiet: Quiet
-  roles: Record<string, string>
-  push_devices: number
-  minutes_auto_post: boolean
 }
 
 export interface Inbox {
@@ -746,25 +593,6 @@ export interface Usage {
   daily: UsageDay[]
   /** By project; project_id '' is the main conversation and the rest. */
   by_project?: { project_id: string; name: string; calls: number; input_tokens: number; output_tokens: number; cached_tokens: number }[]
-}
-
-export interface NodeVersion {
-  id: string
-  name: string
-  version: string
-  online: boolean
-  os: string
-  arch: string
-  update_available: boolean
-}
-
-export interface Updates {
-  hub: { version: string; update_available?: boolean }
-  latest?: { tag: string; name: string; url: string; published_at: string; notes: string }
-  error?: string
-  checked_at: number
-  repo: string
-  nodes: NodeVersion[]
 }
 
 export type SysLayer = 'client' | 'hub' | 'external' | 'node'

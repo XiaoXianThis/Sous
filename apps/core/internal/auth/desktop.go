@@ -32,7 +32,7 @@ type desktopAuth struct {
 // DesktopGrant is called only by the app-managed inherited-pipe handler, not
 // a web endpoint. It does not read or create any persistent credentials.
 func (a *Auth) DesktopGrant(native bool) (string, error) {
-	if !a.cfg.LocalDesktopAuth {
+	if !a.cfg.LocalDesktopAuth || (!native && !a.cfg.LocalDesktopDebug) {
 		return "", ErrForbidden
 	}
 	token := randomToken()
@@ -42,6 +42,29 @@ func (a *Auth) DesktopGrant(native bool) (string, error) {
 	a.desktop.grantExpiry = time.Now().Add(desktopGrantTTL)
 	a.desktop.grantNative = native
 	return token, nil
+}
+
+// RequireWorkspaceSettings is only for supervisor binding and model provider
+// settings. Routes must still require a session and CSRF. Never use this for
+// host authorizations, Passkey changes, cloud actions, or agent tool grants.
+// The app-managed desktop session (D4: issued over the private pipe for this
+// Hub run only) counts as fresh here while it lasts; the debug one only in
+// the isolated debug workspace.
+func (a *Auth) RequireWorkspaceSettings(w http.ResponseWriter, r *http.Request) bool {
+	if a.cfg.LocalDesktopAuth && isLoopback(r) && r.Header.Get("Origin") == a.cfg.PublicURL {
+		if session, ok := a.desktopRequestSession(r); ok && (session.native || a.cfg.LocalDesktopDebug) {
+			return true
+		}
+	}
+	return a.RequireFresh(w, r)
+}
+
+func (a *Auth) desktopRequestSession(r *http.Request) (desktopSession, bool) {
+	c, err := r.Cookie(a.cookieName(SessionCookie))
+	if err != nil || c.Value == "" {
+		return desktopSession{}, false
+	}
+	return a.desktop.session(hash(c.Value))
 }
 
 func (d *desktopAuth) session(id string) (desktopSession, bool) {

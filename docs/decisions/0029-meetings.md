@@ -1,6 +1,6 @@
 # 0029 会议：在独立上下文里讨论，散会后把纪要交回对话
 
-- Status: Accepted
+- Status: Partly superseded by 0034
 - Date: 2026-11-11
 
 ## Context

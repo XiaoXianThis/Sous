@@ -723,6 +723,11 @@ func (e *Engine) Dispatch(ctx context.Context, id, node, agent, actor string) (s
 // tryStart starts a queued task's next run if its dependencies are done and
 // a machine is free; otherwise it records what the task waits for.
 func (e *Engine) tryStart(ctx context.Context, id string) (bool, error) {
+	// Standalone workspaces use separate sandbox/worker queues. Never
+	// resume an old machine dispatch just because the Hub restarted.
+	if e.PlanningOnly {
+		return false, nil
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	t, err := e.store().Task(ctx, id)

@@ -109,18 +109,18 @@ const releases: ReleaseEntry[] = [
 ---
 
 <BaseLayout
-  title="版本更新日志 (Changelog)"
-  description="Sous 历次 Git 标签与 GitHub Release 版本记录（v0.1.0 至 v0.1.7），与仓库真实 Tag 历史严格对齐。"
+  title="历史版本记录 (Changelog)"
+  description="Sous 旧版 v0.1.0 至 v0.1.7 发布记录，仅供历史参考。"
 >
   <section class="border-b border-line bg-canvas py-10 md:py-14">
     <div class="mx-auto max-w-docs px-gutter md:px-gutter-lg space-y-4">
       <div class="max-w-2xl space-y-2.5">
         <div class="font-mono text-xs uppercase tracking-wider text-accent">CHANGELOG · RELEASE HISTORY</div>
         <h1 class="text-2xl sm:text-3xl md:text-4xl font-semibold tracking-tight text-ink">
-          版本更新日志
+          历史版本记录
         </h1>
         <p class="text-sm sm:text-base text-muted leading-relaxed">
-          整理自仓库真实 Git 标签历史（<code>v0.1.0</code> … <code>v0.1.7</code>）。每个版本均提供 macOS、Linux、Windows 预编译二进制与 SHA-256 校验清单，可通过 <code>sous update</code> 或网页「设置 → 更新」一键升级。
+          下列条目存档自早期版本（<code>v0.1.0</code> … <code>v0.1.7</code>），仅供历史参考。旧配对运行时已退役；这里记录的功能和更新方式不适用于当前的独立工作区。
         </p>
       </div>
 
@@ -131,14 +131,14 @@ const releases: ReleaseEntry[] = [
           rel="noopener noreferrer"
           class="inline-flex items-center gap-2 h-9 px-3.5 rounded-sm bg-accent text-accent-ink font-medium text-xs hover:opacity-90 transition-opacity duration-fast"
         >
-          <span>前往 GitHub Releases 下载</span>
+          <span>在 GitHub 查看全部发布</span>
           <span class="font-mono">↗</span>
         </a>
         <a
           href={withBase('/docs/getting-started/')}
           class="inline-flex items-center gap-2 h-9 px-3.5 rounded-sm bg-panel border border-line hover:border-line-strong text-xs text-ink font-medium transition-colors duration-fast"
         >
-          <span>查看安装与升级指南</span>
+          <span>查看当前桌面安装指南</span>
           <span class="font-mono">→</span>
         </a>
       </div>
@@ -148,7 +148,7 @@ const releases: ReleaseEntry[] = [
   <section class="py-10 md:py-14 bg-page">
     <div class="mx-auto max-w-docs px-gutter md:px-gutter-lg">
       <div class="max-w-4xl space-y-6">
-        {releases.map((rel, idx) => (
+        {releases.map((rel) => (
           <article
             id={rel.version}
             class="rounded-md bg-panel border border-line p-6 sm:p-7 space-y-4"
@@ -161,11 +161,6 @@ const releases: ReleaseEntry[] = [
                 >
                   {rel.version}
                 </a>
-                {idx === 0 && (
-                  <span class="font-mono text-[11px] px-2 py-0.5 rounded-xs bg-accent-soft text-accent font-medium">
-                    Latest
-                  </span>
-                )}
                 <span class="font-mono text-xs text-faint">commit {rel.commit}</span>
               </div>
               <div class="flex items-center gap-3 font-mono text-xs text-muted">

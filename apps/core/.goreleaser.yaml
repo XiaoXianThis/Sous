@@ -1,7 +1,8 @@
 # Release build for apps/core (design §15). Run by .github/workflows/release.yml
 # when a v* tag is pushed; try it locally with:
-#   goreleaser release --snapshot --clean   (in apps/core, after `wok build web`)
-# CI adds desktop ZIPs before publishing so the common checksums cover them.
+#   goreleaser release --snapshot --clean   (in apps/core)
+# The release workflow packages the web UI inside the desktop ZIPs and adds
+# those ZIPs to the release so the common checksums cover them.
 # Archive names are what internal/update looks for: <binary>_<version>_<os>_<arch>.
 version: 2
 project_name: sous
@@ -32,14 +33,6 @@ builds:
       post:
         - cmd: sh scripts/sign-darwin.sh "{{ .Path }}"
           output: true
-  - id: sous-relay
-    main: ./cmd/sous-relay
-    binary: sous-relay
-    env: [CGO_ENABLED=0]
-    flags: [-trimpath]
-    ldflags: ["-s -w -X github.com/XiaoXianThis/Sous/apps/core/internal/version.Version={{ .Tag }}"]
-    goos: [linux]
-    goarch: [amd64, arm64]
 
 archives:
   - id: sous
@@ -50,23 +43,6 @@ archives:
       - goos: windows
         formats: [zip]
     files: [none*]
-  - id: sous-relay
-    ids: [sous-relay]
-    name_template: "sous-relay_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    formats: [tar.gz]
-    files:
-      # The Hub serves the PWA from web/ next to it (web_dir in hub.yaml).
-      - src: ../../build/web/*.*
-        dst: web
-        strip_parent: true
-      - src: ../../build/web/assets/*
-        dst: web/assets
-        strip_parent: true
-      - src: configs/hub.example.yaml
-        strip_parent: true
-      - src: ../../work/infra/deploy/hub/*
-        dst: deploy
-        strip_parent: true
 
 checksum:
   name_template: checksums.txt

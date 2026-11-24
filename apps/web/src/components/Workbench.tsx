@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type ComponentProps } from 'react'
-import { go, ui, useUi, useWb } from '../lib/app'
+import { go, loadOverview, showProject, ui, useUi, useWb } from '../lib/app'
+import { canPickProject, pickProject } from '../lib/desktop-bridge'
+import { usePrefs } from '../lib/prefs'
 import { resolved, setTheme, useTheme } from '../lib/theme'
 import { taskState, taskStateDetail } from '../lib/status'
 import { latestRun, projectCards, taskSummary, type CardTask, type ProjectCard } from '../lib/workbench'
@@ -9,7 +11,7 @@ import Icon from './Icon'
 import ProjectCardComponent, { type ProjectTab } from './ProjectCard'
 const ProjectModal = lazy(() => import('./ProjectModal'))
 const Dispatch = lazy(() => import('./Dispatch'))
-import ProjectSetupSheet from './ProjectSetupSheet'
+import ProjectEditor from './ProjectEditor'
 import PhoneHeader from './PhoneHeader'
 import TaskRow from './TaskRow'
 import { usePhone } from '../lib/phone'
@@ -94,7 +96,7 @@ function ViewSwitch({ view, onView }: { view: View; onView: (v: View) => void })
   return (
     <div className="inline-flex p-0.5 rounded-[10px] bg-sunken" role="tablist" aria-label="工作台视图">
       {tab('projects', 'folders', '项目', '按项目看任务')}
-      {tab('scene', 'users', '现场', '你、主管、agent 和机器之间怎么流转')}
+      {tab('scene', 'users', '现场', '你、Sous、助手和机器之间怎么流转')}
     </div>
   )
 }
@@ -106,15 +108,30 @@ export default function Workbench() {
   const wbState = useWb()
   const uiState = useUi()
   const [setup, setSetup] = useState(false)
+  const { advanced } = usePrefs()
+  const [addError, setAddError] = useState('')
+  // 添加项目: the desktop's folder picker (grants access too); the register form in a browser.
+  const addProject = async () => {
+    if (!canPickProject()) return setSetup(true)
+    setAddError('')
+    try {
+      const r = await pickProject()
+      if (!r) return
+      await loadOverview()
+      showProject(r.projectId)
+    } catch {
+      setAddError('没能添加这个文件夹，请再试一次。')
+    }
+  }
   const [attention, setAttention] = useState(false)
   const [tabs, setTabs] = useState<Record<string, ProjectTab>>({})
-  const [open, setOpen] = useState<{ id: string; from: DOMRect | null; file: string } | null>(null)
+  const [open, setOpen] = useState<{ id: string; from: DOMRect | null; chat?: boolean } | null>(null)
   const [archive, setArchive] = useState(false)
   const closeArchive = useCallback(() => setArchive(false), [])
   // "在现场里追踪" links (view 'system') open the scene filtered to one thing.
   const [stored, setStored] = useState<View>(storedView)
   const traced = uiState.route.view === 'system'
-  const view: View = traced ? 'scene' : stored
+  const view: View = traced ? 'scene' : advanced ? stored : 'projects'
   const setView = (v: View) => {
     setStored(v)
     try {
@@ -166,10 +183,12 @@ export default function Workbench() {
   useEffect(() => {
     const id = uiState.openProject
     if (!id || !data) return
+    const chat = ui.state.openProjectChat
     ui.state.openProject = ''
+    ui.state.openProjectChat = false
     ui.emit()
     const el = document.querySelector(`[data-project-card="${CSS.escape(id)}"]`)
-    setOpen({ id, from: el?.getBoundingClientRect() ?? null, file: '' })
+    setOpen({ id, from: el?.getBoundingClientRect() ?? null, chat })
   }, [uiState.openProject, !!data])
 
   // Old "inbox" links (push notifications) open the "needs you" popover.
@@ -214,14 +233,13 @@ export default function Workbench() {
       card={card}
       tab={tabs[card.project.id] ?? 'tasks'}
       onTab={(t) => setTabs((m) => ({ ...m, [card.project.id]: t }))}
-      onExpand={(file = '') => {
+      onExpand={() => {
         const el = document.querySelector(`[data-project-card="${CSS.escape(card.project.id)}"]`)
-        if (file) setTabs((m) => ({ ...m, [card.project.id]: 'details' }))
-        setOpen({ id: card.project.id, from: el?.getBoundingClientRect() ?? null, file })
+        setOpen({ id: card.project.id, from: el?.getBoundingClientRect() ?? null })
       }}
       onOpenTask={(id) => {
         const el = document.querySelector(`[data-project-card="${CSS.escape(card.project.id)}"]`)
-        setOpen({ id: card.project.id, from: el?.getBoundingClientRect() ?? null, file: '' })
+        setOpen({ id: card.project.id, from: el?.getBoundingClientRect() ?? null })
         go({ view: 'task', id })
       }}
       onOpenProject={(id) => go({ view: 'project', id })}
@@ -245,7 +263,7 @@ export default function Workbench() {
       {chip('play', running, '进行中', 'accent')}
       {chip('hand', pending, '要你处理', 'warning', pending ? () => setAttention(true) : undefined)}
       {chip('circle-dashed', todo, '待办', 'neutral')}
-      {chip('laptop', `${online}/${data.nodes.length}`, '机器在线', 'success', openMachines)}
+      {advanced && chip('laptop', `${online}/${data.nodes.length}`, '机器在线', 'success', openMachines)}
     </div>
   )
   return (
@@ -257,24 +275,24 @@ export default function Workbench() {
         <PhoneHeader
           title="工作台"
           compact
-          leading={<ViewSwitch view={view} onView={setView} />}
+          leading={advanced ? <ViewSwitch view={view} onView={setView} /> : undefined}
           actions={
             <>
               <button className="phone-bar-btn" aria-label={`打开已归档的项目（${archivedCount} 个）`} onClick={() => setArchive(true)}>
                 <Icon name="folder-open" size={22} />
               </button>
-              <button className="phone-bar-btn" aria-label="新建或登记项目" onClick={() => setSetup(true)}>
+              <button className="phone-bar-btn" aria-label="添加项目" onClick={() => void addProject()}>
                 <Icon name="plus" size={24} />
               </button>
             </>
           }
         >
           {data && !scene && (
-            <div className="grid grid-cols-4 gap-1.5 px-3 pb-1" aria-label="概况">
+            <div className={`grid ${advanced ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5 px-3 pb-1`} aria-label="概况">
               <Tile icon="play" value={running} label="进行中" tone="accent" />
               <Tile icon="hand" value={pending} label="要你处理" tone="warning" onClick={pending ? () => setAttention(true) : undefined} />
               <Tile icon="circle-dashed" value={todo} label="待办" tone="neutral" />
-              <Tile icon="laptop" value={`${online}/${data.nodes.length}`} label="机器在线" tone="success" onClick={openMachines} />
+              {advanced && <Tile icon="laptop" value={`${online}/${data.nodes.length}`} label="机器在线" tone="success" onClick={openMachines} />}
             </div>
           )}
         </PhoneHeader>
@@ -291,12 +309,13 @@ export default function Workbench() {
         <header className="flex items-center flex-wrap gap-2.5 min-h-9 max-[760px]:hidden">
           <img src="/icon.svg" alt="" width={26} height={26} className="rounded-[8px]" />
           <h1 className="text-[18px] font-semibold tracking-tight m-0 whitespace-nowrap">工作台</h1>
-          <ViewSwitch view={view} onView={setView} />
+          {advanced && <ViewSwitch view={view} onView={setView} />}
           <span className="flex-1"></span>
+          {addError && <span className="text-[12.5px] text-danger" role="alert">{addError}</span>}
           <button className="btn small ghost" aria-label="打开已归档的项目" data-tip={`已归档 ${archivedCount} 个`} data-tip-pos="bottom" onClick={() => setArchive(true)}>
             <Icon name="folder-open" size={16} />打开
           </button>
-          <button className="btn small" aria-label="新建或登记项目" onClick={() => setSetup(true)}>
+          <button className="btn small" aria-label="添加项目" onClick={() => void addProject()}>
             <Icon name="plus" size={16} />项目
           </button>
           <span className="w-px h-5 bg-line mx-1" aria-hidden="true" />
@@ -316,7 +335,7 @@ export default function Workbench() {
           <button className="icon-btn" aria-label={theme === 'dark' ? '切换到浅色' : '切换到深色'} data-tip={theme === 'dark' ? '切换到浅色' : '切换到深色'} data-tip-pos="bottom" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
             <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={18} />
           </button>
-          <button className="icon-btn" aria-label="设置" data-tip="设置" data-tip-pos="bottom" onClick={() => openSettings('machines')}>
+          <button className="icon-btn" aria-label="设置" data-tip="设置" data-tip-pos="bottom" onClick={() => openSettings('model')}>
             <Icon name="settings" size={18} />
           </button>
           {!uiState.chatOpen && (
@@ -353,7 +372,7 @@ export default function Workbench() {
               <Icon name="folders" size={26} />
             </span>
             <p className="text-[15px] text-ink font-semibold mt-2 mb-0">还没有项目</p>
-            <button className="btn mt-2" onClick={() => setSetup(true)}><Icon name="plus" size={15} />新建或登记</button>
+            <button className="btn mt-2" onClick={() => void addProject()}><Icon name="plus" size={15} />添加项目</button>
           </div>
         ) : (
           <section aria-label="项目">
@@ -366,8 +385,8 @@ export default function Workbench() {
       {/* The status bar: the machines, then what is running, needs you and is waiting. */}
       {!phone && data && (
         <footer className="shrink-0 h-10 flex items-center gap-1 px-4 border-t border-line bg-page/90 backdrop-blur" aria-label="状态">
-          <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-hidden" aria-label="机器">
-            {data.nodes.map((n) => {
+          <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-hidden" aria-label={advanced ? '机器' : undefined}>
+            {advanced && data.nodes.map((n) => {
               const busy = data.runs.filter((r) => r.node_id === n.id && r.status === 'running').length
               return (
                 <button
@@ -388,11 +407,11 @@ export default function Workbench() {
           </div>
           {data && (
             <div className="flex items-center gap-0.5 shrink-0" aria-label="概况">
-              <Stat icon="play" value={running} label="进行中" tone="accent" tip="正在执行、排队或由模型 / agent 验收的任务" />
+              <Stat icon="play" value={running} label="进行中" tone="accent" tip="正在执行、排队或检查中的任务" />
               {/* Radix places it: above the button, or slid sideways to stay on screen. */}
               <Popover open={attention && pending > 0 && !phone} onOpenChange={(o) => setAttention(o && pending > 0)}>
                 <PopoverTrigger asChild>
-                  <Stat icon="hand" value={pending} label="要你处理" tone="warning" tip="等你审批、验收，或受阻、失败、等机器的任务" expanded={attention && pending > 0} idle={!pending} />
+                  <Stat icon="hand" value={pending} label="要你处理" tone="warning" tip="等你审批、验收，或受阻、失败的任务" expanded={attention && pending > 0} idle={!pending} />
                 </PopoverTrigger>
                 <PopoverContent
                   side="top"
@@ -405,7 +424,7 @@ export default function Workbench() {
                 </PopoverContent>
               </Popover>
               <Stat icon="circle-dashed" value={todo} label="待办" tone="neutral" />
-              <Stat icon="laptop" value={`${online}/${data.nodes.length}`} label="机器在线" tone="success" onClick={openMachines} />
+              {advanced && <Stat icon="laptop" value={`${online}/${data.nodes.length}`} label="机器在线" tone="success" onClick={openMachines} />}
             </div>
           )}
         </footer>
@@ -424,21 +443,20 @@ export default function Workbench() {
           key={modalCard.project.id}
           card={modalCard}
           from={open?.from ?? null}
+          startWithChat={open?.chat}
           tab={routeTask ? 'tasks' : tabs[modalCard.project.id] ?? 'tasks'}
           onTab={(t) => {
             const id = modalCard.project.id
             setTabs((m) => ({ ...m, [id]: t }))
             if (routeTask) {
-              setOpen({ id, from: open?.from ?? null, file: '' })
+              setOpen({ id, from: open?.from ?? null })
               go({ view: 'overview', id: '' })
             }
           }}
-          file={open?.file ?? ''}
-          onFile={(file) => setOpen({ id: modalCard.project.id, from: open?.from ?? null, file })}
           taskId={routeTask?.id ?? ''}
           onTask={(id) => {
             if (id) return go({ view: 'task', id })
-            setOpen({ id: modalCard.project.id, from: open?.from ?? null, file: '' })
+            setOpen({ id: modalCard.project.id, from: open?.from ?? null })
             go({ view: 'overview', id: '' })
           }}
           onClose={() => {
@@ -448,7 +466,7 @@ export default function Workbench() {
         />
         </Suspense>
       )}
-      {setup && <ProjectSetupSheet onClose={() => setSetup(false)} />}
+      {setup && <ProjectEditor onClose={() => setSetup(false)} />}
     </div>
   )
 }

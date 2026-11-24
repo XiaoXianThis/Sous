@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { desktopStatus, showDesktopDebugCode, unlockDesktop } from '../lib/desktop-workspace'
+import { autoUnlockDesktop, desktopStatus, showDesktopDebugCode, unlockDesktop } from '../lib/desktop-workspace'
 
 export default function DesktopUnlock({ onUnlocked, error }: { onUnlocked: () => Promise<void>; error?: string }) {
   const [mode, setMode] = useState<'native' | 'debug' | null>(null)
@@ -11,7 +11,17 @@ export default function DesktopUnlock({ onUnlocked, error }: { onUnlocked: () =>
   useEffect(() => {
     let live = true
     setStatusError('')
-    void desktopStatus().then(info => { if (live) setMode(info.debug ? 'debug' : 'native') }).catch((e: Error) => {
+    void desktopStatus().then(async info => {
+      // Default (D4): the shell logs the window in without Touch ID.
+      if (info.auto && !info.debug && attempt === 0) {
+        try {
+          await autoUnlockDesktop()
+          if (live) await onUnlocked()
+          return
+        } catch { /* fall back to the unlock button */ }
+      }
+      if (live) setMode(info.debug ? 'debug' : 'native')
+    }).catch((e: Error) => {
       if (live) setStatusError(e.message)
     })
     return () => { live = false }

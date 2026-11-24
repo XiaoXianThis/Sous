@@ -1,13 +1,11 @@
 # macOS：固定签名身份和文件访问权限
 
-这份指南讲三件事：怎样让 macOS 不再在每次重建或更新 `sous` / `sous-hub` 之后重新要文件访问权限，怎样让发布产物也用同一个签名身份，以及怎样给 `sous` 开「完全磁盘访问权限」。只适用于 macOS。
+这份指南说明如何在 macOS 用固定代码签名身份，避免重建 `sous` 时丢失已有文件访问授权，以及如何验证发布产物的代码签名。旧 daemon 和独立 `sous-hub` 已退役，不要为独立工作区安装旧服务。
 
 ## 为什么会反复弹窗
 
 - Go 链接器给 darwin 二进制的是 **ad-hoc 签名**：`codesign -dv` 显示 `Identifier=a.out`、`Signature=adhoc`，`codesign -d -r-` 显示 `designated => cdhash H"…"`。
 - macOS 的隐私授权（TCC，「系统设置 → 隐私与安全性」里的那些开关）记的就是这条 designated requirement（DR）。DR 绑定 cdhash，而每次编译 cdhash 都会变，系统就把新二进制当成另一个程序，之前点的「允许」作废，再弹一次。
-- `go run ./cmd/sous-hub` 每次在临时目录里编出一个新的 `sous-hub`，所以「文件与文件夹」里会攒下好几个同名的 `sous-hub` 条目。
-- 项目在 `~/Documents` 这类受保护目录下。由 LaunchAgent 启动的 `sous` 没有终端的「完全磁盘访问权限」，它和它启动的 agent 一碰这些目录就要授权；没人点「允许」时任务就停在那里。
 
 办法是用一个**固定的自签名证书**给二进制签名。这样 DR 变成 `identifier "cc.wxian.sous" and certificate leaf = H"<证书指纹>"`（个别系统版本写成 `certificate root = H"…"`），只要证书不换，重建前后 DR 不变，授权一直有效。
 
@@ -59,11 +57,10 @@ sh scripts/setup-macos-signing.sh import <备份的 .p12 路径>
 
 | 任务 | 签什么 | 缺身份时 |
 |---|---|---|
-| `wok build core` | `build/core/sous`、`build/core/sous-hub` | 报错退出（二进制已经编出来，但没签名） |
-| `wok dev core` | 先编到 `apps/core/bin/sous-hub`，签名后运行（不再用 `go run`） | 只警告，照常运行 |
+| `wok build core` | `build/core/sous` | 报错退出（二进制已经编出来，但没签名） |
 | `wok run core release-snapshot` | goreleaser 的 darwin 产物（build hook） | 报错退出 |
 
-identifier 是 `cc.wxian.<文件名>`（`cc.wxian.sous`、`cc.wxian.sous-hub`）。签名是先签一个副本再改名替换，正在运行的进程不受影响。
+`sous` 的 identifier 是 `cc.wxian.sous`。签名是先签一个副本再改名替换，正在运行的进程不受影响。
 
 专用钥匙串平时不在用户的钥匙串搜索列表里（`security list-keychains -d user` 只有登录钥匙串），而 `codesign` 只在搜索列表里找身份，只加 `--keychain` 会报 `no identity found`。所以签名脚本在签名期间把专用钥匙串加到列表末尾，结束后（包括失败和中断）恢复原来的列表。它只改搜索列表，不改钥匙串内容和信任设置。证书不需要设成「始终信任」：`security find-identity` 显示 `CSSMERR_TP_NOT_TRUSTED` 也能签。
 
@@ -71,16 +68,15 @@ identifier 是 `cc.wxian.<文件名>`（`cc.wxian.sous`、`cc.wxian.sous-hub`）
 
 ## 3. 给已经安装的 sous 重签
 
-`install-sous.sh`、`sous update` 和网页上的「更新到 vX.Y.Z」装的是 Release 里的二进制。从发布产物开始签名的那个版本起（第 6 节），它们已经带着「Sous Dev Signing」的签名，不用再重签。
+macOS 发布产物已带「Sous Dev Signing」代码签名（第 6 节），不用重签。[独立签名更新](deploy.md#独立签名更新)仅替换 CLI；桌面版手动安装新版签名包。
 
-更早的版本是 ad-hoc 签名。装的是这类版本时，在 `apps/core/` 里重签，再重启服务：
+如果自己构建的 CLI 是 ad-hoc 签名，可以在 `apps/core/` 里重签，然后退出并重新启动使用该二进制的本机 Hub：
 
 ```
 sh scripts/sign-darwin.sh ~/.local/bin/sous
-sous service restart
 ```
 
-`sous` 不在 `~/.local/bin` 时用 `command -v sous` 查它的位置。重启之前，正在运行的 daemon 还是旧的签名。
+`sous` 不在 `~/.local/bin` 时用 `command -v sous` 查它的位置。重启之前，正在运行的进程仍使用旧二进制。
 
 ## 4. 验证签名是否稳定
 
@@ -96,20 +92,9 @@ codesign -d -r- build/core/sous
 
 再确认重建之后 DR 不变：把第一次的 `codesign -d -r- build/core/sous` 输出记下来，执行 `wok build core`，再看一次。两次的 `designated =>` 那一行应该一字不差；`codesign -dv` 里的 `CDHash` 会变，这是正常的。
 
-## 5. 给 sous 开「完全磁盘访问权限」
+## 5. 本机文件访问
 
-签名之后做一次（以后重建、重签都不用再做，除非换了证书）：
-
-1. 打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」。
-2. 如果列表里已经有旧的 `sous`（ad-hoc 签名时加的），选中它，点「−」删掉；它对应的是旧签名，对新二进制无效。
-3. 点列表下面的「+」，按提示输入登录密码或用 Touch ID。
-4. 在文件选择窗口按 `⌘⇧G`，输入 `~/.local/bin/sous`（或 `command -v sous` 显示的路径），回车，点「打开」。
-5. 确认 `sous` 旁边的开关是打开的。
-6. 重启服务：`sous service restart`。
-
-daemon 启动的 agent（claude、codex 等）由 `sous` 负责，访问受保护目录时按 `sous` 的授权算，所以给 `sous` 开了就够了，不用给每个 agent 开。
-
-本地开发跑的 `sous-hub`（`wok dev core`）一般不需要完全磁盘访问权限：第一次访问 `~/Documents` 时点一次「允许」，签名固定后不会再问。
+普通本机工作区不需要完全磁盘访问权限，也不扫描项目目录。使用[本机沙盒](local-sandbox.md)时，通过桌面原生目录选择器授予具体项目目录的访问权限；代码签名不会替代执行或写回确认。
 
 ## 6. 发布产物签名
 
@@ -117,7 +102,7 @@ daemon 启动的 agent（claude、codex 等）由 `sous` 负责，访问受保�
 
 1. 第一步「Import the macOS signing identity」从两个仓库 secret 取出证书，导入 `$RUNNER_TEMP` 里的临时钥匙串（随机口令、设置 partition list、加进搜索列表），并核对证书的 SHA-1 等于 workflow 里写的 `SOUS_SIGN_CERT_SHA1`（`970B643A535B0E5B736FD011DFC11AF8896BCE72`，就是本机这张证书的指纹，公开信息）。secret 缺失、口令不对、证书不是这一张，都会直接让发布失败并说明原因，**不会**退回 ad-hoc 签名。
 2. goreleaser 那一步设 `SOUS_SIGN=require`，`SOUS_SIGN_KEYCHAIN` 指向临时钥匙串；build hook（`scripts/sign-darwin.sh`）在打包之前签名，所以 `checksums.txt` 算的是签过名的压缩包。
-3. 「Check the darwin signatures」确认两个 darwin 二进制的 designated requirement 是 `identifier "cc.wxian.sous" and certificate leaf = H"<上面的指纹>"`。
+3. CI 核对 darwin 产物的签名身份；独立 CLI 的 designated requirement 是 `identifier "cc.wxian.sous" and certificate leaf = H"<上面的指纹>"`。
 4. 最后删掉临时钥匙串。
 
 ### 需要的两个 secret
@@ -145,7 +130,7 @@ printf '%s' "$SOUS_SIGN_CERT_P12_PASSWORD" | gh secret set SOUS_SIGN_CERT_P12_PA
 
 ### 对其他系统没有影响
 
-签名只发生在 darwin 二进制上：`sign-darwin.sh` 跳过不是 Mach-O 的文件，Linux 和 Windows 的 `sous`、`sous-hub` 仍然是 `CGO_ENABLED=0` 交叉编译出来的，和在 Linux runner 上编出来的一样（同一提交下，开不开签名，这些二进制逐字节相同）。压缩包的名字、格式和 `checksums.txt` 的写法都没变，`internal/update` 照常按名字找安装包、核对校验和。
+签名只发生在 darwin 二进制上：`sign-darwin.sh` 跳过不是 Mach-O 的文件，Linux 和 Windows 的 `sous` 仍然是 `CGO_ENABLED=0` 交叉编译出来的，和在 Linux runner 上编出来的一样（同一提交下，开不开签名，这些二进制逐字节相同）。压缩包的名字、格式和 `checksums.txt` 的写法都没变，`internal/update` 照常按名字找安装包、核对校验和。
 
 ### 发版后验证
 
@@ -156,9 +141,9 @@ tar -xzf sous_*_darwin_arm64.tar.gz
 codesign -d -r- sous
 ```
 
-应该看到 `designated => identifier "cc.wxian.sous" and certificate leaf = H"970b643a535b0e5b736fd011dfc11af8896bce72"`。再在 Mac 上 `sous update`（或网页上的「更新」）到这个版本，重启服务后不应再弹文件访问的窗口。
+应该看到 `designated => identifier "cc.wxian.sous" and certificate leaf = H"970b643a535b0e5b736fd011dfc11af8896bce72"`。再在 Mac 上运行 `sous update` 更新独立 CLI，重新启动本机 Hub。使用相同签名身份时，已有的 macOS 文件访问授权不会仅因重建失效。
 
-## 7. 清理「文件与文件夹」里重复的 sous-hub
+## 7. 旧版遗留的「文件与文件夹」条目
 
 这些条目各自对应一个已经删掉的临时二进制（旧的 cdhash），不会授予新二进制任何权限，留着没有害处。
 
@@ -173,7 +158,7 @@ codesign -d -r- sous
 
   只执行出现了 `sous-hub` 的那几类就行。不要直接修改 `TCC.db`，也不要为此关闭 SIP。
 
-清理以后，用签过名的 `sous-hub` 再跑一次，点一次「允许」，列表里就只有一个 `sous-hub`，之后重建也不会再多出新的。
+不需要再运行已退役的 `sous-hub` 来重建此条目。
 
 ## 故障排查
 

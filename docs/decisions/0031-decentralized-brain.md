@@ -1,6 +1,6 @@
 # 0031 去中心化的大脑：用户指定机器、租约选主、不做第二道防线
 
-- Status: Accepted
+- Status: Superseded（已退役，见 decisions/README）；第一方主管的运行方式见 0036
 - Date: 2026-11-12
 
 ## Context

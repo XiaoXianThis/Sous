@@ -1,7 +1,7 @@
-# Purpose: install or update the sous client on Windows from GitHub Releases.
+# Purpose: install or update the sous CLI on Windows from GitHub Releases.
 # Usage:   irm https://raw.githubusercontent.com/XiaoXianThis/Sous/main/work/scripts/install-sous.ps1 | iex
-#          pair right away: & ([scriptblock]::Create((irm <url>))) pair https://agent.wxian.cc 123456 --name laptop
-# Env:     SOUS_VERSION      tag to install, such as v0.1.1 (default: latest)
+#          & ([scriptblock]::Create((irm <url>))) version   (install, then run `sous <args>`)
+# Env:     SOUS_VERSION      release tag to install, such as vX.Y.Z (default: latest)
 #          SOUS_INSTALL_DIR  where to put sous.exe (default: where `sous` already is, else %LOCALAPPDATA%\sous\bin)
 # Needs:   PowerShell 5.1 or later.
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$SousArgs)
@@ -61,4 +61,4 @@ if (($userPath -split ';') -notcontains $dir) {
 }
 
 if ($SousArgs.Count -gt 0) { & $exe @SousArgs }
-else { Write-Host 'next: sous pair <hub-url> <code>   (the Machines panel on the web shows the command)' }
+else { Write-Host 'Run sous --help to see available commands.' }

@@ -29,6 +29,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) == 4 && args[0] == "verify-auto-assets" {
+		return localrun.VerifyAutoAssets(args[1], args[2], args[3])
+	}
+	if len(args) > 0 && args[0] == "auto-agent" {
+		return runAuto(ctx, args[1:])
+	}
 	if len(args) > 0 && args[0] == "identify" {
 		if len(args) != 2 {
 			return errors.New("用法：sous-sandbox identify ABSOLUTE_SOURCE")

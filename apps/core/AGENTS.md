@@ -1,8 +1,8 @@
 # core
 
-- Purpose: sous 的 Go 核心。编译出两个二进制：`sous-relay`（服务器上的盲中继，决策 0030）和 `sous`（每台电脑上的 daemon + 命令行；被用户指定为大脑的电脑还在 daemon 里运行大脑，即 0.2 的 Hub，决策 0031）。按需另构建 `sous-sandbox`：Apple Silicon 本机授权执行预览，不链接进 Hub 或旧 Node。`sous hub`：本机回环上的独立工作区，不依赖 Relay、默认无主管，使用 Passkey；旧 daemon 的大脑仍显式装配兼容主管。
-- Stack: Go（版本见 `go.mod`），SQLite（`modernc.org/sqlite`，纯 Go，无需 CGO），`coder/websocket`，`go-webauthn/webauthn`，`kardianos/service`（客户端的系统服务），`aymanbagabas/go-pty`（安装和登录用的伪终端，含 Windows ConPTY），`pelletier/go-toml/v2`（校验 TOML 配置文件），`mvdan.cc/sh/v3 v3.12.0`（只使用 syntax 解析，不执行 shell）。`golang.org/x/sys` 用于本机工作区的跨进程文件锁与沙盒宿主的安全目录遍历。`sous-sandbox` 单独链接 Microsandbox Go SDK v0.7.16；Apple Silicon 的托管参考 worker 也链接 SDK；普通 Linux Hub、Relay 与 Windows 构建不带 SDK。Linux worker 仅在 Linux amd64/arm64 上用 CGO 与 `sous_linux_worker` 标签显式构建，用于 KVM 验收。AWS SDK v2 仅链接进独立 `sous-ec2-driver`，普通 Hub、worker 和 Desktop 不链接 AWS SDK。托管外部 MCP 使用官方 MCP Go SDK，启用条件与授权范围见 `docs/api/core-external-mcp.md`。
-- Depends on: 本机入口可提供 `build/web` 构建产物；配对模式的网页独立部署，不引用 web 源码。对外提供 `docs/api/core-relay.md`、`sous-envelope.md`、`core-brain-rpc.md`、`core-hub-http.md`、`core-hub-node.md`、`core-daemon-ipc.md`、`core-sandbox-cli.md`、`core-desktop-sandbox-dispatch.md`。
+- Purpose: Sous 的 Go 核心。`sous hub` 提供独立回环工作区，`sous hosted-hub` 提供独立 HTTPS 工作区，两者可选随包 ACP 主管。`sous cloud` 是独立的 Sous 云服务（账号、桌面设备登录、模型网关、加密收件箱，决策 0035）。另构建 `sous-sandbox`（Apple Silicon 本机执行）和 `sous-ec2-driver`（云容量验收）。不发布配对客户端或中继。
+- Stack: Go（版本见 `go.mod`），SQLite（`modernc.org/sqlite`，纯 Go，无需 CGO），`coder/websocket`，`go-webauthn/webauthn`，`aymanbagabas/go-pty`（安装和登录用的伪终端，含 Windows ConPTY），`pelletier/go-toml/v2`（校验 TOML 配置文件），`mvdan.cc/sh/v3 v3.12.0`（只使用 syntax 解析，不执行 shell）。`golang.org/x/sys` 用于本机工作区的跨进程文件锁与沙盒宿主的安全目录遍历。`sous-sandbox` 单独链接 Microsandbox Go SDK v0.7.16；Apple Silicon 的托管参考 worker 也链接 SDK；普通 Linux Hub 与 Windows 构建不带 SDK。Linux worker 仅在 Linux amd64/arm64 上用 CGO 与 `sous_linux_worker` 标签显式构建，用于 KVM 验收。AWS SDK v2 仅链接进独立 `sous-ec2-driver`，普通 Hub、worker 和 Desktop 不链接 AWS SDK。托管外部 MCP 使用官方 MCP Go SDK，启用条件与授权范围见 `docs/api/core-external-mcp.md`。
+- Depends on: `build/web/` 提供本机和托管工作区的 WebUI；不引用 Web 源码。对外契约在 `docs/api/`，包括 Hub HTTP、本机沙盒和派发、云执行和容量控制以及外部 MCP。
 
 ## Tasks
 
@@ -11,77 +11,52 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 | task | command | windows |
 |---|---|---|
 | install | go mod download | |
-| dev | go run ./cmd/sous-relay serve -data .data/relay -listen 127.0.0.1:8788 -origin http://localhost:5173 | |
-| relay-init | go run ./cmd/sous-relay init -data .data/relay | |
+| dev | go run ./cmd/sous hub --web-dir "$WOK_ROOT/build/web" --home .data/dev-workspace | |
 | test | go test ./... | |
 | vet | go vet ./... | |
 | fmt | gofmt -l -w . | |
-| build | go build -trimpath -o "$WOK_OUT/" ./cmd/sous ./cmd/sous-relay && sh scripts/sign-darwin.sh "$WOK_OUT/sous" "$WOK_OUT/sous-relay" | go build -trimpath -o "$WOK_OUT/" ./cmd/sous ./cmd/sous-relay |
+| build | go build -trimpath -o "$WOK_OUT/" ./cmd/sous && sh scripts/sign-darwin.sh "$WOK_OUT/sous" | go build -trimpath -o "$WOK_OUT/" ./cmd/sous |
 | build-sandbox | go build -trimpath -o "$WOK_OUT/" ./cmd/sous-sandbox | |
+| build-guest-agent | GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$WOK_OUT/sous-execution-agent-linux-arm64" ./cmd/sous-execution-agent | |
 | release-snapshot | goreleaser release --snapshot --clean | |
 | setup-signing | sh scripts/setup-macos-signing.sh | echo setup-signing is for macOS only |
 | build-windows | GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$WOK_OUT/windows-amd64/" ./cmd/sous | set GOOS=windows&& set GOARCH=amd64&& set CGO_ENABLED=0&& go build -trimpath -o "$WOK_OUT/windows-amd64/" ./cmd/sous |
 | build-hosted-linux | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$WOK_OUT/linux-amd64/sous" ./cmd/sous | |
+| build-cloud-linux | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$WOK_OUT/cloud-linux-amd64/sous" ./cmd/sous | |
 | build-hosted-linux-arm64 | GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$WOK_OUT/linux-arm64/sous" ./cmd/sous | |
 | build-cloud-worker | GOOS=linux CGO_ENABLED=1 go build -trimpath -tags sous_linux_worker -ldflags "-s -w" -o "$WOK_OUT/linux-worker/sous" ./cmd/sous | echo build-cloud-worker requires Linux amd64 or arm64 and a C compiler for the target |
 | build-ec2-driver | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver | set GOOS=linux&& set GOARCH=amd64&& set CGO_ENABLED=0&& go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver |
-| build-relay-linux | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$WOK_OUT/linux-amd64/" ./cmd/sous-relay | set GOOS=linux&& set GOARCH=amd64&& set CGO_ENABLED=0&& go build -trimpath -o "$WOK_OUT/linux-amd64/" ./cmd/sous-relay |
 
 ## Conventions
 
 - 桌面本机专用登录只在 `sous hub --app-managed --desktop-native-auth` 启用；登录授权来自继承管道并在回环同源交换为内存会话。与命令行 Passkey、云 Hub、Relay 和沙盒审批分开，见 `docs/api/core-hub-http.md`。
 
-- 本机独立工作区：`sous hub --web-dir <build/web>` 默认监听 `127.0.0.1:8787`，打开启动时输出的 `localhost` 地址或首次注册链接。数据库单独存放，对旧 brain 不双写；`--agent legacy` 显式启用兼容模块；`--agent acp --agent-config <model.yaml>` 显式选择第一方文本 ACP 预览（`sous agent` 子进程、逐回合短时 MCP 工具桥，参见 `docs/guides/local-workspace.md`）。本机工作区不暴露 Node 配对。
-- `sous hosted-hub --config <hosted.yaml>` 启动独立单所有者 HTTPS 工作区。保留原有 Relay 模式。配置、数据目录、HTTPS origin、首个 Passkey 的私有初始化方式见 `docs/guides/hosted-workspace.md`；旧 Node 握手、宿主运维、自动派发和本机沙盒桥不装配。支持选配内置 ACP，不在 Hub 进程内推理。
+- 本机独立工作区：`sous hub --web-dir <build/web>` 默认监听 `127.0.0.1:8787`，打开启动时输出的 `localhost` 地址或首次注册链接。先 `wok build web`，再 `wok dev core`（使用独立的 `.data/dev-workspace`）。默认无主管；`--agent acp --agent-config <model.yaml>` 显式选择第一方文本 ACP（`sous agent` 子进程、逐回合短时 MCP 工具桥，参见 `docs/guides/local-workspace.md`）。
+- `sous hosted-hub --config <hosted.yaml>` 启动独立单所有者 HTTPS 工作区。配置、数据目录、HTTPS origin、首个 Passkey 的私有初始化方式见 `docs/guides/hosted-workspace.md`；不装配宿主运维、自动派发或本机沙盒桥。支持选配内置 ACP，不在 Hub 进程内推理。
 - 托管预览可选装配 `internal/cloudwork`；单独 `sous cloud-worker` 只通过专用 HTTPS 租约 API 与它通信，Mac arm64 参考 worker 与显式构建的 Linux 验收版只用固定架构的离线 Microsandbox；Linux 版要求真实 `/dev/kvm`，本机授权与写回仍只装配到 Apple Silicon。持久化和回收顺序见 `docs/api/core-cloud-work.md`；禁止让旧 Node、任意宿主路径或第三方主管直连执行。
 - `sous cloud-controller` 是独立的托管容量协调进程。配置专用控制面 token、独立引导种子和受信任的厂商驱动；它不拿浏览器、任务或旧 Node 凭据。托管模式与静态参考 worker 的 token 互斥，代次、启动、排空和回收确认由 Hub 持久化；厂商适配契约见 `docs/api/core-cloud-capacity.md`。
+- Sous 云（决策 0035，`docs/api/core-cloud-service.md`，`docs/guides/cloud-service.md`）：服务端 `internal/cloudsvc`（`sous cloud --config`，自己的 `cloud.db`，不走事件日志和工作区迁移；邮箱验证码 / 可选 GitHub、RFC 8628 设备授权、`provider.ServeHTTPBody` 网关按周额度 402/429、收件内容用设备 X25519 公钥 `nacl/box.SealAnonymous` 加密暂存）；桌面端 `internal/cloudlink`（令牌和私钥在 `<data_dir>/cloud-link.json`，0600）和 `hub/cloud_link.go`（`/api/v1/cloud*`，只在桌面装配；「Sous 云」模型由 Hub 在服务端填令牌，复用模型保存流程；收件条目在进程内经 `POST /api/v1/projects/{id}/signals` 导入，接口不在时留在云端重试）。部署文件在 `work/infra/cloud/`。测试：`go test ./internal/cloudsvc/ ./internal/cloudlink/ ./internal/hub/`。
 - EC2 容量驱动由 `build-ec2-driver` 独立构建。`SOUS_EC2_DRIVER_CONFIG` 指定运维配置；新部署显式 `init-ledger`，`status` 只读本地记录，`verify` 只做 AWS 账户、镜像、网络、可用区的只读检查。默认 stdin 模式仅由控制器调用。实机发布门槛见 `docs/guides/ec2-worker.md`。
-- `--desktop-agent-switch` 为独立本机 Hub 装配 `hub.LocalAgents`，只从本机 `SOUS_HOME/supervisor.yaml` 构建内置 ACP 主管；API 只接受目录内的绑定名称与版本。新主管先探测，繁忙时不切，配置快照与代次持久化，不由 Hub 对外通告宿主文件、命令或密钥。
+- `--desktop-agent-switch` 为独立本机 Hub 装配 `hub.LocalAgents`。桌面默认选 ACP，但没有明确应用过模型配置前不启动。`/api/v1/supervisor/model` 只在该装配开放；用近期登录和 CSRF 校验，通过合成探测且不忙后更新固定的 `SOUS_HOME/supervisor.yaml` 与独立本机密钥，再切换绑定。禁止客户端指定文件、命令或环境变量；主管直接连接配置的模型地址，不经 Sous 云；回环模型可用 HTTP，私有网段 IP 须经用户确认（`allow_insecure_lan`）才可用 HTTP，其他模型须用 HTTPS，均不跟随重定向；非回环、非私网的模型请求走 `HTTPS_PROXY` 等代理环境变量。选模型的预设、列表、本机发现和测试错误码见 `docs/api/core-hub-http.md`（`acpagent/model-catalog.go`、`lead-model.go`）。配置和代次固定，已保存的 `legacy` 绑定仍以无主管打开并提示。
+- 负责人（决策 D6，`internal/leadagent`）：桌面绑定 `lead`（默认，界面名「Sous」）、`acp`（高级）、`none`；已保存的 `acp` 绑定启动时迁移为 `lead`（配置指纹不变才连接，见 `hub/lead_binding.go`），桌面表单保存模型后也绑定 `lead`。负责人是进程内的 `supervisor`（`Options.Lead`）：一轮取对话里所有未回复的消息（跨话题，其余话题补一条 `silent`），没有话题和会议工具，空回复存成 `silent`；提示词 `prompts.Lead`，看板走 `Environment` → `prompts.Tail`。工具在 `leadagent/tools.go`（`task_execute` 一轮可派多个，`Index` 按本轮顺序，`SourceSeq` 是 `FirstSeq`；`ask` 写 `kind: ask` 的消息，选项存在 `source.options`、读出时提升为 `options`）；无人参与的回合看不到 `leadagent.HideOnInternal`。模型来自 `acpagent.DesktopProfile.LeadModel`（`cmd/sous/lead_wiring.go`）。
 - 本机执行实验入口 `sous-sandbox`：只接收本机 CLI 或桌面原生窗口的一次性授权；不被旧 daemon、Hub 或外部 WebUI 调用。运行独立无网络 Guest 并生成供本机审阅的结果，不自动写回原项目；`review` / `preview` / `apply` 独立校验审阅版本、授权范围和本机原件。兼容平台与运行方法见 `docs/guides/local-sandbox.md`。
-- 零信任（0.3，`docs/architecture/trust.md`，`work/specs/zero-trust`）：
-  - `internal/trust`：密钥（P-256 签名、X-Wing HPKE）、签名文档、名册、断言校验、通道、配对串、数据密钥。格式和页面的 `apps/web/src/trust` 逐字节一致，改动要同时改两边，并重新生成向量：`SOUS_WRITE_VECTORS=1 go test ./internal/trust -run Vectors` 和 `SOUS_WRITE_VECTORS=1 bun run test`（在 apps/web）。测试里用 `trust/trusttest` 的软件 Passkey。
-  - `internal/relay`（`cmd/sous-relay`）：盲中继。它的检查只是让诚实的中继保持整洁，接收方会再校验一遍。`Tap` / `Inject` / `InjectDoc` 只给测试扮演撒谎的中继用。
-  - `internal/tunnel`：机器连中继的客户端，负责文档校验和持久化（`trust/tunnel.json`，包括见过的通道 id）、通道、link（机器 ↔ 大脑的帧流）和 RPC；`tunnel/tunneltest` 用来在测试里起中继、扮演用户的页面（`World`、`PairPage`）。
-  - `internal/node`：`transport.go`（发行版只走中继；包内测试的 `legacy_transport_test.go` 直连进程内的 Hub）、`trustnode.go`（密钥、配对 `PairRelay`、会话发来的许可和终端输入、审计）、`guard.go`（检查大脑发来的每一帧，`ScopeError` 前缀；关键操作的许可按 `RequestMatch` / `boundArgs` 核对内容，新增关键操作时两处都要补）、`audit.go`。
-  - `internal/brain`：选主、租约、加密快照、在内存监听器上跑 Hub、RPC 和 link 的桥接；`Attach` 在每个 daemon 上运行，名册决定这台能不能当大脑。端到端测试：`e2e_test.go`（全流程和故障切换）、`adversary_test.go`（撒谎的中继）。
-  - `auth.Tunnel`：大脑放进请求 context 的来源（会话 SID、机器 Device、Fresh）。`RequireFresh` 在隧道模式下只认 Fresh。
+- 旧配对、宿主 daemon、盲中继、旧模型装配内部代码仅用于历史协议与行为回归；新版命令和发布不依赖这些运行入口。不要为新工作区恢复旧配对、设备隧道或宿主直跑。保留发布签名验证及兼容已有数据库的已发布迁移。
   - 更新必须带作者离线发布密钥的签名（`internal/update/release.go`，公钥在 `releasekey.go`）；`sous release keygen|sign` 在作者本机运行，私钥不进 CI。
-  - 本地试完整系统：`wok dev core` 起中继，`wok run core relay-init` 拿认领码，`wok dev web` 打开页面完成首次设置；然后 `go run ./cmd/sous pair --home <临时目录> http://127.0.0.1:8788 <配对串>` 和 `go run ./cmd/sous daemon --home <同一目录>`，大脑的模型可以写在 `<目录>/brain.yaml`（例如 `roles: {supervisor: mock/echo}`）。
 
-- 结构：`cmd/sous-relay`（服务器上的中继）、`cmd/sous`（客户端：pair / daemon / trust / brain / release / status / agents / chat / update / service / unpair）是入口；“Hub”的包（下面列的）现在运行在大脑机器的 daemon 里；业务代码都在 `internal/` 下：
   - Hub：event、store、eventlog、effects、provider、supervisor、prompts、tool、auth、httpapi、nodehub（机器、Run、审批、暂停、追加消息、归档、设备令牌接口）、task（任务引擎：状态、派发、按任务选的验收、审批 agent、中断后重试、git 操作、项目顾问、按部署分支自动部署、主管的任务工具、任务和项目接口）、router（选机器和 agent，纯函数）、notify（Web Push、通知设置）、trigger（定时任务、跟进、数据保留）、inspector（巡检 agent）、hub（组装）。
-  - 客户端：node（daemon、持久化的发件箱、Run 执行和恢复、暂停、git 操作、顾问的空闲和恢复、IPC 服务、自更新）、policy（权限分类、模式表、底线规则）、agents（agent 注册表和检测）、acp（ACP 客户端）、workspace（worktree、就地任务的影子仓库快照、diff、commit / merge / push / PR / undo）、ipc（本地 JSON-RPC 的协议和客户端）。
   - Hub 的联网：web（网页抓取和搜索引擎，带内网防护）。
   - Hub 的 MCP：mcp（MCP 客户端、服务管理、主管的 mcp 工具和页面接口）。
   - 两边共用：proto（Hub ↔ Node 帧类型）、project（项目身份和名字规则）、redact（给日志和界面上的文字打码：像密钥的值、名字像凭据的字段）、config、ids、version、update（GitHub Releases：检查、下载、校验、替换）、watchdog（进程内存活检测）。
 - 测试里需要真实的 agent 进程时，用 `internal/acp/acptest` 的假 agent：在测试包的 `TestMain` 里调用 `acptest.RunIfFake()`，再用 `acptest.Command(mode, dir)` 启动（模式：`write` 请求执行命令、`edit` 请求改文件、`floor` 请求 `rm -rf ~`、`slow`、`crash`、`auth`、`nologin`、`loop` 反复调用同一个工具、`reject` 被拒绝后以 cancelled 结束、下一轮换办法写文件、`quota` 只说一句 “Upgrade your plan to continue” 就结束、`noop` 只说一句话就结束（都不调工具）、`answer` 用文字回答（顾问和审查岗位用：先请求读 README.md，问题里有“改一下”时请求改文件，要结论时输出 `{"pass": …}`，`FAKE_ACP_VERDICT=fail` 让它不通过）；环境变量 `FAKE_ACP_LOAD=1` 让它支持 `session/load`，`FAKE_ACP_PROMPTS=<文件>` 把收到的每个 prompt 追加到文件里）。`internal/node/recovery_e2e_test.go` 覆盖巡检暂停、暂停后继续、daemon 重启后恢复会话、中断后带恢复说明重试、`sous chat` 的 IPC。`internal/node/e2e_test.go` 是 Hub + daemon + 假 agent 的端到端测试，`internal/node/task_e2e_test.go` 加上任务引擎、effects、裸仓库 origin 和假 `gh`，跑完整的任务闭环（做完停在分支上，再按要求合并、推送、撤回）；`internal/node/flex_e2e_test.go` 覆盖决策 0022：用户验收和审查岗位验收、就地任务和快照恢复、项目顾问（连续追问、只读、空闲后恢复会话、并行提问共用一个会话、转成任务）、`project_read` 和 `git_status`、开 PR 和丢弃分支；`internal/node/workbench_e2e_test.go` 覆盖工作空间扫描、新建（假 `wok`）和 clone 项目、服务器上的运维任务和岗位选项、部署分支有新提交时自动部署。改动 nodehub、node、acp、proto、task、policy、workspace 之后要跑。
 - 任务的推进都走 effects 队列（`task.advance`、`approve`、`push`，在投影里和事件同一个事务入队），处理函数要幂等：先重新读任务，已经往前走了就什么都不做。
-- 本地试完整闭环、不用真实 agent：`go test -c -o <dir>/fakeagent ./internal/node` 得到假 agent，在 `node.json` 里把一个没有登录检测的 agent（如 `opencode`）覆盖成 `["env", "SOUS_FAKE_ACP_AGENT=1", "FAKE_ACP_MODE=write", "<dir>/fakeagent", "-test.run=^$"]`（顾问用 `FAKE_ACP_MODE=answer` 加 `FAKE_ACP_LOAD=1`）；仓库加一个裸仓库做 origin，要开 PR 时 PATH 前面放一个假 `gh` 脚本（参考 `task_e2e_test.go`），daemon 用同样的 PATH 启动。
-- 远程管理 agent（安装、登录、默认模型和思考强度、API Key、编辑配置文件，见 `docs/decisions/0012`）：Hub 侧在 `nodehub/admin.go`（`node.request` 请求 / 应答和 HTTP 接口），Node 侧在 `node/admin.go`、`node/job.go`（伪终端作业，`aymanbagabas/go-pty`）、`node/files.go`（配置文件读写）。要运行的命令和能编辑的文件只能写在 `internal/agents` 的 `Install`、`Upgrade`、`Login`、`Logout`、`Configs`、`KeyEnv` 里，不要让请求带命令或路径。改这些内置命令前先在真实机器上试。
-- `node.json` 的 `agent_options`（每个新会话的默认选项）、`agent_env`（API Key）、`remote_admin`（`false` 关闭远程管理，只能本地改）。改 node.json 后 `Daemon.apply` 立即生效，只有并发数要重启。
-- Hub 把 `inventory` 解码成 `proto.AgentInfo` 再存，所以给 `AgentInfo` 加字段时 Hub 也要一起更新，否则新字段会被丢掉。
-- 决定 agent 会不会请求权限的会话选项（Kiro 的 `autopilot`）写在 `internal/agents` 的 `AskOptions` / `OpenOptions` 里，由 sous 按权限模式设置，用户不能改。Kiro 还会按 `~/.kiro/settings/permissions.yaml` 自己放行操作。
 - `--home` / `SOUS_HOME` 会转成绝对路径：agent 要求会话的工作目录是绝对路径。
-- 假 agent 加 `FAKE_ACP_OPTIONS=1` 时报告 `configOptions`（model、effort）并接受 `session/set_config_option`，设置记录在 `FAKE_ACP_PROMPTS` 里（`set <id>=<值>`）。`internal/node/admin_e2e_test.go` 覆盖读取选项、默认值套用、API Key、配置文件、伪终端作业和关闭远程管理。
-- `node.json` 的 `policy` 字段配置底线规则：`floor_disabled`、`floor`（替换默认规则）、`extra_floor`（追加），都是 Go 正则。
 - 唯一写入者：领域数据只能通过 `eventlog.Log` 写入（追加事件 + 投影视图 + 入队副作用，一个事务）。不要绕过它直接写 `events` 或视图表。
 - 事件表只追加。`migrations` 只能在末尾追加新版本；已发布的迁移不能修改。
 - 模型提供方实现 `provider.Provider` 并在 `init()` 里 `provider.Register`。新增 kind 时补上用 `httptest` 模拟 SSE 的测试。
-- Hub 的配置（`internal/config`）：大脑用 `config.ForBrain`，读取机器上可选的 `~/.sous/brain.yaml`；`configs/hub.dev.yaml` 只剩 Hub 的包测试和历史参考在用。原来的说明：`configs/hub.dev.yaml` 默认用 OpenCode Go 订阅的 `deepseek-v4.1-flash`（`OPENCODE_API_KEY`），密钥从 `apps/core/.env` 读取（从 `.env.example` 复制，已被 git 忽略，绝不提交）。没有密钥时，把 `roles.supervisor` 改成 `mock/echo` 即可离线使用。`dev: true` 时开放仅限本机回环地址的 `POST /api/v1/auth/dev-login`，生产配置不要开启。
 - 数据目录 `.data/` 和 `bin/` 已被忽略，不要提交。
-- 快照（`internal/brain/snapshot.go`、`cdc.go`）：plain tar → 内容定义切块（gear 哈希，16 KB–256 KB，平均 64 KB）→ 每块 gzip 后用数据密钥封装，块名 `snapshot/c/<HMAC>`；清单 `v: 2` 带 `names`。只上传中继上还没有的块（`Brain.onRelay` 记着最新清单的块），上传后 `blob.keep` 只留最新两份清单的块。仍能恢复 alpha1 的双槽 tar.gz 快照。快照在独立 goroutine 里跑，不挡租约续期。
-- 设备密钥包（决策 0033，`internal/relay/devwrap.go`、`internal/tunnel/devwrap.go`）：中继只对名册里那把 Passkey 的新鲜断言交出 `devwrap`；挑战一次性，存在内存里。
-- 租约变化用“关闭再换新通道”广播（`nodeTrust.leaseMoved` / `leaseChanged`），不要再用单槽通道塞回去：alpha1 那样写，`linkConn.watch` 会反复读到自己塞回的信号，空转占满一个 CPU 核。
-- IPC `status` 带 `relay_url`、`page_url`（名册第一个页面地址）和 `brain`（`leading` / `standby`，`Daemon.SetBrainRole`），给桌面版的托盘用。
-- 运维命令：`sous trust status|reset`、`sous brain import <0.2 的 hub.db>`、`sous release keygen|sign`。
-- 本地试客户端：用 `--home` 指定一个临时目录，避免碰到 `~/.sous`。例如 `go run ./cmd/sous pair http://localhost:8787 <配对码> --home /tmp/sous-node`，然后 `go run ./cmd/sous daemon --home /tmp/sous-node`。在 `node.json` 的 `agents` 字段里可以覆盖某个 agent 的启动命令。
-- opencode 的权限靠 `internal/agents` 里的 `OPENCODE_CONFIG_CONTENT` 设成 `ask`，否则它不经 sous 的策略直接执行。在 `node.json` 里覆盖 opencode 的启动命令时，不要再设 `OPENCODE_CONFIG_CONTENT`（会把这些规则覆盖掉）；选模型用 `["env", "OPENCODE_CONFIG=<含 model 的 json 文件>", "opencode", "acp"]`。
 - 发布：打 `v*` tag 触发 `.github/workflows/release.yml`（macOS runner，交叉编译全部目标），用 `.goreleaser.yaml` 构建并发布到 GitHub Releases；压缩包名必须是 `<二进制>_<版本>_<系统>_<架构>`，`internal/update` 按这个名字找安装包。本地先 `wok build web`，再 `wok run core release-snapshot` 试构建（产物在 `dist/`，已忽略；macOS 上会用本机身份给 darwin 产物签名）。
 - macOS 签名（`docs/guides/macos-signing-and-permissions.md`）：Go 链接器给 darwin 二进制的是 ad-hoc 签名（identifier `a.out`，designated requirement 是 cdhash），每次重建都会让 macOS 的隐私授权（TCC）失效。`build` 和 `dev` 在 macOS 上用 `scripts/sign-darwin.sh` 以本机的自签名身份「Sous Dev Signing」重签（identifier `cc.wxian.<文件名>`），身份用 `wok run core setup-signing` 建一次，放在专用钥匙串 `~/Library/Keychains/sous-signing.keychain-db`。`build` 缺身份时报错（`SOUS_SIGN=auto` 只警告，`SOUS_SIGN=off` 跳过；设了 `CI` 时默认跳过），`dev` 只警告。goreleaser 的 build hook 也调它，在打包前签名。发布 workflow（决策 0026）在 macOS runner 上跑，从仓库 secret `SOUS_SIGN_CERT_P12`、`SOUS_SIGN_CERT_P12_PASSWORD` 把同一个身份导入临时钥匙串，核对 workflow 里写死的 `SOUS_SIGN_CERT_SHA1`，再以 `SOUS_SIGN=require`、`SOUS_SIGN_KEYCHAIN=<临时钥匙串>` 跑 goreleaser；secret 缺失或证书不对时发布失败，不会退回 ad-hoc。secret 用 `sh scripts/export-signing-cert.sh`（口令从 `SOUS_SIGN_CERT_P12_PASSWORD` 读，base64 输出到 stdout）由作者手动导出填写。换证书时要同时改 secret 和 `SOUS_SIGN_CERT_SHA1`。
-- 本地试更新：让 daemon 带上 `SOUS_UPDATE_API=<假的 GitHub API 地址>`，服务端按 `/repos/<owner>/<name>/releases/{latest,tags/<tag>}` 返回 release JSON，资产指向 `dist/` 里的文件。
-- daemon 的本地接口在 `<home>/daemon.sock`：同一个 home 只能跑一个 daemon。`sous chat --home <同一个目录>` 连它。
 - ACP 的通知在读循环里同步处理（保证顺序），通知回调不能阻塞；会阻塞的只有请求（权限）。
-- agent 的会话模式名各家不同：`internal/agents` 的 `AskMode` / `OpenMode` 指定要切到哪个模式（Cursor 是 `agent`，它的 `ask` 是只读问答）；不指定时 `node.pickMode` 按常见的名字猜。
 - 项目对话：`threads.project_id`（迁移 8）非空、`kind: project` 的线程。`store.Threads` 只列一般线程，`ProjectThreads` 列某个项目的，`AllThreads`（跟进用）列全部。主管在项目对话里把 `tool.Turn.ProjectID` 设成这个项目：提示词加“作用域”一节，`Engine.Environment` 只列这个项目和它的未关闭任务，任务工具用 `scopeOf` / `checkScope` 拒绝别的项目（`task_create` 不填项目时用它，`project_create` 和新登记项目直接拒绝）。新加任务工具时记得同样检查作用域。
 - M5（`work/specs/m5-workbench`，`docs/architecture/workbench.md`）：
   - 项目的身份是 `internal/project.Key(远端地址)`（纯函数，Hub 和 Node 共用）；内置项目 `misc`（`project.MiscID`）由 `task.Engine.Seed` 在启动时补上，内置岗位只在第一次启动时创建（`settings.personas_seeded`）。都走事件，不在迁移里插数据。
@@ -95,7 +70,7 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
   - 任务执行中 `next` 记着当前 Run 的用途（`keepNext`），前端据此画阶段。
   - `mock/verdict` 模型回固定的 JSON 结论（验收通过、审批交给用户），离线跑通完整闭环时把 reviewer、approver、inspector 设成它。
 - 项目终端（`docs/decisions/0015`）：Node 侧 `node/shell.go`（`shell.open` / `shell.list`，作业 `kind: shell`，`shell_unix.go` / `shell_windows.go` 选 shell），Hub 侧 `task/workbench_routes.go` 的 `/projects/{id}/shells`。终端属于登录会话：`auth.Owner` 从会话令牌推导 owner，Hub 在所有 `job.*` 请求里带上，Node 用 `job.ownedBy` 检查。打开终端要 `RequireFresh`（15 分钟内验证过 Passkey，否则 401 `reauth`）；已登录时再登录只调用 `store.RefreshSession`，不换会话。`internal/node/shell_e2e_test.go` 覆盖打开、输入、别的会话拿不到、输出不入库、关闭和拒绝的情形。
-- 安全约束（改动前先读 0015）：`/device/ws` 用 `httpapi.deviceEvent` 白名单过滤；新事件类型默认不发给设备令牌。`httpapi.secureHeaders` 给所有回答加 CSP 等头，页面不能有内联脚本（主题脚本在 `web/public/theme-init.js`）。请求体在 `ServeHTTP` 里统一限制 4 MB。`mergeNodeConfig` 里远程编辑 node.json 只能收紧安全设置，加新的安全开关时同样保留磁盘上的值。配对码连续 5 次错误作废全部（`nodehub.takeCode`）。`config.Validate` 拒绝没有 TLS 的非回环 `listen`（`tls_cert` / `tls_key` 或 `insecure_listen`）。
+- 安全约束：`httpapi.secureHeaders` 给所有回答加 CSP 等头，页面不能有内联脚本。请求体在 `ServeHTTP` 里统一限制 4 MB。监听与 `public_url` 必须通过本机/托管配置验证；不要把本机工作区代理到公网。
 - 不预设（决策 0022）：任务分支的起点由调用方给出（`workspace.Start{Branch, From: local|remote}`），`startPoint` 不自己挑分支、也不在失败时退回别的地方；git 操作的分支和远端同样显式给出（`workspace.PushRemote` 只在上游或唯一远端能确定时补上，否则报错）。测试里建任务用 `taskEnv.code` / `taskEnv.general` 写明属性，测试仓库的分支固定是 `main`（`gitRepo`）。主管工具的 schema 里这些参数是必填的，`TestToolsNameTheirChoices`、`prompts.TestSupervisorPromptHasNoPresets` 守着；新加工具或改提示词时不要引入“没说就用 X”。
 - 回合结果（端到端审查 2026-11，`work/specs/e2e-review-2026-11`）：Node 的 `node/outcome.go` 判断工作 Run 是否真的做了事——没有工具调用、没有改动、只说了几句话的回合不算成功（额度、限流、未登录报 `failed` 加 `error_kind`，其余是 `outcome: no_action`）；Hub 把 `no_action` 和“有操作被拒绝、没有改动”的 Run 转成受阻并发跟进，有拒绝的一轮验收不过不自动返工。用户在一个任务里拒绝过的操作，之后人工审批也照办（`task/approve.go` 的 `followUser`）。部署任务跑完后由 Node 执行项目的健康检查（`git.op` 的 `health`，`node/health.go`），通过才记 `project.deployed`；`deployHead` 按提交时间取部署分支的最新提交，取消过的部署不重建。git Run 和等用户审批的 Run 不占机器槽位（`run.takeSlot` / `releaseSlot`，Hub 的 `Busy` 同样不算）。就地任务同一目录同时只跑一个（`Engine.inPlaceHolder`），每个工作 Run 结束时记结束快照（`workspace.MarkEnd`），撤销和提交只动任务改过的文件。Node 发现同一工具连续失败 4 次就报 `run.update` 的 `stuck`，Hub 暂停 Run 并提醒。`project_read` 用 `isGitName` 挡住 `.git` 的各种写法（大小写、末尾的点、8.3 短名），不读 FIFO 等非普通文件。`internal/node/review_fix_e2e_test.go` 覆盖这些行为。
 - 任务的去向（决策 0022）：任务做完就结束（`task.finish`），改动留在分支上（`git_state: unmerged`）或就地；worktree 在分支合并、丢弃、开了 PR 或任务取消后才清理（`worktreeDone`）。git 操作是 `purpose: git` 的 Run（`task/git.go` → `node/gitop.go` → `workspace/gitops.go`），每一步改动走 `run.permit`；工具调用等它结束（`Engine.Git`，最多 `GitWait`），没等到就由 `afterGit` 发汇报。等待靠 `Engine.wait` 和 `onRunEvent`（`run.turn` / `run.ended`）；`nodehub.CreateRun.RunID` 可以预先给出 id，好在启动前就注册等待。
@@ -117,4 +92,7 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 - 决策 0024：主管一轮最多 `supervisor.MaxSteps`（50）次模型调用，倒数第二步的工具结果后附 `wrapUpNote`，同一轮完全相同的工具调用超过 `maxSameCall` 次不再执行（`supervisor/steps_test.go`）。主管的 `machine_look`（`task/look.go`，每轮最多 `maxLooksPerTurn` 次）走 `node.request machine.look`（`node/look.go`）：Node 用 `policy.Judge(role, ModeReadOnly, …)` 判断，另外用 `secretDump` 挡住打印环境变量和 `.env`；Hub 不能放宽。node.json 的 `default_agent`、`disabled_agents`、`custom_agents`（`EffectiveSpecs` 追加成 `agents.Spec{Custom: true}`，名字不合法或和内置重名就跳过并记日志）；`mergeNodeConfig` 让 `custom_agents` 保持磁盘上的值。`review` 不填就是 `none`，`on_fail` 不填就是返工（`advance` 里只有 `ask` 才停下）。`internal/node/agents_e2e_test.go` 覆盖电脑的 agent 设置、模型映射和 `machine.look`；假 agent 用 `FAKE_ACP_OPTION_IDS=<模型 id>,<思考强度 id>` 换选项的 id。
 - `TestCompactionFoldsOldMessages` 的预算很紧：主管提示词再变长几百字就会超过软阈值。加提示词时尽量精简，或者同时调整这个测试。
 
+- 话题与方案（决策 0034，`docs/api/core-topics-plans.md`）：`internal/plans`（领域、负责人工具、接口、分拣定时），事件和常量在 `event/plans.go`，投影和读取在 `store/plans.go`。项目话题是 `topics` 里 `project_id` 非空的行，讨论区是 `kind: topic` 的线程（`meeting_topic` 指向话题，`topicOfMessage` 让里面的消息都归它）；分拣在隐藏的 `kind: triage` 线程里，`supervisor.Options.TriageTools` 让那里只有 `inbox_list` / `signal_triage`、别处没有这两个，分拣线程不受 `MaxAutoTurns` 限制。两种线程都不在 `Threads` / `ProjectThreads` 里。负责人的 `topic_update` / `topic_close` 和主线话题工具同名，负责人回合里走注册表（`supervisor.go` 的 `tr.lead && isTopicTool`）。没有通过方案的工具：通过只来自 `POST /plans/{id}/approve`（`ActorUser`），`plans.Start` 按 `plan.approved` 的序号和任务序号登记助手任务、`External: false`；`plans.TaskPlace` 决定 `task_execute` 的话题和是否要确认。引用 `[#seq]` / `[signal:id]` 由 `checkCitations` 校验。`internal/plans/*_test.go`、`leadagent/topics_test.go` 覆盖这些行为。
 - 系统图在 `internal/sysmap`：新事件类型必须加入 `EventGroups`，新帧必须加入 `FrameDown` 或 `FrameUp`，否则测试失败；新模块加入 `Modules` 并注册快速探针，探针不得执行慢操作。`eventlog.Write` 用 `sysmap.Callers` 同时记下写入方和直接调用它的模块（`call <类型>` 记录，系统页画成两个模块之间的箭头）；新加包时在 `moduleOf` 里归到一个模块，调用栈查找的停止点见 `callersOf` 和它的测试。HTTP 请求的记录按路径带上对话、任务或 Run（`refsOfPath`），机器帧带上 Run 的任务和对话。
+
+- `sous-execution-agent-linux-arm64` is a standalone Guest executable (no credentials or direct provider network in Guest). `autowork` is local managed Desktop only; it reuses the bundled runner and never applies Guest artifacts to the source project.

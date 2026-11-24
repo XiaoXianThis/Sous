@@ -1,0 +1,113 @@
+// sous-execution-agent is a Linux ARM64 guest program, not a host executable.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
+)
+
+func main() {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" || len(os.Args) != 1 {
+		os.Exit(2)
+	}
+	if err := loop(guestwork.Scanner(os.Stdin), os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "isolated agent: no valid completion")
+		os.Exit(1)
+	}
+}
+
+func next(s *bufio.Scanner) (r guestwork.Reply, err error) {
+	if !s.Scan() {
+		return r, io.ErrUnexpectedEOF
+	}
+	err = guestwork.Decode(s.Bytes(), &r)
+	return
+}
+
+func loop(in *bufio.Scanner, out io.Writer) error {
+	initial, err := next(in)
+	if err != nil || initial.Goal == "" || initial.Message != nil {
+		return errors.New("missing guest goal")
+	}
+	if initial.Helper == guestwork.HelperCodex {
+		return runCodex(in, out, initial.Goal)
+	}
+	history := []provider.Message{}
+	for turn := 1; turn <= guestwork.MaxTurns; turn++ {
+		if err := guestwork.Encode(out, guestwork.Request{Kind: "model", Messages: history}); err != nil {
+			return err
+		}
+		reply, err := next(in)
+		if err != nil || reply.Message == nil || reply.Goal != "" || reply.Message.Role != provider.RoleAssistant {
+			return errors.New("invalid model reply")
+		}
+		m := *reply.Message
+		calls := m.ToolCalls()
+		if len(calls) == 0 {
+			text := strings.TrimSpace(m.PlainText())
+			if text == "" {
+				return errors.New("missing result")
+			}
+			if len(text) > 4096 {
+				text = string([]rune(text)[:min(len([]rune(text)), 1000)])
+			}
+			return guestwork.Encode(out, guestwork.Request{Kind: "done", Summary: text})
+		}
+		if len(calls) > 4 {
+			return errors.New("too many tools")
+		}
+		results := provider.Message{Role: provider.RoleTool}
+		for _, c := range calls {
+			var a struct {
+				Command string `json:"command"`
+			}
+			res := provider.ToolResult{CallID: c.ID}
+			if c.Name != "run" || guestwork.Decode(c.Args, &a) != nil || !guestwork.Command(a.Command) {
+				res.Content = "Invalid isolated command"
+				res.IsError = true
+			} else {
+				res.Content, res.IsError = run(a.Command)
+			}
+			results.Parts = append(results.Parts, provider.Part{ToolResult: &res})
+		}
+		history = append(history, m, results)
+	}
+	return errors.New("tool budget exhausted")
+}
+
+type limited struct{ bytes.Buffer }
+
+func (b *limited) Write(p []byte) (int, error) {
+	n := len(p)
+	_, _ = b.Buffer.Write(p[:min(n, 7800-b.Len())])
+	return n, nil
+}
+
+func run(command string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	cmd.Dir = guestwork.Workspace
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"}
+	cmd.WaitDelay = time.Second
+	var out limited
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if err != nil {
+		return fmt.Sprintf("%v\n%s", err, strings.ToValidUTF8(out.String(), "?")), true
+	}
+	return "exit 0\n" + strings.ToValidUTF8(out.String(), "?"), false
+}

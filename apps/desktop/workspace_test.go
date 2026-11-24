@@ -37,12 +37,15 @@ func TestDebugCodeIsShortLivedAndSingleUse(t *testing.T) {
 }
 
 func TestDesktopBridgeAllowsOnlyMainWorkspacePage(t *testing.T) {
+	const localOrigin = "http://localhost:8787"
+	const desktopPage = localOrigin + "/desktop"
+	desktopFrame := func(o *application.OriginInfo) bool { return desktopFrame(o, localOrigin) }
 	for _, source := range []string{desktopPage, desktopPage + "#/tasks"} {
 		if !desktopFrame(&application.OriginInfo{Origin: source, TopOrigin: desktopPage, IsMainFrame: true}) {
 			t.Errorf("rejected workbench %q", source)
 		}
 	}
-	for _, source := range []string{"", "https://example.test/desktop", localOrigin, desktopPage + "?x=1", "wails://localhost/sandbox/index.html", "http://127.0.0.1:8787/desktop", "http://localhost:8787/desk%74op"} {
+	for _, source := range []string{"", "https://example.test/desktop", localOrigin, desktopPage + "?x=1", "wails://localhost/sandbox/index.html", "http://127.0.0.1:8787/desktop", "http://localhost:9999/desktop", "http://localhost:8787/desk%74op"} {
 		if desktopFrame(&application.OriginInfo{Origin: source, IsMainFrame: true}) {
 			t.Errorf("accepted foreign URL %q", source)
 		}
