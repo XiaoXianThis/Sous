@@ -380,7 +380,7 @@ func (h *Hub) Cancel(ctx context.Context, runID, reason string) error {
 	case event.RunStatusQueued:
 		ev := event.New(event.RunEnded, event.ActorUser, r.ThreadID, event.RunEndedPayload{Status: event.RunStatusCancelled, Summary: "派发前已取消"})
 		ev.RunID, ev.TaskID = runID, r.TaskID
-		_, err := h.log.Append(ctx, ev)
+		err := h.appendApprovalEvent(ctx, ev)
 		return err
 	case event.RunStatusRunning:
 		c := h.conn(r.NodeID)
@@ -388,7 +388,7 @@ func (h *Hub) Cancel(ctx context.Context, runID, reason string) error {
 			// The node ends it when it reconnects: it is no longer in resume_runs.
 			ev := event.New(event.RunEnded, event.ActorUser, r.ThreadID, event.RunEndedPayload{Status: event.RunStatusCancelled, Summary: "机器离线时已取消"})
 			ev.RunID, ev.TaskID = runID, r.TaskID
-			_, err := h.log.Append(ctx, ev)
+			err := h.appendApprovalEvent(ctx, ev)
 			return err
 		}
 		c.send(proto.New(proto.TRunCancel, proto.RunCancel{RunID: runID, Reason: reason}))
@@ -444,7 +444,7 @@ func (h *Hub) Pause(ctx context.Context, runID, reason, by string) error {
 	}
 	ev := event.New(event.RunPaused, by, r.ThreadID, event.RunPausePayload{Reason: reason})
 	ev.RunID, ev.TaskID = runID, r.TaskID
-	if _, err := h.log.Append(ctx, ev); err != nil {
+	if err := h.appendApprovalEvent(ctx, ev); err != nil {
 		return err
 	}
 	if c := h.conn(r.NodeID); c != nil {
@@ -543,8 +543,7 @@ func (h *Hub) DecideAs(ctx context.Context, approvalID, optionID, note, by strin
 		if err := w.CheckApprovalDecision(a.ID, optionID, by, limit); err != nil {
 			return err
 		}
-		_, err := w.Append(ev)
-		return err
+		return h.writeApprovalEvent(ctx, w, ev)
 	}); err != nil {
 		return err
 	}
@@ -571,8 +570,7 @@ func (h *Hub) Escalate(ctx context.Context, approvalID, note string) error {
 	ev := event.New(event.ApprovalEscalated, event.ActorApprover, a.ThreadID, event.ApprovalEscalatedPayload{ApprovalID: approvalID, Note: note})
 	ev.RunID = a.RunID
 	ev.TaskID = a.TaskID
-	_, err = h.log.Append(ctx, ev)
-	return err
+	return h.appendApprovalEvent(ctx, ev)
 }
 
 // Busy counts the queued and running runs of a node.

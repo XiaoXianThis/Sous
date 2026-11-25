@@ -7,11 +7,13 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/nodehub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/task"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
@@ -31,11 +33,18 @@ type AgentDeps struct {
 	AutoWork *autowork.Service
 	// Plans is the topics-and-plans domain (decision 0034).
 	Plans *plans.Service
+	// BotPermissions is the shared writer-safe policy resolver for bot mode.
+	BotPermissions func(context.Context, store.Bot) (botchat.BotPerms, error)
+	// BotBridge is assembled before AutoWork recovery in bot mode. The lead
+	// binding only receives its trusted adapters, never the service directly.
+	BotBridge  *autowork.BotBridge
+	beforeBind func(context.Context, string) error
 }
 
 // AgentModule is optional. Without its advisors the task engine uses manual
 // approval/review and the inspector runs its deterministic rules.
 type AgentModule struct {
+	BotChat     bool // this module owns the bot loop, not the legacy listener
 	Name        string
 	Identity    string                      // safe fingerprint of the configuration pinned to this instance
 	Probe       func(context.Context) error // validation with no production data, before the detach barrier

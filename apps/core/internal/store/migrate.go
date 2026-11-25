@@ -638,6 +638,144 @@ CREATE INDEX external_mcp_refresh_by_grant ON external_mcp_spent_refresh(grant_i
  );
  CREATE INDEX plan_comments_plan ON plan_comments(plan_id, created_at);
  `,
+	// 30: bot chat (decision 0038); the opt-in backfill runs at Hub startup.
+	`CREATE TABLE bots (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('supervisor','lead')),
+  project_id TEXT,
+  name TEXT NOT NULL, avatar TEXT NOT NULL DEFAULT '{}', persona TEXT NOT NULL DEFAULT '',
+  perms TEXT NOT NULL, perm_version INTEGER NOT NULL DEFAULT 1,
+  profile_version INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  archived_at INTEGER NOT NULL DEFAULT 0,
+  CHECK((kind='supervisor' AND id='sup' AND project_id IS NULL) OR
+        (kind='lead' AND id<>'sup' AND project_id IS NOT NULL AND project_id<>''))
+);
+CREATE UNIQUE INDEX bots_project ON bots(project_id) WHERE project_id IS NOT NULL;
+CREATE INDEX bots_active ON bots(archived_at,id);
+CREATE TABLE conversations (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('main','topic','agent')),
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id),
+  parent_id TEXT REFERENCES conversations(id), subject_id TEXT,
+  created_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL, archived_at INTEGER NOT NULL DEFAULT 0,
+  CHECK((kind='main' AND parent_id IS NULL AND subject_id IS NULL) OR
+        (kind<>'main' AND parent_id IS NOT NULL AND subject_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX conv_main ON conversations(bot_id) WHERE kind='main';
+CREATE UNIQUE INDEX conv_subject ON conversations(kind,subject_id) WHERE subject_id IS NOT NULL;
+CREATE INDEX conv_list ON conversations(kind,archived_at,last_seq DESC,id);
+CREATE INDEX conv_children ON conversations(parent_id,last_seq DESC,id);
+CREATE TABLE conversation_members (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  participant TEXT NOT NULL, joined_at INTEGER NOT NULL,
+  read_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(conversation_id,participant)
+);
+CREATE INDEX conv_member_lists ON conversation_members(participant,conversation_id);
+CREATE TABLE conversation_legacy_parts (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  kind TEXT NOT NULL CHECK(kind IN ('history','meeting','triage')),
+  position INTEGER NOT NULL CHECK(position>=0),
+  cutoff_seq INTEGER NOT NULL CHECK(cutoff_seq>=0),
+  PRIMARY KEY(conversation_id,thread_id), UNIQUE(conversation_id,position), UNIQUE(thread_id)
+);
+ALTER TABLE messages ADD COLUMN ref_ids TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN original_message_id TEXT REFERENCES messages(id);
+ALTER TABLE messages ADD COLUMN bot_reply_id TEXT REFERENCES messages(id);
+ALTER TABLE messages ADD COLUMN quote_id TEXT REFERENCES messages(id);
+CREATE UNIQUE INDEX messages_handoff_target ON messages(thread_id,original_message_id) WHERE original_message_id IS NOT NULL;
+CREATE INDEX messages_original ON messages(original_message_id) WHERE original_message_id IS NOT NULL;
+CREATE INDEX messages_quote ON messages(quote_id) WHERE quote_id IS NOT NULL;
+CREATE TABLE bot_messages (
+  id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id),
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  message_seq INTEGER NOT NULL UNIQUE, sender TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('chat','info','ask','delegate','report','steer','stop')),
+  origin TEXT NOT NULL CHECK(origin IN ('user','bot','agent','system','legacy')),
+  about TEXT NOT NULL DEFAULT '[]', flags TEXT NOT NULL DEFAULT '{}',
+  urgent INTEGER NOT NULL DEFAULT 0 CHECK(urgent IN (0,1)),
+  wait INTEGER NOT NULL DEFAULT 0 CHECK(wait IN (0,1)),
+  deadline INTEGER, expires_action TEXT,
+  delivery TEXT CHECK(delivery IN ('queue','piggyback','interrupt')),
+  handoff_by TEXT REFERENCES bots(id), delegation_id TEXT REFERENCES bot_delegations(id),
+  client_key TEXT, request_hash TEXT,
+  CHECK(kind<>'ask' OR (deadline IS NOT NULL AND expires_action IS NOT NULL))
+);
+CREATE INDEX bot_messages_conv ON bot_messages(conversation_id,message_seq DESC);
+CREATE INDEX bot_messages_expiry ON bot_messages(deadline,id) WHERE kind='ask';
+CREATE UNIQUE INDEX bot_messages_retry ON bot_messages(sender,client_key) WHERE client_key IS NOT NULL;
+CREATE TABLE bot_inbox (
+  message_id TEXT NOT NULL REFERENCES bot_messages(id),
+  recipient TEXT NOT NULL, copy INTEGER NOT NULL DEFAULT 0 CHECK(copy IN (0,1)),
+  authority TEXT NOT NULL CHECK(authority IN ('instruction','data')),
+  message_seq INTEGER NOT NULL, ready_at INTEGER NOT NULL,
+  state TEXT CHECK(state IN ('sending','delivered','read','replied')),
+  delivered_at INTEGER, read_at INTEGER, replied_at INTEGER,
+  reply_message_id TEXT REFERENCES messages(id), processed_at INTEGER,
+  session_lost INTEGER NOT NULL DEFAULT 0 CHECK(session_lost IN (0,1)),
+  PRIMARY KEY(message_id,recipient),
+  CHECK((copy=1 AND authority='data' AND state IS NULL) OR (copy=0 AND state IS NOT NULL))
+);
+CREATE INDEX bot_inbox_ready ON bot_inbox(recipient,ready_at,message_seq) WHERE processed_at IS NULL;
+CREATE INDEX bot_inbox_unread ON bot_inbox(recipient,message_seq) WHERE copy=0 AND state IN ('sending','delivered');
+CREATE TABLE bot_delegations (
+  id TEXT PRIMARY KEY NOT NULL, issuer TEXT NOT NULL, assignee TEXT NOT NULL,
+  bot_id TEXT NOT NULL REFERENCES bots(id), project_id TEXT NOT NULL,
+  message_id TEXT NOT NULL UNIQUE REFERENCES bot_messages(id),
+  parent_id TEXT REFERENCES bot_delegations(id),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('user_grant','plan_approved','delegate')),
+  source_seq INTEGER NOT NULL REFERENCES events(seq),
+  task_index INTEGER CHECK(task_index>=0),
+  scope TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  closed_at INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL CHECK(state IN ('active','stopped','expired','completed'))
+);
+CREATE INDEX bot_delegations_active ON bot_delegations(bot_id,state,expires_at,id);
+CREATE INDEX bot_delegations_parent ON bot_delegations(parent_id);
+CREATE INDEX bot_delegations_source ON bot_delegations(source_seq);
+CREATE TABLE bot_turns (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  turn_no INTEGER NOT NULL CHECK(turn_no>0), bot_id TEXT NOT NULL REFERENCES bots(id),
+  mode TEXT NOT NULL CHECK(mode IN ('chat','triage')),
+  inputs TEXT NOT NULL, snapshot TEXT NOT NULL, input_seq INTEGER NOT NULL,
+  perm_version INTEGER NOT NULL, binding_version TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('started','done','stopped','blocked')),
+  is_auto INTEGER NOT NULL CHECK(is_auto IN (0,1)), auto_streak INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, ended_at INTEGER, reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(conversation_id,turn_no)
+);
+CREATE UNIQUE INDEX bot_one_running_turn ON bot_turns(bot_id) WHERE state='started';
+CREATE INDEX bot_turns_latest ON bot_turns(bot_id,input_seq DESC,turn_no DESC);
+CREATE TABLE bot_turn_steps (
+  conversation_id TEXT NOT NULL, turn_no INTEGER NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  tool TEXT NOT NULL, args_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('intended','committed','rejected','uncertain')),
+  result TEXT, effect_ref TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(conversation_id,turn_no,ordinal),
+  FOREIGN KEY(conversation_id,turn_no) REFERENCES bot_turns(conversation_id,turn_no)
+);
+CREATE TABLE bot_todos (
+  id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('plan','ask','blocked_change','access')),
+  source_id TEXT NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversations(id),
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  created_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(kind,source_id)
+);
+CREATE INDEX bot_todos_open ON bot_todos(kind,created_at DESC,id) WHERE closed_at=0;
+ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+CREATE INDEX memories_scope_kind ON memories(scope,kind,updated_at DESC);
+ALTER TABLE auto_work ADD COLUMN bot_id TEXT REFERENCES bots(id);
+ALTER TABLE auto_work ADD COLUMN delegation_id TEXT REFERENCES bot_delegations(id);
+ALTER TABLE auto_work ADD COLUMN bot_policy TEXT NOT NULL DEFAULT '{}';
+CREATE INDEX auto_work_bot_state ON auto_work(bot_id,state,created_at,id);
+CREATE UNIQUE INDEX auto_work_delegation ON auto_work(delegation_id) WHERE delegation_id IS NOT NULL;
+ALTER TABLE memories ADD COLUMN scope_explicit INTEGER NOT NULL DEFAULT 0 CHECK(scope_explicit IN (0,1));
+`,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never

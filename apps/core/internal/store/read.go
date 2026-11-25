@@ -5,16 +5,36 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 )
 
-// EventsSince returns stored events with seq > since, oldest first.
+// EventsSince returns stream-visible events with seq > since, oldest first.
+// Filter before LIMIT so pages cannot end early on a run of private events.
 func (s *Store) EventsSince(ctx context.Context, since int64, limit int) ([]event.Event, error) {
+	where := ` AND type NOT GLOB 'bot.*'`
+	args := []any{since}
+	if s.BotChatEnabled() {
+		types := event.PublicBotTypes()
+		where = ` AND (type NOT GLOB 'bot.*' OR type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `))`
+		for _, t := range types {
+			args = append(args, t)
+		}
+	}
+	return s.eventsSince(ctx, where, append(args, limit)...)
+}
+
+// AuditEventsSince is for in-process replay/audit, not a network stream.
+func (s *Store) AuditEventsSince(ctx context.Context, since int64, limit int) ([]event.Event, error) {
+	return s.eventsSince(ctx, "", since, limit)
+}
+
+func (s *Store) eventsSince(ctx context.Context, filter string, args ...any) ([]event.Event, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT seq, id, ts, type, actor, IFNULL(thread_id,''), IFNULL(task_id,''), IFNULL(run_id,''), payload
-		 FROM events WHERE seq > ? ORDER BY seq LIMIT ?`, since, limit)
+		 FROM events WHERE seq > ?`+filter+` ORDER BY seq LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -59,17 +79,17 @@ type Thread struct {
 // Threads lists the general threads (not project chats), the main thread
 // first, then most recently updated.
 func (s *Store) Threads(ctx context.Context) ([]Thread, error) {
-	return s.threads(ctx, `WHERE archived = 0 AND project_id = '' AND kind NOT IN ('meeting', 'topic', 'triage') ORDER BY kind = 'main' DESC, updated_at DESC`)
+	return s.threads(ctx, `WHERE archived = 0 AND project_id = '' AND kind NOT IN ('meeting', 'topic', 'triage', 'bot-main', 'bot-agent') ORDER BY kind = 'main' DESC, updated_at DESC`)
 }
 
 // ProjectThreads lists a project's chats, most recently updated first.
 func (s *Store) ProjectThreads(ctx context.Context, projectID string) ([]Thread, error) {
-	return s.threads(ctx, `WHERE archived = 0 AND project_id = ? AND kind NOT IN ('meeting', 'topic', 'triage') ORDER BY updated_at DESC`, projectID)
+	return s.threads(ctx, `WHERE archived = 0 AND project_id = ? AND kind NOT IN ('meeting', 'topic', 'triage', 'bot-main', 'bot-agent') ORDER BY updated_at DESC`, projectID)
 }
 
 // AllThreads lists every open thread, project chats included.
 func (s *Store) AllThreads(ctx context.Context) ([]Thread, error) {
-	return s.threads(ctx, `WHERE archived = 0 ORDER BY updated_at DESC`)
+	return s.threads(ctx, `WHERE archived = 0 AND kind NOT IN ('bot-main','bot-agent') ORDER BY updated_at DESC`)
 }
 
 const threadCols = `id, title, kind, project_id, created_at, updated_at, archived, parent_thread_id, parent_topic_id, meeting_topic, brief, host, meeting_status`
@@ -158,7 +178,7 @@ func (s *Store) Messages(ctx context.Context, threadID string, before int64, lim
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, thread_id, role, content, error, reply_to, kind, event_seq, created_at, context, attachments, source, tools, topic_id, task_id FROM (
-		   SELECT * FROM messages WHERE thread_id = ? AND event_seq < ? ORDER BY event_seq DESC LIMIT ?
+		   SELECT * FROM messages WHERE thread_id = ? AND event_seq < ?`+s.legacyMessageFilter()+` ORDER BY event_seq DESC LIMIT ?
 		 ) ORDER BY event_seq`, threadID, before, limit)
 	if err != nil {
 		return nil, err
@@ -171,33 +191,41 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
 		var m Message
-		var mctx, atts, source, tools string
-		if err := rows.Scan(&m.ID, &m.ThreadID, &m.Role, &m.Content, &m.Error, &m.ReplyTo, &m.Kind, &m.Seq, &m.CreatedAt, &mctx, &atts, &source, &tools, &m.TopicID, &m.TaskID); err != nil {
+		if err := scanMessage(rows, &m); err != nil {
 			return nil, err
-		}
-		if tools != "" {
-			_ = json.Unmarshal([]byte(tools), &m.Tools)
-		}
-		if source != "" {
-			m.Source = &event.MessageSource{}
-			if json.Unmarshal([]byte(source), m.Source) != nil {
-				m.Source = nil
-			} else if m.Kind == event.KindAsk {
-				m.Options, m.Source = m.Source.Options, nil
-			}
-		}
-		if atts != "" {
-			_ = json.Unmarshal([]byte(atts), &m.Attachments)
-		}
-		if mctx != "" {
-			var c event.MessageContext
-			if json.Unmarshal([]byte(mctx), &c) == nil {
-				m.Context = &c
-			}
 		}
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+func scanMessage(row botRow, m *Message, extra ...any) error {
+	var mctx, atts, source, tools string
+	dest := []any{&m.ID, &m.ThreadID, &m.Role, &m.Content, &m.Error, &m.ReplyTo, &m.Kind, &m.Seq, &m.CreatedAt, &mctx, &atts, &source, &tools, &m.TopicID, &m.TaskID}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
+		return err
+	}
+	if tools != "" {
+		_ = json.Unmarshal([]byte(tools), &m.Tools)
+	}
+	if source != "" {
+		m.Source = &event.MessageSource{}
+		if json.Unmarshal([]byte(source), m.Source) != nil {
+			m.Source = nil
+		} else if m.Kind == event.KindAsk {
+			m.Options, m.Source = m.Source.Options, nil
+		}
+	}
+	if atts != "" {
+		_ = json.Unmarshal([]byte(atts), &m.Attachments)
+	}
+	if mctx != "" {
+		var c event.MessageContext
+		if json.Unmarshal([]byte(mctx), &c) == nil {
+			m.Context = &c
+		}
+	}
+	return nil
 }
 
 type UsageRow struct {
@@ -294,4 +322,13 @@ func (s *Store) UsageByProject(ctx context.Context, t time.Time) ([]UsageProject
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// Legacy loops must not adopt bot inputs from a discussion thread that both
+// modes can read. New callers use the conversation view instead.
+func (s *Store) legacyMessageFilter() string {
+	if s.BotChatEnabled() {
+		return ""
+	}
+	return ` AND NOT EXISTS (SELECT 1 FROM bot_messages bm WHERE bm.id=messages.id)`
 }

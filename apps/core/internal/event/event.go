@@ -58,7 +58,7 @@ const (
 
 // Ephemeral reports whether events of this type are published but never stored.
 func (t Type) Ephemeral() bool {
-	return t == MessageAssistantDelta || t == RunOutput || t == AgentJobOutput || t == MessageSeen
+	return t == MessageAssistantDelta || t == RunOutput || t == AgentJobOutput || t == MessageSeen || t == BotMessageDelta
 }
 
 // Actors.
@@ -218,15 +218,19 @@ const (
 )
 
 type MemoryPayload struct {
-	MemoryID string `json:"memory_id"`
-	Kind     string `json:"kind,omitempty"` // profile / project / lesson / note
-	Content  string `json:"content,omitempty"`
+	MemoryID string  `json:"memory_id"`
+	Kind     string  `json:"kind,omitempty"` // profile / project / lesson / note
+	Content  string  `json:"content,omitempty"`
+	Scope    *string `json:"scope,omitempty"` // nil preserves scope; empty means explicitly global
 }
 
 // CompactedPayload starts a context segment. Messages with seq up to
 // CoversUpTo are represented by Summary; Profile is the snapshot of the
 // user's profile memories the segment shows (formatted, one per item).
 type CompactedPayload struct {
+	// BotChat separates compaction history on a topic backing thread shared
+	// with the legacy path. The stored event keeps that distinction on replay.
+	BotChat     bool     `json:"bot_chat,omitempty"`
 	Segment     int      `json:"segment"`
 	CoversUpTo  int64    `json:"covers_up_to"`
 	Summary     string   `json:"summary"`

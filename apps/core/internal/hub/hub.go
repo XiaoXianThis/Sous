@@ -18,6 +18,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/cloudwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/effects"
@@ -62,6 +63,9 @@ type Hub struct {
 	CloudWork       *cloudwork.Queue
 	AutoWork        *autowork.Service
 	Plans           *plans.Service
+	botPolicy       *botReadPolicy
+	botWake         chan struct{}
+	stopBotPolicy   func()
 	cloud           *cloudLink // desktop Sous cloud link (cloud_link.go)
 	// WatchdogOn makes a stuck process exit so its service manager restarts
 	// it. The sous-hub command turns it on; tests leave it off.
@@ -153,6 +157,11 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		}
 	}
 	h := &Hub{Cfg: cfg, Store: st, lock: lock}
+	defer func() {
+		if err != nil && h.stopBotPolicy != nil {
+			h.stopBotPolicy()
+		}
+	}()
 	h.Log = eventlog.New(st, event.NewBus())
 	if h.Auth, err = auth.New(st, cfg); err != nil {
 		st.Close()
@@ -199,11 +208,14 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	}
 	h.Notifier = &notify.Notifier{Log: h.Log, Sender: &notify.Sender{VAPID: vapid, Subject: pushSubject(cfg)}}
 
+	botOptIn := catalog != nil && catalog.BotChat && cfg.LocalWorkspace && cfg.LocalDesktopAuth && !cfg.HostedWorkspace
 	if catalog != nil && catalog.AutoWork != nil && cfg.LocalWorkspace && cfg.LocalDesktopAuth {
 		h.AutoWork = autowork.New(h.Log, *catalog.AutoWork)
-		if err := h.AutoWork.Recover(context.Background()); err != nil {
-			st.Close()
-			return nil, err
+		if !botOptIn {
+			if err := h.AutoWork.Recover(context.Background()); err != nil {
+				st.Close()
+				return nil, err
+			}
 		}
 	}
 	if h.AutoWork != nil {
@@ -212,6 +224,19 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		h.Plans = plans.New(h.Log, nil)
 	}
 	deps := AgentDeps{Config: cfg, Log: h.Log, Tools: tools, Tasks: h.Tasks, Nodes: h.Nodes, Auth: h.Auth, AutoWork: h.AutoWork, Plans: h.Plans}
+	if botOptIn {
+		h.botPolicy = &botReadPolicy{work: h.AutoWork != nil}
+		deps.BotPermissions = h.botPolicy.resolve
+		deps.beforeBind = h.enableBotChat
+		if h.AutoWork != nil {
+			router := &botchat.Router{Log: h.Log}
+			deps.BotBridge = autowork.NewBotBridge(h.AutoWork, autowork.BotBridgeOptions{
+				Permissions: deps.BotPermissions,
+				Rules:       autowork.NewWorkstationRules(),
+				Router:      router,
+			})
+		}
+	}
 	if cfg.HostedWorkspace && catalog != nil {
 		_ = st.Close()
 		return nil, errors.New("hosted supervisor is operator-configured")
@@ -237,6 +262,23 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 			return nil, errors.New("standalone workspaces only support the bundled ACP supervisor")
 		}
 		h.module = module
+	}
+	if botOptIn {
+		ctx := context.Background()
+
+		if h.AutoWork != nil {
+			if err := h.AutoWork.Recover(ctx); err != nil {
+				st.Close()
+				return nil, err
+			}
+		}
+		if st.BotChatEnabled() {
+			router := botchat.Router{Log: h.Log}
+			if err := router.ReconcileTodos(ctx); err != nil {
+				st.Close()
+				return nil, fmt.Errorf("reconcile bot chat todos: %w", err)
+			}
+		}
 	}
 	h.Tasks.Reviewer, h.Tasks.Approver = h.module.Reviewer, h.module.Approver
 	ic := cfg.Inspector
@@ -339,6 +381,10 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		}
 	}
 	h.HTTP = httpapi.New(cfg, h.Log, h.Auth, routes...)
+	if st.BotChatEnabled() {
+		h.HTTP.BotInboxChanged = func(string) { h.wakeBotDelivery() }
+		h.HTTP.BotPermissions = h.botPolicy.resolve
+	}
 	if h.bindings != nil {
 		h.HTTP.SetAPIFallback(h.bindings)
 	}
@@ -364,6 +410,9 @@ func pushSubject(cfg *config.Hub) string {
 
 // Close releases resources on a Hub that has stopped or was never started.
 func (h *Hub) Close() error {
+	if h.stopBotPolicy != nil {
+		h.stopBotPolicy()
+	}
 	err := h.Store.Close()
 	if h.lock != nil {
 		err = errors.Join(err, h.lock.Close())
@@ -416,9 +465,15 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 		go func() { defer close(autoDone); h.AutoWork.Run(runCtx) }()
 		defer func() { cancel(); <-autoDone }()
 	}
-	plansDone := make(chan struct{})
-	go func() { defer close(plansDone); h.Plans.Run(runCtx) }()
-	defer func() { cancel(); <-plansDone }()
+	if h.Store.BotChatEnabled() {
+		deliveryDone := make(chan struct{})
+		go func() { defer close(deliveryDone); h.runBotDelivery(runCtx) }()
+		defer func() { cancel(); <-deliveryDone }()
+	} else {
+		plansDone := make(chan struct{})
+		go func() { defer close(plansDone); h.Plans.Run(runCtx) }()
+		defer func() { cancel(); <-plansDone }()
+	}
 	if h.module.Start != nil {
 		h.module.Start(runCtx)
 	}

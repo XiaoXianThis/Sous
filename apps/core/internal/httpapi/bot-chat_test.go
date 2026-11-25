@@ -1,0 +1,398 @@
+package httpapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+)
+
+func botEnv(t *testing.T, enabled bool) *env {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cfg := &config.Hub{PublicURL: "http://localhost:8787", Dev: true, DataDir: t.TempDir()}
+	log := eventlog.New(st, event.NewBus())
+	main, err := log.EnsureMainThread(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"p-one", "p-two"} {
+		if _, err := log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: id, Name: "同名 项目"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := log.Append(ctx, event.New(event.MessageUser, event.ActorUser, main, event.MessagePayload{MessageID: "old-msg", Content: "old chat body"})); err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		if err := log.EnableBotChat(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := auth.New(st, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httpapi.New(cfg, log, a)
+	// Device authentication belongs to nodehub. Give the stream an
+	// authenticated test connection here to exercise its narrower visibility.
+	s.DeviceRoutes(func(h http.HandlerFunc) http.HandlerFunc { return a.Require(h).ServeHTTP })
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	jar, _ := cookiejar.New(nil)
+	return &env{srv: srv, client: &http.Client{Jar: jar}, log: log, auth: a, main: main}
+}
+
+func mainBotConversation(t *testing.T, e *env, project string) store.Conversation {
+	t.Helper()
+	ctx := context.Background()
+	b, err := e.log.Store.BotForProject(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.log.Store.BotMainConversation(ctx, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestBotChatFlagAndLegacyPaths(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			e := botEnv(t, enabled)
+			if enabled && e.do(t, "GET", "/api/v1/bots", nil, nil) != 401 {
+				t.Fatal("bot list was not authenticated")
+			}
+			e.login(t)
+			wantList, wantLegacyRead, wantLegacyWrite := 404, 200, 202
+			if enabled {
+				wantList, wantLegacyRead, wantLegacyWrite = 200, 404, 409
+			}
+			if code := e.do(t, "GET", "/api/v1/bots", nil, nil); code != wantList {
+				t.Fatalf("bots: %d", code)
+			}
+			path := "/api/v1/threads/" + e.main + "/messages"
+			if code := e.do(t, "GET", path, nil, nil); code != wantLegacyRead {
+				t.Fatalf("legacy read: %d", code)
+			}
+			if code := e.do(t, "POST", path, map[string]string{"content": "hello"}, nil); code != wantLegacyWrite {
+				t.Fatalf("legacy write: %d", code)
+			}
+			if enabled {
+				c := mainBotConversation(t, e, "")
+				for _, prefix := range []string{"/api/v1/threads/", "/api/v1/device/threads/"} {
+					if code := e.do(t, "GET", prefix+c.ThreadID+"/messages", nil, nil); code != 404 {
+						t.Fatalf("backing thread visible: %d", code)
+					}
+				}
+				if code := e.do(t, "GET", "/api/v1/conversations/"+c.ThreadID+"/messages", nil, nil); code != 404 {
+					t.Fatalf("backing thread accepted as conversation id: %d", code)
+				}
+			}
+		})
+	}
+}
+
+func TestBotChatSendVisibilityPaginationAndRead(t *testing.T) {
+	e := botEnv(t, true)
+	e.login(t)
+	sup, one, two := mainBotConversation(t, e, ""), mainBotConversation(t, e, "p-one"), mainBotConversation(t, e, "p-two")
+	var list struct {
+		Conversations []store.Conversation
+		Next          string `json:"next_cursor"`
+		LastSeq       int64  `json:"last_seq"`
+	}
+	if code := e.do(t, "GET", "/api/v1/conversations?limit=1", nil, &list); code != 200 || len(list.Conversations) != 1 || list.Conversations[0].ID != sup.ID || list.Next == "" || list.LastSeq == 0 {
+		t.Fatalf("conversation list: %d %+v", code, list)
+	}
+	if code := e.do(t, "GET", "/api/v1/conversations?cursor="+url.QueryEscape(list.Next), nil, &list); code != 200 || len(list.Conversations) != 2 || list.Conversations[0].BotID == "sup" {
+		t.Fatalf("conversation cursor: %d %+v", code, list)
+	}
+	path := func(c store.Conversation) string { return "/api/v1/conversations/" + c.ID + "/messages" }
+	var res struct {
+		Error struct {
+			Code       string
+			Candidates []botchat.MentionCandidate
+		}
+	}
+	req := map[string]any{"client_message_id": "client-1", "body": "@同名 项目  原文\n "}
+	if code := e.do(t, "POST", path(sup), req, &res); code != 409 || res.Error.Code != "ambiguous_mention" || len(res.Error.Candidates) != 2 {
+		t.Fatalf("ambiguous mention: %d %+v", code, res)
+	}
+	if !slices.ContainsFunc(res.Error.Candidates, func(m botchat.MentionCandidate) bool { return m.BotID == one.BotID && m.ConversationID == one.ID }) {
+		t.Fatalf("missing stable candidate: %+v", res.Error.Candidates)
+	}
+	req["to"] = "同名 项目"
+	if code := e.do(t, "POST", path(sup), req, nil); code != 400 {
+		t.Fatalf("display name used as to: %d", code)
+	}
+	req["to"] = "bot:" + one.BotID
+	var posted, replay botchat.PostedMessage
+	if code := e.do(t, "POST", path(sup), req, &posted); code != 202 || posted.ConversationID != one.ID || posted.Seq == 0 || posted.ReceiptState != "sending" || posted.Replayed {
+		t.Fatalf("post to selected lead: %d %+v", code, posted)
+	}
+	if code := e.do(t, "POST", path(sup), req, &replay); code != 202 || !replay.Replayed || replay.MessageID != posted.MessageID || replay.Seq != posted.Seq {
+		t.Fatalf("replay: %d %+v", code, replay)
+	}
+	if code := e.do(t, "GET", path(two)+"?around="+posted.MessageID, nil, nil); code != 404 {
+		t.Fatalf("looked up an anchor in another conversation: %d", code)
+	}
+	if code := e.do(t, "POST", path(two), map[string]any{"client_message_id": "client-2", "body": "cross-ref", "refs": []string{posted.MessageID}}, nil); code != 404 {
+		t.Fatalf("accepted cross-conversation ref: %d", code)
+	}
+
+	var page struct {
+		Messages []struct {
+			ID, Body string
+			Seq      int64
+			Receipts []event.BotReceipt
+		}
+		NextBefore string `json:"next_before"`
+	}
+	if code := e.do(t, "GET", path(one)+"?q=原文", nil, &page); code != 200 || len(page.Messages) != 1 || page.Messages[0].Body != req["body"] || len(page.Messages[0].Receipts) != 1 {
+		t.Fatalf("target timeline: %d %+v", code, page)
+	}
+	messageSeq := page.Messages[0].Seq
+	if code := e.do(t, "POST", "/api/v1/conversations/"+two.ID+"/read", map[string]any{"through_seq": messageSeq}, nil); code != 400 {
+		t.Fatalf("accepted foreign read cursor: %d", code)
+	}
+	if code := e.do(t, "POST", "/api/v1/conversations/"+one.ID+"/read", map[string]any{"through_seq": messageSeq}, nil); code != 200 {
+		t.Fatalf("rejected own cursor: %d", code)
+	}
+	if rows, err := e.log.Store.BotMessageRoutes(context.Background(), posted.MessageID); err != nil || len(rows) != 1 || rows[0].Receipt.State != "sending" {
+		t.Fatalf("browser advanced bot's receipt: %+v %v", rows, err)
+	}
+	if code := e.do(t, "GET", path(sup)+"?limit=1", nil, &page); code != 200 || len(page.Messages) != 1 || page.Messages[0].ID != posted.MarkerID || page.NextBefore == "" {
+		t.Fatalf("supervisor marker: %d %+v", code, page)
+	}
+	older := page.NextBefore
+	if code := e.do(t, "GET", path(sup)+"?before="+url.QueryEscape(older), nil, &page); code != 200 || len(page.Messages) != 1 || page.Messages[0].ID != "old-msg" {
+		t.Fatalf("legacy part pagination: %d %+v", code, page)
+	}
+	if code := e.do(t, "GET", path(two)+"?before="+url.QueryEscape(older), nil, nil); code != 400 {
+		t.Fatalf("accepted a foreign pagination cursor: %d", code)
+	}
+	if code := e.do(t, "GET", "/api/v1/todos?limit=1", nil, nil); code != 200 {
+		t.Fatalf("todos: %d", code)
+	}
+	if code := e.do(t, "GET", "/api/v1/bots/"+one.BotID+"/team", nil, nil); code != 200 {
+		t.Fatalf("team: %d", code)
+	}
+}
+
+func TestBotChatTodosUseDomainActionsAndPaging(t *testing.T) {
+	e := botEnv(t, true)
+	e.login(t)
+	ctx := context.Background()
+	c := mainBotConversation(t, e, "")
+	router := botchat.Router{Log: e.log}
+	var first, second botchat.PostedMessage
+	_, err := e.log.Write(ctx, func(w *store.Writer) error {
+		ask := func(body string) (botchat.PostedMessage, error) {
+			return router.AppendOutput(ctx, w, botchat.Output{ConversationID: c.ID, Actor: botchat.Actor{Kind: botchat.ActorBot, ID: c.BotID},
+				To: "user", Kind: botchat.KindAsk, Body: body, Deadline: time.Now().Add(time.Hour).UnixMilli(), OnExpire: "close"})
+		}
+		var err error
+		if first, err = ask("first question"); err != nil {
+			return err
+		}
+		second, err = ask("second question")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Todos  []botchat.Todo
+		Counts map[string]int
+		Next   string `json:"next_cursor"`
+	}
+	path := "/api/v1/todos?kind=ask&limit=1"
+	if code := e.do(t, "GET", path, nil, &page); code != 200 || page.Counts["ask"] != 2 || page.Next == "" || len(page.Todos) != 1 ||
+		page.Todos[0].Action.Type != "reply" || page.Todos[0].Action.ObjectID != page.Todos[0].MessageID || page.Todos[0].Deadline <= 0 {
+		t.Fatalf("todo first page: %d %+v", code, page)
+	}
+	id := page.Todos[0].MessageID
+	if code := e.do(t, "GET", path+"&cursor="+url.QueryEscape(page.Next), nil, &page); code != 200 || len(page.Todos) != 1 || page.Todos[0].MessageID == id {
+		t.Fatalf("todo second page: %d %+v", code, page)
+	}
+	if code := e.do(t, "POST", "/api/v1/conversations/"+c.ID+"/messages", map[string]string{
+		"client_message_id": "answer-a-question", "body": "answer", "reply_to_id": first.MessageID,
+	}, nil); code != 202 {
+		t.Fatalf("reply: %d", code)
+	}
+	if code := e.do(t, "GET", path, nil, &page); code != 200 || page.Counts["ask"] != 1 || len(page.Todos) != 1 || page.Todos[0].MessageID != second.MessageID {
+		t.Fatalf("closed todo was still visible: %d %+v", code, page)
+	}
+}
+
+func botSocket(t *testing.T, ctx context.Context, e *env, path string) *websocket.Conn {
+	t.Helper()
+	u, _ := url.Parse(e.srv.URL)
+	h := http.Header{"Origin": {"http://localhost:8787"}}
+	for _, c := range e.client.Jar.Cookies(u) {
+		h.Add("Cookie", c.Name+"="+c.Value)
+	}
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(e.srv.URL, "http")+path, &websocket.DialOptions{HTTPHeader: h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	return conn
+}
+
+func TestBotChatWebSocketWhitelist(t *testing.T) {
+	e := botEnv(t, true)
+	e.login(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := mainBotConversation(t, e, "")
+	var posted botchat.PostedMessage
+	if code := e.do(t, "POST", "/api/v1/conversations/"+c.ID+"/messages", map[string]string{"client_message_id": "ws-one", "body": "ws private body"}, &posted); code != 202 {
+		t.Fatalf("post: %d", code)
+	}
+	page := botSocket(t, ctx, e, "/ws?since=0")
+	device := botSocket(t, ctx, e, "/api/v1/device/ws?since=0")
+	delta := func(conv, text string) event.Event {
+		return event.New(event.BotMessageDelta, event.ActorSupervisor, c.ThreadID, event.BotMessageDeltaPayload{ConversationID: conv, BotID: c.BotID, MessageID: "draft", Text: text})
+	}
+	// A subscription can finish its backlog concurrently. Emit several
+	// times until the ephemeral draft is observed; no sleeps select order.
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				e.log.Emit(delta("missing", "not visible"))
+				e.log.Emit(delta(c.ID, "live draft"))
+			}
+		}
+	}()
+	seen := false
+	var last int64
+	for {
+		_, raw, err := page.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev event.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type.IsBot() && !ev.Type.BotPublic() || ev.Type == event.MessageUser || ev.Type == event.MessageAssistant ||
+			strings.Contains(string(raw), "request_hash") || strings.Contains(string(raw), "not visible") || strings.Contains(string(raw), "ws private body") {
+			t.Fatalf("private event: %s", raw)
+		}
+		if ev.Seq != 0 {
+			if ev.Seq <= last {
+				t.Fatalf("out-of-order replay: %d after %d", ev.Seq, last)
+			}
+			last = ev.Seq
+		}
+		if ev.Type == event.BotMessageCreated && ev.Seq == posted.Seq {
+			seen = true
+		}
+		if ev.Type == event.BotMessageDelta {
+			if !seen || ev.Seq != 0 {
+				t.Fatalf("draft/replay: seen=%v event=%+v", seen, ev)
+			}
+			break
+		}
+	}
+	// Publish a legitimate device event as a sentinel after the filtered
+	// history, then assert no bot namespace or backing-thread event led it.
+	out, err := e.log.Append(ctx, event.New(event.ThreadCreated, event.ActorUser, "unmanaged", event.ThreadCreatedPayload{Kind: "chat", Title: "sentinel"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, raw, err := device.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev event.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type.IsBot() || ev.ThreadID == c.ThreadID || ev.ThreadID == e.main {
+			t.Fatalf("device received bot chat: %s", raw)
+		}
+		if ev.Seq == out[0].Seq {
+			break
+		}
+	}
+}
+
+// A high bus notification may arrive while a lower committed event was not
+// broadcast. Both must be sent, in database order.
+func TestBotChatWebSocketScansCommittedGap(t *testing.T) {
+	e := botEnv(t, true)
+	e.login(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	last, err := e.log.Store.LastSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := botSocket(t, ctx, e, "/ws?since="+strconv.FormatInt(last, 10))
+	appendThread := func(id string) event.Event {
+		return event.New(event.ThreadCreated, event.ActorUser, id, event.ThreadCreatedPayload{Kind: "chat", Title: id})
+	}
+	next := func() event.Event {
+		t.Helper()
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev event.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+	if _, err := e.log.Append(ctx, appendThread("ready")); err != nil {
+		t.Fatal(err)
+	}
+	if ev := next(); ev.ThreadID != "ready" {
+		t.Fatalf("did not subscribe: %+v", ev)
+	}
+	if _, _, err := e.log.Store.Write(ctx, func(w *store.Writer) error {
+		_, err := w.Append(appendThread("not-broadcast"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.log.Append(ctx, appendThread("wake")); err != nil {
+		t.Fatal(err)
+	}
+	first, second := next(), next()
+	if first.ThreadID != "not-broadcast" || second.ThreadID != "wake" || first.Seq >= second.Seq {
+		t.Fatalf("lost or reordered committed event: %+v %+v", first, second)
+	}
+}

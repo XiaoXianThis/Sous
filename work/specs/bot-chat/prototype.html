@@ -1,0 +1,1054 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sous</title>
+<style>
+:root {
+  /* Light, after Cursor Light: gray chrome, near-white content, white cards. */
+  --rail: #f3f3f3;
+  --bg: #fcfcfc;
+  --chrome: #f3f3f3;
+  --panel: #ffffff;
+  --raised: #ffffff;
+  --sunken: #f3f3f3;
+  --hover: rgb(20 20 20 / .06);
+  --line: rgb(20 20 20 / .08);
+  --line-strong: rgb(20 20 20 / .14);
+  --text: rgb(20 20 20 / .92);
+  --muted: rgb(20 20 20 / .7);
+  --faint: rgb(20 20 20 / .6); /* 4.5:1 on white for small text (review 4.25) */
+  --accent: #2f8ad4;
+  --accent-text: #ffffff;
+  --brand: #1a1a1a;
+  /* Status is black, white and gray: weight and fill, not hue. Blue is only --accent. */
+  --warm: var(--text);
+  --danger: var(--text);
+  --done: var(--faint);
+  --ok: var(--muted);
+  --online: #34c759;
+  --info: var(--text);
+  --user-bubble: #ececec;
+  --user-text: rgb(20 20 20 / .92);
+  --link: var(--accent);
+  /* Neutral fill for icon tiles (settings list, misc project). */
+  --tile: #8a8d93;
+  --code-inline: rgb(20 20 20 / .06);
+  --shadow-sm: 0 0 0 1px var(--line);
+  --shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(20 20 20 / .04);
+  --shadow-lg: 0 0 0 1px var(--line-strong), 0 24px 60px -12px rgb(20 20 20 / .22);
+  --radius: 14px;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --item-h: 44px;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  /*
+   * Liquid Glass (phones): a translucent layer that floats over the content.
+   * --glass is its tint, --glass-hi the lit rim, --glass-lo the sheen on top,
+   * --glass-sel the lens behind a selected item inside a glass bar.
+   */
+  --glass: rgb(255 255 255 / .6);
+  --glass-thick: rgb(250 250 250 / .84);
+  --glass-hi: rgb(255 255 255 / .95);
+  --glass-lo: rgb(255 255 255 / .35);
+  --glass-rim: rgb(20 20 20 / .08);
+  --glass-shadow: 0 12px 32px -12px rgb(20 20 20 / .24), 0 2px 8px -3px rgb(20 20 20 / .1);
+  --glass-sel: rgb(20 20 20 / .07);
+  --glass-filter: blur(16px) saturate(1.9) brightness(1.05);
+  /* The bottom safe area; 0 while the keyboard covers it (html.kb-open). */
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-t: env(safe-area-inset-top, 0px);
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+:root.kb-open { --safe-b: 0px; }
+/* Dark, after Cursor Dark. The theme is set on <html data-theme> by src/lib/theme.ts. */
+:root[data-theme='dark'] {
+  --rail: #141414;
+  --bg: #181818;
+  --chrome: #141414;
+  --panel: #1e1e1e;
+  --raised: #232323;
+  --sunken: #141414;
+  --hover: rgb(228 228 228 / .07);
+  --line: rgb(228 228 228 / .08);
+  --line-strong: rgb(228 228 228 / .15);
+  --text: rgb(228 228 228 / .92);
+  --muted: rgb(228 228 228 / .72);
+  --faint: rgb(228 228 228 / .56); /* 4.5:1 on the dark panel and sunken */
+  --accent: #79bff0;
+  --accent-text: #0f1a24;
+  --brand: #2a2a2a;
+  --warm: var(--text);
+  --danger: var(--text);
+  --done: var(--faint);
+  --ok: var(--muted);
+  --online: #30d158;
+  --info: var(--text);
+  --user-bubble: #2c2c2c;
+  --user-text: rgb(228 228 228 / .94);
+  --link: var(--accent);
+  --tile: #4a4b4f;
+  --code-inline: rgb(228 228 228 / .09);
+  --shadow-sm: 0 0 0 1px var(--line);
+  --shadow: 0 0 0 1px var(--line);
+  --shadow-lg: 0 0 0 1px var(--line-strong), 0 30px 70px -10px rgb(0 0 0 / .7);
+  --glass: rgb(44 44 46 / .52);
+  --glass-thick: rgb(30 30 32 / .86);
+  --glass-hi: rgb(255 255 255 / .3);
+  --glass-lo: rgb(255 255 255 / .07);
+  --glass-rim: rgb(0 0 0 / .55);
+  --glass-shadow: 0 12px 32px -10px rgb(0 0 0 / .65), 0 2px 8px -3px rgb(0 0 0 / .45);
+  --glass-sel: rgb(255 255 255 / .12);
+  --glass-filter: blur(16px) saturate(1.6) brightness(.92);
+  color-scheme: dark;
+}
+:root {
+  --tabbar-h: 62px;
+  --tabbar-bottom: max(10px, calc(var(--safe-b) - 10px));
+  --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-bottom) + 14px);
+}
+:root {
+  --r-ctl: 6px;
+  --r-card: 10px;
+  --r-pop: 14px;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --scrim: rgb(20 20 20 / .32);
+  --rail-w: 56px;
+  --list-w: 264px;
+  --team-w: 300px;
+  --bar-h: 48px;
+}
+:root[data-theme='dark'] { --scrim: rgb(0 0 0 / .5); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+body { background: var(--bg); color: var(--text); font: 400 13px/20px var(--font); font-variant-numeric: tabular-nums; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { padding: 0; border: 0; background: none; cursor: pointer; text-align: inherit; }
+button:disabled { cursor: default; color: var(--faint); }
+input, textarea, select { min-width: 0; }
+input::placeholder, textarea::placeholder { color: var(--faint); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+p, h1, h2, h3, pre { margin: 0; }
+h1, h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
+strong, h3 { font-size: inherit; font-weight: 600; }
+small, .fine { color: var(--faint); font-size: 11px; line-height: 16px; }
+.aux { color: var(--muted); font-size: 12px; line-height: 18px; }
+.mono, code, pre { font-family: var(--font-mono); font-size: 12px; }
+.ell { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grow { flex: 1; min-width: 0; }
+.inline { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
+.i { display: inline-block; flex: none; vertical-align: middle; width: 16px; height: 16px; fill: none; stroke-width: 1.8; }
+.i.small { width: 12px; height: 12px; stroke-width: 2; }
+.i.medium { width: 14px; height: 14px; stroke-width: 2; }
+.i.large { width: 20px; height: 20px; stroke-width: 1.6; }
+.card { border-radius: var(--r-card); background: var(--panel); box-shadow: var(--shadow-sm); }
+.icon-btn { display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: var(--r-ctl); color: var(--muted); }
+.icon-btn:hover, .btn:not(.primary):enabled:hover { background: var(--hover); }
+.btn { display: inline-flex; flex: none; align-items: center; justify-content: center; min-height: 28px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); white-space: nowrap; }
+.primary { background: var(--accent); border-color: transparent; color: var(--accent-text); }
+.primary:enabled:hover { filter: brightness(1.06); }
+.primary:disabled { background: var(--sunken); }
+.pill { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px; border-radius: 9999px; background: var(--hover); color: var(--muted); font-size: 11px; line-height: 16px; white-space: nowrap; }
+.field { display: block; height: 28px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); background: var(--bg); padding: 0 8px; }
+.segmented { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px; border-radius: var(--r-ctl); background: var(--sunken); }
+.segmented button { min-height: 24px; border-radius: var(--r-ctl); white-space: nowrap; padding: 0 8px; font-size: 11px; line-height: 16px; color: var(--muted); }
+.segmented button:hover { background: var(--hover); }
+.segmented button[aria-pressed='true'] { color: var(--accent); background: var(--panel); box-shadow: var(--shadow-sm); }
+.scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+
+.shell { position: relative; display: flex; height: 100dvh; }
+.rail { width: var(--rail-w); flex: none; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 0; background: var(--rail); border-right: 1px solid var(--line); }
+.rail-item { position: relative; display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-ctl); color: var(--muted); }
+.rail-item:hover { background: var(--hover); }
+.rail-item[aria-current='page'] { background: var(--accent-soft); color: var(--accent); }
+.badge { position: absolute; top: 0; right: 0; display: grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 9999px; background: var(--accent); color: #fff; font-size: 11px; line-height: 16px; font-weight: 600; }
+:root[data-theme='dark'] .unread { color: var(--accent-text); }
+.list, .team { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--chrome); }
+.list { width: var(--list-w); border-right: 1px solid var(--line); }
+.bar { position: relative; display: flex; flex: none; align-items: center; gap: 8px; height: var(--bar-h); min-width: 0; padding: 0 12px; }
+.list-bar { padding: 0 10px; }
+.search { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; background: var(--hover); color: var(--muted); border-radius: var(--r-ctl); }
+.search input { width: 100%; border: 0; background: none; padding: 0; font-size: 12px; outline: none; }
+.search:focus-within { outline: 2px solid var(--accent); }
+.rows { padding: 0 6px 12px; }
+.row { --row-bg: var(--chrome); display: flex; align-items: center; gap: 10px; width: 100%; height: 56px; padding: 0 10px; border-radius: var(--r-card); }
+@media (hover: hover) {
+  .row:hover { --row-overlay: var(--hover); background: var(--hover); }
+}
+@media (min-width: 761px) {
+  .row[aria-current='true'] { --row-bg: var(--panel); --row-overlay: transparent; background: var(--panel); box-shadow: var(--shadow-sm); }
+}
+.row-copy { flex: 1; min-width: 0; }
+.row-line { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.row-line time, .unread { flex: none; }
+.unread { min-width: 20px; justify-content: center; padding: 0 4px; background: var(--accent); color: var(--panel); }
+.pinned-rule { height: 1px; margin: 4px 10px; background: var(--line); }
+.todo-group { margin: 12px 10px 4px; }
+
+.avatar { --av: 24px; position: relative; flex: none; display: inline-grid; place-items: center; width: var(--av); height: var(--av); border-radius: 50%; color: var(--text); background: var(--panel); box-shadow: var(--shadow-sm); font-size: 11px; font-weight: 600; }
+.avatar.list-size { --av: 36px; font-size: 14px; }
+.avatar.header-size { --av: 28px; font-size: 12px; }
+.avatar.supervisor { background: var(--brand); color: #fff; box-shadow: none; }
+.avatar .star { position: absolute; top: -2px; right: -2px; display: grid; place-items: center; width: 12px; height: 12px; color: var(--brand); background: #fff; border-radius: 50%; }
+.star .i { width: 8px; height: 8px; fill: currentColor; }
+.avatar.collab { display: block; background: none; box-shadow: none; }
+.avatar.collab.header-size { width: 40px; }
+.collab > .avatar { position: absolute; top: 0; left: 0; }
+.collab-front { position: absolute; right: -2px; bottom: -2px; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--row-bg, var(--bg)); }
+.collab-front::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: var(--row-overlay, transparent); }
+.avatar.run::after, .ring { border-radius: 50%; border: 2px solid transparent; border-top-color: var(--muted); border-right-color: var(--muted); animation: spin 1.2s linear infinite; }
+.avatar.run::after { content: ''; position: absolute; inset: -4px; }
+.ring { display: inline-block; flex: none; width: 12px; height: 12px; vertical-align: middle; }
+.avatar.wait::after { content: ''; position: absolute; right: 0; bottom: 0; width: 8px; height: 8px; background: var(--accent); border-radius: 50%; box-shadow: 0 0 0 2px var(--row-bg, var(--chrome)); }
+.avatar.agent { --av: 20px; border-radius: calc(var(--av) * .25); background: #fff; box-shadow: var(--shadow-sm); }
+.avatar.agent svg { width: 68%; height: 68%; filter: grayscale(1); }
+
+.chat { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+.chat-header { border-bottom: 1px solid var(--line); padding: 0 12px; }
+.chat-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.chat-title:hover strong, .crumb:hover { text-decoration: underline; }
+.chat-title strong, .crumbs strong { font-size: 14px; line-height: 20px; }
+.chat-actions { display: flex; align-items: center; gap: 4px; }
+.crumbs { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.crumb { white-space: nowrap; }
+.phone-only { display: none; }
+.timeline { flex: 1; }
+.messages { width: 100%; max-width: 760px; padding: 16px 20px 8px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+.event { display: flex; align-items: center; gap: 12px; }
+.event::before, .event::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.handoff { align-self: center; height: 24px; padding: 0 12px; font-size: 12px; }
+.handoff:hover { background: var(--line-strong); }
+.user-message { align-self: flex-end; max-width: 72%; min-width: 0; }
+.user-bubble { border-radius: var(--r-card); background: var(--user-bubble); color: var(--user-text); padding: 8px 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.receipt { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 4px; }
+.bot-message { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.has-avatar { margin-top: 8px; }
+.bot-message.no-avatar { padding-left: 28px; }
+.bot-message + .user-message { margin-top: 8px; }
+.bubble { position: relative; max-width: 100%; min-width: 0; padding: 8px 12px; overflow-wrap: anywhere; }
+.bubble.typed > p { padding-right: 20px; }
+.message-type { position: absolute; top: 8px; right: 8px; color: var(--faint); }
+.instruction { margin-top: 4px; }
+.delegate { display: grid; gap: 4px; margin-top: 8px; padding: 8px; background: var(--sunken); border-radius: var(--r-ctl); }
+.delegate blockquote { margin: 0; padding-left: 8px; border-left: 2px solid var(--line-strong); color: var(--muted); }
+.aligned { margin-left: 32px; width: min(calc(100% - 32px), 440px); }
+.thread-strip { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; background: var(--sunken); border-radius: var(--r-ctl); font-weight: 500; }
+.thread-strip:hover { box-shadow: var(--shadow-sm); }
+.thread-strip .thread-status { flex: none; margin-left: auto; }
+.message-card { padding: 12px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.message-card .actions { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+.message-card .answer { display: flex; gap: 8px; margin-top: 4px; }
+.warning { display: flex; align-items: center; gap: 4px; margin-left: 32px; color: var(--muted); }
+.message-card[id], .user-message[id], .handoff[id] { scroll-margin: 12px; }
+.tool-fold { margin-left: 28px; }
+.tool-fold summary { cursor: pointer; }
+.tool-fold[open] summary { margin-bottom: 4px; }
+.tool-fold ul { margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+.new-message { animation: message-in 120ms ease-out both; }
+.located { animation: locate 1.2s ease-out both; }
+
+.composer { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; margin: 12px 16px 16px; padding: 8px 12px; border-radius: var(--r-pop); background: var(--panel); box-shadow: var(--shadow-sm); }
+.composer > :first-child, .attachment-name { grid-column: 1 / -1; }
+.composer textarea { width: 100%; height: 32px; padding: 6px 0 0; border: 0; background: transparent; resize: none; }
+.composer textarea:focus { outline: none; }
+.composer:has(textarea:focus) { outline: 1px solid var(--line-strong); }
+.compose-tools { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.compose-tools .segmented { margin-right: 4px; }
+.send { width: 32px; height: 32px; border-radius: 50%; }
+.send:enabled:hover { background: var(--accent); }
+.attachment-name { overflow-wrap: anywhere; }
+
+.team { width: var(--team-w); border-left: 1px solid var(--line); }
+.team-body { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 4px 12px 12px; }
+.mini-scene { position: relative; display: grid; place-items: center; width: 100%; height: 136px; flex: none; }
+.mini-scene svg.illustration { width: 100%; height: 100%; padding: 12px 32px; }
+.mini-scene .caption { position: absolute; bottom: 8px; left: 12px; }
+.mini-scene .expand { position: absolute; top: 8px; right: 8px; }
+.slots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.slot { display: grid; grid-template-columns: 20px minmax(0, 1fr); grid-template-rows: 20px 16px; align-content: center; align-items: center; column-gap: 8px; min-width: 0; height: 48px; padding: 8px; }
+.slot:hover:not(.empty), .profile-link:hover, .mini-scene:hover { outline: 1px solid var(--line-strong); outline-offset: -1px; }
+.slot .aux { font-weight: 600; color: var(--text); }
+.slot small { grid-column: 1 / -1; white-space: nowrap; }
+.slot.empty { grid-template: 1fr / 1fr; place-items: center; border-radius: var(--r-card); border: 1px dashed var(--line-strong); color: var(--faint); }
+.slot.empty:hover { background: var(--hover); box-shadow: none; }
+.quota { display: grid; grid-template-columns: 96px minmax(0, 1fr) 64px; align-items: center; gap: 8px; height: 24px; }
+.quota small { text-align: right; white-space: nowrap; }
+.meter { height: 4px; overflow: hidden; border-radius: 9999px; background: var(--sunken); outline: 1px solid var(--line); outline-offset: -1px; }
+.meter > span { display: block; height: 100%; border-radius: inherit; background: var(--muted); }
+.meter.full > span { background: var(--text); }
+.profile-link { display: flex; flex: none; align-items: center; gap: 8px; margin-top: auto; min-height: 40px; padding: 0 12px; }
+.scene { flex: 1; display: grid; place-items: center; text-align: center; }
+.scene .placeholder { display: grid; justify-items: center; gap: 8px; color: var(--faint); }
+.scene .i { width: 28px; height: 28px; }
+
+.dialog { flex-direction: column; width: min(440px, calc(100vw - 32px)); max-width: none; max-height: 80dvh; padding: 0; border: 0; border-radius: var(--r-pop); background: var(--panel); color: var(--text); box-shadow: var(--shadow-lg); }
+.dialog[open] { display: flex; animation: dialog-in 140ms ease-out both; }
+.dialog::backdrop { background: var(--scrim); }
+.dialog.detail { width: min(880px, calc(100vw - 32px)); }
+.dialog.profile { width: min(720px, calc(100vw - 32px)); }
+.dialog .bar { border-bottom: 1px solid var(--line); }
+.dialog .body { min-height: 0; overflow: auto; padding: 16px; }
+.dialog .foot { height: 52px; display: flex; align-items: center; justify-content: space-between; flex: none; gap: 8px; padding: 0 16px; border-top: 1px solid var(--line); }
+.dialog .foot button:only-child { margin-left: auto; }
+.dialog .split { padding: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); overflow: hidden; }
+.file-list { padding: 8px; border-right: 1px solid var(--line); }
+.file-list button { display: flex; width: 100%; gap: 4px; align-items: center; height: 28px; padding: 0 8px; border-radius: var(--r-ctl); }
+.file-list button:hover, .file-list button[aria-current='true'] { background: var(--hover); }
+.file-name { flex: none; white-space: nowrap; font-size: 12px; font-weight: 500; }
+.diff { padding: 12px; }
+.diff-lines { margin-top: 8px; border-radius: var(--r-ctl); overflow: hidden; line-height: 20px; }
+.diff-lines span { display: block; min-height: 20px; padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-lines .removed { background: var(--sunken); color: var(--muted); }
+.diff-lines .added { background: var(--hover); color: var(--text); }
+.profile-tabs button { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.profile-tabs .i { width: 14px; height: 14px; }
+.dialog h2:focus { outline: none; }
+.reordered { animation: reorder 160ms ease-out both; }
+.form-grid, .plan-text { display: grid; gap: 12px; }
+.form-grid label { display: grid; gap: 4px; }
+.form-grid label:not(.choice), .choices legend { font: 600 12px/18px var(--font); color: var(--muted); }
+.form-grid .field { font: 400 13px/20px var(--font); color: var(--text); width: 100%; }
+.form-grid textarea { height: auto; min-height: 72px; padding: 8px; resize: vertical; }
+.choices { display: grid; gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.choices legend { padding: 0; margin-bottom: 4px; }
+.form-grid label.choice { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.choice input { margin: 0; accent-color: var(--accent); }
+.choice input:not(.switch) { width: 16px; height: 16px; }
+.switch { appearance: none; position: relative; width: 28px; height: 16px; border-radius: 9999px; border: 1px solid var(--line-strong); background: var(--sunken); cursor: pointer; }
+.switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+.switch:checked { background: var(--accent); }
+.switch:checked::after { left: 14px; background: var(--accent-text); }
+.notes-area { width: 100%; padding: 8px; min-height: 112px; resize: vertical; }
+.settings-row { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
+.team-sheet { display: none; }
+
+.popup { position: fixed; z-index: 20; width: max-content; max-width: calc(100vw - 16px); padding: 8px; border-radius: var(--r-pop); background: var(--panel); color: var(--text); box-shadow: var(--shadow-lg); }
+.popup button:not(.btn) { display: block; min-height: 28px; width: 100%; padding: 0 8px; border-radius: var(--r-ctl); }
+.popup button:hover { background: var(--hover); }
+.popup .quota { width: 248px; }
+.tip { position: fixed; z-index: 25; pointer-events: none; max-width: min(280px, 100vw - 16px); padding: 4px 8px; border-radius: var(--r-ctl); background: var(--raised); color: var(--muted); box-shadow: var(--shadow-sm); }
+.tabbar { display: none; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@keyframes message-in { from { opacity: 0; transform: translateY(4px); } }
+@keyframes dialog-in { from { opacity: 0; transform: scale(.98); } }
+@keyframes locate { from { background: var(--accent-soft); outline: 4px solid var(--accent-soft); } to { outline: 4px solid transparent; } }
+@keyframes push-in { from { transform: translateX(100%); } }
+@keyframes reorder { from { transform: translateY(var(--from-y)); } }
+
+@media (min-width: 1100px) { .chat { min-width: 480px; } }
+@media (min-width: 761px) and (max-width: 900px) {
+  .shell:has(.team:not([hidden])) .chat-actions { gap: 0; }
+  .shell:has(.team:not([hidden])) .messages { padding-inline: 12px; }
+  .shell:has(.team:not([hidden])) .aligned { width: 100%; margin-left: 0; }
+  .shell:has(.team:not([hidden])) .composer { grid-template-columns: minmax(0, 1fr); }
+  .shell:has(.team:not([hidden])) .compose-tools { flex-wrap: wrap; }
+  .shell:has(.team:not([hidden])) .chat-header { padding-inline: 4px; }
+  .shell:has(.team:not([hidden])) .crumbs .pill { display: none; }
+}
+@media (max-width: 760px) {
+  .rail, .team, .desktop-only { display: none !important; }
+  .phone-only { display: inline-flex; }
+  .shell { padding-top: var(--safe-t); padding-bottom: var(--tabbar-space); }
+  .shell:has(.composer textarea:focus) { padding-bottom: var(--safe-b); }
+  .shell:has(.composer textarea:focus) .tabbar { display: none; }
+  .list { width: 100%; border: 0; }
+  .list[data-kind='chat'] { background: var(--chrome); }
+  .list-headline { height: var(--bar-h); align-items: center; padding: 0 16px; }
+  .list-headline, .bar h1, .bar h2, .chat-title strong, .crumbs strong { font-size: 17px; line-height: 22px; font-weight: 600; }
+  .chat-header, .chat-title, .chat .crumbs { gap: 4px; }
+  .chat-header .team-trigger { flex: none; }
+  .messages { padding-inline: 20px; }
+  .composer textarea, .field, .form-grid .field, .search input { font-size: 16px; }
+  .composer { grid-template-columns: minmax(0, 1fr); margin-bottom: 0; }
+  .composer .compose-tools { flex-wrap: wrap; }
+  .tabbar { --tabs: 4; display: grid; position: absolute; z-index: 10; left: 18px; right: 18px; bottom: var(--tabbar-bottom); height: var(--tabbar-h); grid-template-columns: repeat(var(--tabs), minmax(0, 1fr)); padding: 4px; border-radius: 9999px; }
+  .tabbar-lens { position: absolute; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / var(--tabs)); border-radius: 9999px; background: var(--glass-sel); transform: translateX(calc(100% * var(--tab-i, 0))); transition: transform .45s cubic-bezier(.3, 1.35, .4, 1); }
+  .tabbar-item { position: relative; z-index: 1; display: grid; align-content: center; justify-items: center; gap: 2px; min-width: 0; border-radius: 9999px; font-size: 11px; line-height: 16px; font-weight: 600; }
+  .tabbar-item[aria-current='page'] { color: var(--accent); }
+  .tabbar-item .badge { right: calc(50% - 22px); top: 2px; }
+  .glass { isolation: isolate; box-shadow: 0 0 0 .5px var(--glass-rim), var(--glass-shadow); }
+  .glass::after { content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none; background: linear-gradient(180deg, var(--glass-lo), transparent 60%), var(--glass); backdrop-filter: var(--glass-filter); }
+  .glass::before { content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none; z-index: 2; background: linear-gradient(135deg, var(--glass-hi), transparent 32%, transparent 68%, color-mix(in srgb, var(--glass-hi) 70%, transparent)); mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+  .dialog:not(.team-sheet) { inset: 0; margin: 0; width: 100%; height: 100dvh; max-height: none; border-radius: 0; background: var(--glass-thick); backdrop-filter: var(--glass-filter); padding: var(--safe-t) 0 var(--safe-b); }
+  .dialog:not(.team-sheet) .body { flex: 1; }
+  .dialog .split { grid-template-columns: clamp(144px, 38%, 220px) minmax(0, 1fr); }
+  .dialog .file-list { padding-inline: 4px; }
+  .dialog .file-list button { padding-inline: 4px; }
+  .dialog .detail-tab { display: none; }
+  .dialog .profile-tabs { display: flex; margin: 0 0 12px; }
+  .team-sheet[open] { inset: auto 0 0; margin: 0; width: 100%; padding-bottom: var(--safe-b); max-height: 80dvh; border-radius: var(--r-pop) var(--r-pop) 0 0; background: var(--glass-thick); backdrop-filter: var(--glass-filter); }
+  .team-sheet .team-body { padding-top: 8px; }
+  .team-sheet .mini-scene { display: none; }
+  .team-sheet .grab { display: block; flex: none; width: 32px; height: 4px; background: var(--line-strong); border-radius: 9999px; margin: 8px auto 0; }
+  .phone-push { animation: push-in 160ms ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; }
+  .located { background: var(--accent-soft); }
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+<!--
+Hugeicons free stroke-rounded icons: Copyright (c) 2025 Hugeicons (MIT).
+Codex mark from @lobehub/icons: Copyright (c) 2023 LobeHub (MIT).
+Claude mark from simple-icons (CC0 1.0 Universal).
+Logos are trademarks of their respective companies and identify those products.
+
+MIT License
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M21.9598 12.9919C21.6856 17.2342 18.3536 20.6134 14.1706 20.8915C13.4574 20.9389 12.7285 21.001 12 21.001C10.4054 21.001 8.95127 20.8637 7.44544 20.2902C7.44544 20.2902 5.56108 21.7589 3.69962 21.4587C3.31009 21.3959 3.11532 21.3644 3.00091 21.1343C2.8865 20.9042 3.00788 20.6756 3.25063 20.2185C3.65964 19.4483 3.92248 18.6737 3.80076 17.8306C3.73703 17.3892 3.50433 16.9974 3.27644 16.6136L3.26529 16.5948C2.62637 15.5188 2.12462 14.2975 2.04024 12.9919C1.98659 12.1617 1.98659 11.3019 2.04024 10.4717C2.31441 6.22935 5.64639 2.85011 9.8294 2.57205C11.2536 2.47738 12.7435 2.47719 14.1706 2.57205C18.3536 2.85011 21.6856 6.22935 21.9598 10.4717C22.0134 11.3019 22.0134 12.1617 21.9598 12.9919Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.75 14.501H15.25M8.75 9.50098H12.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 16V12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.125 8.25H12M12.25 8.25C12.25 8.11193 12.1381 8 12 8C11.8619 8 11.75 8.11193 11.75 8.25C11.75 8.38807 11.8619 8.5 12 8.5C12.1381 8.5 12.25 8.38807 12.25 8.25Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-todo" viewBox="0 0 24 24"><path d="M2.5 12C2.5 7.52166 2.5 5.28249 3.89124 3.89124C5.28249 2.5 7.52166 2.5 12 2.5C16.4783 2.5 18.7175 2.5 20.1088 3.89124C21.5 5.28249 21.5 7.52166 21.5 12C21.5 16.4783 21.5 18.7175 20.1088 20.1088C18.7175 21.5 16.4783 21.5 12 21.5C7.52166 21.5 5.28249 21.5 3.89124 20.1088C2.5 18.7175 2.5 16.4783 2.5 12Z" stroke="currentColor"/><path d="M8 12.5L10.5 15L16 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-ask" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 9.5C9.5 8.11929 10.6193 7 12 7C13.3807 7 14.5 8.11929 14.5 9.5C14.5 10.3569 14.0689 11.1131 13.4117 11.5636C12.7283 12.0319 12 12.6716 12 13.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.125 16.75H12M12.25 16.75C12.25 16.8881 12.1381 17 12 17C11.8619 17 11.75 16.8881 11.75 16.75C11.75 16.6119 11.8619 16.5 12 16.5C12.1381 16.5 12.25 16.6119 12.25 16.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-scene" viewBox="0 0 24 24"><path d="M2.79289 21.2071C3.08579 21.5 3.55719 21.5 4.5 21.5H14.5C15.4428 21.5 15.9142 21.5 16.2071 21.2071M2.79289 21.2071C2.5 20.9142 2.5 20.4428 2.5 19.5V9.5C2.5 8.55719 2.5 8.08579 2.79289 7.79289M2.79289 21.2071L8.79289 15.2071M16.2071 21.2071C16.5 20.9142 16.5 20.4428 16.5 19.5V9.5C16.5 8.55719 16.5 8.08579 16.2071 7.79289M16.2071 21.2071L21.2071 16.2071C21.5 15.9142 21.5 15.4428 21.5 14.5V4.5C21.5 3.55719 21.5 3.08579 21.2071 2.79289M16.2071 7.79289C15.9142 7.5 15.4428 7.5 14.5 7.5H4.5C3.55719 7.5 3.08579 7.5 2.79289 7.79289M16.2071 7.79289L21.2071 2.79289M2.79289 7.79289L7.79289 2.79289C8.08579 2.5 8.55719 2.5 9.5 2.5H19.5C20.4428 2.5 20.9142 2.5 21.2071 2.79289M8.79289 15.2071C9.08579 15.5 9.55719 15.5 10.5 15.5H14M8.79289 15.2071C8.5 14.9142 8.5 14.4428 8.5 13.5V10.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-forward" viewBox="0 0 24 24"><path d="M18.5 12L4.99997 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 18C13 18 19 13.5811 19 12C19 10.4188 13 6 13 6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-note" viewBox="0 0 24 24"><path d="M16.5 2V5M7.5 2V5M12 2V5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 3.5H11C7.70017 3.5 6.05025 3.5 5.02513 4.52513C4 5.55025 4 7.20017 4 10.5V15C4 18.2998 4 19.9497 5.02513 20.9749C6.05025 22 7.70017 22 11 22H13C16.2998 22 17.9497 22 18.9749 20.9749C20 19.9497 20 18.2998 20 15V10.5C20 7.20017 20 5.55025 18.9749 4.52512C17.9497 3.5 16.2998 3.5 13 3.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 15H12M8 11H16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-plan" viewBox="0 0 24 24"><path d="M8.00002 4L8 4.99997C7.99998 5.94279 7.99998 6.4142 8.29287 6.7071C8.58577 7 9.05718 7 10 7L14 7C14.9428 7 15.4142 7 15.7071 6.70711C16 6.41421 16 5.94281 16 5V4" stroke="currentColor" stroke-linejoin="round"/><path d="M14.45 4L13.7149 4.1492C13.7853 4.49569 14.088 4.746 14.4416 4.74995L14.45 4ZM9.54997 4L9.55835 4.74995C9.91188 4.746 10.2146 4.49569 10.285 4.1492L9.54997 4ZM19.1213 4.87868L19.6517 4.34835L19.6517 4.34835L19.1213 4.87868ZM19.1213 21.1213L19.6517 21.6517V21.6517L19.1213 21.1213ZM16 4.01732L16.0226 3.26766C16.0179 3.26752 16.0131 3.26742 16.0084 3.26737L16 4.01732ZM4.87868 4.87868L5.40901 5.40901V5.40901L4.87868 4.87868ZM8 4.01732L7.99162 3.26737C7.98688 3.26742 7.98215 3.26752 7.97741 3.26766L8 4.01732ZM14.45 4L15.185 3.8508C14.8838 2.36703 13.5732 1.25 12 1.25V2V2.75C12.8457 2.75 13.5529 3.35073 13.7149 4.1492L14.45 4ZM12 2V1.25C10.4268 1.25 9.11615 2.36703 8.81496 3.8508L9.54997 4L10.285 4.1492C10.4471 3.35073 11.1542 2.75 12 2.75V2ZM20 10H20.75C20.75 8.60699 20.7516 7.48678 20.6335 6.60825C20.5125 5.70814 20.2536 4.95027 19.6517 4.34835L19.1213 4.87868L18.591 5.40901C18.8678 5.68577 19.0482 6.07435 19.1469 6.80812C19.2484 7.56347 19.25 8.56458 19.25 10H20ZM20 16H20.75V10H20H19.25V16H20ZM20 16H19.25C19.25 17.4354 19.2484 18.4365 19.1469 19.1919C19.0482 19.9257 18.8678 20.3142 18.591 20.591L19.1213 21.1213L19.6517 21.6517C20.2536 21.0497 20.5125 20.2919 20.6335 19.3918C20.7516 18.5132 20.75 17.393 20.75 16H20ZM14 22V22.75C15.393 22.75 16.5132 22.7516 17.3918 22.6335C18.2919 22.5125 19.0497 22.2536 19.6517 21.6517L19.1213 21.1213L18.591 20.591C18.3142 20.8678 17.9257 21.0482 17.1919 21.1469C16.4365 21.2484 15.4354 21.25 14 21.25V22ZM16 4.01732L15.9774 4.76698C17.5421 4.81413 18.1804 4.99842 18.591 5.40901L19.1213 4.87868L19.6517 4.34835C18.7796 3.47633 17.5648 3.31413 16.0226 3.26766L16 4.01732ZM10 22V22.75H14V22V21.25H10V22ZM10 22V21.25C8.56458 21.25 7.56347 21.2484 6.80812 21.1469C6.07434 21.0482 5.68577 20.8678 5.40901 20.591L4.87868 21.1213L4.34835 21.6517C4.95027 22.2536 5.70814 22.5125 6.60825 22.6335C7.48678 22.7516 8.60699 22.75 10 22.75V22ZM4 16H3.25C3.25 17.393 3.24841 18.5132 3.36652 19.3918C3.48754 20.2919 3.74643 21.0497 4.34835 21.6517L4.87868 21.1213L5.40901 20.591C5.13225 20.3142 4.9518 19.9257 4.85315 19.1919C4.75159 18.4365 4.75 17.4354 4.75 16H4ZM4 10H4.75C4.75 8.56458 4.75159 7.56347 4.85315 6.80812C4.9518 6.07435 5.13225 5.68577 5.40901 5.40901L4.87868 4.87868L4.34835 4.34835C3.74643 4.95027 3.48754 5.70814 3.36652 6.60825C3.24841 7.48678 3.25 8.60699 3.25 10H4ZM8 4.01732L7.97741 3.26766C6.43521 3.31413 5.22037 3.47633 4.34835 4.34835L4.87868 4.87868L5.40901 5.40901C5.8196 4.99842 6.4579 4.81413 8.02259 4.76698L8 4.01732ZM4 10H3.25V16H4H4.75V10H4ZM8 4.01732L8.00838 4.76728L9.55835 4.74995L9.54997 4L9.54159 3.25005L7.99162 3.26737L8 4.01732ZM16 4.01732L16.0084 3.26737L14.4583 3.25005L14.45 4L14.4416 4.74995L15.9916 4.76728L16 4.01732Z" fill="currentColor"/><path d="M12 12H16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 17H16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 12H8.01" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 17H8.01" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-report" viewBox="0 0 24 24"><path d="M22 12C22 6.47715 17.5228 2 12 2C6.47715 2 2 6.47715 2 12C2 17.5228 6.47715 22 12 22C17.5228 22 22 17.5228 22 12Z" stroke="currentColor" fill="currentColor"/><path d="M8 12.5L10.5 15L16 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" style="stroke:var(--panel)"/></symbol>
+<symbol id="i-quota" viewBox="0 0 24 24"><path d="M14 6V18C14 18.465 14 18.6975 13.9489 18.8882C13.8102 19.4059 13.4059 19.8102 12.8882 19.9489C12.6975 20 12.465 20 12 20C11.535 20 11.3025 20 11.1118 19.9489C10.5941 19.8102 10.1898 19.4059 10.0511 18.8882C10 18.6975 10 18.465 10 18V6C10 5.53501 10 5.30252 10.0511 5.11177C10.1898 4.59413 10.5941 4.18981 11.1118 4.05111C11.3025 4 11.535 4 12 4C12.465 4 12.6975 4 12.8882 4.05111C13.4059 4.18981 13.8102 4.59413 13.9489 5.11177C14 5.30252 14 5.53501 14 6Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 6V8C21 8.46499 21 8.69748 20.9489 8.88823C20.8102 9.40587 20.4059 9.81019 19.8882 9.94889C19.6975 10 19.465 10 19 10C18.535 10 18.3025 10 18.1118 9.94889C17.5941 9.81019 17.1898 9.40587 17.0511 8.88823C17 8.69748 17 8.46499 17 8V6C17 5.53501 17 5.30252 17.0511 5.11177C17.1898 4.59413 17.5941 4.18981 18.1118 4.05111C18.3025 4 18.535 4 19 4C19.465 4 19.6975 4 19.8882 4.05111C20.4059 4.18981 20.8102 4.59413 20.9489 5.11177C21 5.30252 21 5.53501 21 6Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 6V12C7 12.465 7 12.6975 6.94889 12.8882C6.81019 13.4059 6.40587 13.8102 5.88823 13.9489C5.69748 14 5.46499 14 5 14C4.53501 14 4.30252 14 4.11177 13.9489C3.59413 13.8102 3.18981 13.4059 3.05111 12.8882C3 12.6975 3 12.465 3 12V6C3 5.53501 3 5.30252 3.05111 5.11177C3.18981 4.59413 3.59413 4.18981 4.11177 4.05111C4.30252 4 4.53501 4 5 4C5.46499 4 5.69748 4 5.88823 4.05111C6.40587 4.18981 6.81019 4.59413 6.94889 5.11177C7 5.30252 7 5.53501 7 6Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-bolt" viewBox="0 0 24 24"><path d="M5.22576 11.3294L12.224 2.34651C12.7713 1.64397 13.7972 2.08124 13.7972 3.01707V9.96994C13.7972 10.5305 14.1995 10.985 14.6958 10.985H18.0996C18.8729 10.985 19.2851 12.0149 18.7742 12.6706L11.776 21.6535C11.2287 22.356 10.2028 21.9188 10.2028 20.9829V14.0301C10.2028 13.4695 9.80048 13.015 9.3042 13.015H5.90035C5.12711 13.015 4.71494 11.9851 5.22576 11.3294Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M15.5 12C15.5 13.933 13.933 15.5 12 15.5C10.067 15.5 8.5 13.933 8.5 12C8.5 10.067 10.067 8.5 12 8.5C13.933 8.5 15.5 10.067 15.5 12Z" stroke="currentColor"/><path d="M21.011 14.0965C21.5329 13.9558 21.7939 13.8854 21.8969 13.7508C22 13.6163 22 13.3998 22 12.9669V11.0332C22 10.6003 22 10.3838 21.8969 10.2493C21.7938 10.1147 21.5329 10.0443 21.011 9.90358C19.0606 9.37759 17.8399 7.33851 18.3433 5.40087C18.4817 4.86799 18.5509 4.60156 18.4848 4.44529C18.4187 4.28902 18.2291 4.18134 17.8497 3.96596L16.125 2.98673C15.7528 2.77539 15.5667 2.66972 15.3997 2.69222C15.2326 2.71472 15.0442 2.90273 14.6672 3.27873C13.208 4.73448 10.7936 4.73442 9.33434 3.27864C8.95743 2.90263 8.76898 2.71463 8.60193 2.69212C8.43489 2.66962 8.24877 2.77529 7.87653 2.98663L6.15184 3.96587C5.77253 4.18123 5.58287 4.28891 5.51678 4.44515C5.45068 4.6014 5.51987 4.86787 5.65825 5.4008C6.16137 7.3385 4.93972 9.37763 2.98902 9.9036C2.46712 10.0443 2.20617 10.1147 2.10308 10.2492C2 10.3838 2 10.6003 2 11.0332V12.9669C2 13.3998 2 13.6163 2.10308 13.7508C2.20615 13.8854 2.46711 13.9558 2.98902 14.0965C4.9394 14.6225 6.16008 16.6616 5.65672 18.5992C5.51829 19.1321 5.44907 19.3985 5.51516 19.5548C5.58126 19.7111 5.77092 19.8188 6.15025 20.0341L7.87495 21.0134C8.24721 21.2247 8.43334 21.3304 8.6004 21.3079C8.76746 21.2854 8.95588 21.0973 9.33271 20.7213C10.7927 19.2644 13.2088 19.2643 14.6689 20.7212C15.0457 21.0973 15.2341 21.2853 15.4012 21.3078C15.5682 21.3303 15.7544 21.2246 16.1266 21.0133L17.8513 20.034C18.2307 19.8187 18.4204 19.711 18.4864 19.5547C18.5525 19.3984 18.4833 19.132 18.3448 18.5991C17.8412 16.6616 19.0609 14.6226 21.011 14.0965Z" stroke="currentColor" stroke-linecap="round"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><path d="M4 12C4 8.72077 4 7.08116 4.81382 5.91891C5.1149 5.48891 5.48891 5.1149 5.91891 4.81382C7.08116 4 8.72077 4 12 4C15.2792 4 16.9188 4 18.0811 4.81382C18.5111 5.1149 18.8851 5.48891 19.1862 5.91891C20 7.08116 20 8.72077 20 12C20 15.2792 20 16.9188 19.1862 18.0811C18.8851 18.5111 18.5111 18.8851 18.0811 19.1862C16.9188 20 15.2792 20 12 20C8.72077 20 7.08116 20 5.91891 19.1862C5.48891 18.8851 5.1149 18.5111 4.81382 18.0811C4 16.9188 4 15.2792 4 12Z" stroke="currentColor"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><path d="M17 17L21 21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 11C19 6.58172 15.4183 3 11 3C6.58172 3 3 6.58172 3 11C3 15.4183 6.58172 19 11 19C15.4183 19 19 15.4183 19 11Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-handoff" viewBox="0 0 24 24"><path d="M13 6H8.5C6.01472 6 4 8.01472 4 10.5C4 12.9853 6.01472 15 8.5 15H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 12C17 12 20 14.2095 20 15C20 15.7906 17 18 17 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12.001 4.00101V20.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M20.001 12.001L4.00098 12.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M5 14L8.5 17.5L19 6.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-read" viewBox="0 0 24 24"><path d="M2.5 13.8333L6 17.5L7.02402 16.4272M16.5 6.5L10.437 12.8517" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 13.8333L11 17.5L21.5 6.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-reply" viewBox="0 0 24 24"><path d="M3.99219 10H11.9922C13.8521 10 14.7821 10 15.5451 10.2044C17.6157 10.7592 19.2329 12.3765 19.7877 14.4471C19.9922 15.2101 19.9922 16.1401 19.9922 18" stroke="currentColor" stroke-linecap="round"/><path d="M7.99219 6L6.83839 6.87652C4.94092 8.31801 3.99219 9.03875 3.99219 10C3.99219 10.9612 4.94092 11.682 6.83839 13.1235L7.99219 14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-panel" viewBox="0 0 24 24"><path d="M2 12C2 8.3109 2 6.46633 2.81382 5.1588C3.1149 4.67505 3.48891 4.2543 3.91891 3.91557C5.08116 3.00003 6.72077 3.00003 10 3.00003H14C17.2792 3.00003 18.9188 3.00003 20.0811 3.91557C20.5111 4.2543 20.8851 4.67505 21.1862 5.1588C22 6.46633 22 8.3109 22 12C22 15.6892 22 17.5337 21.1862 18.8413C20.8851 19.325 20.5111 19.7458 20.0811 20.0845C18.9188 21 17.2792 21 14 21H10C6.72077 21 5.08116 21 3.91891 20.0845C3.48891 19.7458 3.1149 19.325 2.81382 18.8413C2 17.5337 2 15.6892 2 12Z" stroke="currentColor"/><path d="M14.5 3.00003L14.5 21" stroke="currentColor" stroke-linejoin="round"/><path d="M18 7.00006H19M18 10.0001H19" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-hourglass" viewBox="0 0 24 24"><path d="M4 3H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.5 3V5.03039C5.5 6.27227 6.07682 7.4437 7.06116 8.20089L12 12L16.9388 8.20089C17.9232 7.44371 18.5 6.27227 18.5 5.03039V3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.5 21V18.9696C5.5 17.7277 6.07682 16.5563 7.06116 15.7991L12 12L16.9388 15.7991C17.9232 16.5563 18.5 17.7277 18.5 18.9696V21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 21H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><path d="M6.00449 12.5V12M18.0045 12.5V12M12.0045 12.5V12M7.00449 12.5C7.00449 11.9477 6.55677 11.5 6.00449 11.5C5.4522 11.5 5.00449 11.9477 5.00449 12.5C5.00449 13.0523 5.4522 13.5 6.00449 13.5C6.55677 13.5 7.00449 13.0523 7.00449 12.5ZM19.0045 12.5C19.0045 11.9477 18.5568 11.5 18.0045 11.5C17.4522 11.5 17.0045 11.9477 17.0045 12.5C17.0045 13.0523 17.4522 13.5 18.0045 13.5C18.5568 13.5 19.0045 13.0523 19.0045 12.5ZM13.0045 12.5C13.0045 11.9477 12.5568 11.5 12.0045 11.5C11.4522 11.5 11.0045 11.9477 11.0045 12.5C11.0045 13.0523 11.4522 13.5 12.0045 13.5C12.5568 13.5 13.0045 13.0523 13.0045 12.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-conflict" viewBox="0 0 24 24"><path d="M13.9248 21H10.0752C5.44476 21 3.12955 21 2.27636 19.4939C1.42317 17.9879 2.60736 15.9914 4.97574 11.9985L6.90057 8.75333C9.17559 4.91778 10.3131 3 12 3C13.6869 3 14.8244 4.91777 17.0994 8.75332L19.0243 11.9985C21.3926 15.9914 22.5768 17.9879 21.7236 19.4939C20.8704 21 18.5552 21 13.9248 21Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 9V13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.125 16.75H12M12.25 16.75C12.25 16.8881 12.1381 17 12 17C11.8619 17 11.75 16.8881 11.75 16.75C11.75 16.6119 11.8619 16.5 12 16.5C12.1381 16.5 12.25 16.6119 12.25 16.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-messages" viewBox="0 0 24 24"><path d="M8 13.0012H16M8 8.00122H12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 18.0012H15C18.2998 18.0012 19.9497 18.0012 20.9749 16.9761C22 15.951 22 14.3011 22 11.0012V9.50122C22 6.20139 22 4.55147 20.9749 3.52635C19.9497 2.50122 18.2998 2.50122 15 2.50122H9C5.70017 2.50122 4.05025 2.50122 3.02513 3.52635C2 4.55147 2 6.20139 2 9.50122V14.0012C2 14.4656 2 14.6978 2.02201 14.8931C2.20484 16.5158 3.48545 17.7964 5.10812 17.9792C5.30344 18.0012 5.53563 18.0012 6 18.0012V20.0819C6 20.9044 6 21.3157 6.26407 21.457C6.52814 21.5983 6.87033 21.3702 7.5547 20.914L12 18.0012Z" stroke="currentColor" stroke-linecap="square" stroke-linejoin="round"/></symbol>
+<symbol id="i-failure" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8V12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.125 15.75H12M12.25 15.75C12.25 15.8881 12.1381 16 12 16C11.8619 16 11.75 15.8881 11.75 15.75C11.75 15.6119 11.8619 15.5 12 15.5C12.1381 15.5 12.25 15.6119 12.25 15.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M8 7L16 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 11L12 11" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 21.5V21C13 18.1716 13 16.7574 13.8787 15.8787C14.7574 15 16.1716 15 19 15H19.5M20 13.3431V10C20 6.22876 20 4.34315 18.8284 3.17157C17.6569 2 15.7712 2 12 2C8.22877 2 6.34315 2 5.17157 3.17157C4 4.34314 4 6.22876 4 10L4 14.5442C4 17.7892 4 19.4117 4.88607 20.5107C5.06508 20.7327 5.26731 20.9349 5.48933 21.1139C6.58831 22 8.21082 22 11.4558 22C12.1614 22 12.5141 22 12.8372 21.886C12.9044 21.8623 12.9702 21.835 13.0345 21.8043C13.3436 21.6564 13.593 21.407 14.0919 20.9081L18.8284 16.1716C19.4065 15.5935 19.6955 15.3045 19.8478 14.9369C20 14.5694 20 14.1606 20 13.3431Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-star" viewBox="0 0 24 24"><path d="M12.7972 2.90494C13.2554 3.57043 13.9479 4.70769 14.6514 6.04507C15.1942 7.07701 15.4657 7.59298 15.8551 7.86959C16.2444 8.14621 16.812 8.2313 17.9472 8.40149C19.5204 8.63736 20.6806 8.89214 21.3467 9.05516C21.735 9.15017 21.9976 9.50036 21.9976 9.9001C21.9976 10.1262 21.9127 10.344 21.7606 10.5113C21.0637 11.2777 20.3487 12.0836 19.4701 12.961C18.605 13.8249 18.1724 14.2569 18.0253 14.7261C17.8781 15.1954 17.9834 15.7792 18.1939 16.9469C18.3735 17.9433 18.5569 19.1306 18.6921 20.4219C18.7528 21.0024 18.2921 21.5 17.7085 21.5C17.6522 21.5 17.5967 21.4962 17.542 21.4824C17.0502 21.3578 15.919 20.7845 14.1246 19.7243C13.0722 19.1025 12.5461 18.7917 11.9993 18.7917C11.4526 18.7917 10.9265 19.1026 9.87427 19.7244C8.08025 20.7845 6.94977 21.3578 6.45797 21.4824C6.40334 21.4962 6.34784 21.5 6.29148 21.5C5.70788 21.5 5.24716 21.0024 5.30793 20.4219C5.44314 19.1306 5.6265 17.9433 5.80612 16.9469C6.01661 15.7792 6.12186 15.1954 5.97471 14.7261C5.82756 14.2569 5.395 13.8249 4.52987 12.961C3.65132 12.0836 2.93633 11.2777 2.23944 10.5113C2.08729 10.344 2.00244 10.1262 2.00244 9.9001C2.00244 9.50036 2.265 9.15017 2.65328 9.05516C3.31945 8.89214 4.4796 8.63736 6.05284 8.40149C7.18801 8.2313 7.75559 8.14621 8.14498 7.86958C8.53437 7.59295 8.80577 7.07698 9.34859 6.04505C10.0521 4.70768 10.7445 3.57044 11.2026 2.90495C11.3825 2.64364 11.6827 2.5 11.9999 2.5C12.3171 2.5 12.6173 2.64364 12.7972 2.90494Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6C15 6 9.00001 10.4189 9 12C8.99999 13.5812 15 18 15 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M12 5.5V19" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 11C18 11 13.5811 5.00001 12 5C10.4188 4.99999 6 11 6 11" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-expand" viewBox="0 0 24 24"><path d="M16.4999 3.26621C17.3443 3.25421 20.1408 2.67328 20.7337 3.26621C21.3266 3.85913 20.7457 6.65559 20.7337 7.5M20.5059 3.49097L13.5021 10.4961" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.26636 16.5001C3.25436 17.3445 2.67343 20.141 3.26636 20.7339C3.85928 21.3268 6.65574 20.7459 7.50015 20.7339M10.502 13.4976L3.49824 20.5027" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18.9991 19L5 5.00098" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 5L5.00092 18.999" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><path d="M20 21.0001C19.713 17.269 16.7289 14.3151 12.995 14.0662L12 13.9999C11.6446 14.0096 11.3134 14.0225 11.0008 14.0378C7.3 14.2192 4.28417 17.3057 4 21.0001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="6.99988" r="4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M18.7088 3.49534C16.8165 2.55382 14.5009 2 12 2C9.4991 2 7.1835 2.55382 5.29116 3.49534C4.36318 3.95706 3.89919 4.18792 3.4496 4.91378C3 5.63965 3 6.34248 3 7.74814V11.2371C3 16.9205 7.54236 20.0804 10.173 21.4338C10.9067 21.8113 11.2735 22 12 22C12.7265 22 13.0933 21.8113 13.8269 21.4338C16.4576 20.0804 21 16.9205 21 11.2371L21 7.74814C21 6.34249 21 5.63966 20.5504 4.91378C20.1008 4.18791 19.6368 3.95706 18.7088 3.49534Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-inbox" viewBox="0 0 24 24"><path d="M2.5 12C2.5 7.52166 2.5 5.28249 3.89124 3.89124C5.28249 2.5 7.52166 2.5 12 2.5C16.4783 2.5 18.7175 2.5 20.1088 3.89124C21.5 5.28249 21.5 7.52166 21.5 12C21.5 16.4783 21.5 18.7175 20.1088 20.1088C18.7175 21.5 16.4783 21.5 12 21.5C7.52166 21.5 5.28249 21.5 3.89124 20.1088C2.5 18.7175 2.5 16.4783 2.5 12Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M21.5 13.5H16.5743C15.7322 13.5 15.0706 14.2036 14.6995 14.9472C14.2963 15.7551 13.4889 16.5 12 16.5C10.5111 16.5 9.70373 15.7551 9.30054 14.9472C8.92942 14.2036 8.26777 13.5 7.42566 13.5H2.5" stroke="currentColor" stroke-linejoin="round"/></symbol>
+<symbol id="i-brain" viewBox="0 0 24 24"><path d="M9 1.99994C10.6569 1.99994 12 3.34308 12 4.99994V18.9999C12 20.6568 10.6569 21.9999 9 21.9999C7.513 21.9999 6.27868 20.9181 6.04124 19.4985C5.99765 19.2379 5.76422 18.9999 5.5 18.9999C3.567 18.9999 2 17.4329 2 15.4999C2 14.4932 2.42496 13.5853 3.10536 12.9465C3.55702 12.5225 3.69627 11.6846 3.40597 11.1373C3.14681 10.6488 3 10.0915 3 9.49994C3 8.03508 3.89998 6.78115 5.17714 6.25964C5.6621 6.06162 6 5.52377 6 4.99994C6 3.34308 7.34315 1.99994 9 1.99994Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 1.99994C13.3431 1.99994 12 3.34308 12 4.99994V18.9999C12 20.6568 13.3431 21.9999 15 21.9999C16.487 21.9999 17.7213 20.9181 17.9588 19.4985C18.0024 19.2379 18.2358 18.9999 18.5 18.9999C20.433 18.9999 22 17.4329 22 15.4999C22 14.4932 21.575 13.5853 20.8946 12.9465C20.443 12.5225 20.3037 11.6846 20.594 11.1373C20.8532 10.6488 21 10.0915 21 9.49994C21 8.03508 20.1 6.78115 18.8229 6.25964C18.3379 6.06162 18 5.52377 18 4.99994C18 3.34308 16.6569 1.99994 15 1.99994Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 9.99994C12 11.1045 11.1046 11.9999 10 11.9999C8.89543 11.9999 8 11.1045 8 9.99994" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 14.9999C16 13.8954 15.1046 12.9999 14 12.9999C12.8954 12.9999 12 13.8954 12 14.9999" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-key" viewBox="0 0 24 24"><path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.5 6.5L16.5 7.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="brand-claude" viewBox="0 0 24 24"><path fill="#D97757" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+<symbol id="brand-codex" viewBox="0 0 24 24"><path fill="#000" fill-rule="evenodd" clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></symbol>
+</svg>
+<div class="shell" id="shell">
+  <nav class="rail" id="rail" aria-label="导航"></nav>
+  <aside class="list" id="list" aria-label="会话列表"></aside>
+  <main class="chat" id="chat" aria-label="聊天"></main>
+  <aside class="team" id="team" aria-label="团队"></aside>
+  <main class="scene" id="scene" aria-label="现场" hidden></main>
+  <nav class="tabbar glass" id="tabbar" aria-label="导航"></nav>
+</div>
+<dialog class="dialog" id="modal" aria-labelledby="modal-title"></dialog>
+<dialog class="dialog team-sheet" id="sheet" aria-labelledby="sheet-title"></dialog>
+<div class="popup" id="popup" hidden></div>
+<div class="tip fine" id="tip" role="tooltip" hidden></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const phone = matchMedia('(max-width: 760px)');
+const wide = matchMedia('(min-width: 1100px)');
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const esc = text => String(text).replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[ch]);
+const icon = (name, size = '', tip = '') => `<svg class="i ${size}" aria-hidden="true"${tip ? ` data-tip="${tip}"` : ''}><use href="#i-${name}"/></svg>`;
+const action = (key, value) => `data-act="${key}" data-value="${esc(value)}"`;
+const ib = (name, tip, key, value = '', extra = '') => `<button type="button" class="icon-btn ${extra}" ${action(key, value)} aria-label="${tip}" data-tip="${tip}">${icon(name)}</button>`;
+const btn = (label, key, value = '', primary = false) => `<button type="button" class="btn${primary ? ' primary' : ''}" ${action(key, value)}>${label}</button>`;
+const ring = (tip = '运行中') => `<span class="ring" aria-hidden="true" data-tip="${tip}"></span>`;
+const pill = content => `<span class="pill">${content}</span>`;
+const markup = text => esc(text).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+const convs = {
+  sup: {name:'主管', role:'Sous', letter:'S', summary:'已移交 官网：登录页改成手机号验证码…', prefix:'handoff', time:'10:32'},
+  web: {name:'官网', role:'负责人', letter:'官', summary:'登录页重做 · 已合并', prefix:'check', time:'10:58'},
+  admin: {name:'后台', role:'负责人', letter:'后', summary:'导出要不要包含已删除的记录？', prefix:'ask', time:'10:41'},
+  docs: {name:'文档站', role:'负责人', letter:'文', summary:'已整理 3 篇过期文档', time:'昨天'},
+  collab: {name:'列表分页', role:'协作', summary:'后台：字段定稿 page、page_size', time:'09:50'},
+};
+const agents = {
+  login: {brand:'codex', task:'登录页', count:6, time:'4 分'},
+  tests: {brand:'claude', task:'测试', count:3, time:'等额度', wait:true},
+  styles: {brand:'codex', task:'样式', time:'1 分'},
+};
+const original = '登录页改成手机号验证码登录，保留邮箱登录入口，样式跟首页一致。';
+const brief = '新增手机号 + 验证码表单，邮箱登录收进底部链接；复用首页的按钮和输入框。';
+const planSummary = '把登录、注册、找回密码的表单收成一个组件，输入框和错误提示统一。预计改 9 个文件。';
+const emailQuestion = '旧的邮箱登录接口要不要保留兼容？';
+const adminQuestion = '导出要不要包含已删除的记录？';
+const blockedTitle = 'package.json 的 scripts 改动';
+const files = ['src/auth/login.tsx', 'src/auth/sms.ts', 'src/auth/api.ts', 'src/auth/email.tsx', 'src/components/button.tsx', 'src/components/input.tsx', 'src/hooks/use-countdown.ts', 'src/styles/form.css', 'src/pages/index.tsx', 'tests/login.test.ts', 'tests/sms.test.ts', 'tests/email.test.ts'];
+const todos = [
+  {id:'plan', group:'方案拍板', title:'统一表单组件', conv:'web', time:'10:50', icon:'plan', target:'plan-card'},
+  {id:'ask', group:'提问', title:adminQuestion, conv:'admin', time:'10:41', icon:'ask', target:'admin-ask'},
+  {id:'blocked', group:'挡下的改动', title:blockedTitle, conv:'web', time:'10:20', icon:'conflict', target:'blocked-change'},
+  {id:'login', group:'登录和授权', title:'Claude 订阅登录已过期', time:'09:12', icon:'key'},
+];
+const pools = [['Sous 的模型', '2/4', 50], ['Codex 订阅', '满 · 排 1', 100], ['Claude 订阅', '冷却 12 分', 0]];
+const profileTabs = [['bio','资料','user'], ['perms','权限','shield'], ['topics','话题与方案','plan'], ['signals','线索','inbox'], ['memory','记忆','brain']];
+const deliveries = [['queue','排队'], ['piggyback','捎带'], ['interrupt','打断']];
+const themes = [['light','浅色'], ['dark','深色'], ['system','跟随系统']];
+const done = new Set();
+const drafts = {}, sent = {}, attachments = {}, profiles = {};
+let notes = '', draftAnswer = '', adminAnswer = '', merged = true;
+let delivery = 'piggyback', fileIndex = 0, resultTab = 'files', selectedProfile = 'bio';
+const stopped = {}, muted = new Set(), archived = new Set();
+let emptyHint = false, activeTodo = '', toastTimer, popupAnchor, openPopup, activeMod, navKey;
+const pendingCount = () => todos.filter(item => !done.has(item.id)).length;
+const agentName = id => `${agents[id].brand} · ${agents[id].task}`;
+
+// The URL is the navigation state; editable fixtures live in this page only.
+function permit(value, choices, fallback) { return choices.includes(value) ? value : fallback; }
+function fromURL() {
+  const p = new URLSearchParams(location.search);
+  return {
+    conv: permit(p.get('conv'), Object.keys(convs), 'web'),
+    view: permit(p.get('view'), ['chat','thread','todo','scene'], 'chat'),
+    modal: permit(p.get('modal'), ['result','plan','profile','notes','settings','new','none'], 'none'),
+    theme: permit(p.get('theme'), ['light','dark','system'], 'system'),
+    team: permit(p.get('team'), ['0','1'], ''),
+    sheet: p.get('sheet') === 'team',
+    agent: permit(p.get('agent'), Object.keys(agents), 'login'),
+    list: p.get('list') === '1' || !(p.has('conv') || p.has('view') || p.has('sheet')),
+    jump: p.get('jump') === '1',
+  };
+}
+let state = fromURL();
+function applyTheme() { document.documentElement.dataset.theme = state.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.theme; }
+function writeURL(replace) {
+  const url = new URL(location.href);
+  for (const key of ['conv','view','modal','theme','team','sheet','agent','list','jump']) url.searchParams.delete(key);
+  url.searchParams.set('conv', state.conv);
+  url.searchParams.set('view', state.view);
+  for (const key of ['modal','theme','team']) {
+    if (state[key] && !['none','system'].includes(state[key])) url.searchParams.set(key, state[key]);
+  }
+  if (state.sheet) url.searchParams.set('sheet', 'team');
+  if (state.agent !== 'login') url.searchParams.set('agent', state.agent);
+  if (state.list) url.searchParams.set('list', '1');
+  if (state.jump) url.searchParams.set('jump', '1');
+  history[replace ? 'replaceState' : 'pushState'](null, '', url.href);
+}
+function go(patch, {replace = false, target = '', push = false} = {}) {
+  const previous = state;
+  state = {...previous, ...patch};
+  writeURL(replace);
+  const updateShell = ['conv','view','agent','list','jump','team'].some(key => previous[key] !== state[key]);
+  render(updateShell, previous.conv === state.conv && previous.view === state.view && previous.agent === state.agent && !push);
+  if (push && phone.matches && !$('chat').hidden && !reduced.matches) {
+    $('chat').classList.remove('phone-push');
+    void $('chat').offsetWidth;
+    $('chat').classList.add('phone-push');
+  }
+  if (target) locate(target);
+}
+const thread = () => state.view === 'thread';
+const messageKey = () => thread() ? `thread-${state.agent}` : state.conv;
+const botName = () => profiles[state.conv]?.name || convs[state.conv].name;
+const hasTeam = () => state.conv === 'web';
+const teamCount = () => hasTeam() ? (3 - Object.values(stopped).filter(Boolean).length) : 0;
+function asAvatar(id, size = '', status = false) {
+  if (id in agents) return `<span class="avatar agent" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#brand-${agents[id].brand}"/></svg></span>`;
+  if (id === 'collab') return `<span class="avatar collab ${size}" aria-hidden="true">${asAvatar('web')}<span class="collab-front">${asAvatar('admin')}</span></span>`;
+  const model = convs[id];
+  const style = [id === 'sup' ? 'supervisor' : '', status && id === 'web' ? 'run' : '', status && id === 'admin' && !done.has('ask') ? 'wait' : ''].join(' ');
+  const label = status && id === 'web' ? '有子 agent 在运行' : status && id === 'admin' && !done.has('ask') ? '在等你' : '';
+  const character = profiles[id]?.avatar || model?.letter || '我';
+  return `<span class="avatar ${size} ${style}" aria-hidden="true"${label ? ` data-tip="${label}"` : ''}>${esc(character)}${id === 'sup' ? `<span class="star">${icon('star')}</span>` : ''}</span>`;
+}
+function segmented(items, key, current, klass = '', label = '') {
+  const labels = key === 'profile-tab';
+  return `<div class="segmented ${klass}" role="group" aria-label="${label}">${items.map(([id, text, glyph]) => `<button type="button" ${action(key,id)} aria-pressed="${id === current}"${glyph ? ` data-tip="${text}" aria-label="${text}"` : ''}>${glyph ? icon(glyph) : ''}${!glyph || labels ? text : ''}</button>`).join('')}</div>`;
+}
+
+function renderNav() {
+  const page = state.view === 'todo' || state.view === 'scene' ? state.view : 'chat';
+  const me = state.modal === 'settings';
+  const key = `${page}/${pendingCount()}/${me}`;
+  if (key === navKey) return;
+  navKey = key;
+  const top = [['chat','chat','消息'], ['todo','todo','待办'], ['scene','scene','现场']];
+  const items = (...extra) => [...top,...extra];
+  const navItem = ([id, glyph, label], mobile) => {
+    const count = id === 'todo' && pendingCount();
+    return `<button type="button" class="${mobile ? 'tabbar-item' : 'rail-item'}" ${action(id === 'me' || id === 'notes' || id === 'settings' ? 'modal' : id === 'quota' ? 'popup' : 'nav', id === 'me' ? 'settings' : id)} ${id === page ? 'aria-current="page"' : ''} aria-label="${label}${count ? ` ${count}` : ''}" data-tip="${label}">${id === 'me' ? asAvatar('me') : icon(glyph, 'large')}${count ? `<span class="badge">${count}</span>` : ''}${mobile ? `<span>${label}</span>` : ''}</button>`;
+  };
+  $('rail').innerHTML = items(['notes','note','记事本']).map(i => navItem(i, false)).join('') + `<span class="grow"></span>` + [['quota','quota','额度'], ['settings','settings','设置'], ['me','user','我']].map(i => navItem(i, false)).join('');
+  $('tabbar').style.setProperty('--tab-i', state.modal === 'settings' ? 3 : top.findIndex(([id]) => id === page));
+  $('tabbar').innerHTML = `<span class="tabbar-lens" aria-hidden="true"></span>` + items(['me','user','我']).map(i => navItem(i, true)).join('');
+}
+function renderList(filter = '') {
+  const list = $('list');
+  const todo = state.view === 'todo';
+  list.dataset.kind = todo ? 'todo' : 'chat';
+  list.setAttribute('aria-label', todo ? '待办' : '会话列表');
+  list.innerHTML = todo ? `<header class="bar list-bar"><h1>待办</h1></header><div class="rows scroll" id="list-rows"></div>` : `<h1 class="phone-only list-headline">消息</h1><header class="bar list-bar"><label class="search grow">${icon('search')}<input id="list-search" type="search" placeholder="搜索" aria-label="搜索会话" value="${esc(filter)}"></label>${ib('plus','新建项目','modal','new')}</header><div class="rows scroll" id="list-rows"></div>`;
+  renderRows(filter);
+}
+function renderRows(filter = '') {
+  const node = $('list-rows');
+  if (!node) return;
+  if (state.view === 'todo') {
+    node.innerHTML = todos.filter(item => !done.has(item.id)).map(item => `<section data-todo="${item.id}"><h3 class="todo-group aux">${item.group}</h3><button class="row" type="button" ${action('todo',item.id)} aria-current="${activeTodo === item.id}"><span class="avatar list-size">${icon(item.icon, 'large')}</span><span class="row-copy"><strong class="ell" style="display:block">${item.title}</strong><span class="aux">来自 ${item.conv ? convs[item.conv].name : '额度'} · ${item.time}</span></span></button></section>`).join('');
+    return;
+  }
+  const query = filter.trim().toLowerCase();
+  node.innerHTML = Object.entries(convs).filter(([id, item]) => !archived.has(id) && (!query || `${profiles[id]?.name || item.name} ${item.role} ${item.summary}`.toLowerCase().includes(query))).map(([id, item]) => {
+    const prefix = id === 'admin' && done.has('ask') ? 'reply' : item.prefix;
+    const tip = {handoff:'移交', check:'已合并', ask:'在等你', reply:'已回复'}[prefix];
+    let number = '';
+    if (id === 'web') number = `<span class="unread pill" data-tip="未读 2">2</span>`;
+    return `<button class="row" type="button" ${action('conv',id)} aria-current="${state.conv === id}">${asAvatar(id,'list-size',true)}<span class="row-copy"><span class="row-line"><span class="ell"><strong>${esc(profiles[id]?.name || item.name)}</strong>${id === 'sup' ? ' <span class="fine">Sous</span>' : ''}</span><time class="fine">${item.time}</time></span><span class="row-line"><span class="aux ell">${prefix ? icon(prefix,'small',tip) + ' ' : ''}${item.summary}</span>${number}</span></span></button>${id === 'sup' ? '<div class="pinned-rule"></div>' : ''}`;
+  }).join('');
+}
+
+function renderHeader() {
+  const controls = thread() ? `${ib('file','文件','modal','result')}${ib('stop','叫停','stop',state.agent)}` : `${ib('search','搜索本会话','popup','chat-search')}${ib('panel','团队栏','team','','desktop-only')}${ib('more','更多','popup','more')}`;
+  const mobileTeam = `<button type="button" class="team-trigger pill phone-only" ${action('sheet','team')} aria-label="团队 ${teamCount()}/10">${ring('团队')}${teamCount()}/10</button>`;
+  const back = ib('back',state.view === 'todo' ? '返回待办' : '返回会话列表','list','','phone-only');
+  let title = '';
+  if (thread()) {
+    const a = agents[state.agent];
+    title = `${ib('back','返回官网','mainline')}<div class="crumbs grow"><button type="button" class="crumb" ${action('mainline','')}>官网</button><span class="fine">/</span><strong class="ell">${agentName(state.agent)}</strong>${pill(stopped[state.agent] ? '已叫停' : a.wait ? `${icon('hourglass','small')}${a.time}` : `${ring()}运行中 ${a.time}`)}</div>`;
+  } else {
+    title = `${back}<button class="chat-title grow" type="button" ${action('modal','profile')}>${asAvatar(state.conv,'header-size')}<span class="ell"><strong>${esc(botName())}</strong><br><small>${convs[state.conv].role}${hasTeam() ? ` <span class="desktop-only">· <span class="inline">${ring()}${teamCount()}/10</span></span>` : ''}</small></span></button>`;
+  }
+  return `<header class="bar chat-header">${title}<div class="chat-actions">${mobileTeam}${controls}</div></header>`;
+}
+const eventLine = text => `<div class="event fine">${text}</div>`;
+const handoff = (id, conv, text) => `<button class="handoff pill" id="${id}" type="button" ${action('handoff',conv)}>${icon('handoff','small','移交')}${text}</button>`;
+function userMessage(text, {id = '', quote = false, copied = false, time = '', fresh = false} = {}) {
+  return `<article class="user-message${fresh ? ' new-message' : ''}"${id ? ` id="${id}"` : ''}><div class="user-bubble">${esc(text)}</div>${quote || copied || time ? `<div class="receipt fine">${quote ? pill('原话') : ''}${copied ? '已抄送 官网' : `<span class="inline">${icon('read','small','已读')}已读</span>`}${time ? `<time>${time}</time>` : ''}</div>` : ''}</article>`;
+}
+const types = {info:['info','告知'], ask:['ask','提问'], delegate:['forward','委派'], report:['report','汇报'], steer:['bolt','插话'], stop:['stop','叫停']};
+function botMessage(id, text, {type = '', extra = '', time = '', grouped = false} = {}) {
+  return `<article class="bot-message ${grouped ? 'no-avatar' : 'has-avatar'}">${grouped ? '' : asAvatar(id)}<div class="grow" style="flex:0 1 auto"><div class="bubble card ${type ? 'typed' : ''}"><p>${markup(text)}</p>${type ? `<span class="message-type">${icon(types[type][0],'medium',types[type][1])}</span>` : ''}${extra}</div>${time ? `<div class="inline instruction fine">${pill('指令')} <time>${time}</time></div>` : ''}</div></article>`;
+}
+function agentStatus(id, recovery = false) {
+  const a = agents[id];
+  if (stopped[id]) return `${icon('stop','small','叫停')}已叫停`;
+  return a.wait ? `${icon('hourglass','small','排队')}${a.time}${recovery ? ' · 12 分后' : ''}` : `${ring()}${a.time}`;
+}
+function threadStrip(id) {
+  return `<button class="thread-strip aligned aux" type="button" ${action('thread',id)}>${asAvatar(id)}<span class="ell">${agentName(id)}</span><small class="inline" data-tip="线程消息数">${icon('messages','small')}${agents[id].count}</small><small class="thread-status inline">${agentStatus(id)}</small></button>`;
+}
+function askCard(agent, question, answer, user = false) {
+  return `<article class="card message-card aligned"${user ? ' id="admin-ask"' : ''}><div class="inline aux">${icon('ask','','提问')}${agent} 问</div><p>${question}</p>${user && !done.has('ask') ? `<form class="answer" id="answer-form"><input class="field grow" aria-label="回答" value="${esc(draftAnswer)}"><button class="btn primary" type="submit">回答</button></form>` : `<small>${user ? esc(adminAnswer) : answer}</small>`}</article>`;
+}
+function resultCard() {
+  return `<article class="card message-card aligned"><strong class="inline">${icon('report','','汇报')}登录页重做</strong><div class="mono">12 文件 +340 −80</div><div class="actions"><span class="grow inline">${pill('审查通过')}${merged ? pill('已合并') : ''}</span>${btn('详情','modal','result')}</div></article>`;
+}
+function planCard() {
+  return `<article class="card message-card aligned" id="plan-card"><strong class="inline">${icon('plan','','方案')}统一表单组件</strong><p>${planSummary}</p><div class="actions"><span class="grow"></span>${btn('看方案','modal','plan')}${done.has('plan') ? pill('已通过') : btn('通过','approve','',true)}</div></article>`;
+}
+function blockedCard() {
+  return `<article class="card message-card aligned" id="blocked-change" hidden><strong class="inline">${icon('conflict','','挡下的改动')}${blockedTitle}</strong><div class="actions"><span class="grow"></span>${done.has('blocked') ? '' : btn('拒绝','dismiss-blocked')}</div></article>`;
+}
+function webMessages() {
+  return eventLine('已整理 · 更早的在搜索里') + handoff('web-handoff','sup','主管 移交了你的原话') +
+    userMessage(original,{id:'web-original',quote:true,time:'10:32'}) +
+    botMessage('web','收到。拆成两块：codex 做页面，claude 补测试。',{type:'delegate',extra:`<div class="delegate"><button type="button" ${action('thread','login')} class="inline aux"><strong>${icon('forward','small','委派')} codex · 登录页</strong></button><blockquote>${pill('原话')} ${original}</blockquote><p>${brief}</p></div>`}) +
+    threadStrip('login') + threadStrip('tests') + askCard('claude · 测试',emailQuestion,'负责人已答：保留，标记弃用 · 没有上浮给你') +
+    `<div class="warning fine">${icon('conflict','medium','冲突预警')}<span class="ell" data-tip="src/styles/form.css · codex·登录页 ↔ codex·样式">src/styles/form.css · codex·登录页 ↔ codex·样式</span></div>` + resultCard() + planCard() + blockedCard();
+}
+function mainMessages() {
+  switch (state.conv) {
+    case 'web': return webMessages();
+    case 'sup': return userMessage(original,{id:'sup-original',time:'10:32'}) + handoff('sup-handoff','web','已移交 官网') + botMessage('sup','官网已接手登录页。',{type:'info'});
+    case 'admin': return userMessage('加一个导出入口。') + botMessage('admin','导出字段已定。',{type:'info'}) + askCard('后台',adminQuestion,'',true);
+    case 'docs': return userMessage('看一下文档站有没有过期内容。') + botMessage('docs','已整理 3 篇过期文档',{type:'report'}) + eventLine('已整理 · 更早的在搜索里');
+    case 'collab': return botMessage('web','前端列表统一做分页。',{type:'info'}) + botMessage('admin','字段定稿 `page`、`page_size`',{type:'report'}) + userMessage('按这个字段接。');
+  }
+}
+function threadMessages() {
+  if (state.agent === 'tests') return askCard('claude · 测试',emailQuestion,'负责人已答：保留，标记弃用 · 没有上浮给你');
+  if (state.agent === 'styles') return botMessage('styles','正在调整 `src/styles/form.css`。',{type:'info'});
+  return botMessage('web',brief,{type:'delegate',time:'10:33'}) +
+    botMessage('login','先看了首页的按钮和输入框组件，准备复用。') +
+    `<details class="tool-fold fine"><summary>读取 3 个文件</summary><ul>${[files[4],files[5],files[8]].map(path => `<li><code>${path}</code></li>`).join('')}</ul></details>` +
+    botMessage('login','表单写好了，正在接验证码倒计时。',{grouped:true}) +
+    userMessage('倒计时 60 秒，不要 90。',{copied:true}) + botMessage('login','已改成 60 秒。',{type:'report'});
+}
+const normalPlaceholder = '发消息；@ 子 agent 可以直接对它说';
+function renderComposer() {
+  const key = messageKey();
+  const running = thread() && !agents[state.agent].wait && !stopped[state.agent];
+  const to = thread() ? agentName(state.agent) : botName();
+  const recipient = `<button type="button" class="pill" ${action('popup','recipient')}>对 ${esc(to)}</button>`;
+  return `<form class="composer" id="composer"><div>${recipient}</div><div class="attachment-name fine" id="attachment-name"${attachments[key] ? '' : ' hidden'}>${esc(attachments[key] || '')}</div><textarea id="draft" aria-label="发消息" placeholder="${emptyHint ? `说说要做什么，${esc(botName())} 会派给新的助手` : normalPlaceholder}">${esc(drafts[key] || '')}</textarea><div class="compose-tools">${ib('plus','附件','attach')}<input type="file" id="attachment" hidden>${`<button class="icon-btn" type="button" ${action('popup','recipient')} aria-label="提及子 agent" data-tip="提及子 agent">@</button>`}${running ? segmented(deliveries,'delivery',delivery,'','送达方式') : ''}<button type="submit" class="icon-btn send primary" aria-label="发送" data-tip="发送">${icon('send')}</button></div></form>`;
+}
+function renderChat(preserve) {
+  const y = preserve ? $('timeline')?.scrollTop || 0 : 0;
+  $('chat').innerHTML = renderHeader() + `<div id="timeline" class="timeline scroll"><div class="messages" id="messages">${thread() ? threadMessages() : mainMessages()}${(sent[messageKey()] || []).map(text => userMessage(text,{copied:thread(),fresh:false})).join('')}</div></div>` + renderComposer();
+  if (activeTodo === 'blocked' && $('blocked-change')) $('blocked-change').hidden = false;
+  $('timeline').scrollTop = y;
+}
+
+function quotaRows() {
+  return pools.map(([name,amount,value]) => `<div class="quota"><span class="aux">${name}</span><div class="meter ${value === 100 ? 'full' : ''}" aria-hidden="true"><span style="width:${value}%"></span></div><small>${amount}</small></div>`).join('');
+}
+function miniScene() {
+  return `<button type="button" class="mini-scene card" ${action('nav','scene')} aria-label="现场" data-tip="展开现场"><svg class="illustration" viewBox="0 0 220 104" aria-hidden="true"><path d="M110 10L204 50 110 90 16 50Z" fill="var(--sunken)" stroke="var(--line)"/>${hasTeam() ? '<g fill="var(--user-bubble)" stroke="var(--line-strong)"><rect x="65" y="35" width="18" height="18" transform="rotate(15 74 44)"/><rect x="101" y="26" width="18" height="18" transform="rotate(15 110 35)"/><rect x="137" y="35" width="18" height="18" transform="rotate(15 146 44)"/></g>' : ''}<circle cx="110" cy="62" r="9" fill="var(--user-bubble)" stroke="var(--muted)"/></svg><small class="caption">现场</small><span class="expand">${icon('expand')}</span></button>`;
+}
+function teamContent(sheet = false) {
+  const ids = hasTeam() ? Object.keys(agents).filter(id => !stopped[id]) : [];
+  const slots = ids.map(id => `<button type="button" class="slot card" ${action('thread',id)}>${asAvatar(id)}<span class="aux ell" data-tip="${agentName(id)}">${agentName(id)}</span><small class="inline">${agentStatus(id,true)}</small></button>`);
+  while (slots.length < 10) slots.push(`<button type="button" class="slot empty" ${action('slot','')} aria-label="新建任务" data-tip="新建任务">${icon('plus')}</button>`);
+  return `${sheet ? '<span class="grab" aria-hidden="true"></span>' : ''}<header class="bar"><h2 id="${sheet ? 'sheet-title' : 'team-title'}">团队</h2><small class="grow">${teamCount()}/10</small>${ib(sheet ? 'x' : 'panel',sheet ? '关闭团队' : '收起团队',sheet ? 'sheet' : 'team')}</header><div class="team-body scroll">${sheet ? '' : miniScene()}<div class="slots">${slots.join('')}</div><section aria-label="额度"><h3 class="aux">额度</h3>${quotaRows()}</section><button type="button" class="card profile-link aux" ${action('modal','profile')}>${icon('info')}话题 · 方案 · 记忆 · 权限</button></div>`;
+}
+
+function modalHeader(glyph,title,tabs = '') {
+  return `<header class="bar">${icon(glyph)}<h2 id="modal-title" class="grow ell" tabindex="-1">${title}</h2>${tabs}${ib('x','关闭','modal','none')}</header>`;
+}
+const foot = (text, buttons) => `<footer class="foot">${text ? `<small>${text}</small>` : ''}${buttons}</footer>`;
+function fakeDiff() {
+  const changes = fileIndex === 0 ? ['@@ -18,8 +18,14 @@','  export function Login() {','-   return <EmailForm />;', '+   return (','+     <PhoneCodeForm timeout={60} />','+     <EmailLoginLink />','+   );','  }'] : ['@@ -1,3 +1,4 @@', `  // ${files[fileIndex]}`,'- const loginMode = "email";', '+ const loginMode = "phone";', '+ const allowEmailFallback = true;'];
+  return `<div class="diff scroll"><div class="mono">${files[fileIndex]}</div><pre class="diff-lines">${changes.map(line => `<span class="${line[0] === '-' ? 'removed' : line[0] === '+' ? 'added' : ''}">${esc(line)}</span>`).join('')}</pre></div>`;
+}
+function resultModal() {
+  const tabs = [['files','文件','file'],['review','审查','shield']];
+  const fileButtons = files.map((path,i) => {
+    const slash = path.lastIndexOf('/') + 1;
+    return `<button type="button" ${action('file',i)} aria-current="${i === fileIndex}" aria-label="${path}" data-tip="${path}">${icon('file','small')}<span class="file-name">${path.slice(slash)}</span><small class="ell">${path.slice(0,slash)}</small></button>`;
+  }).join('');
+  const contents = resultTab === 'files' ? `<div class="body split"><nav class="file-list scroll" aria-label="改动文件">${fileButtons}</nav>${fakeDiff()}</div>` : `<div class="body">审查通过 · 12 文件 +340 −80</div>`;
+  return modalHeader('report','登录页重做',segmented(tabs,'result-tab',resultTab,'detail-tab','成果详情')) + contents + foot(merged ? '审查通过 · 已合并到 main' : '审查通过', merged ? btn('撤销合并','undo') : '');
+}
+function planModal() {
+  return modalHeader('plan','统一表单组件') + `<div class="body plan-text"><p>${planSummary}</p><p>抽出共用的输入框、验证和错误提示。三个页面保留各自的提交逻辑。</p><p>先迁移登录页，再迁移注册和找回密码。补齐三处表单测试。</p></div>` + foot('', done.has('plan') ? '' : btn('通过','approve','',true));
+}
+function profileModal() {
+  const saved = profiles[state.conv] || {};
+  let content = '';
+  if (selectedProfile === 'bio') {
+    const roles = {sup:'跨项目协调，派活和移交。',web:'负责官网项目，带团队完成改动。',admin:'负责后台项目。',docs:'负责文档站项目。',collab:'协调官网和后台的列表分页。'};
+    content = `<label>名字<input class="field" name="name" value="${esc(saved.name || convs[state.conv].name)}" maxlength="40"></label><label>头像<input class="field" name="avatar" value="${esc(saved.avatar || convs[state.conv].letter || '')}" maxlength="2"></label><label>人格与职责<textarea class="field" name="persona" maxlength="2000">${esc(saved.persona ?? roles[state.conv])}</textarea></label>`;
+  } else if (selectedProfile === 'perms') {
+    content = `<label>项目范围<input class="field" name="scope" value="${esc(saved.scope || (state.conv === 'sup' ? '所有项目只读' : convs[state.conv].name))}"></label>
+      <label>并行上限<input class="field" type="number" name="limit" min="1" max="10" value="${esc(saved.limit || 10)}"></label>
+      <fieldset class="choices"><legend>可用助手</legend>
+        <label class="choice"><input type="checkbox" name="codex" ${saved.codex !== 'off' ? 'checked' : ''}>Codex</label>
+        <label class="choice"><input type="checkbox" name="claude" ${saved.claude !== 'off' ? 'checked' : ''}>Claude</label>
+      </fieldset>
+      <label>额度池<select class="field" name="pool">${pools.map(([name]) => `<option${saved.pool === name ? ' selected' : ''}>${name}</option>`).join('')}</select></label>
+      <label>联网限制<input class="field" name="network" value="${esc(saved.network || '仅项目允许的域名')}"></label>
+      <label class="choice"><input class="switch" type="checkbox" role="switch" name="autoMerge" ${saved.autoMerge !== 'off' ? 'checked' : ''}>自动合并</label>`;
+  } else if (selectedProfile === 'topics' && state.conv === 'web') {
+    content = btn('统一表单组件','modal','plan');
+  }
+  const save = ['bio','perms'].includes(selectedProfile);
+  const tabs = mode => segmented(profileTabs,'profile-tab',selectedProfile,`profile-tabs ${mode}`,'资料页签');
+  return modalHeader('info',esc(botName()),tabs('desktop-only')) + `<div class="body">${tabs('phone-only')}<form class="form-grid" id="profile-form">${content}</form></div>` + (save ? `<footer class="foot"><button class="btn primary" form="profile-form" type="submit">保存</button></footer>` : '');
+}
+function settingsModal() {
+  return modalHeader('settings','设置') + `<div class="body form-grid"><div class="phone-only inline">${asAvatar('me')}<strong>我</strong></div><div class="settings-row"><strong>外观</strong>${segmented(themes,'theme',state.theme,'','外观')}</div>${done.has('login') ? '' : `<div class="settings-row"><span>${todos[3].title}</span>${btn('登录','login')}</div>`}</div>`;
+}
+function newProjectModal() {
+  return modalHeader('plus','登记项目') + `<div class="body"><form class="form-grid" id="project-form"><label>名字<input class="field" name="name" required></label><label>仓库地址<input class="field" name="repo"></label><small>只保存项目资料，不会读取或创建本机仓库。</small><label>项目说明（会写进 agent 的提示）<textarea class="field" name="description"></textarea></label><label>默认预设<select class="field" name="preset"><option>不指定</option></select></label><label>权限模式<select class="field" name="mode"><option>按全局默认</option></select></label></form></div><footer class="foot"><button class="btn primary" form="project-form" type="submit">保存</button></footer>`;
+}
+function syncDialogs() {
+  const modal = $('modal'), sheet = $('sheet');
+  const builders = {result:resultModal,plan:planModal,profile:profileModal,notes:() => modalHeader('note','记事本') + `<div class="body"><textarea class="field notes-area" id="notes" aria-label="记事本">${esc(notes)}</textarea></div>`,settings:settingsModal,new:newProjectModal};
+  if (state.modal !== 'none') {
+    if (sheet.open) sheet.close();
+    if (activeMod !== state.modal || !modal.open) {
+      modal.className = `dialog ${['result','plan'].includes(state.modal) ? 'detail' : state.modal === 'profile' ? 'profile' : ''}`;
+      modal.innerHTML = builders[state.modal]();
+      activeMod = state.modal;
+      if (!modal.open) modal.showModal();
+      $('modal-title').focus({preventScroll:true});
+    }
+  } else {
+    if (modal.open) modal.close();
+    activeMod = undefined;
+    if (phone.matches && state.sheet && state.view !== 'scene') {
+      if (!sheet.open) {
+        sheet.innerHTML = teamContent(true);
+        sheet.showModal();
+      }
+    } else if (sheet.open) sheet.close();
+  }
+}
+function refreshModal(focusSelector) {
+  hideTip();
+  activeMod = undefined;
+  syncDialogs();
+  if (focusSelector) Array.from($('modal').querySelectorAll(focusSelector)).find(el => el.getClientRects().length)?.focus({preventScroll:true});
+}
+function render(updateShell = true, preserve = false) {
+  closePopup(); hideTip(); applyTheme();
+  if (updateShell) {
+    const scene = state.view === 'scene';
+    const listOnly = phone.matches && !thread() && !state.sheet && (state.view === 'todo' ? !state.jump : state.list);
+    $('list').hidden = scene || (phone.matches && !listOnly);
+    $('chat').hidden = scene || listOnly;
+    $('scene').hidden = !scene;
+    $('team').hidden = scene || phone.matches || (state.team ? state.team === '0' : !wide.matches);
+    if (!scene) {
+      renderList($('list-search')?.value || '');
+      renderChat(preserve);
+      $('team').innerHTML = teamContent();
+    } else {
+      $('scene').innerHTML = `<div class="placeholder">${icon('scene')}<small>现场沿用调度场景，原型里不画</small></div>`;
+    }
+  }
+  renderNav();
+  syncDialogs();
+}
+function locate(id) {
+  const message = $(id);
+  if (!message) return;
+  message.hidden = false;
+  message.classList.remove('located');
+  void message.offsetWidth;
+  message.scrollIntoView({block:'center',behavior:reduced.matches ? 'auto' : 'smooth'});
+  message.classList.add('located');
+  setTimeout(() => message.classList.remove('located'),1200);
+}
+function complete(id) {
+  const before = Array.from(document.querySelectorAll('[data-todo]'), el => [el.dataset.todo,el.getBoundingClientRect().top]);
+  done.add(id);
+  if (state.modal !== 'none') go({modal:'none'},{replace:true});
+  render(true,true);
+  if (reduced.matches) return;
+  for (const [key,top] of before) {
+    const el = document.querySelector(`[data-todo="${key}"]`);
+    if (!el) continue;
+    el.style.setProperty('--from-y', `${top - el.getBoundingClientRect().top}px`);
+    el.classList.add('reordered');
+  }
+}
+
+function closePopup() {
+  $('popup').hidden = true;
+  if (popupAnchor) popupAnchor.setAttribute('aria-expanded','false');
+  popupAnchor = undefined;
+  openPopup = undefined;
+}
+function showPopup(anchor, kind, focus = true) {
+  if (popupAnchor === anchor && kind === openPopup) { if (focus) closePopup(); return; }
+  closePopup(); hideTip();
+  const options = {
+    quota: quotaRows,
+    'chat-search': () => `<label class="search">${icon('search')}<input id="chat-search" type="search" placeholder="搜索" aria-label="搜索本会话"></label><div id="search-results"></div>`,
+    more: () => `<button ${action('modal','profile')}>资料</button><button ${action('mute','')} aria-pressed="${muted.has(state.conv)}">静音</button><button ${action('archive','')}${state.conv === 'sup' ? ' disabled' : ''}>归档</button>`,
+    recipient: () => `<button ${action('mainline','')}>对 ${esc(botName())}</button>${hasTeam() ? Object.keys(agents).map(id => `<button ${action('thread',id)}>${agentName(id)}</button>`).join('') : ''}`,
+  };
+  popupAnchor = anchor;
+  openPopup = kind;
+  anchor.setAttribute('aria-expanded','true');
+  const popup = $('popup');
+  popup.innerHTML = options[kind]();
+  popup.hidden = false;
+  const a = anchor.getBoundingClientRect();
+  const b = popup.getBoundingClientRect();
+  popup.style.left = `${Math.max(8,Math.min(innerWidth - b.width - 8,kind === 'quota' ? a.right + 8 : a.right - b.width))}px`;
+  popup.style.top = `${Math.max(8,a.bottom + 4 + b.height > innerHeight - 8 ? (kind === 'quota' ? a.bottom - b.height : a.top - b.height - 4) : a.bottom + 4)}px`;
+  if (focus) popup.querySelector('input,button')?.focus({preventScroll:true});
+}
+function hideTip() {
+  clearTimeout(toastTimer);
+  const tip = $('tip');
+  tip.hidden = true;
+  if (tip.parentNode !== document.body) document.body.append(tip);
+}
+function showTip(el) {
+  hideTip();
+  if (!el || el === popupAnchor) return;
+  toastTimer = setTimeout(() => {
+    if (!el.isConnected) return;
+    const tip = $('tip');
+    el.closest('dialog')?.append(tip);
+    tip.textContent = el.dataset.tip;
+    tip.hidden = false;
+    const box = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+    tip.style.left = `${Math.max(8,Math.min(innerWidth - t.width - 8,box.left + (box.width - t.width) / 2))}px`;
+    tip.style.top = `${box.top > t.height + 8 ? box.top - t.height - 4 : box.bottom + 4}px`;
+  },300);
+}
+function saveDraft() { if ($('draft')) drafts[messageKey()] = $('draft').value; }
+function openConv(conv, options = {}) {
+  emptyHint = false;
+  activeTodo = '';
+  go({conv,view:'chat',jump:false,list:false,sheet:false},options);
+}
+function openModal(which) {
+  if (which === 'profile') selectedProfile = 'bio';
+  if (which === 'result') { fileIndex = 0; resultTab = 'files'; }
+  go({modal:which,sheet:false},{replace:which === 'none'});
+}
+
+document.addEventListener('click', e => {
+  const control = e.target.closest('[data-act]');
+  if (!control) {
+    if (!$('popup').contains(e.target)) closePopup();
+    return;
+  }
+  saveDraft();
+  const {act,value} = control.dataset;
+  if (act !== 'popup' && act !== 'mute') closePopup();
+  switch (act) {
+    case 'nav': activeTodo = ''; go({view:value,agent:'login',list:true,jump:false,sheet:false}); break;
+    case 'list': go({list:true,jump:false,sheet:false}); break;
+    case 'conv': openConv(value,{push:true}); break;
+    case 'handoff': openConv(value,{target:value === 'web' ? 'web-original' : 'sup-handoff'}); break;
+    case 'thread': emptyHint = false; go({conv:'web',view:'thread',agent:value,list:false,jump:false,sheet:false},{push:!thread()}); break;
+    case 'mainline': if (thread()) openConv('web'); break;
+    case 'team': go({team:$('team').hidden ? '1' : '0'}); break;
+    case 'sheet': go({sheet:value === 'team',list:false},{replace:value !== 'team'}); break;
+    case 'slot': {
+      if (thread()) openConv(state.conv);
+      if (state.sheet) go({sheet:false});
+      emptyHint = true;
+      $('draft').placeholder = `说说要做什么，${botName()} 会派给新的助手`;
+      $('draft').focus();
+      break;
+    }
+    case 'todo': {
+      const item = todos.find(item => item.id === value);
+      if (!item.conv) { openModal('settings'); break; }
+      activeTodo = item.id;
+      go({conv:item.conv,view:'todo',list:false,jump:true,sheet:false},{target:item.target,push:true});
+      renderRows();
+      break;
+    }
+    case 'modal': openModal(value); break;
+    case 'profile-tab': selectedProfile = value; refreshModal(`[data-act="profile-tab"][data-value="${value}"]`); break;
+    case 'result-tab': resultTab = value; refreshModal(`[data-act="result-tab"][data-value="${value}"]`); break;
+    case 'file': {
+      fileIndex = Number(value);
+      $('modal').querySelectorAll('[data-act="file"]').forEach(el => el.setAttribute('aria-current',el === control));
+      $('modal').querySelector('.diff').outerHTML = fakeDiff();
+      break;
+    }
+    case 'approve': complete('plan'); break;
+    case 'dismiss-blocked': complete('blocked'); break;
+    case 'login': complete('login'); break;
+    case 'undo': merged = false; render(true,true); refreshModal(); break;
+    case 'theme': go({theme:value},{replace:true}); $('modal').querySelectorAll('[data-act="theme"]').forEach(el => el.setAttribute('aria-pressed',el.dataset.value === value)); break;
+    case 'delivery': delivery = value; $('composer').querySelectorAll('[data-act="delivery"]').forEach(el => el.setAttribute('aria-pressed',el.dataset.value === value)); break;
+    case 'stop': stopped[value] = true; render(true,true); break;
+    case 'attach': $('attachment').click(); break;
+    case 'popup': showPopup(control,value); break;
+    case 'search-hit': closePopup(); locate(value); break;
+    case 'mute': if (!muted.delete(state.conv)) muted.add(state.conv); closePopup(); break;
+    case 'archive': archived.add(state.conv); openConv('sup'); break;
+  }
+});
+
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (el.id === 'list-search') renderRows(el.value);
+  if (el.id === 'notes') notes = el.value;
+  if (el.closest('#answer-form')) draftAnswer = el.value;
+  if (el.id === 'chat-search') {
+    const query = el.value.trim().toLowerCase();
+    const results = $('search-results');
+    results.innerHTML = '';
+    if (query) [...$('messages').children].filter(node => !node.hidden && node.textContent.toLowerCase().includes(query)).forEach((node,i) => {
+      node.id ||= `search-hit-${i}`;
+      const text = node.textContent.trim();
+      results.insertAdjacentHTML('beforeend',`<button class="ell" ${action('search-hit',node.id)}>${esc(text.slice(0,28))}${text.length > 28 ? '…' : ''}</button>`);
+    });
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target.id !== 'attachment') return;
+  const name = e.target.files[0]?.name || '';
+  attachments[messageKey()] = name;
+  $('attachment-name').textContent = name;
+  $('attachment-name').hidden = !name;
+});
+document.addEventListener('submit', e => {
+  e.preventDefault();
+  switch (e.target.id) {
+    case 'composer': {
+      const key = messageKey();
+      const text = $('draft').value.trim() || attachments[key];
+      if (!text) return;
+      (sent[key] ||= []).push(text);
+      $('messages').insertAdjacentHTML('beforeend',userMessage(text,{copied:thread(),fresh:true}));
+      $('draft').value = drafts[key] = attachments[key] = $('attachment').value = '';
+      $('attachment-name').hidden = true;
+      emptyHint = false;
+      $('draft').placeholder = normalPlaceholder;
+      $('timeline').scrollTop = $('timeline').scrollHeight;
+      break;
+    }
+    case 'answer-form': if (draftAnswer.trim()) { adminAnswer = draftAnswer.trim(); draftAnswer = ''; complete('ask'); } break;
+    case 'profile-form': {
+      const newProfile = Object.fromEntries(new FormData(e.target));
+      e.target.querySelectorAll('input[type="checkbox"]').forEach(el => { newProfile[el.name] = el.checked ? 'on' : 'off'; });
+      profiles[state.conv] = {...profiles[state.conv],...newProfile};
+      openModal('none'); render(true,true);
+      break;
+    }
+    case 'project-form': openModal('none'); break;
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.target.id === 'draft' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault(); $('composer').requestSubmit();
+  }
+  if (e.key === 'Escape' && openPopup) {
+    const anchor = popupAnchor;
+    closePopup(); anchor.focus();
+  }
+});
+for (const [id,key,off] of [['modal','modal','none'],['sheet','sheet',false]]) {
+  const dialog = $(id);
+  const close = () => go({[key]:off},{replace:true});
+  dialog.addEventListener('cancel',e => { e.preventDefault(); close(); });
+  dialog.addEventListener('click',e => {
+    if (e.target !== dialog || state.modal === 'settings') return;
+    const {left,right,top,bottom} = dialog.getBoundingClientRect();
+    if (e.clientX < left || e.clientX > right || e.clientY < top || e.clientY > bottom) close();
+  });
+}
+document.addEventListener('pointerover', e => {
+  if (e.pointerType !== 'mouse') return;
+  const target = e.target.closest('[data-tip]');
+  if (!target || target.contains(e.relatedTarget)) return;
+  if (target.dataset.value === 'quota') showPopup(target,'quota',false);
+  else showTip(target);
+});
+document.addEventListener('pointerout', e => {
+  const target = e.target.closest('[data-tip]');
+  if (!target || target.contains(e.relatedTarget)) return;
+  hideTip();
+  if (openPopup === 'quota' && target === popupAnchor) closePopup();
+});
+window.addEventListener('popstate',() => { state = fromURL(); emptyHint = false; activeMod = undefined; render(); });
+for (const mq of [phone,wide]) mq.addEventListener('change',() => { saveDraft(); render(true,true); });
+dark.addEventListener('change',applyTheme);
+render();
+</script>
+</body>
+</html>

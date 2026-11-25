@@ -1,0 +1,455 @@
+package botchat
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxIDRunes   = 128
+	maxBodyRunes = 20000
+	maxRefs      = 16
+	maxObjects   = 32
+	maxPaths     = 32
+	maxPathRunes = 1024
+	maxWindow    = 20
+	maxSearch    = 10
+	maxToolBytes = 4 << 20
+	maxUnixMilli = 253402300799999 // 9999-12-31T23:59:59.999Z
+)
+
+type TurnMode string
+
+const (
+	ModeChat   TurnMode = "chat"
+	ModeTriage TurnMode = "triage"
+)
+
+var (
+	commonTools = []string{
+		"send", "ask", "reply", "delegate", "thread_read", "thread_search", "stay_silent",
+		"current_time", "project_list", "topic_list", "topic_get", "plan_get",
+		"memory_search", "memory_save", "memory_forget",
+	}
+	supervisorTools = []string{"steer", "stop", "handoff"}
+	leadTools       = []string{
+		"topic_create", "topic_update", "topic_link", "topic_merge", "topic_close", "topic_post",
+		"plan_draft", "plan_revise", "plan_submit", "plan_start",
+	}
+	triageTools = []string{"inbox_list", "signal_triage", "stay_silent"}
+)
+
+// ToolAllowed is the hard P2 allowlist, including retained tools. Use it at
+// invocation as well as publication. Unknown names never reach an old registry.
+func ToolAllowed(role Role, mode TurnMode, name string) bool {
+	if role != RoleSupervisor && role != RoleLead {
+		return false
+	}
+	switch mode {
+	case ModeTriage:
+		return slices.Contains(triageTools, name)
+	case ModeChat:
+		return slices.Contains(commonTools, name) || role == RoleSupervisor && slices.Contains(supervisorTools, name) ||
+			role == RoleLead && slices.Contains(leadTools, name)
+	}
+	return false
+}
+
+func P2ToolNames(role Role, mode TurnMode) []string {
+	if role != RoleSupervisor && role != RoleLead {
+		return nil
+	}
+	switch mode {
+	case ModeTriage:
+		return slices.Clone(triageTools)
+	case ModeChat:
+		if role == RoleSupervisor {
+			return append(slices.Clone(commonTools), supervisorTools...)
+		}
+		return append(slices.Clone(commonTools), leadTools...)
+	}
+	return nil
+}
+
+type SendArgs struct {
+	To     string      `json:"to"`
+	Kind   MessageKind `json:"kind"`
+	Body   string      `json:"body"`
+	Refs   []string    `json:"refs,omitempty"`
+	About  []ObjectRef `json:"about,omitempty"`
+	Urgent bool        `json:"urgent,omitempty"`
+}
+
+type AskArgs struct {
+	To       string   `json:"to"`
+	Question string   `json:"question"`
+	Options  []string `json:"options,omitempty"`
+	Refs     []string `json:"refs,omitempty"`
+	Urgent   bool     `json:"urgent,omitempty"`
+	Deadline int64    `json:"deadline"`
+	Wait     bool     `json:"wait"`
+	OnExpire string   `json:"on_expire"`
+}
+
+type ReplyArgs struct {
+	Ref  string `json:"ref"`
+	Body string `json:"body"`
+}
+
+type DelegateArgs struct {
+	AuthorizationID string   `json:"authorization_id"`
+	QuoteID         string   `json:"quote_id,omitempty"`
+	Brief           string   `json:"brief"`
+	Scope           Scope    `json:"scope"`
+	Deadline        int64    `json:"deadline"`
+	To              string   `json:"to,omitempty"`
+	Refs            []string `json:"refs,omitempty"`
+	Urgent          bool     `json:"urgent,omitempty"`
+	Helper          string   `json:"helper,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Acceptance      string   `json:"acceptance,omitempty"`
+	Kind            string   `json:"kind,omitempty"`
+	Verify          string   `json:"verify,omitempty"`
+	DependsOn       []string `json:"depends_on,omitempty"`
+	TopicID         string   `json:"topic_id,omitempty"`
+	PlanID          string   `json:"plan_id,omitempty"`
+}
+
+type SteerArgs struct {
+	DelegationID string   `json:"delegation_id"`
+	Body         string   `json:"body"`
+	Scope        *Scope   `json:"scope,omitempty"`
+	Deadline     *int64   `json:"deadline,omitempty"`
+	Refs         []string `json:"refs,omitempty"`
+}
+
+type StopArgs struct {
+	DelegationID string `json:"delegation_id"`
+	Reason       string `json:"reason"`
+}
+
+type HandoffArgs struct {
+	MessageID string `json:"message_id"`
+	To        string `json:"to"`
+	Note      string `json:"note,omitempty"`
+}
+
+type ThreadReadArgs struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	MessageID      string `json:"message_id"`
+	Before         int    `json:"before"`
+	After          int    `json:"after"`
+}
+
+type ThreadSearchArgs struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	Query          string `json:"query"`
+	Limit          int    `json:"limit"`
+}
+
+type StaySilentArgs struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// ToolSpec has no provider dependency. Convert it to the provider's spec at
+// registration time, after intersecting with the current effective permissions.
+type ToolSpec struct {
+	Name, Description string
+	Schema            json.RawMessage
+}
+
+type schema struct {
+	Type                 string             `json:"type"`
+	Properties           map[string]*schema `json:"properties,omitempty"`
+	Required             []string           `json:"required,omitempty"`
+	AdditionalProperties *bool              `json:"additionalProperties,omitempty"`
+	Items                *schema            `json:"items,omitempty"`
+	Enum                 []string           `json:"enum,omitempty"`
+	Pattern              string             `json:"pattern,omitempty"`
+	MinLength            int                `json:"minLength,omitempty"`
+	MaxLength            int                `json:"maxLength,omitempty"`
+	MinItems             int                `json:"minItems,omitempty"`
+	MaxItems             int                `json:"maxItems,omitempty"`
+	UniqueItems          bool               `json:"uniqueItems,omitempty"`
+	Minimum              *int64             `json:"minimum,omitempty"`
+	Maximum              *int64             `json:"maximum,omitempty"`
+	check                func(string) bool
+}
+
+func object(required []string, props map[string]*schema) *schema {
+	closed := false
+	return &schema{Type: "object", Properties: props, Required: required, AdditionalProperties: &closed}
+}
+
+func text(max int) *schema { return &schema{Type: "string", MinLength: 1, MaxLength: max} }
+
+func enum[S ~string](values ...S) *schema {
+	options := make([]string, len(values))
+	for i, v := range values {
+		options[i] = string(v)
+	}
+	return &schema{Type: "string", Enum: options}
+}
+
+func number(min, max int64) *schema { return &schema{Type: "integer", Minimum: &min, Maximum: &max} }
+
+func array(item *schema, min, max int) *schema {
+	return &schema{Type: "array", Items: item, MinItems: min, MaxItems: max, UniqueItems: true}
+}
+
+func destination(allowUser bool) *schema {
+	s := text(4 + maxIDRunes)
+	s.Pattern = `^bot:[^\s]+$`
+	if allowUser {
+		s.Pattern = `^(user|bot:[^\s]+)$`
+	}
+	s.check = func(v string) bool {
+		id, bot := strings.CutPrefix(v, "bot:")
+		return allowUser && v == "user" || bot && validID(id) && (allowUser || id != SupervisorID)
+	}
+	return s
+}
+
+type toolDefinition struct {
+	description string
+	schema      *schema
+	leadSchema  *schema // only delegate has distinct, mutually exclusive arms
+	newArgs     func() any
+}
+
+func (d toolDefinition) forRole(r Role) *schema {
+	if r == RoleLead && d.leadSchema != nil {
+		return d.leadSchema
+	}
+	return d.schema
+}
+
+var toolDefinitions = newToolDefinitions()
+
+func newToolDefinitions() map[string]toolDefinition {
+	id := text(maxIDRunes)
+	id.check = validID
+	body := text(maxBodyRunes)
+	refs := array(id, 0, maxRefs)
+	boolean := &schema{Type: "boolean"}
+	deadline := number(1, maxUnixMilli)
+	ref := func(types []ObjectType) *schema {
+		return object([]string{"type", "id"}, map[string]*schema{"type": enum(types...), "id": id})
+	}
+	scope := object([]string{"objects", "operations"}, map[string]*schema{
+		"objects":    array(ref(append(slices.Clone(aboutTypes), ObjectProject)), 1, maxObjects),
+		"operations": array(enum(scopeOperations...), 1, len(scopeOperations)),
+		"paths":      array(text(maxPathRunes), 0, maxPaths),
+	})
+	return map[string]toolDefinition{
+		"send": {"给用户或有权限的直属上下级发送告知或汇报。", object([]string{"to", "kind", "body"}, map[string]*schema{
+			"to": destination(true), "kind": enum(KindInfo, KindReport), "body": body, "refs": refs,
+			"about": array(ref(aboutTypes), 0, maxObjects), "urgent": boolean,
+		}), nil, func() any { return new(SendArgs) }},
+		"ask": {"向用户提问；明确毫秒截止时间和到期处理。", object([]string{"to", "question", "deadline", "wait", "on_expire"}, map[string]*schema{
+			"to": enum("user"), "question": text(500), "options": array(text(40), 2, 4), "refs": refs,
+			"urgent": boolean, "deadline": deadline, "wait": boolean, "on_expire": enum("close", "remind_once"),
+		}), nil, func() any { return new(AskArgs) }},
+		"reply": {"答复实际收到的一条消息，由系统送给原发送者。", object([]string{"ref", "body"}, map[string]*schema{
+			"ref": id, "body": body,
+		}), nil, func() any { return new(ReplyArgs) }},
+		"delegate": {"用现有授权委派工作；范围和截止时间不得超过授权。", object([]string{"to", "authorization_id", "quote_id", "brief", "scope", "deadline"}, map[string]*schema{
+			"to": destination(false), "authorization_id": id, "quote_id": id, "brief": text(10000),
+			"scope": scope, "deadline": deadline, "refs": refs, "urgent": boolean,
+		}), object([]string{"helper", "authorization_id", "brief", "scope", "deadline", "title", "acceptance"}, map[string]*schema{
+			"helper": id, "authorization_id": id, "quote_id": id, "brief": text(10000), "scope": scope, "deadline": deadline,
+			"title": text(320), "acceptance": text(4000), "kind": enum("dev", "review", "research", "repro", "proto"),
+			"verify": text(4000), "depends_on": refs, "topic_id": id, "plan_id": id,
+		}), func() any { return new(DelegateArgs) }},
+		"steer": {"向既有负责人委派追加说明；仅能缩小范围或提前期限。", object([]string{"delegation_id", "body"}, map[string]*schema{
+			"delegation_id": id, "body": body, "scope": scope, "deadline": deadline, "refs": refs,
+		}), nil, func() any { return new(SteerArgs) }},
+		"stop": {"撤销既有负责人委派，不撤回已产生的成果。", object([]string{"delegation_id", "reason"}, map[string]*schema{
+			"delegation_id": id, "reason": text(500),
+		}), nil, func() any { return new(StopArgs) }},
+		"handoff": {"把认证用户的原消息逐字移交负责人；附言不属于用户原话。", object([]string{"message_id", "to"}, map[string]*schema{
+			"message_id": id, "to": destination(false), "note": body,
+		}), nil, func() any { return new(HandoffArgs) }},
+		"thread_read": {"按消息 ID 读取可见原文，含锚点最多 20 条。", object([]string{"message_id"}, map[string]*schema{
+			"conversation_id": id, "message_id": id, "before": number(0, maxWindow-1), "after": number(0, maxWindow-1),
+		}), nil, func() any { return new(ThreadReadArgs) }},
+		"thread_search": {"在可见会话中搜索消息，每次最多 10 条。", object([]string{"query"}, map[string]*schema{
+			"conversation_id": id, "query": text(500), "limit": number(1, maxSearch),
+		}), nil, func() any { return new(ThreadSearchArgs) }},
+		"stay_silent": {"结束本轮，不发送回复。", object(nil, map[string]*schema{
+			"reason": text(500),
+		}), nil, func() any { return new(StaySilentArgs) }},
+	}
+}
+
+// ToolSpecs lists only the new schemas; retained tools get their schemas from
+// their existing definitions, filtered through ToolAllowed.
+func ToolSpecs(role Role, mode TurnMode) []ToolSpec {
+	var specs []ToolSpec
+	for _, name := range P2ToolNames(role, mode) {
+		if d, ok := toolDefinitions[name]; ok {
+			raw, err := json.Marshal(d.forRole(role))
+			if err != nil {
+				panic(err) // static schema, no custom JSON encoding
+			}
+			specs = append(specs, ToolSpec{Name: name, Description: d.description, Schema: raw})
+		}
+	}
+	return specs
+}
+
+// ParseTool returns a pointer to the corresponding Args type. This checks only
+// syntax and bounds: adapters must separately resolve recipients, references,
+// per-turn limits, live authorization and other operation-specific constraints.
+func ParseTool(role Role, mode TurnMode, name string, raw json.RawMessage, now time.Time) (any, error) {
+	d, ok := toolDefinitions[name]
+	if !ok || !ToolAllowed(role, mode, name) {
+		return nil, ErrDenied
+	}
+	if err := d.forRole(role).validate(raw); err != nil {
+		return nil, err
+	}
+	a := d.newArgs()
+	if v, ok := a.(*ThreadReadArgs); ok {
+		v.Before, v.After = 3, 3
+	}
+	if v, ok := a.(*ThreadSearchArgs); ok {
+		v.Limit = maxSearch
+	}
+	if err := json.Unmarshal(raw, a); err != nil {
+		return nil, ErrInvalid
+	}
+	future := func(ms int64) bool { return !now.IsZero() && time.UnixMilli(ms).After(now) }
+	switch v := a.(type) {
+	case *AskArgs:
+		if !future(v.Deadline) || !unique(v.Options) || !unique(v.Refs) {
+			return nil, ErrInvalid
+		}
+	case *SendArgs:
+		if !unique(v.About) || !unique(v.Refs) {
+			return nil, ErrInvalid
+		}
+	case *DelegateArgs:
+		if !future(v.Deadline) || !scopeShape(v.Scope) || !unique(v.Refs) || !unique(v.DependsOn) {
+			return nil, ErrInvalid
+		}
+		// AutoWork checks UTF-8 bytes in addition to the schema's rune limits.
+		if v.Helper != "" && (len(v.Title) > 320 || len(v.Brief) > 10000 || len(v.Acceptance) > 4000) {
+			return nil, ErrInvalid
+		}
+	case *SteerArgs:
+		if v.Deadline != nil && !future(*v.Deadline) || v.Scope != nil && !scopeShape(*v.Scope) || !unique(v.Refs) {
+			return nil, ErrInvalid
+		}
+	case *ThreadReadArgs:
+		if v.Before+v.After+1 > maxWindow {
+			return nil, ErrInvalid
+		}
+	}
+	return a, nil
+}
+
+// ValidateRetainedArgs applies the closed-object P2 parser to the internal
+// schemas of retained tools. Their business validators still set domain limits.
+func ValidateRetainedArgs(spec, raw json.RawMessage) error {
+	var s schema
+	if err := json.Unmarshal(spec, &s); err != nil || s.Type != "object" {
+		return ErrInvalid
+	}
+	return s.validate(raw)
+}
+
+func (s *schema) validate(raw json.RawMessage) error {
+	if len(raw) > maxToolBytes || !utf8.Valid(raw) {
+		return ErrInvalid
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !s.accept(dec) {
+		return ErrInvalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// accept uses the same definitions as the emitted schema. Token parsing keeps
+// exact field names and detects duplicates before Go's struct decoder can
+// collapse them or accept case-insensitive field matches.
+func (s *schema) accept(d *json.Decoder) bool {
+	token, err := d.Token()
+	if err != nil {
+		return false
+	}
+	switch s.Type {
+	case "object":
+		if token != json.Delim('{') {
+			return false
+		}
+		seen := make(map[string]bool, len(s.Properties))
+		for d.More() {
+			field, err := d.Token()
+			key, ok := field.(string)
+			child := s.Properties[key]
+			if err != nil || !ok || child == nil || seen[key] || !child.accept(d) {
+				return false
+			}
+			seen[key] = true
+		}
+		for _, key := range s.Required {
+			if !seen[key] {
+				return false
+			}
+		}
+		end, err := d.Token()
+		return err == nil && end == json.Delim('}')
+	case "array":
+		if token != json.Delim('[') || s.Items == nil {
+			return false
+		}
+		limit := s.MaxItems
+		if limit == 0 {
+			limit = 100 // retained lists have their own, usually smaller domain limits
+		}
+		var count int
+		for d.More() {
+			count++
+			if count > limit || !s.Items.accept(d) {
+				return false
+			}
+		}
+		end, err := d.Token()
+		return err == nil && end == json.Delim(']') && count >= s.MinItems
+	case "string":
+		v, ok := token.(string)
+		if !ok {
+			return false
+		}
+		if len(s.Enum) > 0 {
+			return slices.Contains(s.Enum, v)
+		}
+		limit := s.MaxLength
+		if limit == 0 {
+			limit = maxBodyRunes
+		}
+		return utf8.RuneCountInString(v) <= limit && !strings.ContainsRune(v, 0) &&
+			(s.MinLength == 0 || validText(v, limit)) && (s.check == nil || s.check(v))
+	case "integer":
+		v, ok := token.(json.Number)
+		if !ok {
+			return false
+		}
+		i, err := v.Int64()
+		return err == nil && (s.Minimum == nil || i >= *s.Minimum) && (s.Maximum == nil || i <= *s.Maximum)
+	case "boolean":
+		_, ok := token.(bool)
+		return ok
+	}
+	return false
+}

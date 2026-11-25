@@ -37,3 +37,4 @@ Requirements, designs, and tasks: documents about work in progress.
 | [zero-trust](zero-trust/) | core, web | 已实现并通过 Go/浏览器端到端测试；文档、Vercel 实际部署、真机验收待做 |
 | [alpha2-speed-and-unlock](alpha2-speed-and-unlock/) | core, web, desktop | 已实现并通过自动测试，发布与真机验收进行中 |
 | [workstation-acp-helpers](workstation-acp-helpers/requirements.md) | core, web, desktop | 常驻工作机、选装 ACP 助手、审查后自动合并；已实现并验收（真实虚拟机，脚本模型），真实模型待用户可用的服务商实测 |
+| [bot-chat](bot-chat/requirements.md) | core, web | 主管加每项目负责人的 bot 聊天：[设计](bot-chat/design.md)与[分工和任务](bot-chat/tasks.md)；进行中 |

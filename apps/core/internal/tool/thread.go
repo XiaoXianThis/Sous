@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -42,6 +44,9 @@ func (ThreadSearch) Spec() provider.ToolSpec {
 }
 
 func (t ThreadSearch) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	if TurnFrom(ctx).Bot != nil || t.Log.Store.BotChatEnabled() {
+		return callBotThread(ctx, t.Log, "thread_search", raw)
+	}
 	var a struct {
 		Query  string
 		Limit  int
@@ -104,6 +109,9 @@ func (ThreadRead) Spec() provider.ToolSpec {
 }
 
 func (t ThreadRead) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	if TurnFrom(ctx).Bot != nil || t.Log.Store.BotChatEnabled() {
+		return callBotThread(ctx, t.Log, "thread_read", raw)
+	}
 	var a struct {
 		Thread string
 		Seq    int64
@@ -204,6 +212,202 @@ func snippet(s, query string) string {
 		out += "…"
 	}
 	return out
+}
+
+func callBotThread(ctx context.Context, log *eventlog.Log, name string, raw json.RawMessage) (out string, err error) {
+	_, err = log.Write(ctx, func(w *store.Writer) error {
+		if _, err := BotTool(ctx, log.Store, w, name); err != nil {
+			return err
+		}
+		out, err = BotThread(ctx, w, name, raw, true)
+		return err
+	})
+	return out, err
+}
+
+// BotThread resolves IDs against this bot's authorized conversation set. A
+// tool result is still data even when the original was a user instruction.
+func BotThread(ctx context.Context, w *store.Writer, name string, raw json.RawMessage, execute bool) (string, error) {
+	b := TurnFrom(ctx).Bot
+	if b == nil || w == nil || !b.Perms.AllowsTool(b.Policy.Mode, name) {
+		return "", botchat.ErrDenied
+	}
+	role := botchat.RoleLead
+	if b.Policy.BotID == botchat.SupervisorID {
+		role = botchat.RoleSupervisor
+	}
+	a, err := botchat.ParseTool(role, b.Policy.Mode, name, raw, time.Time{})
+	if err != nil {
+		return "", err
+	}
+	switch a := a.(type) {
+	case *botchat.ThreadSearchArgs:
+		if a.ConversationID != "" {
+			if _, err := botReadableConversation(w, *b, a.ConversationID); err != nil {
+				return "", err
+			}
+		}
+		if !botchat.CanRead(b.Perms, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: b.Policy.BotID, ProjectID: b.Policy.ProjectID, Visible: true}) {
+			return "", botchat.ErrDenied
+		}
+		if !execute {
+			return "", nil
+		}
+		return botThreadSearch(ctx, w, *b, *a)
+	case *botchat.ThreadReadArgs:
+		id := a.ConversationID
+		if id == "" {
+			id = b.ConversationID
+		}
+		c, err := botReadableConversation(w, *b, id)
+		if err != nil {
+			return "", err
+		}
+		anchor, err := w.ResolveMessage(c.ID, a.MessageID)
+		if err != nil || anchor.Kind == event.KindSilent {
+			return "", store.ErrNotFound
+		}
+		if !execute {
+			return "", nil
+		}
+		return botThreadRead(ctx, w, c, anchor, *a)
+	}
+	return "", botchat.ErrDenied
+}
+
+func botReadableConversation(w *store.Writer, b BotTurn, id string) (store.Conversation, error) {
+	c, err := w.Conversation(id)
+	if err != nil || !botchat.CanRead(b.Perms, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: c.BotID, ProjectID: b.Policy.ProjectID, Visible: c.BotID == b.Policy.BotID}) {
+		return c, store.ErrNotFound
+	}
+	return c, nil
+}
+
+const botTimeline = `WITH visible AS (SELECT id,thread_id FROM conversations WHERE bot_id=? AND (?='' OR id=?)), parts AS (
+	SELECT id,thread_id,2147483647 AS part,NULL AS cutoff FROM visible
+	UNION ALL SELECT v.id,p.thread_id,p.position,p.cutoff_seq FROM visible v JOIN conversation_legacy_parts p ON p.conversation_id=v.id
+) `
+
+func botThreadSearch(ctx context.Context, w *store.Writer, b BotTurn, a botchat.ThreadSearchArgs) (string, error) {
+	match, terms := botSearchPredicate("COALESCE(root.content,m.content)", a.Query)
+	args := append([]any{b.Policy.BotID, a.ConversationID, a.ConversationID, event.KindSilent}, terms...)
+	rows, err := w.Tx().QueryContext(ctx, botTimeline+`SELECT p.id,m.id,m.event_seq,COALESCE(root.content,m.content)
+	 FROM parts p JOIN messages m ON p.thread_id=m.thread_id LEFT JOIN messages root ON root.id=m.original_message_id
+	 WHERE (p.cutoff IS NULL OR m.event_seq<=p.cutoff) AND m.kind<>? AND `+match+` ORDER BY m.event_seq DESC,m.id LIMIT ?`,
+		append(args, a.Limit)...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	type hit struct {
+		ConversationID string `json:"conversation_id"`
+		MessageID      string `json:"message_id"`
+		Seq            int64  `json:"seq"`
+		Snippet        string `json:"snippet"`
+	}
+	hits := []hit{}
+	for rows.Next() {
+		var h hit
+		if err := rows.Scan(&h.ConversationID, &h.MessageID, &h.Seq, &h.Snippet); err != nil {
+			return "", err
+		}
+		h.Snippet = snippet(h.Snippet, a.Query)
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return botJSON(map[string]any{"hits": hits})
+}
+
+func botThreadRead(ctx context.Context, w *store.Writer, c store.Conversation, anchor store.ConversationMessage, a botchat.ThreadReadArgs) (string, error) {
+	before, err := botNeighborIDs(ctx, w, c, anchor.Position, a.Before, true)
+	if err != nil {
+		return "", err
+	}
+	after, err := botNeighborIDs(ctx, w, c, anchor.Position, a.After, false)
+	if err != nil {
+		return "", err
+	}
+	type message struct {
+		MessageID string `json:"message_id"`
+		From      string `json:"from"`
+		Body      string `json:"body"`
+		Seq       int64  `json:"seq"`
+		Legacy    bool   `json:"legacy"`
+	}
+	out := make([]message, 0, 1+len(before)+len(after))
+	for _, id := range append(append(before, anchor.ID), after...) {
+		m := anchor
+		limit := readRunes
+		if id != anchor.ID {
+			m, err = w.ResolveMessage(c.ID, id)
+			if err != nil {
+				return "", err
+			}
+			limit = readRunes / 4
+		}
+		body := m.Content
+		if r := []rune(body); len(r) > limit {
+			body = string(r[:limit]) + "…"
+		}
+		out = append(out, message{m.ID, m.From, body, m.Seq, m.Legacy})
+	}
+	return botJSON(map[string]any{"messages": out})
+}
+
+func botNeighborIDs(ctx context.Context, w *store.Writer, c store.Conversation, from store.ConversationPosition, limit int, before bool) ([]string, error) {
+	if limit == 0 {
+		return nil, nil
+	}
+	cmp, order := ">", "ASC"
+	if before {
+		cmp, order = "<", "DESC"
+	}
+	rows, err := w.Tx().QueryContext(ctx, botTimeline+`SELECT m.id FROM parts p JOIN messages m ON p.thread_id=m.thread_id
+	 WHERE (p.cutoff IS NULL OR m.event_seq<=p.cutoff) AND m.kind<>? AND (p.part,m.event_seq)`+cmp+`(?,?)
+	 ORDER BY p.part `+order+`,m.event_seq `+order+` LIMIT ?`, c.BotID, c.ID, c.ID, event.KindSilent, from.Part, from.Seq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if before {
+		slices.Reverse(ids)
+	}
+	return ids, rows.Err()
+}
+
+// column is an internal SQL expression; query terms are always bound values.
+func botSearchPredicate(column, query string) (string, []any) {
+	terms := strings.Fields(strings.ToLower(query))
+	var tests []string
+	var args []any
+	for _, term := range terms {
+		tests = append(tests, "instr(lower("+column+"),?)>0")
+		args = append(args, term)
+		if len(tests) == 48 {
+			break
+		}
+	}
+	return "(" + strings.Join(tests, " OR ") + ")", args
+}
+
+func botJSON(v any) (string, error) {
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // the bot loop wraps the tool result as data
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
 }
 
 func meetingThread(ctx context.Context, st *store.Store, current, requested string) (string, error) {

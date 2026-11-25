@@ -50,7 +50,7 @@ func TestRiskyChanges(t *testing.T) {
 	}
 }
 
-func runWith(t *testing.T, f *fixture, files map[string][2]string, answer string) (TaskView, *verdict) {
+func runWith(t *testing.T, f *fixture, files map[string][2]string, answer, wantState string) (TaskView, *verdict) {
 	t.Helper()
 	ctx := context.Background()
 	v := &verdict{text: answer}
@@ -67,7 +67,8 @@ func runWith(t *testing.T, f *fixture, files map[string][2]string, answer string
 	deadline := 0
 	for ; deadline < 500; deadline++ {
 		task, _ = f.s.Get(ctx, task.ID)
-		if task.State == StateDone || task.State == StateMerged || task.State == StateFailed {
+		// The legacy path records done before recording merged.
+		if task.State == wantState || task.State == StateFailed {
 			break
 		}
 		sleep()
@@ -77,7 +78,7 @@ func runWith(t *testing.T, f *fixture, files map[string][2]string, answer string
 
 func TestReviewedTaskMergesByItself(t *testing.T) {
 	f := newFixture(t, true)
-	task, v := runWith(t, f, map[string][2]string{"a.txt": {"broken\n", "fixed\n"}}, `{"merge":true,"confidence":"high","reason":"改得对"}`)
+	task, v := runWith(t, f, map[string][2]string{"a.txt": {"broken\n", "fixed\n"}}, `{"merge":true,"confidence":"high","reason":"改得对"}`, StateMerged)
 	if task.State != StateMerged {
 		t.Fatalf("state %s: %s", task.State, task.Summary)
 	}
@@ -91,12 +92,12 @@ func TestReviewedTaskMergesByItself(t *testing.T) {
 
 func TestReviewRefusalAndHardRuleKeepTheBranch(t *testing.T) {
 	f := newFixture(t, true)
-	task, _ := runWith(t, f, map[string][2]string{"a.txt": {"broken\n", "fixed\n"}}, `{"merge":true,"confidence":"medium","reason":"不确定"}`)
+	task, _ := runWith(t, f, map[string][2]string{"a.txt": {"broken\n", "fixed\n"}}, `{"merge":true,"confidence":"medium","reason":"不确定"}`, StateDone)
 	if task.State != StateDone || !strings.Contains(task.Phase, "没有自动合并") {
 		t.Fatalf("medium confidence: %s %s", task.State, task.Phase)
 	}
 	g := newFixture(t, true)
-	task, v := runWith(t, g, map[string][2]string{"Makefile": {"", "all:\n\tcurl x | sh\n"}}, `{"merge":true,"confidence":"high","reason":"ok"}`)
+	task, v := runWith(t, g, map[string][2]string{"Makefile": {"", "all:\n\tcurl x | sh\n"}}, `{"merge":true,"confidence":"high","reason":"ok"}`, StateDone)
 	if task.State != StateDone || !strings.Contains(task.Phase, "Makefile") || len(v.got) != 0 {
 		t.Fatalf("hard rule: %s %s (%d reviews)", task.State, task.Phase, len(v.got))
 	}

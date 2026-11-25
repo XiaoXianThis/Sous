@@ -28,9 +28,14 @@ var ErrNotFound = errors.New("not found")
 var memSeq atomic.Int64
 
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex // serializes writers
+	db      *sql.DB
+	mu      sync.Mutex // serializes writers
+	botChat atomic.Bool
 }
+
+// BotChatEnabled is process-local. Reopening a database always starts in
+// legacy mode until the Hub explicitly completes the opt-in backfill.
+func (s *Store) BotChatEnabled() bool { return s.botChat.Load() }
 
 // Open opens (creating if needed) the database at path and runs migrations.
 // Use ":memory:" for tests.
@@ -73,7 +78,14 @@ func open(path, synchronous string, initial *initialSetting) (*Store, error) {
 		db.SetMaxOpenConns(1)
 	}
 	s := &Store{db: db}
-	if err := s.migrate(context.Background(), initial); err != nil {
+	ctx := context.Background()
+	if path != ":memory:" {
+		if err := s.backupBeforeBotMigration(ctx, path); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migrate: pre-v30 backup: %w", err)
+		}
+	}
+	if err := s.migrate(ctx, initial); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
@@ -113,10 +125,12 @@ type Effect struct {
 
 // Writer appends events and enqueues effects inside one transaction.
 type Writer struct {
-	tx      *sql.Tx
-	ctx     context.Context
-	events  []event.Event
-	effects int
+	tx        *sql.Tx
+	ctx       context.Context
+	events    []event.Event
+	effects   int
+	botChat   bool
+	botPublic []event.Event
 }
 
 // Append stores ev, projects it into the views and returns it with its seq.
@@ -124,6 +138,14 @@ type Writer struct {
 func (w *Writer) Append(ev event.Event) (event.Event, error) {
 	if ev.Type.Ephemeral() {
 		return ev, fmt.Errorf("store: %s is ephemeral", ev.Type)
+	}
+	if ev.Type.IsBot() && !w.botChat {
+		return ev, ErrBotChatDisabled
+	}
+	if w.botChat && ev.Type == event.ThreadCompacted {
+		if err := w.stampBotCompaction(&ev); err != nil {
+			return ev, err
+		}
 	}
 	res, err := w.tx.ExecContext(w.ctx,
 		`INSERT INTO events(id, ts, type, actor, thread_id, task_id, run_id, payload) VALUES (?,?,?,?,?,?,?,?)`,
@@ -138,6 +160,18 @@ func (w *Writer) Append(ev event.Event) (event.Event, error) {
 		return ev, fmt.Errorf("project %s: %w", ev.Type, err)
 	}
 	w.events = append(w.events, ev)
+	if w.botChat {
+		public := w.botPublic
+		w.botPublic = nil
+		for _, next := range public {
+			if _, err := w.Append(next); err != nil {
+				return ev, err
+			}
+		}
+		if err := w.syncBotLifecycle(ev); err != nil {
+			return ev, fmt.Errorf("bot lifecycle %s: %w", ev.Type, err)
+		}
+	}
 	return ev, nil
 }
 
@@ -165,14 +199,15 @@ func (s *Store) Write(ctx context.Context, fn func(w *Writer) error) ([]event.Ev
 	if err != nil {
 		return nil, false, err
 	}
-	w := &Writer{tx: tx, ctx: ctx}
+	defer tx.Rollback()
+	w := &Writer{tx: tx, ctx: ctx, botChat: s.botChat.Load()}
 	if err := fn(w); err != nil {
-		tx.Rollback()
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
+	s.botChat.Store(w.botChat)
 	return w.events, w.effects > 0, nil
 }
 

@@ -103,7 +103,11 @@ func (l *Log) Write(ctx context.Context, fn func(w *store.Writer) error) ([]even
 	listeners := l.listeners
 	l.mu.RUnlock()
 	for _, ev := range evs {
-		l.Bus.Publish(ev)
+		// The bus backs the browser/device stream. Internal listeners also
+		// receive the full committed facts, including bot snapshots and steps.
+		if l.streamVisible(ev.Type) {
+			l.Bus.Publish(ev)
+		}
 		for _, sub := range listeners {
 			sub.fn(ev)
 		}
@@ -129,13 +133,27 @@ func (l *Log) Append(ctx context.Context, evs ...event.Event) ([]event.Event, er
 	})
 }
 
+func (l *Log) streamVisible(t event.Type) bool {
+	return !t.IsBot() || l.Store.BotChatEnabled() && t.BotPublic()
+}
+
 // Emit publishes an ephemeral event without storing it.
 func (l *Log) Emit(ev event.Event) {
+	if !l.streamVisible(ev.Type) || ev.Type.IsBot() && !ev.Type.Ephemeral() {
+		return
+	}
 	ev.Seq = 0
 	if w := sysmap.Writer(); w != "" {
 		sysmap.Count(sysmap.EdgeID(w, "eventlog"), refsOf(ev), string(ev.Type))
 	}
 	l.Bus.Publish(ev)
+}
+
+// EnableBotChat backfills and enables the new projections in one commit. Call
+// only for an opted-in workspace, after seeding and before starting consumers.
+func (l *Log) EnableBotChat(ctx context.Context) error {
+	_, err := l.Write(ctx, func(w *store.Writer) error { return w.EnableBotChat() })
+	return err
 }
 
 // EnsureMainThread creates the main thread if it does not exist and returns its id.

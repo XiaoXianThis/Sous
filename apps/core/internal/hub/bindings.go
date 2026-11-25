@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/sysmap"
@@ -31,6 +33,8 @@ var (
 // key, not supply factories, launch commands, file paths or provider secrets.
 // The empty binding is always available as "none".
 type LocalAgents struct {
+	// BotChat opts the desktop catalog in at startup, not via a request.
+	BotChat  bool
 	Default  string
 	Choices  map[string]AgentFactory
 	Models   LocalModelProfiles
@@ -94,7 +98,8 @@ func newBindings(ctx context.Context, deps AgentDeps, catalog LocalAgents) (*age
 		return nil, errors.New("invalid interactive supervisor catalog")
 	}
 	saved, err := deps.Log.Store.Setting(ctx, bindingKey)
-	if err == nil {
+	hasSaved := err == nil
+	if hasSaved {
 		if err := json.Unmarshal([]byte(saved), &b.state); err != nil || b.state.Generation == 0 {
 			return nil, errors.New("invalid saved supervisor binding")
 		}
@@ -111,21 +116,32 @@ func newBindings(ctx context.Context, deps AgentDeps, catalog LocalAgents) (*age
 		if !b.valid(b.state.Selection) {
 			return nil, errors.New("invalid saved supervisor binding")
 		}
-		if b.state.Selection == "acp" && b.valid(leadChoice) {
-			return b, b.migrateToLead(ctx)
-		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
-	} else if b.state.Selection == leadChoice {
-		// The lead is the desktop default once a model profile exists;
-		// without one the workspace opens without a supervisor.
+	}
+	migrate := hasSaved && b.state.Selection == "acp" && b.valid(leadChoice)
+	selection := b.state.Selection
+	if migrate {
+		selection = leadChoice
+	}
+	if deps.beforeBind != nil {
+		if err := deps.beforeBind(ctx, selection); err != nil {
+			return nil, err
+		}
+	}
+	if migrate {
+		return b, b.migrateToLead(ctx)
+	}
+	if !hasSaved && b.state.Selection == leadChoice {
+		// A fresh desktop can open without a configured model.
 		if m, mux, err := b.prepare(leadChoice, b.catalog.Choices[leadChoice]); err == nil {
 			b.state.Identity = m.Identity
 			b.current, b.routes = m, mux
 			b.identity.Store(&m.Identity)
 		}
 		return b, nil
-	} else if catalog.Models != nil && b.state.Selection == "acp" {
+	}
+	if !hasSaved && catalog.Models != nil && b.state.Selection == "acp" {
 		// Selecting ACP by default must not grant network access, even when
 		// there happens to be a profile on disk. Apply it explicitly first.
 		return b, nil
@@ -155,13 +171,18 @@ func (b *agentBindings) prepare(id string, factory AgentFactory) (AgentModule, *
 		if err != nil {
 			return AgentModule{}, nil, err
 		}
+		if id == leadChoice && m.BotChat != b.deps.Log.Store.BotChatEnabled() {
+			return AgentModule{}, nil, errBindingUnavailable
+		}
 		if m.Name != id || m.Start == nil || m.Wait == nil || m.PauseIfIdle == nil || m.Resume == nil {
 			return AgentModule{}, nil, errors.New("module does not implement switch lifecycle")
 		}
 	}
 	mux := http.NewServeMux()
 	for _, routes := range m.Routes {
-		routes(mux, func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, b.deps.Auth.Require(h)) })
+		routes(mux, func(pattern string, h http.HandlerFunc) {
+			mux.Handle(pattern, b.deps.Auth.Require(httpapi.GuardLegacyChat(b.deps.Log.Store, h)))
+		})
 	}
 	return m, mux, nil
 }
@@ -174,7 +195,8 @@ func (b *agentBindings) start(ctx context.Context) {
 }
 
 func (b *agentBindings) startCurrent() {
-	if b.current.Start != nil {
+	// Exactly one loop matches the storage mode, also after model changes.
+	if b.current.Start != nil && b.current.BotChat == b.deps.Log.Store.BotChatEnabled() {
 		ctx, stop := context.WithCancel(b.root)
 		b.cancel = stop
 		b.current.Start(ctx)
@@ -210,6 +232,9 @@ func (b *agentBindings) status(ctx context.Context) bindingStatus {
 func (b *agentBindings) statusLocked(ctx context.Context) bindingStatus {
 	v := b.current.status(ctx)
 	v.Generation, v.Selection, v.Choices, v.Notice = b.state.Generation, b.state.Selection, b.choices, b.notice
+	if b.deps.Log.Store.BotChatEnabled() {
+		v.Choices = slices.DeleteFunc(slices.Clone(v.Choices), func(choice string) bool { return choice == "acp" })
+	}
 	if (v.Selection == "acp" || v.Selection == leadChoice) && v.Module == "" && b.state.Identity == "" && b.notice == "" {
 		v.State = "unconfigured"
 	}
@@ -218,7 +243,7 @@ func (b *agentBindings) statusLocked(ctx context.Context) bindingStatus {
 
 func (b *agentBindings) selectAgent(ctx context.Context, request bindingRequest) (bindingStatus, error) {
 	next := bindingState{Selection: request.Selection, Generation: request.Generation}
-	if !b.valid(next.Selection) || next.Generation == 0 {
+	if !b.valid(next.Selection) || next.Generation == 0 || next.Selection == "acp" && b.deps.Log.Store.BotChatEnabled() {
 		return bindingStatus{}, errBindingUnavailable
 	}
 	if !b.serial.TryLock() {

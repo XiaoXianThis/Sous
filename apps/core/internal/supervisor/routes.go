@@ -38,7 +38,9 @@ type ContextView struct {
 // Routes serves a thread's context: GET .../context, POST .../compact and
 // PUT .../summary (docs/api/core-hub-http.md).
 func (s *Supervisor) Routes(mux *http.ServeMux, protect func(string, http.HandlerFunc)) {
-	s.meetingRoutes(protect)
+	if s.opt.Bot == nil {
+		s.meetingRoutes(protect)
+	}
 	protect("GET /api/v1/threads/{id}/context", s.getContext)
 	protect("POST /api/v1/threads/{id}/compact", s.postCompact)
 	protect("PUT /api/v1/threads/{id}/summary", s.putSummary)
@@ -56,20 +58,53 @@ func (s *Supervisor) getContext(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	history, err := st.MessagesAfter(ctx, thread.ID, seg.CoversUpTo)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	window := s.window(ctx)
+	window, role := s.window(ctx), "supervisor"
 	v := ContextView{Segment: seg.Segment, CoversUpTo: seg.CoversUpTo, Summary: seg.Summary, Profile: seg.Profile,
-		Reason: seg.Reason, CompactedAt: seg.CreatedAt,
-		Used: estimateRequest(s.build(ctx, thread, seg, history).req), Window: window,
+		Reason: seg.Reason, CompactedAt: seg.CreatedAt, Window: window,
 		Soft: int(SoftRatio * float64(window)), Hard: int(HardRatio * float64(window))}
+	if s.opt.Bot != nil {
+		conv, err := st.ConversationForThread(ctx, thread.ID)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		bot, err := st.Bot(ctx, conv.BotID)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		role = bot.Kind
+		b := botWork{bot: bot, conv: conv}
+		if seg.Segment != 0 {
+			b.snapshot.Through, err = st.LastSeq(ctx)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			b.turn.Mode = "chat"
+			p, err := s.botPermissions(ctx, bot)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if err := s.buildBotRequest(ctx, &b, p, false, false); err != nil {
+				internal(w, err)
+				return
+			}
+			v.Used = estimateRequest(b.req)
+		}
+	} else {
+		history, err := st.MessagesAfter(ctx, thread.ID, seg.CoversUpTo)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		v.Used = estimateRequest(s.build(ctx, thread, seg, history).req)
+	}
 	if v.Profile == nil {
 		v.Profile = []string{}
 	}
-	if v.Cache, err = st.RecentThreadUsage(ctx, thread.ID, "supervisor", cacheCalls); err != nil {
+	if v.Cache, err = st.RecentThreadUsage(ctx, thread.ID, role, cacheCalls); err != nil {
 		internal(w, err)
 		return
 	}
@@ -114,6 +149,17 @@ func (s *Supervisor) thread(w http.ResponseWriter, r *http.Request) (store.Threa
 	if err != nil {
 		internal(w, err)
 		return t, false
+	}
+	if s.opt.Bot != nil {
+		c, err := s.opt.Log.Store.ConversationForThread(r.Context(), t.ID)
+		if errors.Is(err, store.ErrNotFound) || err == nil && (c.ArchivedAt != 0 || c.Kind != "main" && c.Kind != "topic") {
+			writeError(w, http.StatusNotFound, "not_found", "对话不存在")
+			return t, false
+		}
+		if err != nil {
+			internal(w, err)
+			return t, false
+		}
 	}
 	return t, true
 }

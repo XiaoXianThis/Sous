@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -121,7 +122,31 @@ func safeRepoPath(p string) bool {
 // deliver turns a finished result into a branch when the project is a git
 // repository. It returns the branch, or "" for non-git folders and tasks
 // without changes.
-func (s *Service) deliver(ctx context.Context, j job, g grant, base string, r guestwork.Result) (string, error) {
+func (s *Service) deliver(ctx context.Context, j job, g grant, base string, r guestwork.Result, deliveredCommit *string) (string, error) {
+	if j.Delegation == "" {
+		return s.deliverWithWriter(ctx, nil, j, g, base, r, deliveredCommit)
+	}
+	if !s.bot.enabled() {
+		return "", botchat.ErrDenied
+	}
+	var branch string
+	_, err := s.log.Write(ctx, func(w *store.Writer) error {
+		if err := s.bot.checkJob(ctx, w, j, botchat.StageDelivery, botchat.OpExecute, false); err != nil {
+			return err
+		}
+		if base != "" && r.Changes > 0 && r.Directory != "" {
+			if err := s.checkHostDirectory(ctx, g); err != nil {
+				return err
+			}
+		}
+		var err error
+		branch, err = s.deliverWithWriter(ctx, w, j, g, base, r, deliveredCommit)
+		return err
+	})
+	return branch, err
+}
+
+func (s *Service) deliverWithWriter(ctx context.Context, writer *store.Writer, j job, g grant, base string, r guestwork.Result, deliveredCommit *string) (string, error) {
 	if base == "" || r.Changes == 0 || r.Directory == "" {
 		return "", nil
 	}
@@ -194,10 +219,15 @@ func (s *Service) deliver(ctx context.Context, j job, g grant, base string, r gu
 	if _, err := git(ctx, dir, nil, nil, "update-ref", "refs/heads/"+branch, strings.TrimSpace(string(commit)), strings.Repeat("0", 40)); err != nil {
 		return "", err
 	}
-	_, err = s.log.Write(ctx, func(w *store.Writer) error {
+	record := func(w *store.Writer) error {
 		_, e := w.Tx().ExecContext(ctx, `UPDATE auto_work SET branch=?,delivery='branch' WHERE id=?`, branch, j.ID)
 		return e
-	})
+	}
+	if writer != nil {
+		*deliveredCommit = strings.TrimSpace(string(commit))
+		return branch, record(writer)
+	}
+	_, err = s.log.Write(ctx, record)
 	return branch, err
 }
 
@@ -260,13 +290,17 @@ func mergeBranch(ctx context.Context, dir, branch string) error {
 	if !validBranch.MatchString(branch) {
 		return errors.New("分支名无效")
 	}
+	return mergeRef(ctx, dir, "refs/heads/"+branch)
+}
+
+func mergeRef(ctx context.Context, dir, ref string) error {
 	if out, err := git(ctx, dir, nil, nil, "status", "--porcelain", "--untracked-files=no"); err != nil || len(bytes.TrimSpace(out)) > 0 {
 		return errors.New("项目里有未提交的改动，请先提交或暂存后再合并")
 	}
 	if _, err := git(ctx, dir, nil, nil, "symbolic-ref", "-q", "HEAD"); err != nil {
 		return errors.New("项目当前不在任何分支上，无法合并")
 	}
-	if _, err := git(ctx, dir, []string{"GIT_AUTHOR_NAME=Sous", "GIT_AUTHOR_EMAIL=helper@sous.local", "GIT_COMMITTER_NAME=Sous", "GIT_COMMITTER_EMAIL=helper@sous.local"}, nil, "merge", "--no-ff", "--no-edit", "refs/heads/"+branch); err != nil {
+	if _, err := git(ctx, dir, []string{"GIT_AUTHOR_NAME=Sous", "GIT_AUTHOR_EMAIL=helper@sous.local", "GIT_COMMITTER_NAME=Sous", "GIT_COMMITTER_EMAIL=helper@sous.local"}, nil, "merge", "--no-ff", "--no-edit", ref); err != nil {
 		_, _ = git(ctx, dir, nil, nil, "merge", "--abort")
 		return ErrConflict
 	}

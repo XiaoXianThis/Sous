@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -208,7 +209,7 @@ func (s *Service) Revise(ctx context.Context, scope, id, title string, body even
 		PlanID: nid, ProjectID: old.ProjectID, TopicID: old.TopicID, TopicIDs: more, PreviousID: old.ID, PredecessorID: old.PredecessorID,
 		Version: old.Version + 1, Title: title, Body: body, Note: note,
 	})
-	if _, err := s.log.Append(ctx, ev); err != nil {
+	if _, err := s.appendPlan(ctx, old.ID, ev); err != nil {
 		return old, err
 	}
 	return s.st().Plan(ctx, nid)
@@ -239,7 +240,7 @@ func (s *Service) Submit(ctx context.Context, scope, id string) (store.Plan, err
 		event.New(event.MessageAssistant, event.ActorSupervisor, t.ThreadID, event.MessagePayload{MessageID: ids.New(), Kind: event.KindPlanReview, TopicID: t.ID, Content: text, Source: src}),
 		event.New(event.MessageAssistant, event.ActorSupervisor, main, event.MessagePayload{MessageID: ids.New(), Kind: event.KindPlanReview, Content: text, Source: src}),
 	}
-	if _, err := s.log.Append(ctx, evs...); err != nil {
+	if _, err := s.appendPlan(ctx, p.ID, evs...); err != nil {
 		return p, err
 	}
 	return s.st().Plan(ctx, p.ID)
@@ -276,7 +277,7 @@ func (s *Service) Approve(ctx context.Context, id, via string) (store.Plan, []au
 	if m, ok := s.memory(ctx, t, fmt.Sprintf("决定按方案《%s》做：%s；不做：%s", p.Title, clip(p.Body.Approach, 240), clip(p.Body.OutOfScope, 160))); ok {
 		evs = append(evs, m)
 	}
-	if _, err := s.log.Append(ctx, evs...); err != nil {
+	if _, err := s.appendPlan(ctx, p.ID, evs...); err != nil {
 		return p, nil, err
 	}
 	tasks, err := s.Start(ctx, "", p.ID)
@@ -316,7 +317,7 @@ func (s *Service) Reject(ctx context.Context, id, reason string, closeTopic bool
 			evs = append(evs, m)
 		}
 	}
-	if _, err := s.log.Append(ctx, evs...); err != nil {
+	if _, err := s.appendPlan(ctx, p.ID, evs...); err != nil {
 		return p, err
 	}
 	return s.st().Plan(ctx, p.ID)
@@ -410,6 +411,14 @@ func (s *Service) Start(ctx context.Context, scope, id string) ([]autowork.TaskV
 	if p.ApprovedBy != event.ActorUser || p.ApprovedSeq <= 0 {
 		return nil, refuse("方案没有老板的确认记录")
 	}
+	if s.st().BotChatEnabled() {
+		if work, ok := s.work.(interface {
+			StartApprovedPlan(context.Context, string) ([]autowork.TaskView, error)
+		}); ok {
+			return work.StartApprovedPlan(ctx, p.ID)
+		}
+		return nil, errNoWork
+	}
 	if s.work == nil {
 		return nil, errNoWork
 	}
@@ -501,7 +510,7 @@ func (s *Service) complete(ctx context.Context) {
 			event.New(event.MessageAssistant, event.ActorSupervisor, t.ThreadID, event.MessagePayload{MessageID: ids.New(), Kind: event.KindPlanStatus, TopicID: t.ID, Content: text, Source: src}),
 			event.New(event.MessageAssistant, event.ActorSupervisor, main, event.MessagePayload{MessageID: ids.New(), Kind: event.KindTopicDone, Content: text, Source: src}),
 		}
-		if _, err := s.log.Append(ctx, evs...); err != nil {
+		if _, err := s.appendPlan(ctx, p.ID, evs...); err != nil {
 			slog.Warn("plans: complete", "plan", p.ID, "err", err)
 		}
 	}
@@ -525,4 +534,49 @@ func planStateText(st string) string {
 		return "被新版本取代了"
 	}
 	return st
+}
+
+// appendPlan mirrors the user's outstanding decision after the authoritative
+// plan change, in the same transaction. Legacy mode writes only legacy events.
+func (s *Service) appendPlan(ctx context.Context, id string, evs ...event.Event) ([]event.Event, error) {
+	if !s.st().BotChatEnabled() {
+		return s.log.Append(ctx, evs...)
+	}
+	return s.log.Write(ctx, func(w *store.Writer) error {
+		for _, ev := range evs {
+			if ev.Type == event.PlanApproved || ev.Type == event.PlanRejected || ev.Type == event.PlanCompleted || ev.Type == event.PlanSubmitted || ev.Type == event.PlanRevised {
+				var status string
+				if err := w.Tx().QueryRowContext(ctx, `SELECT status FROM plans WHERE id=?`, id).Scan(&status); err != nil {
+					return err
+				}
+				switch ev.Type {
+				case event.PlanApproved:
+					if status != event.PlanPending {
+						return refuse("这一版方案已不再等待确认")
+					}
+				case event.PlanRevised:
+					if status != event.PlanDraft && status != event.PlanPending && status != event.PlanRejectedSt {
+						return refuse("这一版方案已不能修订")
+					}
+				case event.PlanRejected:
+					if status != event.PlanPending && status != event.PlanDraft {
+						return refuse("这一版方案已不能否决")
+					}
+				case event.PlanSubmitted:
+					if status != event.PlanDraft {
+						return refuse("只有草稿可以提交")
+					}
+				case event.PlanCompleted:
+					if status != event.PlanExecuting {
+						return refuse("这一版方案已不再执行")
+					}
+				}
+			}
+			if _, err := w.Append(ev); err != nil {
+				return err
+			}
+		}
+		router := botchat.Router{}
+		return router.SyncPlanTodo(ctx, w, id)
+	})
 }

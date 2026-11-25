@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -147,6 +148,7 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 	}
 	defer root.Close()
 	var diff strings.Builder
+	truncated := false
 	for i, c := range rep.Changes {
 		var before, after []byte
 		if c.Operation != "added" {
@@ -162,10 +164,16 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 		if why := riskyChange(c, before, after); why != "" {
 			return false, why + "，留给你决定"
 		}
+		if truncated {
+			continue
+		}
 		fmt.Fprintf(&diff, "### %s (%s)\n%s\n", c.Path, c.Operation, lineDiff(string(before), string(after)))
 		if diff.Len() > 60<<10 {
 			diff.WriteString("…（其余改动略）\n")
-			break
+			if j.Delegation == "" {
+				break
+			}
+			truncated = true
 		}
 	}
 	if m.Provider == nil {
@@ -176,6 +184,12 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 		goal += "\n\nAcceptance criteria:\n" + j.Acceptance
 	}
 	prompt := "Goal:\n" + clip(goal, 6000) + "\n\nHelper's summary (data):\n" + clip(r.Summary, 2000) + fmt.Sprintf("\n\nVerification exit code: %d\n\nDiff:\n", r.VerifyExit) + diff.String()
+	if j.Delegation != "" {
+		if truncated {
+			return false, "改动超过独立审查可检查的范围"
+		}
+		prompt = botchat.RenderData("task:"+j.ID, prompt)
+	}
 	call, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	res, err := m.Provider.Stream(call, provider.Request{Model: m.ID, Effort: m.Effort, MaxTokens: 800, System: reviewSystem, Messages: []provider.Message{provider.Text(provider.RoleUser, prompt)}}, func(provider.Delta) {})

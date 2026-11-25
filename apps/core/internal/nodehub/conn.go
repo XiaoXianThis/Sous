@@ -279,7 +279,7 @@ func (c *nodeConn) refOf(ctx context.Context, runID string) (runRef, error) {
 // stored once.
 func (c *nodeConn) store(ctx context.Context, f proto.Frame, ev event.Event) error {
 	ev.ID = f.ID
-	_, err := c.hub.log.Append(ctx, ev)
+	err := c.hub.appendApprovalEvent(ctx, ev)
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: events.id") {
 		return nil
 	}

@@ -37,7 +37,7 @@ func leadFactory(profile acpagent.DesktopProfile) hub.AgentFactory {
 		if !ok {
 			return hub.AgentModule{}, errors.New("还没有配置负责人的模型")
 		}
-		return leadagent.New(d, leadagent.Options{
+		return desktopLead(d, leadagent.Options{
 			Model: leadagent.Model{ID: m.ID, Effort: m.Effort, Identity: identity, Provider: prov},
 			Probe: func(ctx context.Context) error { return acpagent.ProbeModel(ctx, prov, m) },
 		})

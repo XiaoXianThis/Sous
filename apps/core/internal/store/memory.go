@@ -17,16 +17,20 @@ type Memory struct {
 	CreatedAt int64   `json:"created_at"`
 	UpdatedAt int64   `json:"updated_at"`
 	Score     float64 `json:"score,omitempty"` // search rank, higher is better
+	Scope     string  `json:"scope,omitempty"` // empty is global; populated by the scoped readers
 }
 
-const memoryCols = `id, kind, content, created_at, updated_at`
+const (
+	memoryCols       = `id, kind, content, created_at, updated_at, ''`
+	memoryScopedCols = `id, kind, content, created_at, updated_at, scope`
+)
 
 func scanMemories(rows *sql.Rows, withScore bool) ([]Memory, error) {
 	defer rows.Close()
 	out := []Memory{}
 	for rows.Next() {
 		var m Memory
-		dest := []any{&m.ID, &m.Kind, &m.Content, &m.CreatedAt, &m.UpdatedAt}
+		dest := []any{&m.ID, &m.Kind, &m.Content, &m.CreatedAt, &m.UpdatedAt, &m.Scope}
 		if withScore {
 			dest = append(dest, &m.Score)
 		}
@@ -78,6 +82,67 @@ func (s *Store) Memories(ctx context.Context, kind string, limit int) ([]Memory,
 // characters), other words whole and case-insensitively. A memory scores the
 // summed length of the terms it contains.
 func (s *Store) SearchMemories(ctx context.Context, query string, limit int) ([]Memory, error) {
+	return s.searchMemories(ctx, query, limit, nil)
+}
+
+// MemoryScope selects one exact scope. A lead may additionally see global
+// preferences, but not other categories of global memory.
+type MemoryScope struct {
+	ProjectID                string
+	IncludeGlobalPreferences bool
+}
+
+func (v MemoryScope) filter() (string, []any) {
+	if v.ProjectID != "" && v.IncludeGlobalPreferences {
+		return `(scope=? OR (scope='' AND kind='profile'))`, []any{v.ProjectID}
+	}
+	return `scope=?`, []any{v.ProjectID}
+}
+
+// ScopedMemory locates a memory the caller is allowed to inspect. To update
+// or delete, use the exact scope without IncludeGlobalPreferences.
+func (s *Store) ScopedMemory(ctx context.Context, scope MemoryScope, id string) (Memory, error) {
+	return scopedMemory(ctx, s.db, scope, id)
+}
+
+func (w *Writer) ScopedMemory(scope MemoryScope, id string) (Memory, error) {
+	return scopedMemory(w.ctx, w.tx, scope, id)
+}
+
+func scopedMemory(ctx context.Context, q botQuerier, scope MemoryScope, id string) (Memory, error) {
+	where, args := scope.filter()
+	rows, err := q.QueryContext(ctx, `SELECT `+memoryScopedCols+` FROM memories WHERE `+where+` AND id=?`, append(args, id)...)
+	if err != nil {
+		return Memory{}, err
+	}
+	memories, err := scanMemories(rows, false)
+	if err != nil {
+		return Memory{}, err
+	}
+	if len(memories) == 0 {
+		return Memory{}, ErrNotFound
+	}
+	return memories[0], nil
+}
+
+func (s *Store) ScopedMemories(ctx context.Context, scope MemoryScope, kind string, limit int) ([]Memory, error) {
+	where, args := scope.filter()
+	if kind != "" {
+		where += ` AND kind=?`
+		args = append(args, kind)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+memoryScopedCols+` FROM memories WHERE `+where+` ORDER BY updated_at DESC,id LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	return scanMemories(rows, false)
+}
+
+func (s *Store) SearchScopedMemories(ctx context.Context, scope MemoryScope, query string, limit int) ([]Memory, error) {
+	return s.searchMemories(ctx, query, limit, &scope)
+}
+
+func (s *Store) searchMemories(ctx context.Context, query string, limit int, scope *MemoryScope) ([]Memory, error) {
 	terms := searchTerms(query)
 	if len(terms) == 0 {
 		return []Memory{}, nil
@@ -88,8 +153,13 @@ func (s *Store) SearchMemories(ctx context.Context, query string, limit int) ([]
 		conds[i] = "instr(lower(content), ?) > 0"
 		args[i] = t
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+memoryCols+` FROM memories WHERE `+strings.Join(conds, " OR "), args...)
+	cols, where := memoryCols, `(`+strings.Join(conds, " OR ")+`)`
+	if scope != nil {
+		filter, scopeArgs := scope.filter()
+		cols, where = memoryScopedCols, filter+` AND `+where
+		args = append(scopeArgs, args...)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM memories WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}

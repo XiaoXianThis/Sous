@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/attach"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
@@ -65,6 +66,8 @@ type ExternalResult struct {
 
 type Options struct {
 	External External
+	// Bot selects the durable bot scheduler instead of the legacy thread listener.
+	Bot *BotOptions
 
 	Fixed    func(providerID, model, effort string) provider.Provider
 	Log      *eventlog.Log
@@ -118,6 +121,7 @@ type Options struct {
 
 type activity struct {
 	Topic      string
+	ThreadID   string // in bot mode the activity map is keyed by bot, not thread
 	Step       int
 	Tool       string
 	Since      time.Time
@@ -127,11 +131,13 @@ type activity struct {
 }
 
 type Supervisor struct {
-	active   map[string]*activity
-	opt      Options
-	ctx      context.Context
-	wg       sync.WaitGroup
-	unlisten func()
+	active    map[string]*activity
+	opt       Options
+	ctx       context.Context
+	wg        sync.WaitGroup
+	unlisten  func()
+	botWake   chan struct{}
+	botTimers map[string]*time.Timer
 
 	mu       sync.Mutex
 	paused   bool // pause is an idle-only barrier for detaching this instance
@@ -151,6 +157,13 @@ func New(opt Options) *Supervisor {
 	}
 	if opt.TaskBatch == 0 {
 		opt.TaskBatch = DefaultTaskBatch
+	}
+	if opt.Bot != nil {
+		bot := *opt.Bot
+		if bot.Inbox == nil {
+			bot.Inbox = &botchat.Router{Log: opt.Log, Now: opt.Now}
+		}
+		opt.Bot = &bot
 	}
 	s := &Supervisor{opt: opt, queues: map[string]chan struct{}{}, ops: map[string][]func(){}, failures: map[string]int{}, batches: map[string]bool{}, gathers: map[string]bool{}, active: map[string]*activity{}}
 	return s
@@ -177,7 +190,11 @@ func (s *Supervisor) registerProbe() {
 				}
 				detail = fmt.Sprintf("第 %d 步%s · %d 秒", a.Step+1, toolText, int(time.Since(a.Since).Seconds()))
 			}
-			st.Items = append(st.Items, sysmap.Item{ID: id, Detail: detail, State: sysmap.Busy, Link: "#/thread=" + id})
+			threadID := id
+			if a.ThreadID != "" {
+				threadID = a.ThreadID
+			}
+			st.Items = append(st.Items, sysmap.Item{ID: id, Detail: detail, State: sysmap.Busy, Link: "#/thread=" + threadID})
 		}
 		return st
 	}))
@@ -188,6 +205,10 @@ func (s *Supervisor) registerProbe() {
 func (s *Supervisor) Start(ctx context.Context) {
 	s.ctx = ctx
 	s.registerProbe()
+	if s.opt.Bot != nil {
+		s.startBots(ctx)
+		return
+	}
 	s.unlisten = s.opt.Log.Listen(func(ev event.Event) {
 		if ctx.Err() != nil {
 			return
@@ -236,6 +257,10 @@ func (s *Supervisor) Resume() {
 	s.mu.Lock()
 	s.paused = false
 	s.mu.Unlock()
+	if s.opt.Bot != nil {
+		s.wakeBots()
+		return
+	}
 	threads, err := s.opt.Log.Store.AllThreads(s.ctx)
 	if err != nil {
 		slog.Warn("supervisor: cannot resume pending threads", "err", err)
@@ -323,7 +348,11 @@ func (s *Supervisor) signal(threadID string) {
 	ch <- struct{}{}
 	s.queues[threadID] = ch
 	s.wg.Add(1)
-	go s.worker(threadID, ch)
+	if s.opt.Bot != nil {
+		go s.botWorker(threadID, ch)
+	} else {
+		go s.worker(threadID, ch)
+	}
 }
 
 func (s *Supervisor) worker(threadID string, ch chan struct{}) {
@@ -1160,5 +1189,15 @@ func attachmentParts(files *attach.Store, atts []event.Attachment) []provider.Pa
 func (s *Supervisor) Active(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active[id] != nil
+	if s.active[id] != nil {
+		return true
+	}
+	if s.opt.Bot != nil {
+		for _, a := range s.active {
+			if a.ThreadID == id {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -2,12 +2,16 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/prompts"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -437,4 +441,464 @@ func isOverflow(err error) bool {
 		}
 	}
 	return false
+}
+
+// BotTeamItem is deliberately metadata-only: neither agent dialogue nor
+// its prompts, tool results, repository contents, or paths belong here.
+type BotTeamItem struct {
+	ID, Title, Helper, State string
+}
+
+func (s *Supervisor) botPermissions(ctx context.Context, bot store.Bot) (botchat.BotPerms, error) {
+	if s.opt.Bot.Permissions != nil {
+		p, err := s.opt.Bot.Permissions(ctx, bot)
+		if err == nil && (p.BotID != bot.ID || p.ProjectID != bot.ProjectID || p.Version != bot.PermVersion) {
+			err = store.ErrBotConflict
+		}
+		return p, err
+	}
+	// For the default profile, reads follow D6. Without the live resolver
+	// there is no execution or modifying tool, even if a facade offers one.
+	p := botchat.BotPerms{BotID: bot.ID, ProjectID: bot.ProjectID, Version: bot.PermVersion,
+		Active: bot.ArchivedAt == 0, Tools: []string{"stay_silent", "current_time"}}
+	if bot.ProjectID != "" {
+		p.Projects = []string{bot.ProjectID}
+	} else if strings.TrimSpace(string(bot.Perms)) == "{}" {
+		projects, err := s.opt.Log.Store.Projects(ctx)
+		if err != nil {
+			return p, err
+		}
+		for _, project := range projects {
+			p.Projects = append(p.Projects, project.ID)
+		}
+	}
+	return p, nil
+}
+
+func botPermissionsHash(p botchat.BotPerms) string {
+	p.Projects = slices.Sorted(slices.Values(p.Projects))
+	p.Operations = slices.Sorted(slices.Values(p.Operations))
+	p.Tools = slices.Sorted(slices.Values(p.Tools))
+	p.Helpers = slices.Sorted(slices.Values(p.Helpers))
+	raw, _ := json.Marshal(p)
+	return botHash(raw)
+}
+
+func botScope(bot store.Bot) store.MemoryScope {
+	return store.MemoryScope{ProjectID: bot.ProjectID, IncludeGlobalPreferences: bot.ProjectID != ""}
+}
+
+func (s *Supervisor) botMemorySnapshot(ctx context.Context, b botWork) ([]string, error) {
+	st := s.opt.Log.Store
+	scope := botScope(b.bot)
+	profile, err := st.ScopedMemories(ctx, scope, "profile", ProfileLimit)
+	if err != nil {
+		return nil, err
+	}
+	var query []string
+	for j := len(b.messages) - 1; j >= 0 && len(query) < 3; j-- {
+		m := b.messages[j]
+		i := slices.IndexFunc(b.inputs, func(i botInput) bool { return i.ID == m.ID })
+		if i >= 0 && m.Origin == "user" && b.inputs[i].Authority == "instruction" && !b.inputs[i].Copy {
+			query = append(query, m.Content)
+		}
+	}
+	if len(query) > 0 {
+		related, err := st.SearchScopedMemories(ctx, scope, strings.Join(query, " "), RecallLimit)
+		if err != nil {
+			return nil, err
+		}
+		profile = append(profile, related...)
+	}
+	out := make([]string, 0, len(profile))
+	seen := map[string]bool{}
+	for _, m := range profile {
+		if seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		out = append(out, externalText(tool.FormatMemory(m), 1000))
+	}
+	return out, nil
+}
+
+func (s *Supervisor) botSegment(ctx context.Context, b botWork, create bool) (store.Segment, error) {
+	st := s.opt.Log.Store
+	seg, err := st.LatestSegment(ctx, b.conv.ThreadID)
+	if !errors.Is(err, store.ErrNotFound) || !create {
+		return seg, err
+	}
+	profile, err := s.botMemorySnapshot(ctx, b)
+	if err != nil {
+		return seg, err
+	}
+	var summaries []string
+	legacy, err := st.BotLegacySegments(ctx, b.conv.ID, 5)
+	if err != nil {
+		return seg, err
+	}
+	for _, segment := range legacy {
+		if segment.Summary != "" {
+			summaries = append(summaries, externalText(segment.Summary, 2000))
+		}
+	}
+	p := event.CompactedPayload{Segment: 1, Reason: event.CompactStart, Profile: profile, Summary: strings.Join(summaries, "\n\n")}
+	if _, err := s.opt.Log.Append(ctx, botEvent(event.ThreadCompacted, b.conv.ThreadID, s.opt.Now().UnixMilli(), p)); err != nil {
+		return seg, err
+	}
+	return st.LatestSegment(ctx, b.conv.ThreadID)
+}
+
+func (s *Supervisor) botSegmentHead(ctx context.Context, b *botWork, seg store.Segment) (string, error) {
+	// A memory explicitly moved to another scope must stop being visible at
+	// once, even in an older snapshot. Other entries keep their frozen text.
+	var profile []string
+	b.memoryIDs = nil
+	for _, formatted := range seg.Profile {
+		id := memoryID(formatted)
+		_, err := s.opt.Log.Store.ScopedMemory(ctx, botScope(b.bot), id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		profile = append(profile, formatted)
+		b.memoryIDs = append(b.memoryIDs, id)
+	}
+	return prompts.SegmentHead(profile, seg.Summary), nil
+}
+
+type botHistoryMessage struct {
+	store.ConversationMessage
+	authority string
+	claimed   bool
+}
+
+// botHistory reads just this bot's selected live conversation. Outbound
+// messages belong here; other inbound content requires a route addressed to
+// this bot and must either have been processed or belong to this claim.
+func (s *Supervisor) botHistory(ctx context.Context, b botWork, seg store.Segment) ([]botHistoryMessage, int64, error) {
+	st := s.opt.Log.Store
+	rows, err := st.ConversationMessagesAfter(ctx, b.conv.ID, seg.CoversUpTo, b.snapshot.Through)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []botHistoryMessage
+	var firstPending int64
+	actor := "bot:" + b.bot.ID
+	for _, m := range rows {
+		if m.Legacy {
+			continue
+		}
+		show := !m.Error && m.Kind != event.KindSilent
+		if m.From == actor {
+			if show {
+				out = append(out, botHistoryMessage{ConversationMessage: m, authority: "data"})
+			}
+			continue
+		}
+		// Incoming delegation/quote bodies belong only to their explicit batch.
+		show = show && m.BotKind != "delegate" && m.QuoteID == ""
+		j := slices.IndexFunc(b.inputs, func(i botInput) bool { return !i.Signal && i.ID == m.ID })
+		routes, err := st.BotMessageRoutes(ctx, m.ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, r := range routes {
+			if r.Receipt.Recipient != actor || r.Copy {
+				continue
+			}
+			if r.ProcessedAt == 0 && firstPending == 0 {
+				firstPending = m.Seq
+			}
+			if show && (j >= 0 || r.ProcessedAt != 0) {
+				out = append(out, botHistoryMessage{m, r.Receipt.Authority, j >= 0})
+			}
+			break
+		}
+	}
+	return out, firstPending, nil
+}
+
+func (s *Supervisor) botMessage(m store.ConversationMessage, authority string) provider.Message {
+	role := provider.RoleUser
+	if m.Role == "assistant" && m.From != "system" && authority != "instruction" {
+		role = provider.RoleAssistant
+	}
+	text := m.Content
+	if authority != "instruction" {
+		text = botchat.RenderData(m.From, text)
+	}
+	msg := provider.Text(role, text)
+	if m.Seq > 0 {
+		label := fmt.Sprintf("消息 #%d · %s", m.Seq, m.ID)
+		if m.OriginalMessageID != "" {
+			label += " · 原话 " + m.OriginalMessageID
+		}
+		msg.Parts = append(msg.Parts, provider.Part{Text: botchat.RenderData("message", label)})
+	}
+	for _, a := range attachmentParts(s.opt.Attachments, m.Attachments) {
+		if a.Text != "" {
+			a.Text = botchat.RenderData("attachment", a.Text)
+		}
+		msg.Parts = append(msg.Parts, a)
+	}
+	return msg
+}
+
+func (s *Supervisor) prepareBotRequest(ctx context.Context, b *botWork, perms botchat.BotPerms, recovery bool) error {
+	return s.buildBotRequest(ctx, b, perms, recovery, !recovery)
+}
+
+func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botchat.BotPerms, recovery, allowCompact bool) error {
+	mode := botchat.TurnMode(b.turn.Mode)
+	if !botchat.CanRead(perms, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: b.bot.ID, ProjectID: b.bot.ProjectID, Visible: true}) {
+		return errBotStale
+	}
+	tools, err := s.botSpecs(ctx, b.bot, perms, mode)
+	if err != nil {
+		return err
+	}
+	req := provider.Request{Model: s.opt.Model, System: botSystem(b.bot, perms, mode, tools), Tools: tools, SessionID: b.conv.ID}
+	protected, head := 0, 0
+	if mode == botchat.ModeChat {
+		seg, err := s.botSegment(ctx, *b, !recovery)
+		if err != nil {
+			return err
+		}
+		if recovery && seg.Seq != b.snapshot.SegmentSeq {
+			return errBotStale
+		}
+		b.snapshot.SegmentSeq = seg.Seq
+		prefix, err := s.botSegmentHead(ctx, b, seg)
+		if err != nil {
+			return err
+		}
+		if prefix != "" {
+			req.Messages = append(req.Messages, provider.Text(provider.RoleUser, botchat.RenderData("segment", prefix)))
+			head = 1
+		}
+		history, _, err := s.botHistory(ctx, *b, seg)
+		if err != nil {
+			return err
+		}
+		protected = -1
+		shown := map[string]bool{}
+		for _, m := range history {
+			if m.claimed && protected < 0 {
+				protected = len(req.Messages)
+			}
+			req.Messages = append(req.Messages, s.botMessage(m.ConversationMessage, m.authority))
+			shown[m.ID] = true
+		}
+		if protected < 0 {
+			protected = len(req.Messages)
+		}
+		for j, m := range b.messages {
+			if shown[m.ID] {
+				continue
+			}
+			i := b.inputs[j] // chat batches contain no signals
+			msg := s.botMessage(m, i.Authority)
+			if m.QuoteID != "" {
+				quote, err := s.opt.Log.Store.ResolveBotQuote(ctx, b.conv.ID, m.ID)
+				if err != nil {
+					return err
+				}
+				q := s.botMessage(store.ConversationMessage{Message: quote, From: "quote"}, "data")
+				msg.Parts = append(msg.Parts, q.Parts...)
+			}
+			req.Messages = append(req.Messages, msg)
+		}
+	} else {
+		req.SessionID += ":triage"
+	}
+	req.Messages = append(req.Messages, provider.Text(provider.RoleUser, b.snapshot.Tail))
+	if allowCompact && mode == botchat.ModeChat && s.opt.Compactor != nil && estimateRequest(req) > int(HardRatio*float64(s.window(ctx))) {
+		changed, err := s.compactBot(ctx, *b, event.CompactHard, "")
+		if err != nil {
+			slog.Warn("supervisor: hard bot compaction", "bot", b.bot.ID, "err", err)
+		}
+		if changed {
+			return s.buildBotRequest(ctx, b, perms, false, false)
+		}
+	}
+	b.req = trimBotRequest(req, int(HardRatio*float64(s.window(ctx))), head, protected)
+	b.head, b.protected = head, protected-(len(req.Messages)-len(b.req.Messages))
+	raw, err := json.Marshal(b.req)
+	if err != nil {
+		return err
+	}
+	hash := botHash(raw)
+	if recovery && hash != b.snapshot.RequestHash {
+		return errBotStale
+	}
+	b.snapshot.RequestHash = hash
+	return nil
+}
+
+// The tail is always a separate final message. Keep the segment head and
+// the claimed messages; drop history only at the hard window boundary.
+func trimBotRequest(req provider.Request, limit, head, protected int) provider.Request {
+	drop := head
+	for over := estimateRequest(req) - limit; over > 0 && drop < protected; drop++ {
+		over -= estimateMessage(req.Messages[drop])
+	}
+	if drop > head {
+		req.Messages = append(slices.Clone(req.Messages[:head]), req.Messages[drop:]...)
+	}
+	b := built{req: req, head: head - 1, lastUser: len(req.Messages) - 1}
+	b.cacheAt()
+	return b.req
+}
+
+func botInboxSummary(candidates []botCandidate) ([]string, int) {
+	type key struct {
+		conversation string
+		signal       bool
+	}
+	type group struct {
+		key
+		n      int
+		urgent bool
+		latest int64
+	}
+	indexes := map[key]int{}
+	var groups []group
+	for _, c := range candidates {
+		k := key{c.conv, c.Signal}
+		i, ok := indexes[k]
+		if !ok {
+			i = len(groups)
+			indexes[k] = i
+			groups = append(groups, group{key: k})
+		}
+		g := &groups[i]
+		g.n++
+		g.urgent = g.urgent || c.urgent
+		g.latest = max(g.latest, c.Seq)
+	}
+	slices.SortStableFunc(groups, func(a, b group) int {
+		if a.urgent == b.urgent {
+			return 0
+		}
+		if a.urgent {
+			return -1
+		}
+		return 1
+	})
+	var lines []string
+	remaining := len(candidates)
+	for _, g := range groups[:min(len(groups), 20)] {
+		mark, kind := "", "会话"
+		if g.urgent {
+			mark = "紧急 · "
+		}
+		if g.signal {
+			kind = "线索"
+		}
+		lines = append(lines, fmt.Sprintf("%s%s %s · %d 条 · 最近 #%d", mark, kind, g.conversation, g.n, g.latest))
+		remaining -= g.n
+	}
+	return lines, remaining
+}
+
+func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms, candidates []botCandidate) (string, error) {
+	st := s.opt.Log.Store
+	var lines []string
+	lines = append(lines, "当前时间："+s.opt.Now().Format(time.RFC3339))
+	if b.turn.Mode == string(botchat.ModeTriage) {
+		lines = append(lines, "本次领取的线索："+strings.Join(b.context().SignalIDs, "、"))
+	}
+	if roots := b.snapshot.Roots.GrantIDs; len(roots) > 0 {
+		lines = append(lines, "本轮可核对的授权来源："+strings.Join(roots, "、"))
+	}
+	// ReadyInbox supplies details only for claimable rows. Keep other pending
+	// deliveries count-only rather than reimplementing D's inbox scan.
+	pending, err := s.opt.Bot.Inbox.PendingForBot(ctx, b.bot.ID, 0)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range candidates {
+		if !c.Signal {
+			pending--
+		}
+	}
+	inbox, extra := botInboxSummary(candidates)
+	if extra += max(0, pending); extra > 0 {
+		overflow := fmt.Sprintf("另有 %d 条", extra)
+		if len(inbox) == 20 {
+			inbox[len(inbox)-1] += "；" + overflow
+		} else {
+			inbox = append(inbox, overflow)
+		}
+	}
+	if len(inbox) > 0 {
+		lines = append(lines, "收件箱：\n"+strings.Join(inbox, "\n"))
+	}
+	projects := slices.Clone(p.Projects)
+	slices.Sort(projects)
+	shown := 0
+	for _, projectID := range projects {
+		if !botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadProject, ProjectID: projectID, Visible: true}) {
+			continue
+		}
+		if shown == 12 {
+			break
+		}
+		shown++
+		project, err := st.Project(ctx, projectID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, fmt.Sprintf("项目 %s（%s）", externalText(project.Name, 120), projectID))
+		if b.bot.ID == event.BotSupervisorID && projectID != "misc" {
+			lead, err := st.BotForProject(ctx, projectID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return "", err
+			}
+			if err == nil && botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadSegmentSummary, ProjectID: projectID, BotID: lead.ID, Visible: true}) {
+				main, err := st.BotMainConversation(ctx, lead.ID)
+				if err != nil {
+					return "", err
+				}
+				seg, err := st.LatestSegment(ctx, main.ThreadID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return "", err
+				}
+				if seg.Summary != "" {
+					lines = append(lines, "负责人段摘要："+externalText(seg.Summary, 600))
+				}
+			}
+		}
+		if !botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadTeam, ProjectID: projectID, Visible: true}) {
+			continue
+		}
+		if s.opt.Bot.Team != nil {
+			team, err := s.opt.Bot.Team(ctx, projectID)
+			if err != nil {
+				return "", err
+			}
+			for _, t := range team[:min(len(team), 10)] {
+				lines = append(lines, fmt.Sprintf("团队 %s · %s · %s · %s", t.ID, externalText(t.Title, 100), externalText(t.Helper, 60), externalText(t.State, 60)))
+			}
+		}
+		if s.opt.Bot.Slots != nil && b.bot.ProjectID == projectID {
+			if slots := s.opt.Bot.Slots(ctx, projectID); slots > 0 {
+				lines = append(lines, fmt.Sprintf("工作机配置槽位：%d；本项目同时至多运行 %d 个助手任务", slots, min(1, botchat.ParallelLimit(p.MaxParallel, slots))))
+			}
+		}
+	}
+	todos, err := st.BotTodos(ctx, "", b.bot.ID, 10)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range todos {
+		lines = append(lines, fmt.Sprintf("待答/待办 %s · %s · %s", t.Kind, t.ConversationID, t.MessageID))
+	}
+	return botchat.RenderData("environment", strings.Join(lines, "\n")), nil
 }

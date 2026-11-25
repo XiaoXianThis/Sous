@@ -218,7 +218,7 @@ func (s *Store) TopicMessages(ctx context.Context, threadID, topicID string, bef
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, thread_id, role, content, error, reply_to, kind, event_seq, created_at, context, attachments, source, tools, topic_id, task_id FROM (
-		   SELECT * FROM messages WHERE thread_id = ? AND topic_id = ? AND event_seq < ? ORDER BY event_seq DESC LIMIT ?
+		   SELECT * FROM messages WHERE thread_id = ? AND topic_id = ? AND event_seq < ?`+s.legacyMessageFilter()+` ORDER BY event_seq DESC LIMIT ?
 		 ) ORDER BY event_seq`, threadID, topicID, before, limit)
 	if err != nil {
 		return nil, err
@@ -301,7 +301,7 @@ func (s *Store) TopicTasks(ctx context.Context, topicIDs []string) (map[string][
 func (s *Store) Message(ctx context.Context, threadID, id string) (Message, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, thread_id, role, content, error, reply_to, kind, event_seq, created_at, context, attachments, source, tools, topic_id, task_id
-		 FROM messages WHERE thread_id = ? AND id = ?`, threadID, id)
+		 FROM messages WHERE thread_id = ? AND id = ?`+s.legacyMessageFilter(), threadID, id)
 	if err != nil {
 		return Message{}, err
 	}
@@ -319,7 +319,7 @@ func (s *Store) Message(ctx context.Context, threadID, id string) (Message, erro
 // MessageByID finds a message in any thread.
 func (s *Store) MessageByID(ctx context.Context, id string) (Message, error) {
 	var thread string
-	err := s.db.QueryRowContext(ctx, `SELECT thread_id FROM messages WHERE id = ?`, id).Scan(&thread)
+	err := s.db.QueryRowContext(ctx, `SELECT thread_id FROM messages WHERE id = ?`+s.legacyMessageFilter(), id).Scan(&thread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Message{}, ErrNotFound
 	} else if err != nil {

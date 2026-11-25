@@ -49,6 +49,41 @@ type Options struct {
 
 // New assembles the lead for a Hub.
 func New(d hub.AgentDeps, o Options) (hub.AgentModule, error) {
+	return newModule(d, o, nil)
+}
+
+// NewBot assembles the opted-in desktop binding. Hub must backfill before
+// Start and run the delivery pump independently (also with no model bound).
+func NewBot(d hub.AgentDeps, o Options, bot supervisor.BotOptions) (hub.AgentModule, error) {
+	bot.BindingVersion = o.Model.Identity
+	if bot.Team == nil && d.AutoWork != nil {
+		bot.Team = func(ctx context.Context, projectID string) ([]supervisor.BotTeamItem, error) {
+			tasks, err := d.AutoWork.List(ctx, projectID, false)
+			if err != nil {
+				return nil, err
+			}
+			var out []supervisor.BotTeamItem
+			for _, task := range tasks {
+				out = append(out, supervisor.BotTeamItem{ID: task.ID, Title: task.Title, Helper: task.Helper, State: stateText(task.State)})
+				if len(out) == 10 {
+					break
+				}
+			}
+			return out, nil
+		}
+	}
+	if bot.Slots == nil && d.AutoWork != nil {
+		bot.Slots = func(context.Context, string) int {
+			if d.AutoWork.Slots > 0 {
+				return d.AutoWork.Slots
+			}
+			return autowork.DefaultSlots()
+		}
+	}
+	return newModule(d, o, &bot)
+}
+
+func newModule(d hub.AgentDeps, o Options, bot *supervisor.BotOptions) (hub.AgentModule, error) {
 	m := o.Model
 	if m.Provider == nil || strings.TrimSpace(m.ID) == "" || m.Identity == "" {
 		return hub.AgentModule{}, errors.New("负责人还没有可用的模型")
@@ -87,7 +122,16 @@ func New(d hub.AgentDeps, o Options) (hub.AgentModule, error) {
 	if d.Tasks != nil {
 		opt.DescribeContext = d.Tasks.DescribeContext
 	}
-	if d.AutoWork != nil {
+	if bot != nil {
+		opt.Bot = bot
+		opt.Provider = provider.WithEffort(m.Provider, m.Effort) // requests are metered in the bot loop
+		opt.Compactor = opt.Provider
+		opt.Tools, opt.Environment, opt.DescribeContext = nil, nil, nil
+		if bot.Gather == 0 {
+			bot.Gather = o.Gather
+		}
+	}
+	if d.AutoWork != nil && bot == nil {
 		opt.TaskState = func(ctx context.Context, id string) (string, bool) {
 			v, err := d.AutoWork.Get(ctx, id)
 			if err != nil {

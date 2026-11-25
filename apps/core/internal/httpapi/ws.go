@@ -77,31 +77,51 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, allow func(event
 	}
 	ctx := conn.CloseRead(r.Context())
 
-	// Subscribe before reading the backlog so nothing falls in between; live
-	// events already covered by the backlog are skipped by seq.
+	// Subscribe before replay. The bus can publish commits out of order;
+	// persisted notifications only wake a scan of the ordered event log.
 	live, stop := s.log.Bus.Subscribe(wsBuffer)
 	defer stop()
-
+	write := func(ev event.Event) error {
+		if allow != nil && !allow(ev.Type) {
+			return nil
+		}
+		visible, err := s.botStreamVisible(ctx, ev, allow != nil)
+		if err != nil || !visible {
+			return err
+		}
+		if err := send(ctx, conn, ev); err != nil {
+			return err
+		}
+		record(ev)
+		return nil
+	}
 	last := since
-	for {
-		evs, err := s.log.Store.EventsSince(ctx, last, backlogBatch)
-		if err != nil {
-			conn.Close(websocket.StatusInternalError, "backlog")
-			return
-		}
-		for _, ev := range evs {
-			last = ev.Seq
-			if allow != nil && !allow(ev.Type) {
-				continue
+	drain := func() error {
+		for {
+			evs, err := s.log.Store.EventsSince(ctx, last, backlogBatch)
+			if err != nil {
+				return err
 			}
-			if err := send(ctx, conn, ev); err != nil {
-				return
+			for _, ev := range evs {
+				if err := write(ev); err != nil {
+					return err
+				}
+				last = ev.Seq
 			}
-			record(ev)
+			if len(evs) < backlogBatch {
+				return nil
+			}
 		}
-		if len(evs) < backlogBatch {
-			break
-		}
+	}
+	if err := drain(); err != nil {
+		return
+	}
+	botMode := s.log.Store.BotChatEnabled()
+	var sweep <-chan time.Time
+	if botMode {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		sweep = ticker.C
 	}
 
 	ping := time.NewTicker(wsPing)
@@ -115,21 +135,25 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, allow func(event
 				conn.Close(websocket.StatusTryAgainLater, "too slow, reconnect with since")
 				return
 			}
-			if ev.Seq != 0 && ev.Seq <= last {
-				continue
-			}
-			if allow != nil && !allow(ev.Type) {
-				if ev.Seq != 0 {
+			if ev.Seq == 0 {
+				if err := write(ev); err != nil {
+					return
+				}
+			} else if ev.Seq > last {
+				if botMode {
+					if err := drain(); err != nil {
+						return
+					}
+				} else {
+					if err := write(ev); err != nil {
+						return
+					}
 					last = ev.Seq
 				}
-				continue
 			}
-			if err := send(ctx, conn, ev); err != nil {
+		case <-sweep:
+			if err := drain(); err != nil {
 				return
-			}
-			record(ev)
-			if ev.Seq != 0 {
-				last = ev.Seq
 			}
 		case <-ping.C:
 			pctx, cancel := context.WithTimeout(ctx, wsWrite)

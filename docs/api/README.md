@@ -14,6 +14,7 @@ Contracts between apps. This is the only source-level agreement apps share.
 | contract | provider | consumers |
 |---|---|---|
 | [core-hub-http](core-hub-http.md) | core（独立本机或托管 Hub，同源直连） | web、desktop |
+| [core-bot-chat](core-bot-chat.md) | core（启用 Bot 聊天的独立桌面 Hub） | web（独立桌面 WebUI） |
 | [core-sandbox-cli](core-sandbox-cli.md) | core（sous-sandbox） | desktop |
 | [core-desktop-auto-work](core-desktop-auto-work.md) | core（本机 Hub 的 `internal/autowork`：`/api/v1/auto-tasks`、助手任务的进程和 Guest 帧） | web、desktop、core（`sous-sandbox`、Guest 内的 `sous-execution-agent`） |
 | [core-desktop-sandbox-dispatch](core-desktop-sandbox-dispatch.md) | core（独立本机 Hub） | web、desktop |

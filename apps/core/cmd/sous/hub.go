@@ -194,7 +194,9 @@ func runHub(args []string) error {
 		// The app owns the profile path. The browser can submit typed model
 		// settings, but cannot name another file or launch program.
 		profile := acpagent.DesktopProfile{Home: root}
-		h, err = hub.OpenLocalWithAgents(cfg, desktopAgents(profile, *agent, auto))
+		catalog := desktopAgents(profile, *agent, auto)
+		catalog.BotChat = desktopBotChatEnabled(*desktopAuth)
+		h, err = hub.OpenLocalWithAgents(cfg, catalog)
 	} else {
 		h, err = hub.Open(cfg, factory)
 	}

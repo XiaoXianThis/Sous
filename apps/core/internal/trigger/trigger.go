@@ -4,17 +4,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/sysmap"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/sysmap"
 )
 
 // Options tunes the triggers; zero values take the defaults.
@@ -122,12 +124,25 @@ func (s *Scheduler) Kick() {
 
 // Start runs the loops until ctx ends.
 func (s *Scheduler) Start(ctx context.Context) {
-	s.Log.Listen(func(ev event.Event) {
-		if ev.Type == event.SchedulePut {
+	deliveryWake := make(chan struct{}, 1)
+	unlisten := s.Log.Listen(func(ev event.Event) {
+		switch ev.Type {
+		case event.SchedulePut:
 			s.Kick()
+		case event.BotMessageCreated:
+			var message event.BotMessageCreatedPayload
+			if ev.Decode(&message) == nil && len(message.To) != 0 {
+				select {
+				case deliveryWake <- struct{}{}:
+				default:
+				}
+			}
 		}
 	})
 	go func() {
+		defer unlisten()
+		s.sweepBotTodos(ctx)
+		s.deliverPending(ctx)
 		tick := time.NewTicker(s.opt.Tick)
 		defer tick.Stop()
 		follow := time.NewTicker(s.opt.FollowupEvery)
@@ -140,7 +155,11 @@ func (s *Scheduler) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-s.kick:
+			case <-deliveryWake:
+				s.deliverPending(ctx)
 			case <-tick.C:
+				s.sweepBotTodos(ctx)
+				s.deliverPending(ctx)
 			case <-follow.C:
 				s.Followups(ctx)
 				if s.opt.RetentionDays > 0 && s.opt.Archive != nil && s.opt.Now().Sub(lastArchive) > 24*time.Hour {
@@ -191,6 +210,9 @@ func (s *Scheduler) RunSchedules(ctx context.Context) {
 			continue
 		}
 		content := fmt.Sprintf("【定时任务「%s」】\n%s\n\n（这是用户设定的定时任务，现在到时间了。照着做，做完按平常的规则决定要不要发言。）", x.Title, x.Prompt)
+		if s.store().BotChatEnabled() {
+			content = fmt.Sprintf("【定时提醒「%s」】\n%s", x.Title, x.Prompt)
+		}
 		if err := s.fire(ctx, event.TriggerCron, "schedule:"+x.ID, x.ID, x.ThreadID, x.Title, content); err != nil {
 			slog.Error("trigger: fire schedule", "schedule", x.ID, "err", err)
 		}
@@ -201,7 +223,7 @@ func (s *Scheduler) RunSchedules(ctx context.Context) {
 // message of its thread (the main thread when threadID is empty or gone).
 func (s *Scheduler) fire(ctx context.Context, kind, key, scheduleID, threadID, title, content string) error {
 	if threadID != "" {
-		if t, err := s.store().Thread(ctx, threadID); err != nil || t.Archived {
+		if t, err := s.store().Thread(ctx, threadID); err != nil || t.Archived && !s.store().BotChatEnabled() {
 			threadID = ""
 		}
 	}
@@ -214,11 +236,81 @@ func (s *Scheduler) fire(ctx context.Context, kind, key, scheduleID, threadID, t
 	ev := event.New(event.TriggerFired, event.ActorTrigger, threadID, event.TriggerPayload{
 		Kind: kind, Key: key, ScheduleID: scheduleID, MessageID: ids.New(), Title: title, Content: content, At: s.opt.Now().UnixMilli(),
 	})
-	_, err := s.Log.Append(ctx, ev)
+	var err error
+	if s.store().BotChatEnabled() {
+		err = s.fireBot(ctx, ev, kind, key, scheduleID, content)
+	} else {
+		_, err = s.Log.Append(ctx, ev)
+	}
 	if err == nil {
 		slog.Info("trigger: fired", "kind", kind, "key", key)
 	}
 	return err
+}
+
+func (s *Scheduler) fireBot(ctx context.Context, ev event.Event, kind, key, scheduleID, content string) error {
+	r := &botchat.Router{Log: s.Log, Now: s.opt.Now}
+	_, err := s.Log.Write(ctx, func(w *store.Writer) error {
+		var already bool
+		if scheduleID == "" {
+			if err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM trigger_state WHERE key=?)`, key).Scan(&already); err != nil {
+				return err
+			}
+		} else {
+			var enabled bool
+			var sc store.Schedule
+			if err := w.Tx().QueryRowContext(ctx, `SELECT enabled,cron,tz,last_run,updated_at FROM schedules WHERE id=?`, scheduleID).
+				Scan(&enabled, &sc.Cron, &sc.TZ, &sc.LastRun, &sc.UpdatedAt); err != nil {
+				return err
+			}
+			next := NextRun(sc)
+			already = !enabled || next.IsZero() || next.After(s.opt.Now())
+		}
+		if already {
+			return nil
+		}
+		c, err := botchat.SystemConversation(ctx, w, ev.ThreadID)
+		if err != nil && !errors.Is(err, botchat.ErrArchived) && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err == nil {
+			_, err = r.AppendOutput(ctx, w, botchat.Output{ConversationID: c.ID, Actor: botchat.Actor{Kind: botchat.ActorSystem, ID: "system"},
+				To: "bot:" + c.BotID, Kind: botchat.KindInfo, Body: strings.TrimSuffix(content, followupTail), Presentation: "event"})
+			if err != nil && !errors.Is(err, botchat.ErrArchived) {
+				return err
+			}
+		}
+		// The bookmark advances the existing schedule/once cursor without
+		// writing an old chat message or exposing the prompt on the old stream.
+		_, err = w.Append(event.New(event.TriggerFired, event.ActorTrigger, "", event.TriggerPayload{
+			Kind: kind, Key: key, ScheduleID: scheduleID, At: s.opt.Now().UnixMilli(),
+		}))
+		return err
+	})
+	return err
+}
+
+func (s *Scheduler) sweepBotTodos(ctx context.Context) {
+	if !s.store().BotChatEnabled() {
+		return
+	}
+	r := &botchat.Router{Log: s.Log, Now: s.opt.Now}
+	if err := r.ReconcileTodos(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("trigger: reconcile bot todos", "err", err)
+	}
+	if err := r.ExpireQuestions(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("trigger: expire bot questions", "err", err)
+	}
+}
+
+func (s *Scheduler) deliverPending(ctx context.Context) {
+	if !s.store().BotChatEnabled() {
+		return
+	}
+	r := &botchat.Router{Log: s.Log, Now: s.opt.Now}
+	if err := r.DeliverPending(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("trigger: deliver bot messages", "err", err)
+	}
 }
 
 // once fires a follow-up unless its key fired before.
@@ -246,20 +338,22 @@ func (s *Scheduler) Followups(ctx context.Context) {
 		return fmt.Sprintf("%.0f 小时", d.Hours())
 	}
 
-	// Questions first: a follow-up in the same thread becomes its last message.
-	threads, _ := st.AllThreads(ctx)
-	for _, th := range threads {
-		msgs, err := st.Messages(ctx, th.ID, 0, 1)
-		if err != nil || len(msgs) == 0 {
-			continue
+	if !st.BotChatEnabled() {
+		// Legacy questions first: a follow-up becomes the thread's last message.
+		threads, _ := st.AllThreads(ctx)
+		for _, th := range threads {
+			msgs, err := st.Messages(ctx, th.ID, 0, 1)
+			if err != nil || len(msgs) == 0 {
+				continue
+			}
+			m := msgs[0]
+			age := now.Sub(time.UnixMilli(m.CreatedAt))
+			if m.Role != "assistant" || m.Kind != "" || m.Error || age < s.opt.QuestionAfter || age > 3*24*time.Hour || !asks(m.Content) {
+				continue
+			}
+			s.once(ctx, "question:"+m.ID, th.ID, "问题没有回复",
+				fmt.Sprintf("【跟进】你在这个对话里问用户的问题，已经 %s 没有回复了：\n%s\n\n如果这件事还卡在用户这里，用 notify 提醒一次；不重要就不用管。", hours(m.CreatedAt), tail(m.Content, 300))+followupTail)
 		}
-		m := msgs[0]
-		age := now.Sub(time.UnixMilli(m.CreatedAt))
-		if m.Role != "assistant" || m.Kind != "" || m.Error || age < s.opt.QuestionAfter || age > 3*24*time.Hour || !asks(m.Content) {
-			continue
-		}
-		s.once(ctx, "question:"+m.ID, th.ID, "问题没有回复",
-			fmt.Sprintf("【跟进】你在这个对话里问用户的问题，已经 %s 没有回复了：\n%s\n\n如果这件事还卡在用户这里，用 notify 提醒一次；不重要就不用管。", hours(m.CreatedAt), tail(m.Content, 300))+followupTail)
 	}
 
 	stuck, _ := st.Tasks(ctx, store.TaskFilter{Statuses: []string{event.TaskBlocked, event.TaskFailed}})

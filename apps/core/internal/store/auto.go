@@ -49,6 +49,11 @@ func projectAuto(w *Writer, ev event.Event) error {
 				return err
 			}
 		}
+		// Bot chat can record the timer here while routing its data message
+		// separately, without also creating an input for the legacy loop.
+		if p.MessageID == "" {
+			return nil
+		}
 		// The supervisor reads it like a user message of its thread.
 		topic, err := topicOfMessage(w, ev, p.MessageID, "user", event.KindTrigger, p.TopicID, p.Title, p.Content)
 		if err != nil {

@@ -1,0 +1,294 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+)
+
+func (s *Server) botRoutes() {
+	for pattern, h := range map[string]http.HandlerFunc{
+		"GET /api/v1/bots":                         s.listBots,
+		"GET /api/v1/bots/{id}":                    s.getBot,
+		"PATCH /api/v1/bots/{id}":                  s.patchBot,
+		"GET /api/v1/bots/{id}/permissions":        s.getBotPermissions,
+		"PATCH /api/v1/bots/{id}/permissions":      s.patchBotPermissions,
+		"GET /api/v1/bots/{id}/team":               s.getBotTeam,
+		"GET /api/v1/conversations":                s.listConversations,
+		"GET /api/v1/conversations/{id}":           s.getConversation,
+		"GET /api/v1/conversations/{id}/messages":  s.listBotMessages,
+		"POST /api/v1/conversations/{id}/messages": s.postBotMessage,
+		"POST /api/v1/conversations/{id}/read":     s.readBotConversation,
+		"GET /api/v1/todos":                        s.listBotTodos,
+	} {
+		protected := s.auth.Require(h)
+		s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if !s.log.Store.BotChatEnabled() {
+				botError(w, store.ErrBotChatDisabled)
+				return
+			}
+			protected.ServeHTTP(w, r)
+		})
+	}
+}
+
+func botError(w http.ResponseWriter, err error) {
+	var ambiguous *botchat.AmbiguousMentionError
+	switch {
+	case errors.As(err, &ambiguous):
+		writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "ambiguous_mention", "message": "请指定收件人", "candidates": ambiguous.Candidates}})
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrBotChatDisabled):
+		writeError(w, 404, "not_found", "找不到")
+	case errors.Is(err, botchat.ErrInvalid):
+		writeError(w, 400, "invalid", "请求无效")
+	case errors.Is(err, botchat.ErrDenied):
+		writeError(w, 403, "forbidden", "不允许此操作")
+	case errors.Is(err, botchat.ErrArchived):
+		writeError(w, 409, "archived", "已归档")
+	case errors.Is(err, botchat.ErrStaleVersion):
+		writeError(w, 409, "stale_version", "资料或权限已更新，请刷新后重试")
+	case errors.Is(err, botchat.ErrIdempotencyConflict):
+		writeError(w, 409, "idempotency_conflict", "请求与已有记录冲突")
+	case errors.Is(err, botchat.ErrScopeConflict), errors.Is(err, store.ErrBotConflict):
+		writeError(w, 409, "scope_conflict", "请求与已有记录冲突")
+	case errors.Is(err, botchat.ErrUnsupportedPhase):
+		writeError(w, 422, "unsupported_phase", "当前不支持此操作")
+	default:
+		internal(w, err)
+	}
+}
+
+func decodeBotRequest(r *http.Request, out any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	// Null is not a request object, even though Decode accepts it into a struct.
+	var raw json.RawMessage
+	if err := d.Decode(&raw); err != nil || len(raw) == 0 || raw[0] != '{' || d.Decode(new(any)) != io.EOF {
+		return botchat.ErrInvalid
+	}
+	d = json.NewDecoder(strings.NewReader(string(raw)))
+	d.DisallowUnknownFields()
+	if err := d.Decode(out); err != nil {
+		return botchat.ErrInvalid
+	}
+	return nil
+}
+
+func botLimit(r *http.Request) (int, error) {
+	raw := r.URL.Query().Get("limit")
+	if raw == "" {
+		return 50, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 200 {
+		return 0, botchat.ErrInvalid
+	}
+	return n, nil
+}
+
+func botCursor(v any) string {
+	data, _ := json.Marshal(v)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func parseBotCursor(raw string, v any) error {
+	if len(raw) > 4096 {
+		return botchat.ErrInvalid
+	}
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil || json.Unmarshal(data, v) != nil {
+		return botchat.ErrInvalid
+	}
+	return nil
+}
+
+func botArray[T any](a []T) []T {
+	if a == nil {
+		return []T{}
+	}
+	return a
+}
+
+// The Hub database belongs to a single authenticated workspace owner. The
+// conversation membership check is additional to, not a substitute for, auth.
+func (s *Server) userConversation(ctx context.Context, id string) (store.Conversation, error) {
+	c, err := s.log.Store.Conversation(ctx, id)
+	if err == nil {
+		_, _, err = s.log.Store.BotReadCursor(ctx, id, "user")
+	}
+	return c, err
+}
+
+// Read the replay watermark before composing a view. A concurrent update may
+// appear in both REST and replay, but cannot be skipped on subscription.
+func (s *Server) botWatermark(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	seq, err := s.log.Store.LastSeq(r.Context())
+	if err != nil {
+		botError(w, err)
+	}
+	return seq, err == nil
+}
+
+func (s *Server) listBots(w http.ResponseWriter, r *http.Request) {
+	seq, ok := s.botWatermark(w, r)
+	if !ok {
+		return
+	}
+	bots, err := s.log.Store.Bots(r.Context(), r.URL.Query().Get("include_archived") == "1")
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	for i := range bots {
+		bots[i] = botProfile(bots[i])
+	}
+	writeJSON(w, 200, map[string]any{"bots": botArray(bots), "last_seq": seq})
+}
+
+func (s *Server) getBot(w http.ResponseWriter, r *http.Request) {
+	seq, ok := s.botWatermark(w, r)
+	if !ok {
+		return
+	}
+	b, err := s.log.Store.Bot(r.Context(), r.PathValue("id"))
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"bot": botProfile(b), "last_seq": seq})
+}
+
+// Legacy seeds store an empty avatar object; the wire always gives it a
+// deterministic initial without editing the profile or its version.
+func botProfile(b store.Bot) store.Bot {
+	var a botAvatar
+	if json.Unmarshal(b.Avatar, &a) != nil || a.Value == "" || (a.Kind != "initial" && a.Kind != "pattern" && a.Kind != "image") {
+		initial, _ := utf8.DecodeRuneInString(strings.TrimSpace(b.Name))
+		a = botAvatar{Kind: "initial", Value: string(initial)}
+	}
+	b.Avatar, _ = json.Marshal(a)
+	return b
+}
+
+type botAvatar struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+func (s *Server) patchBot(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Version int64      `json:"profile_version"`
+		Name    *string    `json:"name"`
+		Avatar  *botAvatar `json:"avatar"`
+		Persona *string    `json:"persona"`
+	}
+	if err := decodeBotRequest(r, &req); err != nil || req.Version <= 0 ||
+		(req.Name == nil && req.Persona == nil && req.Avatar == nil) ||
+		(req.Name != nil && (strings.TrimSpace(*req.Name) == "" || utf8.RuneCountInString(*req.Name) > 100)) ||
+		(req.Persona != nil && utf8.RuneCountInString(*req.Persona) > 2000) {
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	id := r.PathValue("id")
+	p := event.BotPutPayload{BotID: id, ExpectedProfile: &req.Version, Name: req.Name, Persona: req.Persona}
+	if a := req.Avatar; a != nil {
+		valid := a.Value != "" && utf8.RuneCountInString(a.Value) <= 64
+		switch a.Kind {
+		case "initial", "pattern":
+		case "image":
+			a, err := s.files.Resolve([]string{a.Value})
+			valid = valid && err == nil && len(a) == 1 && strings.HasPrefix(a[0].Mime, "image/")
+		default:
+			valid = false
+		}
+		if !valid {
+			botError(w, botchat.ErrInvalid)
+			return
+		}
+		p.Avatar, _ = json.Marshal(a)
+	}
+	_, err := s.log.Write(r.Context(), func(w *store.Writer) error {
+		b, err := w.Bot(id)
+		if err != nil {
+			return err
+		}
+		if b.ArchivedAt != 0 {
+			return botchat.ErrArchived
+		}
+		if b.ProfileVersion != req.Version {
+			return botchat.ErrStaleVersion
+		}
+		_, err = w.Append(event.New(event.BotPut, event.ActorUser, "", p))
+		return err
+	})
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	s.getBot(w, r)
+}
+
+func (s *Server) postBotMessage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if _, err := s.userConversation(ctx, id); err != nil {
+		botError(w, err)
+		return
+	}
+	var req botchat.UserMessage
+	if err := decodeBotRequest(r, &req); err != nil {
+		botError(w, err)
+		return
+	}
+	router := botchat.Router{Log: s.log, Files: s.files}
+	posted, err := router.PostUser(ctx, id, req)
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	if s.BotInboxChanged != nil && !posted.Replayed {
+		s.BotInboxChanged(posted.ConversationID)
+	}
+	writeJSON(w, 202, posted)
+}
+
+func (s *Server) readBotConversation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if _, err := s.userConversation(ctx, id); err != nil {
+		botError(w, err)
+		return
+	}
+	var req struct {
+		Through int64 `json:"through_seq"`
+	}
+	if err := decodeBotRequest(r, &req); err != nil || req.Through <= 0 {
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	router := botchat.Router{Log: s.log}
+	read, err := router.MarkRead(ctx, id, req.Through)
+	if errors.Is(err, store.ErrNotFound) {
+		err = botchat.ErrInvalid
+	}
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	seq, ok := s.botWatermark(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"conversation_id": id, "read_seq": read.ReadSeq, "unread_count": read.UnreadCount, "last_seq": seq})
+}

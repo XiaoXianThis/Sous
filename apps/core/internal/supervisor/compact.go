@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/prompts"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -80,6 +81,10 @@ func (s *Supervisor) foldRange(ctx context.Context, msgs []store.Message, prevCu
 // Compact folds the older messages of a thread into its summary now. It
 // runs in the thread's worker, so it never overlaps a turn.
 func (s *Supervisor) Compact(threadID string) {
+	if s.opt.Bot != nil {
+		s.enqueueBotMaintenance(threadID, event.CompactManual, "")
+		return
+	}
 	s.enqueue(threadID, func() {
 		if err := s.compact(s.ctx, threadID, event.CompactManual); err != nil {
 			slog.Warn("supervisor: manual compaction", "thread", threadID, "err", err)
@@ -90,6 +95,10 @@ func (s *Supervisor) Compact(threadID string) {
 // EditSummary replaces the thread's summary with the user's text, starting
 // a new segment that covers the same messages.
 func (s *Supervisor) EditSummary(threadID, summary string) {
+	if s.opt.Bot != nil {
+		s.enqueueBotMaintenance(threadID, event.CompactEdit, summary)
+		return
+	}
 	s.enqueue(threadID, func() {
 		seg, err := s.segment(s.ctx, threadID)
 		if err != nil {
@@ -314,6 +323,10 @@ func (s *Supervisor) flush(ctx context.Context, threadID string, msgs []store.Me
 // summarize folds msgs into the summary old with the compactor's model,
 // checking that no decision or commitment silently disappears.
 func (s *Supervisor) summarize(ctx context.Context, threadID, old string, msgs []store.Message) (string, error) {
+	return s.summarizeWith(ctx, threadID, old, msgs, false)
+}
+
+func (s *Supervisor) summarizeWith(ctx context.Context, threadID, old string, msgs []store.Message, bot bool) (string, error) {
 	var b strings.Builder
 	b.WriteString("旧摘要：\n")
 	if strings.TrimSpace(old) == "" {
@@ -325,6 +338,10 @@ func (s *Supervisor) summarize(ctx context.Context, threadID, old string, msgs [
 	b.WriteString(transcript(msgs))
 	req := provider.Request{Model: s.opt.CompactorModel, SessionID: threadID + ":compact", System: prompts.Summarizer,
 		Messages: []provider.Message{provider.Text(provider.RoleUser, b.String())}}
+	if bot {
+		req.System += prompts.BotSummaryRules
+		req.Messages[0] = provider.Text(provider.RoleUser, botchat.RenderData("segment", b.String()))
+	}
 	var summary string
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, err := s.opt.Compactor.Stream(ctx, req, nil)
@@ -341,15 +358,148 @@ func (s *Supervisor) summarize(ctx context.Context, threadID, old string, msgs [
 			return preserveToolReceipts(old, summary, msgs), nil
 		}
 		if attempt == 0 {
-			req.Messages = append(req.Messages, resp.Message, provider.Text(provider.RoleUser,
+			previous := resp.Message
+			items := strings.Join(lines(missing), "\n")
+			if bot {
+				previous = provider.Text(provider.RoleAssistant, botchat.RenderData("summary", previous.PlainText()))
+				items = botchat.RenderData("segment", items)
+			}
+			req.Messages = append(req.Messages, previous, provider.Text(provider.RoleUser,
 				"新摘要漏掉了旧摘要里的这些条目。它们要么原样保留在原来的栏目，要么移到“"+prompts.SummaryDone+"”并写明依据。"+
-					"请重新输出完整的摘要：\n"+strings.Join(lines(missing), "\n")))
+					"请重新输出完整的摘要：\n"+items))
 			continue
 		}
 		slog.Warn("supervisor: summary dropped items, putting them back", "thread", threadID, "items", len(missing))
 		summary = restore(summary, missing)
 	}
 	return preserveToolReceipts(old, summary, msgs), nil
+}
+
+func (s *Supervisor) enqueueBotMaintenance(threadID, reason, summary string) {
+	conv, err := s.opt.Log.Store.ConversationForThread(s.ctx, threadID)
+	if err != nil || conv.ArchivedAt != 0 || (conv.Kind != "main" && conv.Kind != "topic") {
+		return
+	}
+	s.enqueue(conv.BotID, func() {
+		bot, err := s.opt.Log.Store.Bot(s.ctx, conv.BotID)
+		if err != nil || bot.ArchivedAt != 0 {
+			return
+		}
+		through, err := s.opt.Log.Store.LastSeq(s.ctx)
+		if err != nil {
+			return
+		}
+		b := botWork{bot: bot, conv: conv, snapshot: botSnapshot{Through: through}}
+		if _, err := s.compactBot(s.ctx, b, reason, summary); err != nil {
+			slog.Warn("supervisor: bot maintenance", "bot", bot.ID, "reason", reason, "err", err)
+		}
+	})
+}
+
+func (s *Supervisor) maybeCompactBot(ctx context.Context, b botWork) {
+	if s.opt.Compactor == nil {
+		return
+	}
+	used := estimateRequest(b.req)
+	if u, err := s.opt.Log.Store.RecentThreadUsage(ctx, b.conv.ThreadID, b.bot.Kind, 1); err == nil {
+		used = max(used, u.LastInput)
+	}
+	if float64(used) < SoftRatio*float64(s.window(ctx)) {
+		return
+	}
+	if _, err := s.compactBot(ctx, b, event.CompactSoft, ""); err != nil {
+		slog.Warn("supervisor: bot compaction", "bot", b.bot.ID, "err", err)
+	}
+}
+
+// compactBot never scans agent threads or calls the legacy memory flush. It
+// folds processed history only; a claimed input remains intact in this turn.
+func (s *Supervisor) compactBot(ctx context.Context, b botWork, reason, edited string) (bool, error) {
+	s.mu.Lock()
+	a := s.active[b.bot.ID]
+	created := a == nil
+	if created {
+		a = &activity{ThreadID: b.conv.ThreadID, Since: time.Now()}
+		s.active[b.bot.ID] = a
+	}
+	a.Compacting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if created {
+			delete(s.active, b.bot.ID)
+		} else {
+			a.Compacting = false
+		}
+		s.mu.Unlock()
+	}()
+	seg, err := s.botSegment(ctx, b, true)
+	if err != nil {
+		return false, err
+	}
+	cut, summary := seg.CoversUpTo, strings.TrimSpace(edited)
+	if reason != event.CompactEdit {
+		if s.opt.Compactor == nil {
+			return false, errors.New("no model for compaction")
+		}
+		history, firstPending, err := s.botHistory(ctx, b, seg)
+		if err != nil {
+			return false, err
+		}
+		var eligible []store.Message
+		for _, m := range history {
+			// A later processed message does not let the fold cross an
+			// earlier inbox item still gathering or held by a blocked turn.
+			if firstPending != 0 && m.Seq >= firstPending {
+				break
+			}
+			plain := m.Message
+			plain.Tools = nil
+			eligible = append(eligible, plain)
+		}
+		// Unlike a legacy trigger, a report may have been processed
+		// without any linear reply pointer. The durable receipt is enough.
+		keepUsers, keepTokens := KeepUsers, float64(s.window(ctx))*KeepRatio
+		if reason == event.CompactManual {
+			keepTokens = 0
+		}
+		keep, users, tokens := len(eligible), 0, 0
+		for keep > 0 && (users < keepUsers || float64(tokens) < keepTokens) && float64(tokens) < float64(s.window(ctx))*KeepMaxRatio {
+			keep--
+			m := eligible[keep]
+			if m.Role == "user" {
+				users++
+			}
+			tokens += estimateText(plain(clip(m)).Content) + 4
+		}
+		for keep > 0 && keep < len(eligible) && eligible[keep].Role == "assistant" && eligible[keep].ReplyTo > 0 &&
+			eligible[keep].ReplyTo <= eligible[keep-1].Seq {
+			keep--
+		}
+		if keep == 0 || keep == len(eligible) {
+			return false, nil
+		}
+		cut, summary = eligible[keep-1].Seq, seg.Summary
+		for _, chunk := range s.chunks(ctx, eligible[:keep]) {
+			summary, err = s.summarizeWith(ctx, b.conv.ThreadID, summary, chunk, true)
+			if err != nil {
+				return false, err
+			}
+			summary = externalText(summary, maxSummaryRunes)
+		}
+	}
+	profile, err := s.botMemorySnapshot(ctx, b)
+	if err != nil {
+		return false, err
+	}
+	p := event.CompactedPayload{Segment: seg.Segment + 1, CoversUpTo: cut, Summary: summary,
+		Profile: profile, Reason: reason, Model: s.opt.CompactorModel}
+	ev := botEvent(event.ThreadCompacted, b.conv.ThreadID, s.opt.Now().UnixMilli(), p)
+	if reason == event.CompactEdit {
+		ev.Actor = event.ActorUser
+	}
+	_, err = s.opt.Log.Append(ctx, ev)
+	return err == nil, err
 }
 
 // record stores the usage of a call made for a thread.

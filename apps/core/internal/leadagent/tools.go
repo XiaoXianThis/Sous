@@ -10,15 +10,19 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/supervisor"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
 
@@ -142,12 +146,23 @@ func strict(raw json.RawMessage, target any) error {
 // Tools assembles the lead's registry.
 func Tools(d hub.AgentDeps) *tool.Registry {
 	r := tool.NewRegistry()
+	if d.Log != nil && d.Log.Store.BotChatEnabled() {
+		return r
+	}
+	register := func(t tool.Tool) {
+		r.Register(capability{t.Spec(), func(ctx context.Context, raw json.RawMessage) (string, error) {
+			if tool.TurnFrom(ctx).Bot != nil || d.Log != nil && d.Log.Store.BotChatEnabled() {
+				return "", botchat.ErrDenied
+			}
+			return t.Call(ctx, raw)
+		}})
+	}
 	t := newTurns()
 	if d.Tools != nil {
 		base := d.Tools.Subset(shared...)
 		for _, spec := range base.Specs() {
 			name := spec.Name
-			r.Register(capability{spec, func(ctx context.Context, raw json.RawMessage) (string, error) {
+			register(capability{spec, func(ctx context.Context, raw json.RawMessage) (string, error) {
 				if mainOnly[name] && tool.TurnFrom(ctx).ProjectID != "" {
 					return "", errors.New("项目对话不能用 " + name + "：记忆不属于某个项目，请在主对话里处理")
 				}
@@ -165,19 +180,280 @@ func Tools(d hub.AgentDeps) *tool.Registry {
 			}})
 		}
 	}
-	r.Register(projectList(d))
-	r.Register(ask(d, t))
+	register(projectList(d))
+	register(ask(d, t))
 	if d.AutoWork != nil {
 		for _, c := range taskTools(d.AutoWork, d.Plans, t) {
-			r.Register(c)
+			register(c)
 		}
 	}
 	if d.Plans != nil {
 		for _, c := range d.Plans.Tools() {
-			r.Register(c)
+			register(c)
 		}
 	}
 	return r
+}
+
+// BotToolOptions wires trusted routing and execution adapters. Permissions
+// must use its bot argument or in-memory configuration, not reenter Store:
+// Check and Execute call it with the scheduler's writer held.
+type BotToolOptions struct {
+	Permissions       func(context.Context, store.Bot) (botchat.BotPerms, error)
+	Plan              plans.BotPlanHooks
+	AuthorizeDelegate func(context.Context, *store.Writer, tool.BotTurn, *botchat.DelegateArgs) (botchat.Authorization, error)
+	Handlers          map[string]BotToolHandler
+	Now               func() time.Time
+}
+
+type BotToolHandler struct {
+	CheckReplay func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) error
+	Check       func(context.Context, *store.Writer, supervisor.BotTurnContext, any) error
+	Execute     func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) (supervisor.BotToolOutcome, error)
+}
+
+type botTools struct {
+	deps     hub.AgentDeps
+	opt      BotToolOptions
+	retained map[string]provider.ToolSpec
+}
+
+// NewBotTools builds the P2 registry for B's transactional tool loop. Only
+// explicit P2 handlers may augment it; it never consults the legacy registry.
+func NewBotTools(d hub.AgentDeps, opts BotToolOptions) supervisor.BotTools {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	b := &botTools{deps: d, opt: opts, retained: map[string]provider.ToolSpec{}}
+	for _, t := range []tool.Tool{tool.CurrentTime{}, tool.MemorySave{Log: d.Log}, tool.MemorySearch{Log: d.Log}, tool.MemoryForget{Log: d.Log}} {
+		spec := t.Spec()
+		b.retained[spec.Name] = spec
+	}
+	b.retained[ToolProjectList] = provider.ToolSpec{Name: ToolProjectList, Description: "列出有权查看的项目和团队状态。", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+	if d.Plans != nil {
+		for _, spec := range d.Plans.BotToolSpecs(opts.Plan) {
+			b.retained[spec.Name] = spec
+		}
+	}
+	return b
+}
+
+func (b *botTools) Specs(ctx context.Context, row store.Bot, mode botchat.TurnMode) ([]provider.ToolSpec, error) {
+	if b.deps.Log == nil || !b.deps.Log.Store.BotChatEnabled() || b.opt.Permissions == nil {
+		return nil, nil
+	}
+	p, err := b.opt.Permissions(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	if p.BotID != row.ID || p.ProjectID != row.ProjectID || p.Version != row.PermVersion || row.ArchivedAt != 0 {
+		return nil, botchat.ErrDenied
+	}
+	newSpecs := map[string]provider.ToolSpec{}
+	for _, s := range botchat.ToolSpecs(botchat.Role(row.Kind), mode) {
+		if b.hasHandler(s.Name) {
+			newSpecs[s.Name] = provider.ToolSpec{Name: s.Name, Description: s.Description, Schema: s.Schema}
+		}
+	}
+	var out []provider.ToolSpec
+	for _, name := range botchat.P2ToolNames(botchat.Role(row.Kind), mode) {
+		if !p.AllowsTool(mode, name) {
+			continue
+		}
+		if spec, ok := b.retained[name]; ok {
+			out = append(out, spec)
+		} else if spec, ok := newSpecs[name]; ok {
+			out = append(out, spec)
+		}
+	}
+	return out, nil
+}
+
+func (b *botTools) hasHandler(name string) bool {
+	switch name {
+	case "thread_read", "thread_search", "stay_silent":
+		return true
+	case "delegate":
+		if b.opt.AuthorizeDelegate == nil {
+			return false
+		}
+	case "send", "ask", "reply", "steer", "stop", "handoff":
+	default:
+		return false
+	}
+	h := b.opt.Handlers[name]
+	return h.Check != nil && h.Execute != nil
+}
+
+func (b *botTools) Check(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, c provider.ToolCall) error {
+	_, err := b.run(ctx, w, t, supervisor.BotStepKey{}, c, false, false)
+	return err
+}
+
+// CheckReplay rechecks live authorization without requiring already-committed
+// writes to be pending again.
+func (b *botTools) CheckReplay(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, key supervisor.BotStepKey, c provider.ToolCall) error {
+	if w == nil || key.ConversationID != t.Conversation.ID || key.TurnNo != t.TurnNo {
+		return botchat.ErrDenied
+	}
+	step, err := w.BotTurnStep(key.ConversationID, key.TurnNo, key.Ordinal)
+	if err != nil || step.State != "committed" || step.Tool != c.Name {
+		return botchat.ErrDenied
+	}
+	_, err = b.run(ctx, w, t, key, c, false, true)
+	return err
+}
+
+func (b *botTools) Execute(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, key supervisor.BotStepKey, c provider.ToolCall) (supervisor.BotToolOutcome, error) {
+	return b.run(ctx, w, t, key, c, true, false)
+}
+
+func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, key supervisor.BotStepKey, c provider.ToolCall, execute, replay bool) (supervisor.BotToolOutcome, error) {
+	var res supervisor.BotToolOutcome
+	if w == nil || b.deps.Log == nil || b.opt.Permissions == nil {
+		return res, botchat.ErrDenied
+	}
+	row, err := w.Bot(t.Authorization.BotID)
+	if err != nil {
+		return res, botchat.ErrDenied
+	}
+	p, err := b.opt.Permissions(ctx, row)
+	if err != nil {
+		return res, botchat.ErrDenied
+	}
+	ctx = tool.WithBotTurn(ctx, tool.BotTurn{Policy: t.Authorization, Perms: p, ConversationID: t.Conversation.ID, TurnNo: t.TurnNo, SignalIDs: t.SignalIDs})
+	bt, err := tool.BotTool(ctx, b.deps.Log.Store, w, c.Name)
+	if err != nil {
+		return res, err
+	}
+	if spec, ok := b.retained[c.Name]; ok {
+		if err := botchat.ValidateRetainedArgs(spec.Schema, c.Args); err != nil {
+			return res, err
+		}
+		switch c.Name {
+		case "memory_save", "memory_forget", "memory_search":
+			res.Content, err = tool.BotMemory(ctx, w, spec, c.Args, execute, replay)
+		case ToolProjectList:
+			if execute {
+				res.Content, err = botProjectMetadata(ctx, w, p)
+			}
+		case "current_time":
+			if execute {
+				res.Content = b.opt.Now().Format(time.RFC3339)
+			}
+		default:
+			res.Content, err = b.deps.Plans.BotPlanTool(ctx, w, spec, c.Args, b.opt.Plan, execute, replay)
+		}
+		return res, err
+	}
+	if !b.hasHandler(c.Name) {
+		return res, botchat.ErrDenied
+	}
+	args, err := botchat.ParseTool(botchat.Role(row.Kind), bt.Policy.Mode, c.Name, c.Args, b.opt.Now())
+	if err != nil {
+		return res, err
+	}
+	switch c.Name {
+	case "thread_read", "thread_search":
+		res.Content, err = tool.BotThread(ctx, w, c.Name, c.Args, execute)
+		return res, err
+	case "stay_silent":
+		return res, nil
+	case "delegate":
+		if !tool.HasBotInstruction(ctx, w, bt) && len(bt.Policy.ApprovalSeqs) == 0 {
+			return res, botchat.ErrDenied
+		}
+		a := args.(*botchat.DelegateArgs)
+		az, err := b.opt.AuthorizeDelegate(ctx, w, bt, a)
+		if err != nil {
+			return res, err
+		}
+		if az.Grant.ID != a.AuthorizationID {
+			return res, botchat.ErrDenied
+		}
+		az.Stage, az.Operation, az.Turn, az.Perms = botchat.StageTool, botchat.OpDelegate, bt.Policy, bt.Perms
+		az.Now, az.NewScope, az.Deadline, az.QuoteID = b.opt.Now(), &a.Scope, time.UnixMilli(a.Deadline), a.QuoteID
+		if a.Helper != "" {
+			az.Assignee = botchat.Assignee{HelperID: a.Helper}
+		} else {
+			az.Assignee = botchat.Assignee{BotID: strings.TrimPrefix(a.To, "bot:")}
+		}
+		if err := botchat.Authorize(az); err != nil {
+			return res, err
+		}
+	}
+	h := b.opt.Handlers[c.Name]
+	if replay && h.CheckReplay != nil {
+		return res, h.CheckReplay(ctx, w, t, key, args)
+	}
+	if err := h.Check(ctx, w, t, args); err != nil {
+		return res, err
+	}
+	if !execute {
+		return res, nil
+	}
+	return h.Execute(ctx, w, t, key, args)
+}
+
+func botProjectMetadata(ctx context.Context, w *store.Writer, p botchat.BotPerms) (string, error) {
+	type row struct {
+		ID   string         `json:"id"`
+		Name string         `json:"name"`
+		Team map[string]int `json:"team,omitempty"`
+	}
+	allowed, err := json.Marshal(p.Projects)
+	if err != nil {
+		return "", err
+	}
+	rows, err := w.Tx().QueryContext(ctx, `SELECT id,name FROM projects WHERE archived_at=0 AND id IN (SELECT value FROM json_each(?))
+	 AND (?='' OR id=?) ORDER BY name,id LIMIT 60`, string(allowed), p.ProjectID, p.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	out := []row{}
+	for rows.Next() {
+		var v row
+		if err := rows.Scan(&v.ID, &v.Name); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadProject, ProjectID: v.ID, Visible: true}) {
+			v.Name = clip(v.Name, 96)
+			out = append(out, v)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", err
+	}
+	for i := range out {
+		v := &out[i]
+		if !botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadTeam, ProjectID: v.ID, Visible: true}) {
+			continue
+		}
+		team, err := w.Tx().QueryContext(ctx, `SELECT state,count(*) FROM auto_work WHERE project_id=? GROUP BY state`, v.ID)
+		if err != nil {
+			return "", err
+		}
+		v.Team = map[string]int{}
+		for team.Next() {
+			var state string
+			var n int
+			if err := team.Scan(&state, &n); err != nil {
+				team.Close()
+				return "", err
+			}
+			v.Team[state] = n
+		}
+		err = team.Err()
+		team.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	data, err := json.Marshal(out)
+	return string(data), err
 }
 
 func projectList(d hub.AgentDeps) capability {

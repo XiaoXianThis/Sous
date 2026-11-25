@@ -23,6 +23,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/attach"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/cloudwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/config"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
@@ -51,6 +52,11 @@ type Server struct {
 	apiFallback http.Handler
 	// files holds the attachments of messages.
 	files *attach.Store
+
+	// BotInboxChanged is an optional, nonblocking wake hint for the recipient
+	// conversation. Set it before serving; the durable inbox is authoritative.
+	BotInboxChanged func(conversationID string)
+	BotPermissions  func(context.Context, store.Bot) (botchat.BotPerms, error)
 }
 
 // Routes lets other packages add endpoints. protect wraps a handler so it
@@ -91,7 +97,7 @@ func New(cfg *config.Hub, log *eventlog.Log, a *auth.Auth, extra ...Routes) *Ser
 			s.mux.Handle(pattern, a.SessionStream(h))
 			return
 		}
-		s.mux.Handle(pattern, a.Require(h))
+		s.mux.Handle(pattern, a.Require(GuardLegacyChat(s.log.Store, h)))
 	}
 	protect("GET /api/v1/threads", s.listThreads)
 	protect("POST /api/v1/threads", s.createThread)
@@ -105,6 +111,7 @@ func New(cfg *config.Hub, log *eventlog.Log, a *auth.Auth, extra ...Routes) *Ser
 	protect("POST /api/v1/attachments", s.uploadAttachment)
 	protect("GET /api/v1/attachments/{id}", s.getAttachment)
 	protect("GET /api/v1/usage", s.usage)
+	s.botRoutes()
 	s.memoryRoutes(protect)
 	s.noteRoutes(protect)
 	for _, r := range extra {
@@ -252,6 +259,20 @@ func (s *Server) listThreads(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		internal(w, err)
 		return
+	}
+	if s.log.Store.BotChatEnabled() {
+		visible := ts[:0]
+		for _, t := range ts {
+			managed, err := managedChatThread(r.Context(), s.log.Store, t.ID, true)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if !managed {
+				visible = append(visible, t)
+			}
+		}
+		ts = visible
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"threads": ts})
 }
@@ -687,9 +708,9 @@ func hostedPublicAsset(path string) bool {
 // wrap (their device token): what `sous chat` needs and nothing more.
 func (s *Server) DeviceRoutes(wrap func(http.HandlerFunc) http.HandlerFunc) {
 	s.mux.HandleFunc("GET /api/v1/device/threads", wrap(s.listThreads))
-	s.mux.HandleFunc("POST /api/v1/device/threads", wrap(s.createThread))
-	s.mux.HandleFunc("GET /api/v1/device/threads/{id}/messages", wrap(s.listMessages))
-	s.mux.HandleFunc("POST /api/v1/device/threads/{id}/messages", wrap(s.postMessage))
+	s.mux.HandleFunc("POST /api/v1/device/threads", wrap(GuardLegacyChat(s.log.Store, s.createThread)))
+	s.mux.HandleFunc("GET /api/v1/device/threads/{id}/messages", wrap(GuardLegacyChat(s.log.Store, s.listMessages)))
+	s.mux.HandleFunc("POST /api/v1/device/threads/{id}/messages", wrap(GuardLegacyChat(s.log.Store, s.postMessage)))
 	s.mux.HandleFunc("GET /api/v1/device/ws", wrap(s.deviceWS))
 }
 

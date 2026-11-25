@@ -49,7 +49,7 @@ func TestUpgradeFailureRollsBackTheWholeCandidateSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := len(migrations) - 5 // pending: cloud capacity, external MCP, local automatic work, helper tasks, topics and plans
+	const old = 24 // before cloud capacity and external MCP
 	if _, err := db.Exec(`CREATE TABLE schema_version(version INTEGER NOT NULL); INSERT INTO schema_version VALUES(?)`, old); err != nil {
 		t.Fatal(err)
 	}

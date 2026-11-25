@@ -5,7 +5,7 @@ import "strings"
 // EventGroups maps an event type prefix to the group the map shows.
 // Every event type must start with one of these prefixes.
 var EventGroups = []struct{ Prefix, Group string }{
-	{"thread.", "对话"}, {"message.", "对话"}, {"topic.", "对话"},
+	{"thread.", "对话"}, {"message.", "对话"}, {"topic.", "对话"}, {"bot.", "对话"},
 	{"memory.", "记忆"}, {"usage.", "用量"},
 	{"task.", "任务"}, {"project.", "项目"}, {"persona.", "预设"},
 	{"run.", "Run"}, {"consult.", "Run"},

@@ -13,6 +13,10 @@ func project(w *Writer, ev event.Event) error {
 		return err
 	}
 	switch ev.Type {
+	case event.BotBackfilled, event.BotPut, event.BotConversationPut, event.BotMessageRouted,
+		event.BotDelegationPut, event.BotTurnStarted, event.BotTurnFinished, event.BotTurnStep,
+		event.BotInboxProcessed, event.BotAutoWorkAssigned, event.BotMessageReceipt, event.BotConversationRead, event.BotTodoChanged:
+		return projectBotChat(w, ev)
 	case event.MeetingClosed, event.MeetingReopened, event.MeetingHostSet, event.MinutesDrafted, event.MinutesPosted:
 		return projectMeeting(w, ev)
 	case event.NotePut, event.NoteDeleted, event.NoteSent:
@@ -107,13 +111,20 @@ func project(w *Writer, ev event.Event) error {
 			return err
 		}
 		profile, _ := json.Marshal(nonNilSlice(p.Profile))
+		segment := p.Segment
+		if p.BotChat {
+			if !w.botChat || segment <= 0 {
+				return ErrBotConflict
+			}
+			segment = -segment // same topic thread, disjoint legacy/bot segments
+		}
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO thread_segments(thread_id, segment, covers_up_to, summary, profile, reason, model, input_tokens, event_seq, created_at)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)
 			 ON CONFLICT(thread_id, segment) DO UPDATE SET covers_up_to = excluded.covers_up_to, summary = excluded.summary,
 			   profile = excluded.profile, reason = excluded.reason, model = excluded.model,
 			   input_tokens = excluded.input_tokens, event_seq = excluded.event_seq, created_at = excluded.created_at`,
-			ev.ThreadID, p.Segment, p.CoversUpTo, p.Summary, string(profile), p.Reason, p.Model, p.InputTokens, ev.Seq, ev.TS)
+			ev.ThreadID, segment, p.CoversUpTo, p.Summary, string(profile), p.Reason, p.Model, p.InputTokens, ev.Seq, ev.TS)
 		return err
 
 	case event.MemoryPut:
@@ -121,11 +132,27 @@ func project(w *Writer, ev event.Event) error {
 		if err := ev.Decode(&p); err != nil {
 			return err
 		}
+		if p.Scope != nil {
+			if !w.botChat {
+				return ErrBotChatDisabled
+			}
+			if *p.Scope != "" {
+				b, err := w.BotForProject(*p.Scope)
+				if err != nil {
+					return err
+				}
+				if b.ProjectID != *p.Scope || b.ArchivedAt != 0 {
+					return ErrBotConflict
+				}
+			}
+		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO memories(id, kind, content, source_event, created_at, updated_at) VALUES (?,?,?,?,?,?)
+			`INSERT INTO memories(id, kind, content, source_event, created_at, updated_at,scope,scope_explicit) VALUES (?,?,?,?,?,?,COALESCE(?,''),?)
 			 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, content = excluded.content,
-			   source_event = excluded.source_event, updated_at = excluded.updated_at`,
-			p.MemoryID, p.Kind, p.Content, ev.Seq, ev.TS, ev.TS)
+			   source_event = excluded.source_event, updated_at = excluded.updated_at,
+			   scope = CASE WHEN excluded.scope_explicit THEN excluded.scope ELSE memories.scope END,
+			   scope_explicit = max(memories.scope_explicit,excluded.scope_explicit)`,
+			p.MemoryID, p.Kind, p.Content, ev.Seq, ev.TS, ev.TS, p.Scope, p.Scope != nil)
 		return err
 
 	case event.MemoryDeleted:
