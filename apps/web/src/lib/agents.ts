@@ -24,7 +24,7 @@ export const AGENT_MARKS: Record<string, AgentMark> = {
 }
 
 const titles: Record<string, string> = {
-  claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', opencode: 'OpenCode', kiro: 'Kiro', gemini: 'Gemini', sous: 'sous', 'sous-isolated': '本机执行 Agent',
+  claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', opencode: 'OpenCode', kiro: 'Kiro', qoder: 'Qoder', codebuddy: 'CodeBuddy', gemini: 'Gemini', sous: 'sous', 'sous-isolated': '本机执行 Agent',
 }
 
 /** The display name of an agent id. */

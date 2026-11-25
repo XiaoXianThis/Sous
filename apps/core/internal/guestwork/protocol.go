@@ -37,8 +37,8 @@ type HTTPReply struct {
 	Body   string `json:"body"`
 }
 
-// Helpers the Guest can run. "codex" drives the Codex CLI through the
-// relayed model endpoint; "lite" is the built-in bounded loop.
+// Helpers the Guest can run: an agent from Agents (driven over ACP), or
+// "lite", the built-in bounded loop.
 const (
 	HelperCodex = "codex"
 	HelperLite  = "lite"
@@ -50,7 +50,7 @@ const MaxHTTPRequests = 600
 // HTTPPath reports whether a relayed request path is allowed.
 func HTTPPath(p string) bool {
 	switch p {
-	case "/v1/responses", "/v1/chat/completions", "/v1/models":
+	case "/v1/responses", "/v1/chat/completions", "/v1/models", "/v1/messages", "/v1/messages/count_tokens":
 		return true
 	}
 	return false
@@ -60,13 +60,29 @@ type Start struct {
 	Goal   string `json:"goal"`
 	Verify string `json:"verify"`
 	Helper string `json:"helper,omitempty"`
+	// Agent runs (Helper is an agent id):
+	Source  string `json:"source,omitempty"`  // SourceSous or SourceAccount
+	Model   string `json:"model,omitempty"`   // the relayed model's name, for agent config
+	Project string `json:"project,omitempty"` // project key: copy and Linux user
+	Key     string `json:"key,omitempty"`     // the agent's own API key (account source)
 }
 
 type Reply struct {
 	Goal    string            `json:"goal,omitempty"`
 	Helper  string            `json:"helper,omitempty"`
+	Agent   *AgentRun         `json:"agent,omitempty"`
 	Message *provider.Message `json:"message,omitempty"`
 	HTTP    *HTTPReply        `json:"http,omitempty"`
+}
+
+// AgentRun tells the Guest driver how to run an agent. Env holds only the
+// agent's key variable; the relay never needs a credential.
+type AgentRun struct {
+	Source string            `json:"source"`
+	Model  string            `json:"model,omitempty"`
+	Cwd    string            `json:"cwd"`
+	Home   string            `json:"home"`
+	Env    map[string]string `json:"env,omitempty"`
 }
 
 type Result struct {

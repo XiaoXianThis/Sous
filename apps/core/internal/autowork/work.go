@@ -70,21 +70,28 @@ type Service struct {
 	// Model resolves the helper's model at run time. Without it, only
 	// tasks submitted with an explicit model (Submit) can run.
 	Model func() (Model, bool)
-	// Helper names the default helper agent (guestwork.HelperCodex).
-	Helper func() string
 	// Slots overrides the number of tasks that run at once.
 	Slots int
 	// runner is replaced in tests.
 	runner func(ctx context.Context, j job, g grant, m Model) (*guestwork.Result, error)
 
-	wake    chan struct{}
-	mu      sync.Mutex
-	models  map[string]Model
-	running map[string]context.CancelFunc
+	wake     chan struct{}
+	mu       sync.Mutex
+	models   map[string]Model
+	running  map[string]context.CancelFunc
+	occupied map[string]struct{} // workstation project keys held until their worker returns
+
+	// Helper agents in the workstation (helpers.go).
+	keyMu     sync.Mutex
+	installed map[string]bool
+	checked   time.Time
+	jobs      map[string]*agentJob
+	logins    map[string]*loginSession
 }
 
 func New(log *eventlog.Log, cfg Config) *Service {
-	s := &Service{cfg: cfg, log: log, wake: make(chan struct{}, 1), models: map[string]Model{}, running: map[string]context.CancelFunc{}}
+	s := &Service{cfg: cfg, log: log, wake: make(chan struct{}, 1), models: map[string]Model{}, running: map[string]context.CancelFunc{},
+		occupied: map[string]struct{}{}, jobs: map[string]*agentJob{}, logins: map[string]*loginSession{}}
 	s.Identity = func() string { return "" }
 	s.runner = s.execute
 	return s
@@ -241,10 +248,7 @@ func (s *Service) Execute(ctx context.Context, r Request) (TaskView, error) {
 		r.Kind = "dev"
 	}
 	if r.Helper == "" {
-		r.Helper = guestwork.HelperCodex
-		if s.Helper != nil && s.Helper() != "" {
-			r.Helper = s.Helper()
-		}
+		r.Helper = s.Settings(ctx).Default
 	}
 	switch {
 	case r.ProjectID == "" || r.ProjectID == "misc" || len(r.ProjectID) > 64:
@@ -257,7 +261,7 @@ func (s *Service) Execute(ctx context.Context, r Request) (TaskView, error) {
 		return TaskView{}, errors.New("验收命令无效")
 	case !kinds[r.Kind]:
 		return TaskView{}, errors.New("未知的任务类型")
-	case r.Helper != guestwork.HelperCodex && r.Helper != guestwork.HelperLite:
+	case !guestwork.Helper(r.Helper):
 		return TaskView{}, errors.New("未知的助手")
 	case r.Helper == guestwork.HelperLite && r.Verify == "":
 		return TaskView{}, errors.New("轻量助手需要验收命令")
@@ -435,8 +439,10 @@ func (s *Service) Run(ctx context.Context) {
 			default:
 				goto wait
 			}
-			j, err := s.claim(ctx)
+			task, cancel := context.WithCancel(ctx)
+			j, err := s.claim(ctx, cancel)
 			if err != nil {
+				cancel()
 				<-sem
 				if !errors.Is(err, sql.ErrNoRows) {
 					slog.Warn("auto-work: cannot read queue", "err", err)
@@ -446,8 +452,16 @@ func (s *Service) Run(ctx context.Context) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				defer func() { <-sem; s.poke() }()
-				if err := s.handle(ctx, j); err != nil && ctx.Err() == nil {
+				defer func() {
+					cancel()
+					s.mu.Lock()
+					delete(s.running, j.ID)
+					delete(s.occupied, projectKeyOf(j.Project))
+					s.mu.Unlock()
+					<-sem
+					s.poke()
+				}()
+				if err := s.handle(ctx, task, j); err != nil && ctx.Err() == nil {
 					slog.Warn("auto-work: result transaction failed", "task", j.ID, "err", err)
 				}
 			}()
@@ -462,22 +476,52 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// claim moves the oldest queued task to running.
-func (s *Service) claim(ctx context.Context) (job, error) {
+// claim reserves the copy for the oldest queued task that can run. A
+// cancelled task can still hold its copy while its worker is shutting down.
+func (s *Service) claim(ctx context.Context, cancel context.CancelFunc) (job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	j, err := readJob(s.log.Store.DB().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE state='queued' ORDER BY created_at,id LIMIT 1`))
+	for {
+		j, err := s.nextQueued(ctx)
+		if err != nil {
+			return j, err
+		}
+		if _, valid := s.eligible(ctx, j); !valid {
+			if err := s.transition(ctx, j, StateBlocked, "项目授权已变化，没有启动。", nil); err != nil {
+				return j, err
+			}
+			continue
+		}
+		if err := s.transition(ctx, j, StateRunning, "正在准备安全环境", nil); err != nil {
+			return j, err
+		}
+		j.State = StateRunning
+		s.occupied[projectKeyOf(j.Project)] = struct{}{}
+		s.running[j.ID] = cancel
+		return j, nil
+	}
+}
+
+// nextQueued runs under s.mu. Close the rows before claim writes a transition.
+func (s *Service) nextQueued(ctx context.Context) (job, error) {
+	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE state='queued' ORDER BY created_at,id`)
 	if err != nil {
-		return j, err
+		return job{}, err
 	}
-	if _, valid := s.eligible(ctx, j); !valid {
-		return j, s.transition(ctx, j, StateBlocked, "项目授权已变化，没有启动。", nil)
+	defer rows.Close()
+	for rows.Next() {
+		j, err := readJob(rows)
+		if err != nil {
+			return j, err
+		}
+		if _, busy := s.occupied[projectKeyOf(j.Project)]; !busy {
+			return j, nil
+		}
 	}
-	if err := s.transition(ctx, j, StateRunning, "正在准备安全环境", nil); err != nil {
-		return j, err
+	if err := rows.Err(); err != nil {
+		return job{}, err
 	}
-	j.State = StateRunning
-	return j, nil
+	return job{}, sql.ErrNoRows
 }
 
 // releaseDeps queues tasks whose dependencies are all done, and blocks
@@ -569,22 +613,23 @@ func (s *Service) Confirm(ctx context.Context, id string) error {
 	return s.setState(ctx, id, StateAwaitingConfirm, to)
 }
 
-// Cancel stops a task: a queued one never starts, a running one has its VM
-// torn down.
+// Cancel stops a task. A running worker keeps its copy until it exits.
 func (s *Service) Cancel(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	j, err := s.job(ctx, id)
 	if err != nil {
 		return err
 	}
 	switch j.State {
 	case StateRunning:
-		s.mu.Lock()
-		stop := s.running[id]
-		s.mu.Unlock()
-		if stop != nil {
+		if err := s.transition(ctx, j, StateCancelled, "已按要求停止。", nil); err != nil {
+			return err
+		}
+		if stop := s.running[id]; stop != nil {
 			stop()
 		}
-		return s.transition(ctx, j, StateCancelled, "已按要求停止。", nil)
+		return nil
 	case StateQueued, StateWaitingDeps, StateAwaitingConfirm:
 		return s.transition(ctx, j, StateCancelled, "已取消，没有开始。", nil)
 	}
@@ -681,8 +726,11 @@ func (s *Service) modelFor(id string) (Model, bool) {
 	return Model{}, false
 }
 
-func (s *Service) handle(ctx context.Context, j job) error {
+func (s *Service) handle(ctx, task context.Context, j job) error {
 	m, ok := s.modelFor(j.ID)
+	if task.Err() != nil && ctx.Err() == nil {
+		return nil // cancelled before the worker started
+	}
 	g, valid := s.eligible(ctx, j)
 	if !ok || !valid {
 		return s.transition(ctx, j, StateBlocked, "项目授权或模型配置已变化，没有启动。", nil)
@@ -694,16 +742,8 @@ func (s *Service) handle(ctx context.Context, j job) error {
 			return e
 		})
 	}
-	run, cancel := context.WithTimeout(ctx, TaskBudget)
+	run, cancel := context.WithTimeout(task, TaskBudget)
 	defer cancel()
-	s.mu.Lock()
-	s.running[j.ID] = cancel
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.running, j.ID)
-		s.mu.Unlock()
-	}()
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
@@ -745,21 +785,62 @@ func (s *Service) handle(ctx context.Context, j job) error {
 		return s.transition(settle, j, StateFailed, "验收没有通过，成果已保留；原项目没有改动。", result)
 	}
 	reason := "已完成。"
-	if branch, derr := s.deliver(settle, j, g, base, *result); derr != nil {
+	mergeable := false
+	branch, derr := s.deliver(settle, j, g, base, *result)
+	if derr != nil {
 		slog.Warn("auto-work: delivery failed", "task", j.ID, "err", derr)
 		reason = "已完成，但没能建成分支：" + friendly(derr) + "。成果保存在隔离区。"
 	} else if branch != "" {
-		reason = "已完成，改动在分支 " + branch + "，当前工作区没有动。"
+		reason, mergeable = "已完成，改动在分支 "+branch+"，当前工作区没有动。", true
 	} else if result.Changes == 0 {
 		reason = "已完成，没有文件改动。"
 	} else {
-		reason = "已完成，改动保存在隔离区，可以一键应用到项目。"
+		reason, mergeable = "已完成，改动保存在隔离区，可以一键应用到项目。", true
 	}
-	return s.transition(settle, j, StateDone, reason, result)
+	merged := false
+	if mergeable && s.Settings(settle).AutoMerge {
+		review, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+		ok, why := s.review(review, j, m, *result)
+		stop()
+		switch {
+		case !ok:
+			reason += "没有自动合并：" + why + "。"
+		default:
+			if err := s.mergeNow(settle, j, g, branch, *result); err != nil {
+				reason += "审查通过，但没能自动合并：" + friendly(err) + "。"
+			} else {
+				merged = true
+				reason = "已完成，审查通过并已合并到项目。"
+				if branch != "" {
+					reason = "已完成，审查通过，分支 " + branch + " 已合并到当前分支。"
+				}
+				if why != "" {
+					reason += "审查意见：" + why
+				}
+			}
+		}
+	}
+	if err := s.transition(settle, j, StateDone, reason, result); err != nil {
+		return err
+	}
+	if merged {
+		return s.setState(settle, j.ID, StateDone, StateMerged)
+	}
+	return nil
 }
 
 func friendly(err error) string {
 	msg := err.Error()
+	// Reasons already written for the user (the runner's own messages)
+	// pass through; only English protocol errors get a plain label.
+	for _, r := range msg {
+		if r >= 0x4e00 && r <= 0x9fff {
+			if len(msg) > 300 {
+				msg = strings.ToValidUTF8(msg[:300], "")
+			}
+			return msg
+		}
+	}
 	for _, k := range []struct{ in, out string }{
 		{"execution model unavailable", "模型暂时无法调用"},
 		{"model relay", "助手连不上模型"},

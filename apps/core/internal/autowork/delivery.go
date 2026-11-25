@@ -245,23 +245,32 @@ func (s *Service) Merge(ctx context.Context, id string) error {
 		return errors.New("项目授权已撤销")
 	}
 	if d.Branch != "" {
-		if !validBranch.MatchString(d.Branch) {
-			return errors.New("分支名无效")
-		}
-		if out, err := git(ctx, g.Directory, nil, nil, "status", "--porcelain", "--untracked-files=no"); err != nil || len(bytes.TrimSpace(out)) > 0 {
-			return errors.New("项目里有未提交的改动，请先提交或暂存后再合并")
-		}
-		if _, err := git(ctx, g.Directory, nil, nil, "symbolic-ref", "-q", "HEAD"); err != nil {
-			return errors.New("项目当前不在任何分支上，无法合并")
-		}
-		if _, err := git(ctx, g.Directory, []string{"GIT_AUTHOR_NAME=Sous", "GIT_AUTHOR_EMAIL=helper@sous.local", "GIT_COMMITTER_NAME=Sous", "GIT_COMMITTER_EMAIL=helper@sous.local"}, nil, "merge", "--no-ff", "--no-edit", "refs/heads/"+d.Branch); err != nil {
-			_, _ = git(ctx, g.Directory, nil, nil, "merge", "--abort")
-			return ErrConflict
+		if err := mergeBranch(ctx, g.Directory, d.Branch); err != nil {
+			return err
 		}
 	} else if err := s.apply(ctx, d, g.Directory); err != nil {
 		return err
 	}
 	return s.setState(ctx, id, StateDone, StateMerged)
+}
+
+// mergeBranch merges a task branch into the current branch with a clean
+// work tree; a conflict is aborted and nothing changes.
+func mergeBranch(ctx context.Context, dir, branch string) error {
+	if !validBranch.MatchString(branch) {
+		return errors.New("分支名无效")
+	}
+	if out, err := git(ctx, dir, nil, nil, "status", "--porcelain", "--untracked-files=no"); err != nil || len(bytes.TrimSpace(out)) > 0 {
+		return errors.New("项目里有未提交的改动，请先提交或暂存后再合并")
+	}
+	if _, err := git(ctx, dir, nil, nil, "symbolic-ref", "-q", "HEAD"); err != nil {
+		return errors.New("项目当前不在任何分支上，无法合并")
+	}
+	if _, err := git(ctx, dir, []string{"GIT_AUTHOR_NAME=Sous", "GIT_AUTHOR_EMAIL=helper@sous.local", "GIT_COMMITTER_NAME=Sous", "GIT_COMMITTER_EMAIL=helper@sous.local"}, nil, "merge", "--no-ff", "--no-edit", "refs/heads/"+branch); err != nil {
+		_, _ = git(ctx, dir, nil, nil, "merge", "--abort")
+		return ErrConflict
+	}
+	return nil
 }
 
 // apply writes a non-git result into the folder, backing up what it

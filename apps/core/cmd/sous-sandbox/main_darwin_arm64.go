@@ -35,6 +35,9 @@ func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "auto-agent" {
 		return runAuto(ctx, args[1:])
 	}
+	if len(args) > 0 && args[0] == "ws" {
+		return runWS(ctx, args[1:])
+	}
 	if len(args) > 0 && args[0] == "identify" {
 		if len(args) != 2 {
 			return errors.New("用法：sous-sandbox identify ABSOLUTE_SOURCE")

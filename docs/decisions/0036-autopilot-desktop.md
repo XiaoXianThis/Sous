@@ -1,5 +1,5 @@
 # 0036 开箱即用的桌面负责人：分支交付、联网助手、免解锁和常驻负责人
-- Status: Accepted
+- Status: Accepted（D2 的一次性虚拟机、D3 的固定 Codex 与「合并由用户显式触发」由 0037 取代）
 - Date: 2026-11-24
 
 ## Context

@@ -118,6 +118,25 @@ func (f *fixture) fakeResult(files map[string][2]string) *guestwork.Result {
 	return &guestwork.Result{Summary: "fixed it", Directory: name, Changes: len(rep.Changes)}
 }
 
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// grant authorizes another fixture project on its own directory.
+func (f *fixture) grant(project string) {
+	f.t.Helper()
+	if _, err := f.st.DB().Exec(`INSERT INTO auto_work_grants(project_id,directory,identity,model,epoch,since_seq) VALUES(?,?,'id','old-model','epoch',0)`, project, f.t.TempDir()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *fixture) req(seq int64, idx int, title string) Request {
 	return Request{ThreadID: "main", ProjectID: "proj", SourceSeq: seq, Index: idx, Title: title, Goal: "fix " + title}
 }
@@ -186,11 +205,15 @@ func TestPoolRunsInParallelAndWakesTheLead(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { defer wg.Done(); f.s.Run(ctx) }()
+	f.grant("other")
 	a, _ := f.s.Execute(ctx, f.req(1, 0, "a"))
-	b, _ := f.s.Execute(ctx, f.req(1, 1, "b"))
+	rb := f.req(1, 1, "b")
+	rb.ProjectID = "other"
+	b, _ := f.s.Execute(ctx, rb)
 	c, _ := f.s.Execute(ctx, f.req(1, 2, "c"))
 	f.waitState(a.ID, StateRunning)
 	f.waitState(b.ID, StateRunning)
+	waitFor(t, func() bool { return live.Load() == 2 })
 	time.Sleep(100 * time.Millisecond)
 	if v, _ := f.s.Get(ctx, c.ID); v.State != StateQueued {
 		t.Fatalf("third task must wait for a slot: %s", v.State)
@@ -209,6 +232,117 @@ func TestPoolRunsInParallelAndWakesTheLead(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
+}
+
+// Tasks of one project share one work copy, so they run one at a time
+// even when slots are free.
+func TestOneProjectRunsOneTaskAtATime(t *testing.T) {
+	f := newFixture(t, false)
+	var live, peak atomic.Int32
+	release := make(chan struct{})
+	f.s.Slots = 3
+	f.s.runner = func(ctx context.Context, j job, g grant, m Model) (*guestwork.Result, error) {
+		n := live.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		defer live.Add(-1)
+		select {
+		case <-release:
+			return &guestwork.Result{Summary: "done"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); f.s.Run(ctx) }()
+	defer func() { cancel(); wg.Wait() }()
+	a, err := f.s.Execute(ctx, f.req(1, 0, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitState(a.ID, StateRunning)
+	waitFor(t, func() bool { return live.Load() == 1 })
+	b, err := f.s.Execute(ctx, f.req(1, 1, "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if v, _ := f.s.Get(ctx, b.ID); v.State != StateQueued {
+		t.Fatalf("second task of the same project must wait: %s", v.State)
+	}
+	close(release)
+	f.waitState(a.ID, StateDone)
+	f.waitState(b.ID, StateDone)
+	if peak.Load() != 1 {
+		t.Fatalf("peak concurrency in one project %d", peak.Load())
+	}
+}
+
+func TestCancelledTaskKeepsProjectUntilRunnerExits(t *testing.T) {
+	f := newFixture(t, false)
+	f.grant("other")
+	f.s.Slots = 3
+	ctx, cancel := context.WithCancel(context.Background())
+	started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	f.s.runner = func(run context.Context, j job, _ grant, _ Model) (*guestwork.Result, error) {
+		if j.Title == "first" {
+			close(started)
+			<-run.Done()
+			close(stopping)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, run.Err()
+		}
+		return &guestwork.Result{Summary: "done"}, nil
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); f.s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	wait := func(ch <-chan struct{}, why string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal(why)
+		}
+	}
+	submit := func(index int, title, project string) TaskView {
+		t.Helper()
+		r := f.req(1, index, title)
+		r.ProjectID = project
+		v, err := f.s.Execute(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	a := submit(0, "first", "proj")
+	wait(started, "first runner did not start")
+	b := submit(1, "next", "proj")
+	if err := f.s.Cancel(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	wait(stopping, "first runner did not receive cancellation")
+	f.waitState(a.ID, StateCancelled)
+
+	// A later task in a different project proves that the scheduler has
+	// checked the queue while the cancelled runner was still shutting down.
+	other := submit(2, "elsewhere", "other")
+	f.waitState(other.ID, StateDone)
+	if v, err := f.s.Get(ctx, b.ID); err != nil || v.State != StateQueued {
+		t.Fatalf("next task must wait for the cancelled runner to exit: %s (%v)", v.State, err)
+	}
+	close(release)
+	f.waitState(b.ID, StateDone)
 }
 
 func TestDependenciesAndConfirmation(t *testing.T) {

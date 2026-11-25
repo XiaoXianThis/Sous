@@ -14,6 +14,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
@@ -27,7 +28,6 @@ const (
 	ToolTaskList    = "task_list"
 	ToolTaskStatus  = "task_status"
 	ToolTaskCancel  = "task_cancel"
-	ToolTaskMerge   = "task_merge"
 	ToolTaskDiscard = "task_discard"
 	ToolProjectList = "project_list"
 	ToolAsk         = "ask"
@@ -48,7 +48,7 @@ var once = map[string]bool{"notify": true, "schedule_create": true}
 
 // HideOnInternal are the tools a turn without human input (task news,
 // schedules) neither sees nor may call: only the user starts or ends work.
-var HideOnInternal = []string{ToolTaskExecute, ToolTaskMerge, ToolTaskDiscard}
+var HideOnInternal = []string{ToolTaskExecute, ToolTaskDiscard}
 
 type capability struct {
 	spec   provider.ToolSpec
@@ -334,7 +334,7 @@ func taskTools(s *autowork.Service, pl *plans.Service, t *turns) []capability {
 "verify":{"type":"string","description":"可选：在隔离环境里运行的验收命令"},
 "kind":{"type":"string","enum":["dev","review","research","repro","proto"]},
 "depends_on":{"type":"array","items":{"type":"string"},"description":"要先做完的任务 id（同一项目）"},
-"helper":{"type":"string","enum":["codex","lite"],"description":"可选：助手；lite 需要 verify"},
+"helper":{"type":"string","enum":` + helperEnum() + `,"description":"可选：用哪个助手；不填用用户设的默认助手。lite 需要 verify"},
 "topic":{"type":"string","description":"可选：挂在哪个项目话题下（话题里不填就是当前话题），结果会贴回话题"},
 "plan":{"type":"string","description":"可选：属于哪个方案"}
 },"required":["title","goal","acceptance"],"additionalProperties":false}`)},
@@ -422,9 +422,19 @@ func taskTools(s *autowork.Service, pl *plans.Service, t *turns) []capability {
 		}}
 	return []capability{execute, list, status,
 		act(ToolTaskCancel, "停止一个没结束的任务。", s.Cancel, "已停止。"),
-		act(ToolTaskMerge, "老板同意后，把做完的任务合并进项目（git 合并到当前分支，或应用改动并备份）。", s.Merge, "已合并。"),
 		act(ToolTaskDiscard, "老板同意后，丢弃一个结束的任务的成果。", s.Discard, "已丢弃。"),
 	}
+}
+
+// helperEnum lists the helpers task_execute accepts. Merging is not a lead
+// tool: finished work is reviewed and merged by the helper service itself.
+func helperEnum() string {
+	ids := []string{}
+	for _, a := range guestwork.Agents {
+		ids = append(ids, a.ID)
+	}
+	b, _ := json.Marshal(append(ids, guestwork.HelperLite))
+	return string(b)
 }
 
 func clip(s string, n int) string {

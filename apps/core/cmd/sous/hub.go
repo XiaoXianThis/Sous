@@ -179,8 +179,15 @@ func runHub(args []string) error {
 				return errors.New("packaged local runner or Guest agent missing")
 			}
 		}
-		sum := sha256.Sum256([]byte(root))
-		auto = &autowork.Config{Home: root, Runner: runner, RuntimeHome: fmt.Sprintf("/private/tmp/sous-auto-%d-%x", os.Getuid(), sum[:5])}
+		// The workstation's disk (installed agents, project users) lives
+		// under SOUS_HOME/vm; Microsandbox needs a short path for its
+		// sockets, so long homes fall back to a private /private/tmp dir.
+		vm := filepath.Join(root, "vm")
+		if len(vm) > 48 {
+			sum := sha256.Sum256([]byte(root))
+			vm = fmt.Sprintf("/private/tmp/sous-vm-%d-%x", os.Getuid(), sum[:5])
+		}
+		auto = &autowork.Config{Home: root, Runner: runner, RuntimeHome: vm}
 	}
 	var h *hub.Hub
 	if *agentSwitch {

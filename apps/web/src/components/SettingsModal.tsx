@@ -5,6 +5,7 @@ import { canExportDiagnostics, canPickProject, exportDiagnostics, hasDesktop, pi
 import { setPrefs, usePrefs } from '../lib/prefs'
 import type { SupervisorModelView } from '../lib/types'
 import CloudAccount from './CloudAccount'
+import Helpers from './Helpers'
 import ModelSetup from './ModelSetup'
 import ProjectEditor from './ProjectEditor'
 import { useDirectWorkspace } from '../lib/direct-workspace'
@@ -33,7 +34,7 @@ const allTabs = [
   { key: 'general', text: '通用', icon: 'settings' },
 ]
 const subs: Record<string, Sub[]> = {
-  model: [{ key: 'lead', text: '负责人模型' }, { key: 'usage', text: '用量' }],
+  model: [{ key: 'lead', text: '负责人模型' }, { key: 'helpers', text: '助手' }, { key: 'usage', text: '用量' }],
   general: [{ key: 'basic', text: '常规' }, { key: 'memories', text: '记忆' }, { key: 'schedules', text: '定时任务' }, { key: 'advanced', text: '高级' }],
 }
 const advancedPages: Sub[] = [
@@ -300,7 +301,7 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
     const sub = list ? (list.find((x) => x.key === path.sub && path.tab === key) ?? list[0]).key : ''
     const adv = sub === 'advanced' ? (advanced.find((a) => a.key === path.adv) ?? advanced[0]).key : ''
     const body =
-      key === 'model' ? (sub === 'usage' ? <Usage onClose={close} /> : <ModelPage />)
+      key === 'model' ? (sub === 'usage' ? <Usage onClose={close} /> : sub === 'helpers' ? (workspace?.local_auto_work ? <Helpers /> : <p className="m-0 text-sm text-muted">本机助手只在 Apple Silicon Mac 的桌面版里提供。</p>) : <ModelPage />)
       : key === 'projects' ? <ProjectsPage onClose={close} />
       : key === 'account' ? <AccountPage onLogout={onLogout} />
       : sub === 'memories' ? <Memories onClose={close} />

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -41,8 +42,16 @@ func loop(in *bufio.Scanner, out io.Writer) error {
 	if err != nil || initial.Goal == "" || initial.Message != nil {
 		return errors.New("missing guest goal")
 	}
-	if initial.Helper == guestwork.HelperCodex {
-		return runCodex(in, out, initial.Goal)
+	if initial.Helper != guestwork.HelperLite {
+		return runAgent(in, out, initial)
+	}
+	cwd := guestwork.Workspace
+	if initial.Agent != nil {
+		c := filepath.Clean(initial.Agent.Cwd)
+		if c != initial.Agent.Cwd || !strings.HasPrefix(c, guestwork.ProjectRoot+"/") {
+			return errors.New("invalid project directory")
+		}
+		cwd = c
 	}
 	history := []provider.Message{}
 	for turn := 1; turn <= guestwork.MaxTurns; turn++ {
@@ -78,7 +87,7 @@ func loop(in *bufio.Scanner, out io.Writer) error {
 				res.Content = "Invalid isolated command"
 				res.IsError = true
 			} else {
-				res.Content, res.IsError = run(a.Command)
+				res.Content, res.IsError = run(cwd, a.Command)
 			}
 			results.Parts = append(results.Parts, provider.Part{ToolResult: &res})
 		}
@@ -95,12 +104,12 @@ func (b *limited) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func run(command string) (string, bool) {
+func run(cwd, command string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
-	cmd.Dir = guestwork.Workspace
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"}
+	cmd.Dir = cwd
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8"}
 	cmd.WaitDelay = time.Second
 	var out limited
 	cmd.Stdout = &out

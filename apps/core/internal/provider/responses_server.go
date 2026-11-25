@@ -45,6 +45,10 @@ func ServeHTTPBody(ctx context.Context, p Provider, model, effort, path string, 
 		return serveResponses(ctx, p, model, effort, body, lim)
 	case "/v1/chat/completions", "/chat/completions":
 		return serveChat(ctx, p, model, effort, body, lim)
+	case "/v1/messages", "/messages":
+		return serveMessages(ctx, p, model, effort, body, lim)
+	case "/v1/messages/count_tokens", "/messages/count_tokens":
+		return countTokens(body)
 	case "/v1/models", "/models":
 		b, _ := json.Marshal(map[string]any{"object": "list", "data": []any{map[string]any{"id": model, "object": "model", "owned_by": "sous"}}})
 		return Served{Status: 200, ContentType: "application/json", Body: b}

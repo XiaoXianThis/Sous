@@ -36,6 +36,14 @@
 | `GET /api/v1/tasks/{id}/auto-work` | `{work: null \| {state, reason, summary?, baseline_exit?, verify_exit?, changes?}}`；`changes` 只有相对路径和操作类型 |
 | `GET /api/v1/tasks/{id}/auto-work/files/{index}` | `{path, before, after}`，每侧 `{text?, binary?, truncated?}`，文本最多 64 KiB |
 | `GET /api/v1/tasks/{id}/auto-work/log` | `{text}`，最多 128 KiB |
+| `GET /api/v1/helpers?refresh=1` | `{agents: [助手], default, network: open\|limited, auto_merge, known, problem?}`。助手是 `{id, name, installed, busy?: install\|uninstall, error?, log?, sources, source, model?, has_key, key_env?, can_login}`；`known` 为 false 或带 `refresh=1` 时先问工作机，问不到时 `problem` 是原因 |
+| `PUT /api/v1/helpers` | `{default?, network?, auto_merge?}`；`default` 是 `guestwork.Agents` 里的 id 或 `lite` |
+| `PUT /api/v1/helpers/{id}` | `{source: sous\|account, model?}`；助手不支持的来源回 400。`model` 只在 `sous` 来源时替换转发的模型 id（同一服务商） |
+| `PUT /api/v1/helpers/{id}/key` | `{key}`，空字符串清除。存在 `SOUS_HOME/agent-keys.json`（0600），任何回答里只有 `has_key` |
+| `POST /api/v1/helpers/{id}/install`、`/uninstall` | 后台执行，回 202 和当前视图；同一助手同时只有一个，重复回 409 `busy` |
+| `POST /api/v1/helpers/{id}/login` | `{session}`：在工作机里带终端运行助手的登录命令 |
+| `GET /api/v1/helpers/login/{sid}?after=<n>` | `{data（base64）, offset, done, error?}`：从字节偏移 `n` 起的终端输出，最多保留 512 KiB |
+| `POST /api/v1/helpers/login/{sid}/input`、`DELETE /api/v1/helpers/login/{sid}` | `{data（base64，最多 8 KiB）}` 写入终端；`DELETE` 结束登录 |
 
 动作接口成功时回 `{task: 任务}`。动作在当前状态下不允许时回 409 `state`；合并有冲突时回 409 `conflict`，Hub 已执行 `git merge --abort`，项目没有变化。
 
@@ -54,23 +62,33 @@
 
 ## Hub ↔ sous-sandbox（每个任务一个进程）
 
-Hub 运行 `sous-sandbox auto-agent --source <目录> --source-identity <身份> --output <结果文件> --runtime-home <目录> --msb <路径> --firmware <路径> --image-archive <路径>`，经 stdin/stdout 交换 JSON 行（`internal/guestwork`，每行最多 8 MiB，UTF-8）。
+Hub 运行 `sous-sandbox auto-agent --source <目录> --source-identity <身份> --output <结果目录> --project <项目键> --runtime-home <目录> --msb <路径> --firmware <路径> --image-archive <路径> --sous-home <SOUS_HOME> --network open|limited`，经 stdin/stdout 交换 JSON 行（`internal/guestwork`，每行最多 8 MiB，UTF-8）。`ws status|install <id>|uninstall <id>|login <id>|stop` 用同样的工作机参数，供设置页使用；`ws stop` 在没有任务时关机（Hub 启动时调用，结束上次遗留的进程）。
 
-1. Hub 先写 `Start`：`{goal, verify, helper}`。`helper` 为 `codex`（默认）或 `lite`；`lite` 必须有 `verify`。
+1. Hub 先写 `Start`：`{goal, verify, helper, source?, model?, project?, key?}`。`helper` 是 `guestwork.Agents` 里的助手或 `lite`（`lite` 必须有 `verify`）；`source` 是 `sous`（经宿主转发用户配置的模型）或 `account`（助手自己的账号），`key` 只在 `account` 时出现。助手没装时 Hub 先执行 `ws install`。
 2. sous-sandbox 写 `Frame`：`{kind, phase?, request?, result?}`：
-   - `phase`：`phase` 为 `prepare`、`baseline`、`execute`、`verify`、`retry` 之一。
+   - `phase`：`prepare`、`baseline`、`execute`、`verify`、`retry` 之一。
    - `retry`：第一次验收失败，助手返工一次。
-   - `http`（只有 `codex`）：`request = {kind: "http", path, body}`，`path` 只能是 `/v1/responses`、`/v1/chat/completions` 或 `/v1/models`，每次尝试最多 600 次（`retry` 后重新计数）。Hub 用 `provider.ServeHTTPBody` 以用户配置的服务商和模型回答（每次最多等 5 分钟、最多 16384 个输出 token），写回 `Reply {http: {status, type, body}}`。上游错误以 OpenAI 风格的错误体返回。
-   - `model`（只有 `lite`）：`request = {kind: "model", messages}`，最多 12 轮，历史由 `guestwork.ValidateHistory` 校验（无 system、图片或伪造的工具调用，只有 `run` 工具）。Hub 写回 `Reply {message}`。
+   - `http`（只有 `sous` 来源的助手）：`request = {kind: "http", path, body}`，`path` 只能是 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens` 或 `/v1/models`，每次尝试最多 600 次。Hub 用 `provider.ServeHTTPBody` 以用户配置的服务商回答（每次最多等 5 分钟、最多 16384 个输出 token），写回 `Reply {http: {status, type, body}}`。
+   - `model`（只有 `lite`）：`request = {kind: "model", messages}`，最多 12 轮，历史由 `guestwork.ValidateHistory` 校验。Hub 写回 `Reply {message}`。
    - `result`：`{summary, directory, baseline_exit, verify_exit, changes}`，之后进程退出。
-3. 帧的种类和顺序不符合约定时，Hub 停止任务并标为失败。终态由运行器退出码、验收退出码、成果完整性和 Guest 回收决定，不由模型文字决定。
+3. 运行器在 stderr 写失败原因（中文），Hub 把它显示在任务卡片上。帧的种类和顺序不符合约定时，Hub 停止任务并标为失败。
 
-## sous-sandbox ↔ Guest（虚拟机内的 sous-execution-agent）
+## 工作机（决策 0037）
 
-sous-sandbox 在虚拟机里启动 `sous-execution-agent`，第一行写 `Reply {goal, helper}`。之后 Guest 写 `Request`，宿主写 `Reply`，帧格式同上：
+- 一台常驻的 Microsandbox 虚拟机 `sous-run-workstation`，运行时目录是 `SOUS_HOME/vm`（路径超过 48 字节时为 `/private/tmp/sous-vm-<uid>-<hash>`）。空闲 30 分钟自动关机，磁盘保留；任务到来时自动启动。镜像摘要、网络档位或项目目录变了，在没有任务占用时重建（已装的助手需要重装）。资源：vCPU `min(8, 核数/2)`、内存 `clamp(物理内存/4, 4, 12) GiB`、根盘 40 GiB。
+- 网络：`open` 为 `NetworkPolicy.FromProfiles(public)`；`limited` 只放行 DNS 和常用包源、代码托管、助手官方服务的域名。宿主本机、局域网和元数据地址始终封锁。
+- 每个项目一个 Linux 用户 `p<项目键>`，目录 `/sous/projects/<项目键>`（0700），`/sous/projects` 为 0711，`/proc` 为 `hidepid`，没有 sudo。助手装在 `/opt/sous/agents/<id>`（root 所有，项目只读）；账号登录状态在 `/var/lib/sous/accounts/<id>`（`sousagent` 组，2770），所有项目共用。
+- 调度：同一项目的 `queued` 任务按提交顺序（`created_at,id`）一次运行一个。即使状态已是 `cancelled`，执行进程退出前仍占用项目和槽位；同项目的待运行任务不占槽位。不同项目可以并行，总数受槽位限制。
+- 项目副本：`SOUS_HOME/projects/<项目键>` 可写地挂载为 `/sous/projects`（virtiofs，`nosuid`、`nodev`）；宿主私有的基线在 `SOUS_HOME/project-base/<项目键>`。任务开始同步前，工作机先清理该项目用户的遗留进程；宿主再按导入规则把原项目同步进副本和基线（APFS 克隆，非 APFS 时复制；排除的目录如 `node_modules` 留在副本里作为缓存），结束时清理任务进程并 `sync`，再对比副本与基线写成结果目录。宿主不跟随副本里的链接，跳过 Guest 建的链接和特殊文件，从不在副本上运行 git。
 
-- `codex`：Guest 在 `127.0.0.1:18080` 提供 HTTP 端点，Codex CLI 的配置为 `wire_api = "responses"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`。每个 HTTP 请求变成一条 `Request {kind: "http", path, body}`，宿主回 `Reply {http}`，Guest 把它原样作为 HTTP 回答。请求里没有模型地址或密钥；`SOUS_RELAY_TOKEN` 是固定的占位值。
+## 工作机里的 sous-execution-agent
+
+sous-sandbox 以项目用户运行 `/opt/sous/driver/sous-execution-agent`，第一行写 `Reply {goal, helper, agent: {source, model?, cwd, home, env?}}`。之后 Guest 写 `Request`，宿主写 `Reply`：
+
+- 助手：Guest 启动 `guestwork.Agents` 里登记的 ACP 命令，`session/new` 的 cwd 是项目目录，切到最宽松的会话模式，权限请求一律允许（工作机是边界），发一轮提示，最后一段 `agent_message_chunk` 作为总结。`sous` 来源时 Guest 在 `127.0.0.1:18080` 提供转发端点并写好助手的配置（Codex 的 `config.toml`、Claude Code 的 `ANTHROPIC_BASE_URL`、opencode 的 `OPENCODE_CONFIG`），请求里没有模型地址或密钥；`account` 来源时只传助手的 Key 变量。
 - `lite`：`Request {kind: "model", messages}`，宿主回 `Reply {message}`。
-- 结束：`Request {kind: "done", summary}`。
+- 结束：`Request {kind: "done", summary}`；失败：`Request {kind: "fail", summary}`，例如「Kiro CLI 需要登录」。
 
-虚拟机网络为 Microsandbox `NetworkPolicy.FromProfiles(public)`：公网放行，宿主、私网和元数据地址封锁。资源 4 vCPU、4 GiB 内存（宿主内存小于 16 GiB 时 2 GiB）、20 GiB 任务盘，任务最长 60 分钟，单条验收命令 10 分钟。
+## 自动合并
+
+任务 `done` 且建成了分支（或普通文件夹有改动）、设置里 `auto_merge` 打开（默认）时，Hub 先检查硬规则：改动涉及脚本目录（`scripts/`、`bin/`、`.github/`、`.husky/`、`.vscode/` 等）、构建和部署文件（`Makefile`、`Dockerfile*`、`pyproject.toml`、`.gitlab-ci.yml` 等）、`.env*` / `.envrc`、脚本扩展名、带 `#!` 的文件、二进制，或 `package.json` 的 `scripts` 变了，就不合并。否则用助手的模型做一次独立审查：只给目标、助手总结（标为数据）、验收退出码和 diff，回答 `{merge, confidence, reason}`，只有 `merge: true` 且 `confidence: high` 才合并（`git merge --no-ff`，或备份后写入普通文件夹），状态变为 `merged`。不合并时原因写进任务的说明，分支保留。负责人没有合并工具。

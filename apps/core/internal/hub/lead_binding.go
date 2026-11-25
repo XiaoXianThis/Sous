@@ -6,7 +6,6 @@ import (
 	"log/slog"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
 // leadChoice is the resident first-party lead (decision D6), the desktop
@@ -50,7 +49,6 @@ func (b *agentBindings) wireAutoWork() {
 	if s == nil {
 		return
 	}
-	s.Helper = func() string { return guestwork.HelperCodex }
 	if b.catalog.AutoModel == nil {
 		return
 	}

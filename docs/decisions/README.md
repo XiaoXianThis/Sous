@@ -50,4 +50,5 @@ Architecture decision records: what was decided, why, and which options were rej
 | [0033](0033-device-passkeys-and-device-keys.md) | 每台设备用自己的 Passkey 解锁；不支持 PRF 的设备用设备密钥 | Superseded（已退役）；桌面启动解锁见 0036 |
 | [0034](0034-topics-and-plans.md) | 话题与方案：外部线索进收件箱，话题有自己的讨论区，方案由用户通过一次 | Accepted |
 | [0035](0035-sous-cloud-service.md) | Sous 云服务：账号、设备登录、模型网关和加密收件箱 | Accepted |
-| [0036](0036-autopilot-desktop.md) | 开箱即用的桌面负责人：分支交付、联网助手、免解锁和常驻负责人 | Accepted |
+| [0036](0036-autopilot-desktop.md) | 开箱即用的桌面负责人：分支交付、联网助手、免解锁和常驻负责人 | Accepted；D2 的一次性虚拟机、D3 的固定 Codex 和手动合并由 0037 取代 |
+| [0037](0037-workstation-acp-helpers.md) | 常驻工作机、选装的 ACP 助手和审查后自动合并 | Accepted |

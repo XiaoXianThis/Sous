@@ -27,7 +27,7 @@ func TestRunnerReasonReachesTheUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Service{cfg: Config{Home: home, Runner: runner, RuntimeHome: filepath.Join(t.TempDir(), "rt")}}
-	_, err := s.execute(context.Background(), job{ID: "t1", Goal: "look", Helper: "codex"}, grant{Directory: home, Identity: "1:2:3:4"}, Model{})
+	_, err := s.execute(context.Background(), job{ID: "t1", Goal: "look", Verify: "true", Helper: "lite"}, grant{Directory: home, Identity: "1:2:3:4"}, Model{})
 	if err == nil {
 		t.Fatal("expected an error")
 	}

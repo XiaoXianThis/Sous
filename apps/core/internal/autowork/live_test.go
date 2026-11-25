@@ -87,8 +87,12 @@ func TestLiveHelperInRealGuest(t *testing.T) {
 	rh := fmt.Sprintf("/private/tmp/sous-live-%d", os.Getpid())
 	defer os.RemoveAll(rh)
 	s := New(log, Config{Home: home, Runner: runner, RuntimeHome: rh})
-	p, err := provider.New(provider.Config{Name: "live", Kind: "openai-chat", BaseURL: base, APIKey: "none"})
-	must(t, err)
+	defer func() { _ = s.recoverRuntime(context.Background()) }() // stops the workstation
+	var p provider.Provider = &scriptedFixer{}
+	if base != "scripted" {
+		p, err = provider.New(provider.Config{Name: "live", Kind: "openai-chat", BaseURL: base, APIKey: "none"})
+		must(t, err)
+	}
 	model := os.Getenv("SOUS_TEST_LIVE_MODEL")
 	s.Identity = func() string { return "live" }
 	s.Model = func() (Model, bool) { return Model{Identity: "live", ID: model, Provider: p}, true }
@@ -122,18 +126,59 @@ func TestLiveHelperInRealGuest(t *testing.T) {
 		root.Close()
 	}
 	t.Logf("state=%s branch=%s summary=%s\nguest log tail:\n%s", v.State, v.Branch, v.Summary, tail(logText, 4000))
-	if v.State != StateDone || v.Branch == "" {
+	if (v.State != StateDone && v.State != StateMerged) || v.Branch == "" {
 		t.Fatalf("task did not deliver: %+v", v)
 	}
 	if got := gitT(t, proj, "show", v.Branch+":calc.py"); !strings.Contains(got, "a + b") {
 		t.Fatalf("branch calc.py: %s", got)
 	}
-	if b, _ := os.ReadFile(filepath.Join(proj, "calc.py")); !strings.Contains(string(b), "a - b") {
+	if base == "scripted" {
+		// The scripted reviewer approves: the branch is merged into main.
+		if v.State != StateMerged {
+			t.Fatalf("not merged: %s", v.Phase)
+		}
+		if b, _ := os.ReadFile(filepath.Join(proj, "calc.py")); !strings.Contains(string(b), "a + b") {
+			t.Fatal("merge did not reach the work tree")
+		}
+	} else if b, _ := os.ReadFile(filepath.Join(proj, "calc.py")); !strings.Contains(string(b), "a - b") && v.State != StateMerged {
 		t.Fatal("the host work tree was modified")
 	}
 	if hits.Load() != 0 {
 		t.Fatal("the Guest reached the host LAN canary")
 	}
+}
+
+// scriptedFixer plays the model: it uses the agent's shell tool once to fix
+// calc.py and approves the change as the reviewer.
+type scriptedFixer struct{ calls atomic.Int32 }
+
+func (f *scriptedFixer) Name() string { return "scripted" }
+func (f *scriptedFixer) Stream(_ context.Context, req provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+	u := provider.Usage{InputTokens: 10, OutputTokens: 5}
+	if req.System == reviewSystem {
+		return provider.Response{Message: provider.Text(provider.RoleAssistant, `{"merge":true,"confidence":"high","reason":"修好了加法"}`), Usage: u}, nil
+	}
+	last := req.Messages[len(req.Messages)-1]
+	if len(req.Tools) == 0 || last.Role == provider.RoleTool {
+		return provider.Response{Message: provider.Text(provider.RoleAssistant, "Fixed add() to return a + b; tests pass."), Usage: u}, nil
+	}
+	cmd := "sed -i 's/a - b/a + b/' calc.py && python3 -m unittest -q test_calc"
+	for _, tl := range req.Tools {
+		var args string
+		switch tl.Name {
+		case "exec_command":
+			args = fmt.Sprintf(`{"cmd":%q}`, cmd)
+		case "shell":
+			args = fmt.Sprintf(`{"command":["bash","-lc",%q]}`, cmd)
+		case "Bash", "bash":
+			args = fmt.Sprintf(`{"command":%q,"description":"fix"}`, cmd)
+		default:
+			continue
+		}
+		f.calls.Add(1)
+		return provider.Response{Message: provider.Message{Role: provider.RoleAssistant, Parts: []provider.Part{{ToolCall: &provider.ToolCall{ID: "call_1", Name: tl.Name, Args: []byte(args)}}}}, Usage: u}, nil
+	}
+	return provider.Response{Message: provider.Text(provider.RoleAssistant, "no shell tool"), Usage: u}, nil
 }
 
 func lanAddress() string {

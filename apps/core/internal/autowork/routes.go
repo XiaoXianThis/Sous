@@ -83,6 +83,7 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 }
 
 func (s *Service) Routes(_ *http.ServeMux, protect func(string, http.HandlerFunc)) {
+	s.helperRoutes(protect)
 	protect("GET /api/v1/auto-tasks", func(w http.ResponseWriter, r *http.Request) {
 		project := r.URL.Query().Get("project")
 		if len(project) > 64 {
