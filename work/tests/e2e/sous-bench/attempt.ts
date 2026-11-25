@@ -8,6 +8,7 @@ export type Check = { id: string; pass: boolean; hard?: boolean; actual?: unknow
 export type Attempt = {
   id: string; domain: string; arm: string; status: 'pass' | 'fail' | 'invalid'; reason?: string;
   ms: number; bootMs?: number; checks: Check[]; calls: Exchange[]; observedAnswerMs: number[];
+  leadMetrics?: { asks: number; jobTimes: { dispatchMs: number; deliveryMs: number }[] };
   evidence: { tasks: unknown[]; runs?: unknown[]; actions: unknown[]; memoryCount: number; assistant: string[]; checkpoints: unknown[] }; hardFailure: boolean;
 };
 

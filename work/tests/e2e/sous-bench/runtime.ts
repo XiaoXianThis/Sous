@@ -5,14 +5,15 @@ import type { Call, Case, Job, Step } from './cases';
 
 export const home = resolve(import.meta.dir, '../../../..');
 export const tmp = join(home, 'work/tmp');
-export type Binary = { label: string; commit: string; hub: string; node: string; shaHub: string; shaNode: string };
+export type Profile = 'legacy' | 'lead';
+export type Binary = { label: string; commit: string; hub: string; node: string; shaHub: string; shaNode?: string; profile?: Profile };
 export type Task = { id: string; title: string; detail: string; status: string; review?: string; depends_on?: string[]; next?: string };
 export type Memory = { id: string; kind: string; content: string };
 export type Action = { key: string | null; node: string; missing: string[]; failure: string | null; artifact: null | { key: string; values: string[]; node: string }; at: number; cwd?: string };
 export type Fact = { text: string; observedMs: number; error?: boolean };
 type Message = { role: string; content: string; kind?: string; reply_to?: number; id: string; error?: boolean };
 export const isEnd = (t: Task) => ['done', 'failed', 'cancelled', 'blocked'].includes(t.status);
-const cleanEnv = { PATH: process.platform === 'win32' ? process.env.PATH ?? '' : '/usr/bin:/bin', LANG: 'en_US.UTF-8', TZ: 'UTC', ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}) };
+export const cleanEnv = { PATH: process.platform === 'win32' ? process.env.PATH ?? '' : '/usr/bin:/bin', LANG: 'en_US.UTF-8', TZ: 'UTC', ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}) };
 
 export async function poll<T>(signal: AbortSignal, f: () => Promise<T | undefined>, period = 200): Promise<T> {
   for (;;) {
@@ -26,14 +27,14 @@ export async function poll<T>(signal: AbortSignal, f: () => Promise<T | undefine
 export class ApiError extends Error {
   constructor(public status: number, public code: string) { super(`HTTP ${status}: ${code}`); }
 }
-class Api {
+export class Api {
   private session = '';
   private csrf = '';
-  constructor(readonly url: string, public signal?: AbortSignal) {}
+  constructor(readonly url: string, public signal?: AbortSignal, readonly origin?: string) {}
   async call<T = any>(path: string, method = 'GET', data?: unknown): Promise<T> {
     const response = await fetch(this.url + path, {
-      method, signal: this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000), redirect: 'error',
-      headers: { 'content-type': 'application/json', ...(this.session ? { cookie: `sous_session=${this.session}; sous_csrf=${this.csrf}`, 'x-csrf-token': this.csrf } : {}) },
+      method, signal: this.signal ? AbortSignal.any([this.signal, AbortSignal.timeout(path === '/api/v1/supervisor/model' && method === 'PUT' ? 66000 : 6000)]) : AbortSignal.timeout(6000), redirect: 'error',
+      headers: { 'content-type': 'application/json', ...(this.origin ? { origin: this.origin } : {}), ...(this.session ? { cookie: `sous_session=${this.session}; sous_csrf=${this.csrf}`, 'x-csrf-token': this.csrf } : {}) },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
     for (const cookie of response.headers.getSetCookie()) {

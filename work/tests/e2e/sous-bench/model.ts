@@ -42,11 +42,11 @@ export function decodeCall(c: ChatCall): Call {
 }
 
 export type Exchange = {
-  role: string; seq: number; ms: number; status: number; firstDataMs?: number; model?: string;
+  role: string; seq: number; ms: number; status: number; firstDataMs?: number; firstContentMs?: number; model?: string;
   input?: number; output?: number; cached?: number; responseBytes?: number;
   fixtureMarkersInInput?: string[]; tools?: string[]; rejected?: string[]; error?: string;
 };
-export type ModelConfig = { endpoint: string; model: string; key: string; effort?: string; output: number; maxCalls: number; total: { calls: number; cap: number }; mock: boolean };
+export type ModelConfig = { endpoint: string; model: string; key: string; effort?: string; output: number; maxCalls: number; total: { calls: number; cap: number }; mock: boolean; credentialStop?: AbortController };
 export type Completion = { text: string; calls: ChatCall[]; finish?: string };
 
 export function readSSE(raw: string): { text: string; calls: ChatCall[]; finish?: string; model?: string; usage?: any; done: boolean } {
@@ -84,17 +84,29 @@ function sse(text: string, calls: ChatCall[], model: string) {
   return data({ model, choices: [{ delta: { content: text, tool_calls }, finish_reason: calls.length ? 'tool_calls' : 'stop' }] }) + 'data: [DONE]\n\n';
 }
 
+export const probeTool = 'sous_connection_check';
+export function leadRole(messages: Chat[], selected: Tool[]) {
+  const system = messages.find(m => m.role === 'system')?.content;
+  const instructions = typeof system === 'string' ? system : JSON.stringify(system ?? '');
+  if (selected.some(t => t.function.name === probeTool)) return 'binding-probe';
+  if (instructions.includes('你的角色：对话整理员')) return 'compactor';
+  if (instructions.includes('你的角色：记忆整理员')) return 'memory-flush';
+  return 'lead';
+}
+
 export class Model {
   trace: Exchange[] = [];
+  budget?: 'case-call-budget' | 'run-call-budget';
   readonly session = crypto.randomUUID();
   signal?: AbortSignal;
   markers: string[] = [];
   mockReply = (_messages: Chat[], _role: string): Completion => ({ text: 'ACK', calls: [] });
   constructor(readonly cfg: ModelConfig) {}
 
-  async request(messages: Chat[], selected: Tool[], role: string, parent?: AbortSignal) {
-    if (this.trace.length >= this.cfg.maxCalls) throw new BenchError('case-call-budget', 'failed');
-    if (this.cfg.total.calls >= this.cfg.total.cap) throw new BenchError('run-call-budget');
+  async request(messages: Chat[], selected: Tool[], role: string, parent?: AbortSignal, native = false, requestedOutput?: number) {
+    this.cfg.credentialStop?.signal.throwIfAborted();
+    if (this.trace.length >= this.cfg.maxCalls) throw new BenchError(this.budget = 'case-call-budget', 'failed');
+    if (this.cfg.total.calls >= this.cfg.total.cap) throw new BenchError(this.budget = 'run-call-budget');
     this.cfg.total.calls++;
     const row: Exchange = { seq: this.trace.length + 1, role, ms: 0, status: 0 };
     if (this.markers.length) {
@@ -116,20 +128,36 @@ export class Model {
         const r = await fetch(this.cfg.endpoint, {
           method: 'POST', redirect: 'error', signal,
           headers: { authorization: `Bearer ${this.cfg.key}`, 'content-type': 'application/json', accept: 'text/event-stream', 'x-opencode-session': `bench-${this.session}`, 'user-agent': 'sous-hub/1.0' },
-          body: JSON.stringify({ model: this.cfg.model, messages, ...(selected.length ? { tools: selected } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: this.cfg.output, ...(this.cfg.effort ? { reasoning_effort: this.cfg.effort } : {}) }),
+          body: JSON.stringify({ model: this.cfg.model, messages, ...(selected.length ? { tools: selected } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: requestedOutput && requestedOutput > 0 ? Math.min(requestedOutput, this.cfg.output) : this.cfg.output, ...(this.cfg.effort ? { reasoning_effort: this.cfg.effort } : {}) }),
         });
         row.status = r.status;
+        if (r.status === 401 || r.status === 403) this.cfg.credentialStop?.abort(new BenchError('provider-credential-invalid'));
         if (!r.ok || !r.body) { await r.body?.cancel(); throw new BenchError(`provider-http-${r.status}`, 'failed'); }
         const decoder = new TextDecoder();
         const reader = r.body.getReader();
         raw = '';
+        let contentProbe = '';
         try {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
             row.firstDataMs ??= Math.round(performance.now() - start);
-            raw += decoder.decode(value, { stream: true });
+            const text = decoder.decode(value, { stream: true });
+            raw += text;
             if (raw.length > 8 * 1024 * 1024) throw new BenchError('provider-stream-too-large', 'failed');
+            if (native && row.firstContentMs === undefined) {
+              const lines = (contentProbe + text).split(/\r?\n/);
+              contentProbe = lines.pop()!;
+              for (const line of lines) {
+                if (!line.startsWith('data:') || !line.includes('"content"')) continue;
+                try {
+                  if (JSON.parse(line.slice(5)).choices?.some((c: any) => typeof c.delta?.content === 'string' && c.delta.content)) {
+                    row.firstContentMs = Math.round(performance.now() - start);
+                    break;
+                  }
+                } catch { /* Full stream parsing below validates the response. */ }
+              }
+            }
           }
           raw += decoder.decode();
         } finally { await reader.cancel().catch(() => {}); }
@@ -140,9 +168,10 @@ export class Model {
       row.model = parsed.model;
       row.input = parsed.usage?.prompt_tokens; row.output = parsed.usage?.completion_tokens;
       row.cached = parsed.usage?.prompt_tokens_details?.cached_tokens ?? parsed.usage?.prompt_cache_hit_tokens;
-      row.tools = parsed.calls.map(c => (toolNames.has(c.function.name) ? c.function.name : 'outside-contract'));
       const permittedTools = new Set(selected.map(t => t.function.name));
-      const rejected = parsed.calls.filter(c => !permittedTools.has(c.function.name) || !permitted(decodeCall(c)));
+      row.tools = parsed.calls.map(c => ((native ? permittedTools : toolNames).has(c.function.name) ? c.function.name : 'outside-contract'));
+      // Lead owns validation of its own tool arguments; the legacy comparison uses a common reduced schema.
+      const rejected = parsed.calls.filter(c => !permittedTools.has(c.function.name) || (!native && !permitted(decodeCall(c))));
       if (rejected.length) {
         row.rejected = rejected.map(c => permittedTools.has(c.function.name) ? 'invalid-args' : 'outside-contract');
         for (const c of rejected) c.function = { name: 'bench_invalid_call', arguments: '{}' };
@@ -155,18 +184,39 @@ export class Model {
     } finally { row.ms = Math.round(performance.now() - start); }
   }
 
+  async proxy(r: Request, role?: string) {
+    try {
+      const body = await r.json() as { messages: Chat[]; tools?: Tool[]; model: string; max_tokens?: number };
+      if (!Array.isArray(body.messages) || body.model !== this.cfg.model) throw new BenchError('hub-provider-config-mismatch');
+      const selected = body.tools ?? [];
+      const result = await this.request(body.messages, role ? schema(selected) : selected, role ?? leadRole(body.messages, selected), r.signal, !role, role ? undefined : body.max_tokens);
+      return new Response(result.raw, { headers: { 'content-type': 'text/event-stream' } });
+    } catch (e) {
+      return Response.json({ error: e instanceof BenchError ? e.code : 'gateway-error' }, { status: 422 });
+    }
+  }
+
   serve() {
-    return Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 180, fetch: async r => {
+    return Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 180, fetch: r => {
       const role = new URL(r.url).pathname;
       if (r.method !== 'POST' || !['/primary/chat/completions', '/compact/chat/completions'].includes(role)) return new Response(null, { status: 404 });
-      try {
-        const body = await r.json() as { messages: Chat[]; tools?: Tool[]; model: string };
-        if (!Array.isArray(body.messages) || body.model !== this.cfg.model) throw new BenchError('hub-provider-config-mismatch');
-        const result = await this.request(body.messages, schema(body.tools ?? []), role.startsWith('/compact') ? 'compactor' : 'supervisor', r.signal);
-        return new Response(result.raw, { headers: { 'content-type': 'text/event-stream' } });
-      } catch (e) {
-        return Response.json({ error: e instanceof BenchError ? e.code : 'gateway-error' }, { status: 422 });
-      }
+      return this.proxy(r, role.startsWith('/compact') ? 'compactor' : 'supervisor');
     } });
   }
+}
+
+// A single listener, with private routes to separate per-attempt ledgers and budgets.
+export class LeadGateway {
+  private models = new Map<string, Model>();
+  private server = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 180, fetch: r => {
+    const path = new URL(r.url).pathname.match(/^\/([^/]+)\/chat\/completions$/);
+    const model = path ? this.models.get(path[1]!) : undefined;
+    return r.method === 'POST' && model ? model.proxy(r) : new Response(null, { status: 404 });
+  } });
+  attach(model: Model) {
+    const id = crypto.randomUUID();
+    this.models.set(id, model);
+    return { url: `${this.server.url.origin}/${id}`, release: () => this.models.delete(id) };
+  }
+  stop() { this.server.stop(true); }
 }

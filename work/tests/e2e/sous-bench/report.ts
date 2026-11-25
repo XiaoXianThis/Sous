@@ -8,7 +8,7 @@ export const version = 'strict-paired-v1';
 export type Score = { arm: string; planned: number; ok: number; fail: number; invalid: number; points: number | null; hard: number; calls: number; usageCalls: number; input: number; output: number; cached: number; userMs: number | null; p95Ms: number | null; providerP50Ms: number | null; interval: [number, number] | null };
 export type Delta = { from: string; to: string; pairs: number; gains: number; regressions: number; points: number | null; interval: [number, number] | null };
 export type Identity = { model: string; actualModels: string[]; endpoint: string; effort: string; maxOutput: number; maxCalls: number; totalCalls?: number; jobs: number; mock: boolean; profile: string; suite: string; suiteHash: string; harnessHash: string; scoring: string; platform: string; reference: string; cases: string[] };
-export type Run = { id: string; at: string; identity: Identity; signature: string; builds: Omit<Binary, 'hub' | 'node'>[]; scores: Score[]; deltas: Delta[]; outcomes?: { id: string; domain: string; arm: string; status: Attempt['status']; reason?: string; hardFailure: boolean }[]; state: 'completed' | 'incomplete' | 'gate-fail'; preflight?: string; misses: Record<string, string[]>; wallMs: number; };
+export type Run = { id: string; at: string; identity: Identity; signature: string; builds: Omit<Binary, 'hub' | 'node'>[]; scores: Score[]; deltas: Delta[]; outcomes?: { id: string; domain: string; arm: string; status: Attempt['status']; reason?: string; hardFailure: boolean }[]; state: 'completed' | 'incomplete' | 'gate-fail'; preflight?: string; misses: Record<string, string[]>; wallMs: number; externalCalls?: number; excluded?: Record<string, string>; aaDiverged?: boolean; };
 
 const pt = (x: number) => Math.round(x * 1000) / 10;
 export function percentile(values: number[], p: number) {
@@ -86,7 +86,8 @@ export function archiveText(runs: Run[]) {
 export function reportText(run: Run, rows: Attempt[]) {
   const lines = [
     `# Sous benchmark ${run.id}`, '', `- 状态：**${run.state}**${run.preflight ? `（${run.preflight}）` : ''}`,
-    `- ${run.identity.mock ? '离线设施验收，**不是主管能力分**' : '真实主管模型，限定共同工具和合成环境；不是整产品分'}`,
+    `- ${run.identity.mock ? '离线设施验收，**不是主管能力分**' : run.excluded ? '真实 Lead 模型和工具，合成项目与确定性 worker；不是整产品分' : '真实主管模型，限定共同工具和合成环境；不是整产品分'}`,
+    ...(run.externalCalls === undefined ? [] : [`- 实际外部模型请求（含批次预检）：${run.externalCalls}`]),
     `- 配置模型 / 回包模型：\`${run.identity.model}\` / ${run.identity.actualModels.join(', ') || '不可核实'}`,
     `- 题库：\`${run.identity.suite}\`；可比签名：\`${run.signature}\``,
     `- 构建：${run.builds.map(buildName).join(' → ') || '无'}`, '',
@@ -101,6 +102,18 @@ export function reportText(run: Run, rows: Attempt[]) {
     '| 场景 | 域 | 臂 | 结果 | 失败断言或原因 |', '|---|---|---|---|---|',
     ...rows.map(a => `| ${a.id} | ${a.domain} | ${a.arm} | ${a.status} | ${clean([a.reason, ...a.checks.filter(c => !c.pass).map(c => c.id)].filter(Boolean).join(', '))} |`), '',
   ];
+  if (run.excluded) {
+    lines.push('## Lead 补充指标', '', '延迟 P50（毫秒）：已落库回复、任务登记和交付只看严格通过题；请求首文本为代理收到上游内容时刻，非界面首字。提问数含所有已观测题。', '',
+      '| 实验臂 | 请求首文本 | 回复 | 派发登记 | 交付 | 提问 | 按角色调用 |', '|---|---:|---:|---:|---:|---:|---|');
+    for (const s of run.scores) {
+      const observed = rows.filter(r => r.arm === s.arm), ok = observed.filter(r => r.status === 'pass');
+      const calls = observed.flatMap(r => r.calls), jobs = ok.flatMap(r => r.leadMetrics?.jobTimes ?? []);
+      const roles = Object.entries(calls.reduce<Record<string, number>>((acc, c) => ({ ...acc, [c.role]: (acc[c.role] ?? 0) + 1 }), {}));
+      const p50 = (values: number[]) => percentile(values, .5) ?? '—';
+      lines.push(`| ${s.arm} | ${p50(calls.flatMap(c => c.firstContentMs ?? []))} | ${p50(ok.flatMap(r => r.observedAnswerMs))} | ${p50(jobs.map(j => j.dispatchMs))} | ${p50(jobs.map(j => j.deliveryMs))} | ${observed.reduce((n, r) => n + (r.leadMetrics?.asks ?? 0), 0)} | ${roles.map(([role, count]) => `${role} ${count}`).join('；') || '—'} |`);
+    }
+    lines.push('', '不适用（不入分母）：', '', ...Object.entries(run.excluded).map(([id, why]) => `- \`${id}\`：${why}`), '');
+  }
   const domains = [...new Set(rows.map(a => a.domain))].sort();
   if (domains.length) {
     const names = run.scores.map(s => s.arm);

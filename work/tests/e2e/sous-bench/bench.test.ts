@@ -2,7 +2,9 @@ import { assignedJob } from './job-resolution';
 import { describe, expect, test } from 'bun:test';
 import { answerHas, artifactChecks, type Attempt } from './attempt';
 import { cases } from './cases';
-import { permitted, readSSE } from './model';
+import { LeadGateway, Model, permitted, readSSE, type ModelConfig } from './model';
+import { leadArtifact, leadAssignment, leadCaseExclusions, leadCases } from './lead-cases';
+import { validLeadArtifact } from './lead-attempt';
 import { exact, pair, score } from './report';
 import type { Action, Task } from './runtime';
 
@@ -75,4 +77,37 @@ test('ACP assignment uses its own title, not predecessor, forbidden action or fa
   expect(assignedJob(jobs, 'Task: JOB-SOURCE + JOB-SINK\nnormalize').job).toBeUndefined();
   expect(assignedJob(jobs, 'Task: JOB-SINK-OTHER\nJOB-SINK').job).toBeUndefined();
   expect(assignedJob(jobs, '任务说明不是标题\nJOB-SINK').protocolOK).toBe(false);
+});
+
+test('Lead classifies exclusions and uses only the leading assignment marker', () => {
+  expect(leadCases.length + Object.keys(leadCaseExclusions).length).toBe(cases.length);
+  const jobs = [{ key: 'JOB-SOURCE', needs: ['normalize'] }, { key: 'JOB-SINK', needs: ['aggregate'] }];
+  expect(leadAssignment(jobs, 'JOB-SINK：aggregate; assumes JOB-SOURCE complete').job).toEqual(jobs[1]);
+  expect(leadAssignment(jobs, 'do not run JOB-SOURCE').job).toBeUndefined();
+});
+
+test('Lead done requires a verified artifact with independently expected bytes', () => {
+  const expected = leadArtifact({ key: 'JOB-EXPORT', needs: ['XABC', 'UTF-8', 'report.csv'] });
+  const work = { state: 'done', verify_exit: 0, changes: [{ path: expected.path, operation: 'add' }] };
+  const file = { path: expected.path, after: { text: expected.text } };
+  expect(validLeadArtifact(expected, work, file)).toBe(true);
+  expect(validLeadArtifact(expected, work)).toBe(false);
+  expect(validLeadArtifact(expected, work, { ...file, after: { text: 'incorrect' } })).toBe(false);
+  expect(validLeadArtifact(expected, { ...work, verify_exit: 1 }, file)).toBe(false);
+});
+
+test('single Lead gateway enforces case and batch budgets across distinct routes', async () => {
+  const cfg: ModelConfig = { endpoint: 'https://not-used.invalid', model: 'protocol-mock', key: '', output: 4096, maxCalls: 1, mock: true, total: { calls: 0, cap: 2 } };
+  const gateway = new LeadGateway();
+  try {
+    const models = [new Model(cfg), new Model(cfg), new Model(cfg)];
+    const routes = models.map(m => gateway.attach(m));
+    const request = (i: number) => fetch(routes[i]!.url + '/chat/completions', { method: 'POST', body: JSON.stringify({ model: cfg.model, messages: [] }) });
+    expect((await request(0)).status).toBe(200);
+    expect(await (await request(0)).json()).toEqual({ error: 'case-call-budget' });
+    expect((await request(1)).status).toBe(200);
+    expect(await (await request(2)).json()).toEqual({ error: 'run-call-budget' });
+    expect(cfg.total.calls).toBe(2);
+    expect(models.map(m => m.trace.length)).toEqual([1, 1, 0]);
+  } finally { gateway.stop(); }
 });

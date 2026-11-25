@@ -17,3 +17,44 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 
 - 原因：测试加备用节点时，`tunneltest.World.PutDomain` 生成了新的数据密钥，只发布 epoch 2；测试固定等 1 秒就停主节点。中继上最新快照如果还是 epoch 1，备用节点解不开，按设计拒绝接管。
 - 修法：这个用例只测加备用和接管，应把现有 epoch 1 的密钥也封装给备用，并等备用确认能解开最新快照后再停主节点。真正的密钥轮换另写用例：新 epoch 快照发布且可恢复后，才移除旧 epoch。不要只加长 `Sleep`。
+
+## supervisor TestLongThread 在共享树全量 race 下失败过一次
+
+`internal/supervisor` 的 `TestLongThread` 在 P3 开发中的共享树上跑两包全量 race 时失败过一次，第 235 轮没等到回复：用例本身耗时 174.40s，整个包 378.228s。干净 HEAD 跑同一条命令通过，当前树单独跑 12/12 通过。
+
+- 这个用例、legacy worker 和 compaction 路径都没改过。F 的改动只在 Bot 请求和子摘要分支，而这个用例不带 Bot 配置。两次全量跑的负载不一样，autowork 耗时相差将近 3 倍。
+- 根因还没定位：失败后 cleanup 会 cancel supervisor，日志里 compaction 的 canceled 记录分不出哪个是先因。
+- 处理：P3 提交前在最终树上跑一次全量 race。如果再次失败，就带首个错误和 goroutine dump 单独调查，不能只调大超时。
+
+## bot-chat P3 暂缓项
+
+为了尽快交付 P3，下面这些先不做：
+
+- 封存 launch 前在 Hub 层复查 detached 状态，并测试 detached 启动不产生 copy/start intent。现在启动时已经有 `detached_head` 阻塞待办兜底。
+- P3.6：结果卡上精确的 +/- 行数。
+- P4（bot 之间的协作）的开发：调研报告先留着，等用户看过 P3 的效果再定。
+- P5.1 基准测试：需要用户授权模型、账号和费用上限。
+
+## 让主管和负责人学会协调子 agent
+
+`work/agent/skills/coordinate-parallel-agents.md` 记录了协调并行子 agent 的做法和踩过的坑：按文件分工；一条指令只发在一个地方；跨道依赖由协调者转达；开发期只跑定向测试；汇报不超过 10 行；自己核对证据；定期自检；剪枝。做 P4（bot 之间的协作）时，把其中适用的部分写进主管和负责人的系统提示或工具规则。比如每个子 agent 只拥有自己的文件，汇报要附 file:line 和命令，主管每隔几轮检查一次卡点。只挑能落成规则或检查项的写，不整篇塞进提示词。
+
+## P4：消息在忙碌 agent 的队列里堆积
+
+协调 P3 时，一个跑长任务的道一轮下来能积 10 条以上的消息。多数是进度通知，或者已经过期的指令，那个道读完一轮后还会照顺序再做一遍。Sous 的主管、负责人和子 agent 也是这种结构，bot 之间能互相发消息以后会更明显。P4 的设计要求：
+
+1. 状态和消息分开：「做完了」「编译已绿」这类进度写进共享状态（团队状态、待办、`bot.team.changed`），不进对方的队列。
+2. 新消息替代旧消息：消息可以标明替代哪一条，或者按话题合并，同一件事只留最新的一条。
+3. 一轮结束后，先给 agent 一份队列摘要（共几条、哪些已过期、现在要做什么），不按顺序逐条重放。
+4. 分紧急程度：叫停、缩小范围这类消息在一轮中途插入（复用 P3 的 steer 和叫停），其他消息才排到轮末。
+5. 长操作（测试、构建）放后台跑，agent 本身保持能响应。
+6. 依赖用订阅表达：「等 X 做完」订阅 X 的完成事件，由系统唤醒，不靠 X 记得发通知。
+7. 兜底：队列设上限，消息设有效期，重复的消息去重。
+
+## 宿主代理的 fake-IP 让工作机装不了助手
+
+用户本机开着 fake-IP 模式的代理（Clash/Mihomo、Surge 一类），宿主解析 `registry.npmjs.org` 拿到的是 `198.18.x.x`。Microsandbox v0.7.16 的 DNS 代理按防重绑定规则过滤掉保留网段，结果 Guest 收到 NXDOMAIN，npm 安装报 `ENOTFOUND`。生产的 `limited` 网络档也会这样（`cmd/sous-sandbox/auto_darwin_arm64.go:182-189`）。
+
+- 短期：在用户的代理里把 `registry.npmjs.org` 排除出 fake-IP，也就是 Clash 的 `fake-ip-filter`，或 Surge 的 `always-real-ip`。
+- 产品：安装前先检测宿主解析结果是否落在 `198.18.0.0/15`。如果是，生成受阻待办，用一句话告诉用户哪里要改，不要只报 `ENOTFOUND`。是否给 DNS 代理另配一个经批准的上游 resolver，以后再定。防重绑定、默认拒绝和现有的域名、端口规则都不放宽。
+- 安装失败时，ACP 握手探测会丢掉 stderr（`internal/guestwork/agent-install.py:98-101`），一起改掉。

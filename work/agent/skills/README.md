@@ -13,3 +13,4 @@ Reusable procedures, such as "release a new version of an app" or "add an API be
 
 | skill | purpose |
 |---|---|
+| [coordinate-parallel-agents.md](coordinate-parallel-agents.md) | 一个协调者带多个并行执行 agent：按文件分工、消息纪律、定向测试、自检节奏、剪枝和验收 |

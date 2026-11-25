@@ -25,6 +25,22 @@ bun run bench history
 - `--candidate` 给出**同一时间窗口**的版本结果，是判断升级的主路径。`compare` 也能用历史记录重算（需要相同签名），但跨会话差值只作描述，不能替代同期 A/B。提交前先固定候选 commit。版本真分包含受测题的产品型失败；未完成、夹具/服务无效不补零、不淘汰失败题。
 - 退出码：`0` 批次完成且未触发硬门禁，`1` 硬门禁或离线验收不通过，`2` 缺题、基础设施不全、参数无效或历史对照不可比。真模型普通题错会如实计分，不等于命令失败。无效命令参数没有创建测试批次。
 
+## Lead / AutoWork 基线
+
+在 Apple Silicon 上使用独立 profile；原 `v0.2.4` 默认 profile 与参考臂不变。
+
+```sh
+bun run bench run --profile lead --arms baseline,candidate --mode offline --version f566f22 --candidate f566f22
+bun run bench run --profile lead --arms baseline --mode live --version f566f22 --key-file apps/core/.env
+bun run bench run --profile lead --arms baseline,candidate --mode live --version f566f22 --candidate f566f22 --key-file apps/core/.env
+```
+
+- `--arms` 精确选臂；Lead 不插入参考臂。A/A 的两臂使用同一个已提交构建、独立 Hub 和独立项目，交错运行。P2.0 真模型按上述单臂命令跑 3 批、双臂跑 1 批，不重跑超预算的批次。
+- 题库签名为 `supervisor-v2-lead-v1`，不与旧 v2 合并。从主对话进入；召回题用新的普通对话。旧版的只登记待规划任务、双 Node 定向路由、逐任务人工验收不可套用，列为不适用。保留依赖、澄清、记忆、整理和失败结果等严格检查。
+- Runner 只构建 Git 对象中的 `sous`。用临时 Desktop 目录、私有继承管道和真实 API 登录及授权。每题采用无 Git 的合成项目，关自动合并；真实 Lead、AutoWork 的任务登记、队列、依赖、状态推进和 manifest / 成果接口都保留。仅 `sous-sandbox` 替换为无网络、不会执行命令的确定性子进程。助手的模型目录握手只在 Hub 内完成，不产生模型请求。成功必须从 Hub 成果接口读出预期文件和字节，失败则核对真实失败状态、退出码和总结。
+- 每题每臂最多 48 次推理请求、每批最多 400 次（含批次预检及逐题绑定探测）：Lead Profile 拒绝更高上限。所有实际模型请求由同一批次代理计数；触顶而不完整的题不计作零分。`401`/`403` 停止该批次；不要换用别的凭据或追加批次。正式批次的请求数量在归档里单列。离线模式使用合成 SSE，不连模型端点。
+- Lead 增报角色调用、问题卡次数、已落库回复、任务登记和交付延迟，以及代理上游首次收到正文的延迟（不是浏览器首字）。临时目录在 `work/tmp/bot-chat-bench/`，结果沿用下方归档。
+
 ## 测什么、怎样验收
 
 `supervisor-v2` 固定 17 条：只回答、只规划、先澄清、关键约束交接、独立拆分（不人为建立依赖，不测并行加速比）、依赖、指定机器、失败反馈改派、人工验收门、失败事实汇报、长期写入、新会话召回、无记忆负对照、更正、忘记、竞争项目相关性、整理后保持更正。纯规则回复判字段/事实；执行题由真实 Node + ACP fixture worker 在独立临时工作区产出文件，runner 独立比对实际产物、运行结果、调用次数、依赖时序及未经授权的副作用。模型自报 `done` 不是成功证据。人工只审核题库设计和失败归因，不逐题评分。
