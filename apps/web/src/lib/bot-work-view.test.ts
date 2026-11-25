@@ -40,8 +40,13 @@ describe('work projections', () => {
     expect(quotaValue({ ...pool, state: 'unavailable', active_leases: 1, effective_limit: 0 }, 1000)).toBe('不可用')
   })
 
+  it('uses the exact reason when post-merge verification did not finish', () => {
+    expect(mergeReason('verify_unproven')).toBe('合并后检查没跑完，分支已保留')
+  })
+
   it('uses the exact reason copy and caps the visible paths without discarding the server count', () => {
     expect(mergeReason('untracked_local_path')).toBe('本地有未跟踪文件挡路')
+    expect(mergeReason('verify_failed')).toBe('合并后检查没通过，等你处理')
     expect(mergeReason('writeback_not_confirmed')).toBe('写回结果未确认，分支已保留')
     expect(mergeReason('constructor')).toBe('需要处理')
     const paths = Array.from({ length: 117 }, (_, i) => `src/file-${i}.ts`)

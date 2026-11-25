@@ -10,12 +10,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -142,11 +144,25 @@ type agentJob struct {
 	Done  bool
 }
 
-// refreshInstalled asks the workstation which agents are installed.
-func (s *Service) refreshInstalled(ctx context.Context) error {
+// ErrHelperNeedsReinstall means that a first install is not safe. The helper
+// can only be repaired through an explicit install request.
+var ErrHelperNeedsReinstall = errors.New("helper_needs_reinstall")
+
+var errHelperStatusInvalid = errors.New("助手安装状态无法解析")
+
+type HelperNeedsReinstallError struct{ HelperID string }
+
+func (e *HelperNeedsReinstallError) Error() string {
+	return fmt.Sprintf("%s: %s 需重装", ErrHelperNeedsReinstall, e.HelperID)
+}
+
+func (e *HelperNeedsReinstallError) Unwrap() error { return ErrHelperNeedsReinstall }
+
+func (s *Service) readInstallStatus(ctx context.Context) (guestwork.InstallStatus, error) {
+	var status guestwork.InstallStatus
 	args, err := s.wsArgs(ctx)
 	if err != nil {
-		return err
+		return status, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -155,22 +171,35 @@ func (s *Service) refreshInstalled(ctx context.Context) error {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return errors.New(firstLine(stderr.String(), "无法读取工作机状态"))
+		return status, errors.New(firstLine(stderr.String(), "无法读取工作机状态"))
 	}
-	var v struct {
-		Installed []string `json:"installed"`
+	if err := json.Unmarshal(out, &status); err != nil || status.Installed == nil {
+		return status, errHelperStatusInvalid
 	}
-	if err := json.Unmarshal(out, &v); err != nil {
+	return status, nil
+}
+
+// refreshInstalled updates the settings display, never the launch decision.
+func (s *Service) refreshInstalled(ctx context.Context) error {
+	status, err := s.readInstallStatus(ctx)
+	if err != nil {
 		return err
 	}
-	got := map[string]bool{}
-	for _, id := range v.Installed {
+	s.rememberInstalled(status)
+	return nil
+}
+
+func (s *Service) rememberInstalled(status guestwork.InstallStatus) {
+	got := make(map[string]bool, len(status.Installed))
+	for _, id := range status.Installed {
 		got[id] = true
+	}
+	for _, id := range status.NeedsReinstall {
+		delete(got, id)
 	}
 	s.mu.Lock()
 	s.installed, s.checked = got, time.Now()
 	s.mu.Unlock()
-	return nil
 }
 
 func firstLine(s, fallback string) string {
@@ -182,8 +211,8 @@ func firstLine(s, fallback string) string {
 	return fallback
 }
 
-// installedAgents returns the cached install state; ok is false when the
-// workstation has not been asked yet.
+// installedAgents returns the settings display snapshot; it does not
+// authorize launching or installing a helper.
 func (s *Service) installedAgents() (map[string]bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,12 +225,18 @@ func (s *Service) ensureInstalled(ctx context.Context, id string) error {
 	if id == guestwork.HelperLite {
 		return nil
 	}
-	if got, ok := s.installedAgents(); !ok || !got[id] {
-		if err := s.refreshInstalled(ctx); err != nil {
-			return err
-		}
+	status, err := s.readInstallStatus(ctx)
+	if errors.Is(err, errHelperStatusInvalid) {
+		return &HelperNeedsReinstallError{HelperID: id}
 	}
-	if got, _ := s.installedAgents(); got[id] {
+	if err != nil {
+		return err
+	}
+	s.rememberInstalled(status)
+	if slices.Contains(status.NeedsReinstall, id) {
+		return &HelperNeedsReinstallError{HelperID: id}
+	}
+	if slices.Contains(status.Installed, id) {
 		return nil
 	}
 	return s.runInstall(ctx, id, false)
@@ -235,6 +270,7 @@ func (s *Service) runInstall(ctx context.Context, id string, remove bool) error 
 	}
 	s.mu.Lock()
 	j.Done = true
+	s.checked = time.Time{}
 	if err != nil {
 		j.Error = err.Error()
 	}

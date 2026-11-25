@@ -217,6 +217,9 @@ func projectBotMessage(w *Writer, ev event.Event) error {
 	if c.ArchivedAt != 0 || ev.ThreadID != c.ThreadID || len(p.Refs) > 16 || (p.ClientKey == "") != (p.RequestHash == "") {
 		return ErrBotConflict
 	}
+	if err := w.checkAgentMessage(c, p); err != nil {
+		return err
+	}
 	var seq int64
 	var actor, body, attachments string
 	var typ event.Type
@@ -491,6 +494,10 @@ func receiptRank(state string) int {
 // RecordBotReceipt emits only a real per-recipient transition. D supplies
 // the verified delivery result, or a reply message already in this transaction.
 func (w *Writer) RecordBotReceipt(messageID, recipient, state, replyID string, sessionLost bool, at int64) error {
+	return w.recordBotReceipt(messageID, recipient, state, replyID, sessionLost, at, false)
+}
+
+func (w *Writer) recordBotReceipt(messageID, recipient, state, replyID string, sessionLost bool, at int64, queue bool) error {
 	v, err := scanBotInbox(w.tx.QueryRowContext(w.ctx, `SELECT `+botInboxCols+` FROM bot_inbox i JOIN bot_messages b ON b.id=i.message_id WHERE i.message_id=? AND i.recipient=?`, messageID, recipient))
 	if err != nil {
 		return err
@@ -515,7 +522,11 @@ func (w *Writer) RecordBotReceipt(messageID, recipient, state, replyID string, s
 		}
 	}
 	r.SessionLost = r.SessionLost || sessionLost
-	_, err = w.appendBotEvent(event.BotMessageReceipt, "", at, event.BotMessageReceiptPayload{ConversationID: v.ConversationID, MessageID: messageID, MessageSeq: v.MessageSeq, Receipt: r})
+	p := event.BotMessageReceiptPayload{ConversationID: v.ConversationID, MessageID: messageID, MessageSeq: v.MessageSeq, Receipt: r}
+	if queue {
+		return w.queueBotPublic(event.BotMessageReceipt, "", at, p)
+	}
+	_, err = w.appendBotEvent(event.BotMessageReceipt, "", at, p)
 	return err
 }
 
@@ -537,6 +548,9 @@ func projectBotReceipt(w *Writer, ev event.Event) error {
 		(rank >= 2) != (r.DeliveredAt > 0) || (rank >= 3) != (r.ReadAt > 0) || (rank == 4) != (r.RepliedAt > 0 && r.ReplyMessageID != "") ||
 		r.ReadAt != 0 && r.ReadAt < r.DeliveredAt || r.RepliedAt != 0 && r.RepliedAt < r.ReadAt {
 		return ErrBotConflict
+	}
+	if err := w.checkAgentReceipt(ev, v, r); err != nil {
+		return err
 	}
 	if r.State == "replied" {
 		var ok bool

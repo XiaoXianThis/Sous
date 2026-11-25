@@ -12,6 +12,13 @@ import (
 
 const InfoGather = 3 * time.Second
 
+// Terminal asks no longer wake a bot, without manufacturing a read receipt.
+// Their independent expiry reminders can still be delivered once.
+const openAgentAskNotice = `(COALESCE(json_extract(b.flags,'$.agent_ask_notice'),0)=0 OR (? AND (
+	COALESCE(json_extract(b.flags,'$.agent_ask_remind'),0)=1 OR EXISTS(
+	SELECT 1 FROM bot_todos t JOIN bot_messages q ON q.id=t.source_id WHERE t.kind='ask'
+	AND q.id=json_extract(b.flags,'$.agent_ask_id') AND t.closed_at=0 AND q.deadline>?))))`
+
 func inboxRoute(actor, to Actor, route Route, kind MessageKind, urgent bool, at time.Time, parent Actor) event.BotRoute {
 	ready := at
 	if kind == KindInfo && to.Kind == ActorBot && !urgent {
@@ -47,7 +54,8 @@ func (r *Router) deliver(ctx context.Context, recipient string) error {
 		rows, err := w.Tx().QueryContext(ctx, `SELECT i.message_id,i.recipient FROM bot_inbox i JOIN bot_messages b ON b.id=i.message_id
 			JOIN conversations c ON c.id=b.conversation_id JOIN bots a ON a.id=c.bot_id
 			WHERE (?='' OR i.recipient=?) AND i.copy=0 AND i.state='sending' AND i.processed_at IS NULL
-			AND (i.recipient='user' OR (i.recipient LIKE 'bot:%' AND c.archived_at=0 AND a.archived_at=0)) ORDER BY i.message_seq,i.recipient`, recipient, recipient)
+			AND (i.recipient='user' OR (i.recipient LIKE 'bot:%' AND c.archived_at=0 AND a.archived_at=0))
+			AND `+openAgentAskNotice+` ORDER BY i.message_seq,i.recipient`, recipient, recipient, r.agentMessagingEnabled(), r.now().UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -93,11 +101,13 @@ func (r *Router) ReadyInbox(ctx context.Context, botID string, limit int) (entri
 		return nil, next, err
 	}
 	now := r.now().UnixMilli()
+	agentsEnabled := r.agentMessagingEnabled()
 	// A closed info window or an urgent item releases waiting info from the
 	// same conversation. Ordinary chat is ready immediately on its own.
 	rows, err := r.Log.Store.DB().QueryContext(ctx, `SELECT DISTINCT b.conversation_id FROM bot_inbox i
 		JOIN bot_messages b ON b.id=i.message_id WHERE i.recipient=? AND i.copy=0 AND i.processed_at IS NULL
-		AND i.state IN ('delivered','read','replied') AND i.ready_at<=? AND (b.urgent=1 OR b.kind='info')`, recipient, now)
+		AND i.state IN ('delivered','read','replied') AND i.ready_at<=? AND (b.urgent=1 OR b.kind='info')
+		AND `+openAgentAskNotice, recipient, now, agentsEnabled, now)
 	if err != nil {
 		return nil, next, err
 	}
@@ -109,8 +119,21 @@ func (r *Router) ReadyInbox(ctx context.Context, botID string, limit int) (entri
 	for _, id := range convs {
 		ready[id] = true
 	}
+	rows, err = r.Log.Store.DB().QueryContext(ctx, `SELECT b.id FROM bot_messages b JOIN bot_inbox i ON i.message_id=b.id
+		WHERE i.recipient=? AND i.copy=0 AND i.processed_at IS NULL AND json_extract(b.flags,'$.agent_ask_notice')=1
+		AND NOT `+openAgentAskNotice, recipient, agentsEnabled, now)
+	if err != nil {
+		return nil, next, err
+	}
+	closedIDs, err := readIDs(rows)
+	if err != nil {
+		return nil, next, err
+	}
 	entries = []store.BotInboxEntry{}
 	seen := map[string]bool{}
+	for _, id := range closedIDs {
+		seen[id] = true
+	}
 	for _, row := range pending {
 		if !claimable(row) || seen[row.MessageID] {
 			continue
@@ -247,6 +270,7 @@ func (r *Router) PendingForBot(ctx context.Context, botID string, afterSeq int64
 	}
 	var n int
 	err := r.Log.Store.DB().QueryRowContext(ctx, `SELECT count(*) FROM bot_inbox i JOIN bot_messages b ON b.id=i.message_id
-		JOIN conversations c ON c.id=b.conversation_id WHERE i.recipient=? AND i.message_seq>? AND i.copy=0 AND i.processed_at IS NULL AND c.archived_at=0`, "bot:"+botID, afterSeq).Scan(&n)
+		JOIN conversations c ON c.id=b.conversation_id WHERE i.recipient=? AND i.message_seq>? AND i.copy=0 AND i.processed_at IS NULL AND c.archived_at=0
+		AND `+openAgentAskNotice, "bot:"+botID, afterSeq, r.agentMessagingEnabled(), r.now().UnixMilli()).Scan(&n)
 	return n, err
 }

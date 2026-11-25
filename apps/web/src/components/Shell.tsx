@@ -8,7 +8,7 @@ import { botSession, useBotSession } from '../lib/bot-session'
 import { firstText } from '../lib/chat-view'
 import { setBadge } from '../lib/desktop-bridge'
 import { useDirectWorkspace } from '../lib/direct-workspace'
-import { helperState, loadHelper, useHelpers, useHelperSync } from '../lib/helper-tasks'
+import { helperState, loadHelper, refreshHelper, useHelpers, useHelperSync } from '../lib/helper-tasks'
 import { usePhone } from '../lib/phone'
 import { focus, useFocus } from '../lib/project-focus'
 import { home } from '../lib/route'
@@ -32,7 +32,8 @@ const TaskView = lazy(() => import('./TaskView'))
 
 const tabs = [['chat', 'chat', '消息'], ['todo', 'todo', '待办'], ['scene', 'scene', '现场']] as const
 type Page = (typeof tabs)[number][0]
-type Modal = { kind: 'profile'; project: string; bot?: string; tab: ProfileTab; topic?: string } | { kind: 'result' | 'plan'; id: string } | { kind: 'new' }
+type Modal = { kind: 'profile'; project: string; bot?: string; tab: ProfileTab; topic?: string } | { kind: 'plan'; id: string }
+  | { kind: 'result'; id: string; botId?: string; pending?: boolean } | { kind: 'new' }
 
 function useWide() {
   const [wide, setWide] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(min-width: 1100px)').matches)
@@ -95,7 +96,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const [modal, setModal] = useState<Modal | null>(null)
   const [query, setQuery] = useState('')
   const [startTask, setStartTask] = useState(0)
-  const [locate, setLocate] = useState<{ id: string; nonce: number }>()
+  const [locate, setLocate] = useState<{ id: string; nonce: number; highlightEvent?: boolean }>()
   const [taskClosed, setTaskClosed] = useState('')
   const [botError, setBotError] = useState('')
   const [todoLoading, setTodoLoading] = useState(false)
@@ -233,9 +234,9 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     if (ui.state.settings || ui.state.meeting) { ui.state.settings = ''; ui.state.meeting = ''; ui.emit() }
     go(next === 'chat' ? home : { view: next === 'todo' ? 'inbox' : 'system', id: '' })
   }
-  function showConversation(id: string, message?: string) {
+  function showConversation(id: string, message?: string, highlightEvent?: boolean) {
     setProject(id); setHelper(''); setStartTask(0); setPhoneList(false); setMobileTeam(false); setBotError('')
-    setLocate(message ? { id: message, nonce: Date.now() } : undefined)
+    setLocate(message ? { id: message, nonce: Date.now(), highlightEvent } : undefined)
     if (ui.state.meeting) { ui.state.meeting = ''; ui.emit() }
     if (bot.enabled) go({ view: 'conversation', id })
     else if (id) go({ view: 'project', id })
@@ -252,9 +253,32 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
       }).catch((e: Error) => setBotError(e.message))
     }
   }
-  function openTodo(item: Todo) {
-    setProject(item.remote?.conversation_id ?? item.project); setHelper(''); setStartTask(0); setPhoneList(false); setBotError('')
-    setLocate({ id: item.remote?.message_id ?? (item.plan ? `plan-${item.plan.id}` : item.id), nonce: Date.now() })
+  const todoNavigation = useRef(0)
+  async function openTodo(item: Todo) {
+    const navigation = ++todoNavigation.current
+    const remoteTodo = item.remote
+    if (remoteTodo?.kind === 'blocked_work') {
+      if (remoteTodo.action?.type !== 'open_task') { showPage('chat'); return }
+      if (remoteTodo.conversation_id && remoteTodo.message_id) {
+        showConversation(remoteTodo.conversation_id, remoteTodo.message_id, true)
+        return
+      }
+      // Resolve the task to a visible child ID; a task ID is never a conversation ID.
+      const from = location.hash
+      const taskId = remoteTodo.action.object_id
+      const stillSelecting = () => from === location.hash && navigation === todoNavigation.current && botSession.state.enabled
+      const child = () => [botSession.state.teams[remoteTodo.bot_id], botSession.state.teamsWithResults[remoteTodo.bot_id]]
+        .flatMap((team) => team?.items ?? []).find((task) => task.task_id === taskId && task.conversation_id)?.conversation_id
+      if (!child()) await botSession.team(remoteTodo.bot_id).catch(() => {})
+      if (stillSelecting() && !child()) await botSession.teamWithResults(remoteTodo.bot_id).catch(() => {})
+      if (!stillSelecting()) return
+      const id = child()
+      if (id) showConversation(id)
+      else showPage('chat')
+      return
+    }
+    setProject(remoteTodo?.conversation_id ?? item.project); setHelper(''); setStartTask(0); setPhoneList(false); setBotError('')
+    setLocate({ id: remoteTodo?.message_id ?? (item.plan ? `plan-${item.plan.id}` : item.id), nonce: Date.now() })
     if (item.thread) void loadThread(item.thread).catch(() => {})
   }
   const completedTasks = extendedTeam ? (bot.teamsWithResults[botId]?.items ?? []).filter((t) => t.state === 'merged').map(botTeamTask) : []
@@ -275,7 +299,14 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     else show()
   }
   const showPlan = (id: string) => setModal({ kind: 'plan', id })
-  const showResult = (id: string) => { setModal({ kind: 'result', id }); if (bot.enabled) void loadHelper(id) }
+  const showResult = (id: string) => {
+    const target: Modal = { kind: 'result', id, botId: botId || undefined, pending: bot.enabled }
+    setModal(target)
+    if (bot.enabled) void refreshHelper(id).then(
+      () => setModal((current) => current === target ? { ...target, pending: false } : current),
+      (e: Error) => { setModal((current) => current === target ? null : current); setBotError(e.message) },
+    )
+  }
   function showAccess(id: string) {
     void Promise.all([api.approvals(), loadHelper(id)]).then(([{ approvals }]) => {
       const approval = approvals.find((a) => a.id === id && a.review === 'user')
@@ -287,6 +318,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const openSettings = (key = 'home') => { ui.state.settings = key; ui.emit() }
   const showNotes = () => { ui.state.notesOpen = true; ui.emit() }
   const selectedHelper = helperStore.tasks[helper]
+  const modalTask = modal?.kind === 'result' && !modal.pending ? helperStore.tasks[modal.id] : undefined
   const mobileList = phone && phoneList && !state.meeting
   const todoCount = bot.enabled ? Object.values(bot.todos?.counts ?? {}).reduce((n, count) => n + count, 0) : todos.length
   const showTeam = () => phone ? setMobileTeam(true) : setTeam(!teamOpen)
@@ -358,7 +390,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
             }) : TODO_GROUPS.map((group) => {
               const items = todos.filter((t) => t.group === group)
               return items.length > 0 && <section key={group}><h3 className="bc-todo-group bc-aux">{group}</h3>
-                {items.map((item) => <button type="button" className="bc-row" key={item.id} data-bot-row={item.id} aria-current={!phone && locate?.id === (item.remote?.message_id ?? item.id)} onClick={() => openTodo(item)}>
+                {items.map((item) => <button type="button" className="bc-row" key={item.id} data-bot-row={item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (item.remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
                   <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
                     <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
                   </span>
@@ -405,7 +437,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     {modal?.kind === 'profile' && <ProfileDialog key={`${modal.bot ?? modal.project}:${modal.tab}:${modal.topic ?? ''}`} bot={bot.bots[modal.bot ?? '']} project={wb.data?.projects.find((p) => p.id === modal.project)} initial={modal.tab} initialTopic={modal.topic} onClose={close} onPlan={showPlan}
       onConversation={(id) => { close(); showConversation(id) }} />}
     {modal?.kind === 'plan' && <PlanDialog key={modal.id} id={modal.id} onClose={close} />}
-    {modal?.kind === 'result' && helperStore.tasks[modal.id] && <ResultDialog key={modal.id} task={helperStore.tasks[modal.id]} onClose={close} />}
+    {modal?.kind === 'result' && modalTask && <ResultDialog key={modal.id} task={modalTask} botId={modal.botId} onClose={close} />}
     {route.view === 'task' && route.id !== taskClosed && <BotDialog icon="todo" title={wb.data?.tasks.find((t) => t.id === route.id)?.title ?? '任务'} size="detail" onClose={() => setTaskClosed(route.id)}>
       <div className="bc-body"><Suspense fallback={null}><TaskView id={route.id} /></Suspense></div>
     </BotDialog>}

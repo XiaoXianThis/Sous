@@ -714,8 +714,11 @@ func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botc
 	} else {
 		req.SessionID += ":triage"
 	}
-	req.Messages = append(req.Messages, provider.Text(provider.RoleUser, b.snapshot.Tail))
-	if allowCompact && mode == botchat.ModeChat && s.opt.Compactor != nil && estimateRequest(req) > int(HardRatio*float64(s.window(ctx))) {
+	tail, wakes, _ := strings.Cut(b.snapshot.Tail, botWakeTailSeparator)
+	baseTail, enrichedTail := splitBotTail(tail)
+	req.Messages = append(req.Messages, provider.Text(provider.RoleUser, baseTail))
+	limit := int(HardRatio * float64(s.window(ctx)))
+	if allowCompact && mode == botchat.ModeChat && s.opt.Compactor != nil && estimateRequest(req) > limit {
 		changed, err := s.compactBot(ctx, *b, event.CompactHard, "")
 		if err != nil {
 			slog.Warn("supervisor: hard bot compaction", "bot", b.bot.ID, "err", err)
@@ -724,7 +727,9 @@ func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botc
 			return s.buildBotRequest(ctx, b, perms, false, false)
 		}
 	}
-	b.req = trimBotRequest(req, int(HardRatio*float64(s.window(ctx))), head, protected)
+	b.req = trimBotRequest(req, limit, head, protected)
+	applyBotWakeTail(&b.req, wakes, limit)
+	applyBotTailDetail(&b.req, enrichedTail, limit)
 	b.head, b.protected = head, protected-(len(req.Messages)-len(b.req.Messages))
 	raw, err := json.Marshal(b.req)
 	if err != nil {
@@ -753,33 +758,181 @@ func trimBotRequest(req provider.Request, limit, head, protected int) provider.R
 	return b.req
 }
 
+// A second data envelope in the persisted snapshot is the optional richer
+// tail. Raw source text in the first envelope is XML-escaped, so it cannot
+// supply this delimiter. Only one tail is sent to the model.
+const botTailDetailSeparator = "\n<data from=\"agent-environment\" trust=\"data\">"
+
+func splitBotTail(tail string) (base, detail string) {
+	base, detail, ok := strings.Cut(tail, botTailDetailSeparator)
+	if ok {
+		detail = botTailDetailSeparator[1:] + detail
+	}
+	return base, detail
+}
+
+func applyBotTailDetail(req *provider.Request, detail string, limit int) {
+	if detail == "" {
+		return
+	}
+	last := len(req.Messages) - 1
+	msg := req.Messages[last]
+	msg.Parts = slices.Clone(msg.Parts)
+	msg.Parts[0].Text = detail
+	if estimateRequest(*req)-estimateMessage(req.Messages[last])+estimateMessage(msg) <= limit {
+		req.Messages[last] = msg
+	}
+}
+
+// Wake expansions travel only in the frozen dynamic tail, not the original
+// timeline message. NUL cannot appear in the XML data envelopes and therefore
+// cannot turn child text into another tail part.
+const botWakeTailSeparator = "\x00"
+
+func applyBotWakeTail(req *provider.Request, wakes string, limit int) {
+	if wakes == "" {
+		return
+	}
+	last := len(req.Messages) - 1
+	used := estimateRequest(*req)
+	for _, wake := range strings.Split(wakes, botWakeTailSeparator) {
+		cost := estimateText(wake)
+		if used+cost > limit {
+			break // keep cached history and the main-line anchors intact
+		}
+		req.Messages[last].Parts = append(req.Messages[last].Parts, provider.Part{Text: wake})
+		used += cost
+	}
+}
+
+type botWakeReader interface {
+	BotMessageRoutes(context.Context, string) ([]store.BotInboxEntry, error)
+	BotMessageConversation(context.Context, string) (string, error)
+	Conversation(context.Context, string) (store.Conversation, error)
+	Thread(context.Context, string) (store.Thread, error)
+	AgentForTask(context.Context, string) (store.AgentRef, error)
+	ResolveMessage(context.Context, string, string) (store.ConversationMessage, error)
+}
+
+// botWakeExpansions only follows this turn's server-created wake anchors. It
+// opens no general reference path into child threads, and never loads quotes,
+// attachments, or another route from the target message.
+func botWakeExpansions(ctx context.Context, st botWakeReader, b botWork, p botchat.BotPerms) []string {
+	if b.turn.Mode != string(botchat.ModeChat) || b.conv.Kind != "main" || b.conv.BotID != b.bot.ID ||
+		b.bot.Kind != string(botchat.RoleLead) || b.bot.ProjectID == "" || b.bot.ProjectID == "misc" ||
+		!botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: b.bot.ID, ProjectID: b.bot.ProjectID, Visible: true}) {
+		return nil
+	}
+	claimed := make(map[string]int64, len(b.inputs))
+	for _, i := range b.inputs {
+		if !i.Copy && !i.Signal && i.Authority == string(botchat.Data) {
+			claimed[i.ID] = i.Seq
+		}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, m := range b.messages {
+		if m.Seq <= 0 || m.Seq > b.snapshot.Through || claimed[m.ID] != m.Seq || m.ConversationID != b.conv.ID {
+			continue
+		}
+		ref := botWakeReference(m)
+		if ref == "" || seen[ref] {
+			continue
+		}
+		// Closing an ask can process the anchor after the ready-inbox scan.
+		// Verify this bot's route before resolving any child content. Replay
+		// does not come here; it uses the tail frozen for its original turn.
+		routes, err := st.BotMessageRoutes(ctx, m.ID)
+		if err != nil || !slices.ContainsFunc(routes, func(r store.BotInboxEntry) bool {
+			return r.MessageID == m.ID && r.ConversationID == b.conv.ID && r.MessageSeq == m.Seq && !r.Copy && r.ProcessedAt == 0 &&
+				r.Receipt.Recipient == "bot:"+b.bot.ID && r.Receipt.Authority == string(botchat.Data) &&
+				(r.Receipt.State == "delivered" || r.Receipt.State == "read" || r.Receipt.State == "replied")
+		}) {
+			continue
+		}
+		childID, err := st.BotMessageConversation(ctx, ref)
+		if err != nil || childID == b.conv.ID {
+			continue
+		}
+		child, err := st.Conversation(ctx, childID)
+		if err != nil || child.Kind != "agent" || child.BotID != b.bot.ID || child.ParentID != b.conv.ID || child.ArchivedAt != 0 {
+			continue
+		}
+		thread, err := st.Thread(ctx, child.ThreadID)
+		if err != nil || thread.ProjectID != b.bot.ProjectID {
+			continue
+		}
+		a, err := st.AgentForTask(ctx, child.SubjectID)
+		if err != nil || a.ID == "" || a.TaskID != child.SubjectID || a.ConversationID != child.ID || a.BotID != b.bot.ID || a.ProjectID != b.bot.ProjectID {
+			continue
+		}
+		target, err := st.ResolveMessage(ctx, child.ID, ref)
+		if err != nil || target.ID != ref || target.ConversationID != child.ID || target.ThreadID != child.ThreadID || target.Legacy || target.Error ||
+			target.Seq <= 0 || target.Seq >= m.Seq || target.BotKind != "ask" || target.Origin != "agent" || target.From != "agent:"+a.ID || target.OriginalMessageID != "" {
+			continue
+		}
+		const bodyLimit, clipped = 2048, "\n【已截断】"
+		body := target.Content
+		if len(body) > bodyLimit {
+			body = strings.ToValidUTF8(body[:bodyLimit-len(clipped)], "") + clipped
+		}
+		label := fmt.Sprintf("本轮子 agent 消息 #%d · %s（唤醒锚点 #%d）：\n", target.Seq, target.ID, m.Seq)
+		out = append(out, botchat.RenderData(target.From, label+body))
+		seen[ref] = true
+	}
+	return out
+}
+
+func botWakeReference(m store.ConversationMessage) string {
+	if m.Legacy || m.Error || m.From != "system" || m.Origin != "system" || m.BotKind != "info" || !m.Urgent ||
+		len(m.Refs) != 1 || m.OriginalMessageID != "" || m.QuoteID != "" || m.ReplyToID != "" {
+		return ""
+	}
+	var flags botchat.MessageFlags
+	if json.Unmarshal(m.Flags, &flags) != nil || flags.Presentation != "event" || flags.Handoff != nil ||
+		!flags.AgentAskNotice || flags.AgentAskID != m.Refs[0] {
+		return ""
+	}
+	if (flags.AgentAskRemind && m.Content == botchat.AgentAskRemindText) || (!flags.AgentAskRemind && m.Content == botchat.AgentAskNoticeText) {
+		return flags.AgentAskID
+	}
+	return ""
+}
+
+type botInboxGroupKey struct {
+	conversation string
+	signal       bool
+}
+
+type botInboxGroup struct {
+	botInboxGroupKey
+	n      int
+	urgent bool
+	latest int64
+}
+
 func botInboxSummary(candidates []botCandidate) ([]string, int) {
-	type key struct {
-		conversation string
-		signal       bool
-	}
-	type group struct {
-		key
-		n      int
-		urgent bool
-		latest int64
-	}
-	indexes := map[key]int{}
-	var groups []group
+	return botInboxSummaryWith(candidates, nil, nil)
+}
+
+func botInboxSummaryWith(candidates []botCandidate, agentGroups []botInboxGroup, detail func(string) string) ([]string, int) {
+	indexes := map[botInboxGroupKey]int{}
+	var groups []botInboxGroup
 	for _, c := range candidates {
-		k := key{c.conv, c.Signal}
+		k := botInboxGroupKey{c.conv, c.Signal}
 		i, ok := indexes[k]
 		if !ok {
 			i = len(groups)
 			indexes[k] = i
-			groups = append(groups, group{key: k})
+			groups = append(groups, botInboxGroup{botInboxGroupKey: k})
 		}
 		g := &groups[i]
 		g.n++
 		g.urgent = g.urgent || c.urgent
 		g.latest = max(g.latest, c.Seq)
 	}
-	slices.SortStableFunc(groups, func(a, b group) int {
+	groups = append(groups, agentGroups...)
+	slices.SortStableFunc(groups, func(a, b botInboxGroup) int {
 		if a.urgent == b.urgent {
 			return 0
 		}
@@ -790,6 +943,9 @@ func botInboxSummary(candidates []botCandidate) ([]string, int) {
 	})
 	var lines []string
 	remaining := len(candidates)
+	for _, g := range agentGroups {
+		remaining += g.n
+	}
 	for _, g := range groups[:min(len(groups), 20)] {
 		mark, kind := "", "会话"
 		if g.urgent {
@@ -798,7 +954,13 @@ func botInboxSummary(candidates []botCandidate) ([]string, int) {
 		if g.signal {
 			kind = "线索"
 		}
-		lines = append(lines, fmt.Sprintf("%s%s %s · %d 条 · 最近 #%d", mark, kind, g.conversation, g.n, g.latest))
+		line := fmt.Sprintf("%s%s %s · %d 条 · 最近 #%d", mark, kind, g.conversation, g.n, g.latest)
+		if detail != nil && !g.signal {
+			if d := detail(g.conversation); d != "" {
+				line += " · " + d
+			}
+		}
+		lines = append(lines, line)
 		remaining -= g.n
 	}
 	return lines, remaining
@@ -825,17 +987,36 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 			pending--
 		}
 	}
-	inbox, extra := botInboxSummary(candidates)
-	if extra += max(0, pending); extra > 0 {
-		overflow := fmt.Sprintf("另有 %d 条", extra)
-		if len(inbox) == 20 {
-			inbox[len(inbox)-1] += "；" + overflow
-		} else {
-			inbox = append(inbox, overflow)
+	renderInbox := func(inbox []string, extra, countOnly int) string {
+		if extra += max(0, countOnly); extra > 0 {
+			overflow := fmt.Sprintf("另有 %d 条", extra)
+			if len(inbox) == 20 {
+				inbox[len(inbox)-1] += "；" + overflow
+			} else {
+				inbox = append(inbox, overflow)
+			}
 		}
+		return "收件箱：\n" + strings.Join(inbox, "\n")
 	}
-	if len(inbox) > 0 {
-		lines = append(lines, "收件箱：\n"+strings.Join(inbox, "\n"))
+	inbox, extra := botInboxSummary(candidates)
+	inboxIndex := len(lines)
+	var enrichedInbox string
+	if len(inbox) > 0 || extra+pending > 0 {
+		lines = append(lines, renderInbox(inbox, extra, pending))
+		if st.BotAgentsEnabled() && b.bot.Kind == string(botchat.RoleLead) &&
+			botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: b.bot.ID, ProjectID: b.bot.ProjectID, Visible: true}) {
+			groups := agentInboxGroups(ctx, st, b.bot, b.snapshot.Through)
+			if len(groups) > 0 {
+				countOnly := pending
+				for _, g := range groups {
+					countOnly -= g.n
+				}
+				rich, overflow := botInboxSummaryWith(candidates, groups, func(conversationID string) string {
+					return agentInboxDetail(ctx, p, b.bot, conversationID, b.snapshot.Through, st.Conversation, st.LatestAgentSummary)
+				})
+				enrichedInbox = renderInbox(rich, overflow, countOnly)
+			}
+		}
 	}
 	projects := slices.Clone(p.Projects)
 	slices.Sort(projects)
@@ -900,5 +1081,15 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 	for _, t := range todos {
 		lines = append(lines, fmt.Sprintf("待答/待办 %s · %s · %s", t.Kind, t.ConversationID, t.MessageID))
 	}
-	return botchat.RenderData("environment", strings.Join(lines, "\n")), nil
+	base := botchat.RenderData("environment", strings.Join(lines, "\n"))
+	if enrichedInbox != "" && enrichedInbox != lines[inboxIndex] {
+		lines[inboxIndex] = enrichedInbox
+		base += "\n" + botchat.RenderData("agent-environment", strings.Join(lines, "\n"))
+	}
+	if st.BotAgentsEnabled() {
+		if wakes := botWakeExpansions(ctx, st, b, p); len(wakes) != 0 {
+			base += botWakeTailSeparator + strings.Join(wakes, botWakeTailSeparator)
+		}
+	}
+	return base, nil
 }

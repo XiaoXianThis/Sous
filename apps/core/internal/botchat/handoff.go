@@ -147,6 +147,9 @@ func (r *Router) AppendControl(ctx context.Context, w *store.Writer, req Control
 	if !validID(req.DelegationID) || !validText(req.Body, maxMessageRunes) || !validRefs(req.Refs, "") || req.Actor.Kind != ActorBot {
 		return PostedMessage{}, ErrInvalid
 	}
+	if result, handled, err := r.appendAgentBotControl(ctx, w, req); handled {
+		return result, err
+	}
 	now := r.now()
 	u, err := r.prepareControl(ctx, w, now, req, "")
 	if err != nil {

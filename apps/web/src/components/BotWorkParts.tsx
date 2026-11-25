@@ -40,7 +40,8 @@ export function useDeadline(at?: number) {
     const timer = setTimeout(() => setExpiredAt(at), wait)
     return () => clearTimeout(timer)
   }, [at, now])
-  return { left: minutesLeft(at, now), expired: timestamp(at) && (at === expiredAt || at <= now) }
+  const expired = timestamp(at) && (at === expiredAt || at <= Date.now())
+  return { left: expired ? undefined : minutesLeft(at, now), expired }
 }
 
 const statuses = {

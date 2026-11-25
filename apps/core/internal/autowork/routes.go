@@ -17,6 +17,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
 type ProjectView struct {
@@ -70,16 +71,60 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 	if len(id) != 26 {
 		return v, r, sql.ErrNoRows
 	}
-	var raw []byte
-	err = s.log.Store.DB().QueryRowContext(ctx, `SELECT state,reason,result FROM auto_work WHERE id=?`, id).Scan(&v.State, &v.Reason, &raw)
+	var raw, candidate []byte
+	var protocol, project string
+	db := s.log.Store.DB()
+	if s.log.Store.BotAgentsEnabled() {
+		err = db.QueryRowContext(ctx, `SELECT a.state,a.reason,a.result,a.execution_protocol,a.project_id,
+			CASE WHEN a.execution_protocol=? AND a.state IN ('done','merged') THEN
+				(SELECT c.record FROM bot_merge_entries c WHERE c.task_id=a.id AND c.project_id=a.project_id ORDER BY c.candidate_rev DESC LIMIT 1)
+			END FROM auto_work a WHERE a.id=?`, store.BotAgentWorkProtocol, id).Scan(&v.State, &v.Reason, &raw, &protocol, &project, &candidate)
+	} else {
+		err = db.QueryRowContext(ctx, `SELECT state,reason,result FROM auto_work WHERE id=?`, id).Scan(&v.State, &v.Reason, &raw)
+	}
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	if json.Unmarshal(raw, &r) != nil || !validResult(&r) {
-		return v, r, errors.New("unavailable receipt")
+	if json.Unmarshal(raw, &r) != nil {
+		return v, r, errUnavailableResult
+	}
+	if protocol == store.BotAgentWorkProtocol {
+		if v.State != StateDone && v.State != StateMerged || r.Directory != "" || r.VerifyExit != 0 ||
+			r.BaselineExit < 0 || r.BaselineExit > 255 || r.Changes < 0 || len(r.Summary) > 4096 {
+			return v, r, errUnavailableResult
+		}
+		if r.Changes > 0 {
+			r, err = s.resolveAgentResult(ctx, id, project, r, candidate)
+			if err != nil {
+				return v, r, err
+			}
+		}
+	} else if !validResult(&r) {
+		return v, r, errUnavailableResult
 	}
 	v.Summary, v.BaselineExit, v.VerifyExit = r.Summary, &r.BaselineExit, &r.VerifyExit
 	return
+}
+
+var errUnavailableResult = errors.New("unavailable receipt")
+
+func (s *Service) resolveAgentResult(ctx context.Context, task, project string, stored guestwork.Result, raw []byte) (guestwork.Result, error) {
+	var c store.MergeCandidate
+	if s.bot == nil || s.bot.options.ResolveAgentResult == nil || json.Unmarshal(raw, &c) != nil ||
+		c.TaskID != task || c.ProjectID != project || c.Revision <= 0 || c.RuntimeEpoch <= 0 || c.SourceCheckpointSeq <= 0 {
+		return guestwork.Result{}, errUnavailableResult
+	}
+	result, err := s.bot.options.ResolveAgentResult(ctx, DeliveryEntry{MergeCandidate: c})
+	// The Hub commits the ACP summary; the native copy receipt only attests to the artifact.
+	result.Summary = stored.Summary
+	if err != nil || !validResult(&result) {
+		return guestwork.Result{}, errors.Join(errUnavailableResult, err)
+	}
+	stored.Directory = result.Directory
+	if stored != result {
+		return guestwork.Result{}, errUnavailableResult
+	}
+	return result, nil
 }
 
 func (s *Service) Routes(_ *http.ServeMux, protect func(string, http.HandlerFunc)) {
@@ -147,7 +192,11 @@ func (s *Service) Routes(_ *http.ServeMux, protect func(string, http.HandlerFunc
 			}
 		}
 		if err != nil {
-			respond(w, 500, map[string]any{"error": map[string]string{"message": "无法读取隔离成果"}})
+			status, code := 500, "unknown"
+			if errors.Is(err, errUnavailableResult) {
+				status, code = http.StatusConflict, "evidence_incomplete"
+			}
+			respond(w, status, map[string]any{"error": map[string]string{"code": code, "message": "无法读取隔离成果"}})
 			return
 		}
 		respond(w, 200, map[string]any{"work": v})

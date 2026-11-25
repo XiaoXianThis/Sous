@@ -64,6 +64,8 @@ export interface BotMessage {
   urgent: boolean
   wait: boolean
   deadline?: number
+  expired_outcome?: BotExpiredOutcome
+  closed_reason?: 'stopped'
   options?: string[]
   presentation: 'bubble' | 'event' | 'todo'
   legacy: boolean
@@ -107,9 +109,11 @@ export interface BotAgent {
   task_id: string
   state: string
   phase?: string
+  idle_since?: number
   delivery_modes?: BotDelivery[]
   default_delivery?: BotDelivery
   can_stop?: boolean
+  delegation_id?: string
   result_task_id?: string
 }
 
@@ -149,6 +153,7 @@ export interface BotTeamItem {
   task_id: string
   helper_id: string
   agent_id?: string
+  delegation_id?: string
   conversation_id?: string
   title: string
   state: HelperState
@@ -176,18 +181,25 @@ export interface BotTeamState {
   waiting_counts?: Record<string, number>
 }
 
-export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'access'
+export type BotExpiredOutcome = 'reminded' | 'closed'
+export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'blocked_work' | 'access'
 export interface BotTodo {
   id: string
   kind: BotTodoKind
   source_id: string
   bot_id: string
-  conversation_id: string
-  message_id: string
-  title: string
+  conversation_id?: string
+  message_id?: string
+  title?: string
   created_at: number
   deadline?: number
-  action: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access'; object_id: string }
+  expired_outcome?: BotExpiredOutcome
+  revision?: number
+  reason_code?: string
+  action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task'; object_id: string }
+}
+export type BotTodoChange = Pick<BotTodo, 'kind' | 'source_id' | 'conversation_id' | 'message_id' | 'reason_code'> & {
+  todo_id: string; action: 'upsert' | 'remove'
 }
 
 export interface BotCandidate { project_id: string; bot_id: string; conversation_id: string; name: string }
@@ -212,7 +224,8 @@ export interface BotAccepted {
 
 interface Watermark { last_seq: number }
 export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string }
-export type BotTodoPage = Watermark & { todos: BotTodo[]; counts: Record<BotTodoKind, number>; counts_truncated?: BotTodoKind[]; next_cursor?: string }
+type BotTodoCountKind = Exclude<BotTodoKind, 'blocked_work'> | 'blocked'
+export type BotTodoPage = Watermark & { todos: BotTodo[]; counts: Record<Exclude<BotTodoCountKind, 'blocked'>, number> & { blocked?: number }; counts_truncated?: BotTodoCountKind[]; next_cursor?: string }
 export type BotConversationPage = Watermark & { conversations: BotConversation[]; next_cursor?: string }
 export type BotConversationDetail = Watermark & { conversation: BotConversation; bot: Bot; children: BotConversation[]; agent?: BotAgent }
 export type BotQuotaPage = Watermark & { pools: BotQuotaPool[] }
@@ -239,6 +252,8 @@ export const botApi = {
   updateBot: (id: string, body: Pick<Bot, 'profile_version'> & Partial<Pick<Bot, 'name' | 'avatar' | 'persona'>>) =>
     request<Watermark & { bot: Bot }>('PATCH', path(botPath(id)), body),
   permissions: (id: string) => request<Watermark & { permissions: BotPermissions }>('GET', path(`${botPath(id)}/permissions`)),
+  updatePermissions: (id: string, body: { version: number; changes: { auto_merge: boolean } }) =>
+    request<Watermark & { permissions: BotPermissions }>('PATCH', path(`${botPath(id)}/permissions`), body),
   team: (id: string, includeFinished = false) => request<Watermark & BotTeamState>('GET', path(`${botPath(id)}/team`, { include_finished: includeFinished ? '1' : undefined })),
   quotaPools: () => request<BotQuotaPage>('GET', path('quota-pools')),
   updateQuotaPool: (id: string, body: Pick<BotQuotaPool, 'config_version' | 'configured_limit'>) =>

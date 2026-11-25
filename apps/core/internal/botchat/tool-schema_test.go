@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
 const schemaScopeFixture = `{"objects":[{"type":"project","id":"web"}],"operations":["execute"],"paths":["app/ui"]}`
@@ -184,5 +186,140 @@ func TestToolSchemaAndHardAllowlist(t *testing.T) {
 	if ToolAllowed(RoleSupervisor, ModeChat, "plan_start") || ToolAllowed(RoleSupervisor, ModeChat, "topic_update") ||
 		ToolAllowed("agent", ModeChat, "delegate") || ToolAllowed(RoleLead, "unknown", "delegate") {
 		t.Fatal("hard role or mode boundary bypassed")
+	}
+}
+
+func TestP3AgentToolGateDoesNotChangeP2(t *testing.T) {
+	want := []string{"steer", "stop", "order_delivery"}
+	names := P3ToolNames()
+	if !slices.Equal(names, want) {
+		t.Fatalf("unexpected P3 tools: %v", names)
+	}
+	names[0] = "handoff"
+	if !slices.Equal(P3ToolNames(), want) {
+		t.Fatal("caller mutated the capability set")
+	}
+	for _, name := range P3ToolNames() {
+		if slices.Contains(P2ToolNames(RoleLead, ModeChat), name) || ToolAllowed(RoleLead, ModeChat, name) ||
+			ToolAllowed(RoleSupervisor, ModeChat, name) != (name != "order_delivery") {
+			t.Fatalf("P2 role boundary changed for %q", name)
+		}
+	}
+	profile := AgentToolProfile{HelperID: "codex", Version: "unverified", Source: "sous"}
+	verified := func(p AgentToolProfile) bool { return p == profile }
+	for _, tt := range []struct {
+		role    Role
+		mode    TurnMode
+		name    string
+		enabled bool
+		profile AgentToolProfile
+		want    bool
+	}{
+		{RoleLead, ModeChat, "steer", true, profile, true},
+		{RoleLead, ModeChat, "stop", true, profile, true},
+		{RoleLead, ModeChat, "steer", false, profile, false},
+		{RoleLead, ModeChat, "stop", true, AgentToolProfile{}, false},
+		{RoleLead, ModeTriage, "stop", true, profile, false},
+		{RoleSupervisor, ModeChat, "stop", true, profile, false},
+		{RoleLead, ModeChat, "handoff", true, profile, false},
+	} {
+		if got := p3ToolAllowed(tt.role, tt.mode, tt.name, tt.enabled, tt.profile, verified); got != tt.want {
+			t.Fatalf("gate for %+v: %v", tt, got)
+		}
+	}
+	if P3ToolAllowed(RoleLead, ModeChat, "stop", true, profile) || len(P3ToolSpecs(RoleLead, ModeChat, true, profile)) != 0 {
+		t.Fatal("an unverified profile exposed lead controls")
+	}
+	if _, err := ParseP3Tool(RoleLead, ModeChat, "stop", json.RawMessage(`{"delegation_id":"d","reason":"stop"}`), testNow, true, profile); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unverified profile dispatched: %v", err)
+	}
+}
+
+func TestRouterP3ToolProfileLookup(t *testing.T) {
+	helper, ok := guestwork.AgentByID("codex")
+	if !ok {
+		t.Fatal("missing catalog helper")
+	}
+	profile := AgentToolProfile{HelperID: helper.ID, Version: helper.Version, Source: guestwork.SourceSous}
+	caps := guestwork.SessionCapabilities{MCP: true, MultiTurn: true, Cancel: true, AcceptResponse: true, FreshRecovery: true}
+	exact := func(h, v, s string) (guestwork.SessionCapabilities, bool) {
+		return caps, h == profile.HelperID && v == profile.Version && s == profile.Source
+	}
+	_, production := guestwork.SessionProfile(profile.HelperID, profile.Version, profile.Source)
+	queue := ToolSpec{Name: "order_delivery", Schema: json.RawMessage(`{"type":"object"}`)}
+	for _, tt := range []struct {
+		name    string
+		lookup  func(string, string, string) (guestwork.SessionCapabilities, bool)
+		profile AgentToolProfile
+		want    bool
+	}{
+		{"nil uses production", nil, profile, production},
+		{"exact match", exact, profile, true},
+		{"different helper", exact, AgentToolProfile{"claude", profile.Version, profile.Source}, false},
+		{"different version", exact, AgentToolProfile{profile.HelperID, "fixture-v1", profile.Source}, false},
+		{"different source", exact, AgentToolProfile{profile.HelperID, profile.Version, guestwork.SourceAccount}, false},
+		{"miss does not fall back", func(string, string, string) (guestwork.SessionCapabilities, bool) {
+			return caps, false
+		}, profile, false},
+		{"incomplete capability match", func(string, string, string) (guestwork.SessionCapabilities, bool) {
+			return guestwork.SessionCapabilities{MCP: true}, true
+		}, profile, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &Router{Agents: &AgentMessaging{ToolProfiles: tt.lookup}}
+			want := []string{queue.Name}
+			if tt.want {
+				want = []string{"steer", "stop", queue.Name}
+			}
+			var names []string
+			for _, spec := range r.P3ToolSpecs(RoleLead, ModeChat, true, tt.profile, queue) {
+				names = append(names, spec.Name)
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("published %v, want %v", names, want)
+			}
+		})
+	}
+}
+
+func TestP3OrderDeliveryGateAndPublication(t *testing.T) {
+	spec := ToolSpec{Name: "order_delivery", Description: "order", Schema: json.RawMessage(`{"type":"object"}`)}
+	profile := AgentToolProfile{} // No installed helper is required.
+	for _, tt := range []struct {
+		name    string
+		role    Role
+		mode    TurnMode
+		enabled bool
+		want    bool
+	}{
+		{"lead chat with P3 enabled", RoleLead, ModeChat, true, true},
+		{"P3 disabled", RoleLead, ModeChat, false, false},
+		{"lead triage", RoleLead, ModeTriage, true, false},
+		{"supervisor chat", RoleSupervisor, ModeChat, true, false},
+		{"agent chat", "agent", ModeChat, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := P3ToolAllowed(tt.role, tt.mode, spec.Name, tt.enabled, profile); got != tt.want {
+				t.Fatalf("order_delivery allowed: %v, want %v", got, tt.want)
+			}
+			got := P3ToolSpecs(tt.role, tt.mode, tt.enabled, profile, spec, spec)
+			if !tt.want {
+				if len(got) != 0 {
+					t.Fatalf("denied tool published: %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Name != spec.Name || got[0].Description != spec.Description || !slices.Equal(got[0].Schema, spec.Schema) {
+				t.Fatalf("canonical spec not published exactly once: %+v", got)
+			}
+		})
+	}
+	for _, input := range [][]ToolSpec{nil, {{Name: "order_delivery"}}, {{Name: "stop", Schema: spec.Schema}}} {
+		if got := P3ToolSpecs(RoleLead, ModeChat, true, profile, input...); len(got) != 0 {
+			t.Fatalf("published without the order_delivery spec: %+v", got)
+		}
+	}
+	if _, err := ParseP3Tool(RoleLead, ModeChat, spec.Name, json.RawMessage(`{}`), testNow, true, profile); !errors.Is(err, ErrUnsupportedPhase) {
+		t.Fatalf("order_delivery bypassed autowork's decoder: %v", err)
 	}
 }

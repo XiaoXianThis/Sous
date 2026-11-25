@@ -35,6 +35,23 @@ func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "auto-agent" {
 		return runAuto(ctx, args[1:])
 	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "agent-protocol", "agent-pin", "agent-session", "agent-checkpoint", "agent-fence":
+			return runPrivateAgent(ctx, args[0], args[1:])
+		case "agent-quota-protocol":
+			if len(args) != 1 {
+				return errors.New("unexpected quota protocol arguments")
+			}
+			return json.NewEncoder(os.Stdout).Encode(struct {
+				Version int `json:"version"`
+			}{localrun.AgentQuotaProtocol})
+		case "agent-verify":
+			return runAgentVerify(ctx, args[1:])
+		case "agent-verify-fence":
+			return runAgentVerifyFence(ctx, args[1:])
+		}
+	}
 	if len(args) > 0 && args[0] == "ws" {
 		return runWS(ctx, args[1:])
 	}

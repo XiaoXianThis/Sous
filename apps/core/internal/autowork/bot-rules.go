@@ -42,6 +42,9 @@ func NewWorkstationRules() BotRules {
 			rules.Allowed = []botchat.Operation{botchat.OpExecute}
 		case botchat.StageDelivery:
 			rules.Allowed = []botchat.Operation{botchat.OpExecute, botchat.OpAutoMerge}
+			rules.MergeGateOK = true
+		case botchat.StageMerge:
+			rules.Allowed = []botchat.Operation{botchat.OpAutoMerge}
 			// Eligible for review, not a passing review. The actual merge still
 			// requires the global switch, bot/root permission and the verdict.
 			rules.MergeGateOK = true

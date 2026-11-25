@@ -196,6 +196,7 @@ func runHub(args []string) error {
 		profile := acpagent.DesktopProfile{Home: root}
 		catalog := desktopAgents(profile, *agent, auto)
 		catalog.BotChat = desktopBotChatEnabled(*desktopAuth)
+		catalog.BotAgents = desktopBotAgentsEnabled(*desktopAuth)
 		h, err = hub.OpenLocalWithAgents(cfg, catalog)
 	} else {
 		h, err = hub.Open(cfg, factory)

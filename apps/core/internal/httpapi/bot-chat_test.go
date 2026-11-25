@@ -26,8 +26,13 @@ import (
 
 func botEnv(t *testing.T, enabled bool) *env {
 	t.Helper()
+	return botEnvWith(t, ":memory:", enabled, nil)
+}
+
+func botEnvWith(t *testing.T, db string, enabled bool, setup func(*httpapi.Server, *eventlog.Log), routes ...httpapi.Routes) *env {
+	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(":memory:")
+	st, err := store.Open(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +48,11 @@ func botEnv(t *testing.T, enabled bool) *env {
 			t.Fatal(err)
 		}
 	}
-	if _, err := log.Append(ctx, event.New(event.MessageUser, event.ActorUser, main, event.MessagePayload{MessageID: "old-msg", Content: "old chat body"})); err != nil {
+	if _, err := st.MessageByID(ctx, "old-msg"); err == store.ErrNotFound {
+		if _, err := log.Append(ctx, event.New(event.MessageUser, event.ActorUser, main, event.MessagePayload{MessageID: "old-msg", Content: "old chat body"})); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	if enabled {
@@ -55,7 +64,10 @@ func botEnv(t *testing.T, enabled bool) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := httpapi.New(cfg, log, a)
+	s := httpapi.New(cfg, log, a, routes...)
+	if setup != nil {
+		setup(s, log)
+	}
 	// Device authentication belongs to nodehub. Give the stream an
 	// authenticated test connection here to exercise its narrower visibility.
 	s.DeviceRoutes(func(h http.HandlerFunc) http.HandlerFunc { return a.Require(h).ServeHTTP })

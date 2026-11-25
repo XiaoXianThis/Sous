@@ -17,11 +17,14 @@ func (s *Store) EventsSince(ctx context.Context, since int64, limit int) ([]even
 	where := ` AND type NOT GLOB 'bot.*'`
 	args := []any{since}
 	if s.BotChatEnabled() {
-		types := event.PublicBotTypes()
-		where = ` AND (type NOT GLOB 'bot.*' OR type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `))`
-		for _, t := range types {
+		agents := s.BotAgentsEnabled()
+		for _, t := range event.PublicBotTypes() {
+			if t.IsBotAgents() && (!agents || t != event.BotQuotaChanged && t != event.BotWorkWarningChanged) {
+				continue
+			}
 			args = append(args, t)
 		}
+		where = ` AND (type NOT GLOB 'bot.*' OR type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",") + `))`
 	}
 	return s.eventsSince(ctx, where, append(args, limit)...)
 }

@@ -1,0 +1,155 @@
+//go:build darwin || linux
+
+package guestwork
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const fakeInitializeHelper = `#!/bin/sh
+set -eu
+case "$0" in */fake.new/bin/helper) ;; *) exit 3;; esac
+[ "$*" = acp ] && [ "$PWD" = "$HOME" ] && [ -z "${OPENAI_API_KEY:-}" ]
+IFS= read -r request
+case "$request" in
+  *'"method": "initialize"'*'"protocolVersion": 1'*) ;;
+  *) exit 4;;
+esac
+`
+
+const fakeInitializeOK = `printf '%s\n' '{"jsonrpc":"2.0","method":"log","params":{}}' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+`
+
+func fakeNPMInstaller(t *testing.T) (Agent, string, func(string), func(string) ([]byte, error)) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("workstation installer uses Python 3")
+	}
+	dir := t.TempDir()
+	// The actual Guest installer runs the probe with an unprivileged UID.
+	if os.Geteuid() == 0 {
+		for _, p := range []string{filepath.Dir(dir), dir} {
+			if err := os.Chmod(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tools, root := filepath.Join(dir, "fake tools"), filepath.Join(dir, "agent root")
+	if err := os.Mkdir(tools, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const npm = `#!/bin/sh
+set -eu
+[ "$1" = install ] && [ -z "${OPENAI_API_KEY:-}" ]
+while [ "$1" != --prefix ]; do shift; done
+prefix=$2
+case "$prefix" in */fake.new) ;; *) exit 5;; esac
+[ ! -e "$prefix/bin/helper" ]
+mkdir -p "$prefix/bin" "$prefix/lib"
+cp "$(dirname "$0")/helper-source" "$prefix/lib/helper"
+chmod 755 "$prefix/lib/helper"
+ln -s ../lib/helper "$prefix/bin/helper"
+`
+	if err := os.WriteFile(filepath.Join(tools, "npm"), []byte(npm), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OPENAI_API_KEY", "test-only-value-not-for-the-probe")
+	a := Agent{ID: "fake", Check: AgentRoot + "/fake/bin/helper", ACP: []string{AgentRoot + "/fake/bin/helper", "acp"}, npmPackages: []string{"fake@1.0.0"}}
+	fixture := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(tools, "helper-source"), []byte(fakeInitializeHelper+body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(script string) ([]byte, error) {
+		return exec.CommandContext(t.Context(), "/bin/sh", "-c", script).CombinedOutput()
+	}
+	return a, root, fixture, run
+}
+
+func TestNPMInstallProbesStagesPublishesAndChecksBinarySize(t *testing.T) {
+	a, root, fixture, run := fakeNPMInstaller(t)
+	final, stage := filepath.Join(root, a.ID), filepath.Join(root, a.ID+".new")
+	status := func(installed, repair []string) {
+		t.Helper()
+		out, err := run(installStatusCommand(root, []Agent{a}))
+		var got InstallStatus
+		if err != nil || json.Unmarshal(out, &got) != nil || !slices.Equal(got.Installed, installed) || !slices.Equal(got.NeedsReinstall, repair) {
+			t.Fatalf("installation status: %s (%v)", out, err)
+		}
+	}
+	status(nil, nil)
+	for i, helper := range []string{fakeInitializeOK, fakeInitializeOK + "# updated build\n"} {
+		fixture(helper)
+		if out, err := run(a.npmInstall(root, installProbeTimeout)); err != nil {
+			t.Fatalf("install %d: %v\n%s", i, err, out)
+		}
+		if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+			t.Fatalf("stage was not removed: %v", err)
+		}
+		record, err := os.ReadFile(filepath.Join(final, ".sous-binary-size"))
+		if err != nil || string(record) != strconv.Itoa(len(fakeInitializeHelper+helper))+"\n" {
+			t.Fatalf("record did not size the executable behind the link: %q %v", record, err)
+		}
+		status([]string{a.ID}, nil)
+	}
+	if err := os.Truncate(filepath.Join(final, "lib", "helper"), 6); err != nil {
+		t.Fatal(err)
+	}
+	status(nil, []string{a.ID})
+	if err := os.Remove(filepath.Join(final, ".sous-binary-size")); err != nil {
+		t.Fatal(err)
+	}
+	status(nil, []string{a.ID})
+}
+
+func TestNPMInstallRejectedProbeKeepsOriginal(t *testing.T) {
+	a, root, fixture, run := fakeNPMInstaller(t)
+	final, stage := filepath.Join(root, a.ID), filepath.Join(root, a.ID+".new")
+	fixture(fakeInitializeOK)
+	if out, err := run(a.npmInstall(root, installProbeTimeout)); err != nil {
+		t.Fatalf("prepare original install: %v\n%s", err, out)
+	}
+	paths := []string{"lib/helper", ".sous-binary-size"}
+	originals := make([]string, len(paths))
+	for i, p := range paths {
+		b, err := os.ReadFile(filepath.Join(final, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		originals[i] = string(b)
+	}
+	for _, tc := range []struct {
+		name, response, message string
+		timeout                 time.Duration
+	}{
+		{"wrong id", `printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}'`, "响应无效", installProbeTimeout},
+		{"wrong protocol", `printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}'`, "响应无效", installProbeTimeout},
+		{"process exits", "exit 8", "未返回有效响应", installProbeTimeout},
+		{"timeout", "exec sleep 60", "探测超时", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture(tc.response + "\n")
+			if out, err := run(a.npmInstall(root, tc.timeout)); err == nil || !strings.Contains(string(out), tc.message) {
+				t.Fatalf("invalid probe was not refused: %v\n%s", err, out)
+			}
+			if _, err := os.Lstat(stage); !os.IsNotExist(err) {
+				t.Fatalf("failed staging tree was not removed: %v", err)
+			}
+			for i, p := range paths {
+				if b, err := os.ReadFile(filepath.Join(final, p)); err != nil || string(b) != originals[i] {
+					t.Fatalf("failed check changed existing install %s: %v", p, err)
+				}
+			}
+		})
+	}
+}

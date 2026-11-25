@@ -107,7 +107,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     mention: ReactNode
     messages: Message[]
     threadIds: string[]
-    locate?: { id: string; nonce: number }
+    locate?: { id: string; nonce: number; highlightEvent?: boolean }
     content: (item: Item, previous?: Item) => ReactNode
     extra?: ReactNode
     earlier?: ReactNode
@@ -328,18 +328,39 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
   useEffect(() => () => clearHighlight.current(), [])
   useEffect(() => {
     if (!locate) { clearHighlight.current(); return }
-    if (flashedBot.current === locate.nonce || !scroller.current) return
+    const scroll = scroller.current
+    if (flashedBot.current === locate.nonce || !scroll) return
     clearHighlight.current()
-    const el = Array.from(scroller.current.querySelectorAll<HTMLElement>('[data-locate]')).find((n) => n.dataset.locate === locate.id)
-    if (!el) return
-    flashedBot.current = locate.nonce
-    stick.current = false
-    el.focus({ preventScroll: true })
-    el.scrollIntoView?.({ block: 'center', behavior: reducedMotion ? 'instant' : 'smooth' })
-    if (el.classList.contains('bc-location-event')) return
-    el.classList.add('bc-located')
-    const timer = setTimeout(() => el.classList.remove('bc-located'), 1200)
-    clearHighlight.current = () => { clearTimeout(timer); el.classList.remove('bc-located') }
+    const jump = () => {
+      const el = Array.from(scroll.querySelectorAll<HTMLElement>('[data-locate]')).find((n) => n.dataset.locate === locate.id)
+      if (!el) return
+      flashedBot.current = locate.nonce
+      stick.current = false
+      el.focus({ preventScroll: true })
+      const row = el.getBoundingClientRect()
+      const top = scroll.scrollTop + row.top - scroll.getBoundingClientRect().top + (row.height - scroll.clientHeight) / 2
+      scroll.scrollTo({ top, behavior: reducedMotion ? 'instant' : 'smooth' })
+      if (el.classList.contains('bc-location-event') && !locate.highlightEvent) return
+      el.classList.add('bc-located')
+      const timer = setTimeout(() => el.classList.remove('bc-located'), 1200)
+      clearHighlight.current = () => { clearTimeout(timer); el.classList.remove('bc-located') }
+    }
+    // The phone push translates the whole pane. Wait for it without scrolling any ancestor of the timeline.
+    const pane = scroll.closest('.bc-main[data-page]')
+    const style = pane && !reducedMotion ? getComputedStyle(pane) : null
+    if (!pane || style?.animationName !== 'bc-push-in' || style.transform === 'none') { jump(); return }
+    const cleanup = () => {
+      pane.removeEventListener('animationend', settled)
+      pane.removeEventListener('animationcancel', settled)
+    }
+    const settled = (e: Event) => {
+      if (e.target !== pane || (e as AnimationEvent).animationName !== 'bc-push-in') return
+      cleanup()
+      jump()
+    }
+    pane.addEventListener('animationend', settled)
+    pane.addEventListener('animationcancel', settled)
+    return cleanup
   }, [locate, timeline.length, bot?.extra, reducedMotion])
 
   // A minutes reference ([#12], linked as #seq-12): bring the cited message into view and flash it.

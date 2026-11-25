@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // sseEvent is one server-sent event.
@@ -84,9 +85,10 @@ func postStream(ctx context.Context, client *http.Client, url string, headers ma
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
+		receivedAt := time.Now()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		resp.Body.Close()
-		return nil, &APIError{Status: resp.StatusCode, Body: string(b)}
+		return nil, newAPIError(resp, b, receivedAt)
 	}
 	return resp, nil
 }

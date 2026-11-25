@@ -165,6 +165,8 @@ type BotTeamChangedPayload struct {
 	Reason         string `json:"reason"`
 }
 
+const BotTodoReasonStopped = "stopped"
+
 type BotTodoChangedPayload struct {
 	TodoID         string `json:"todo_id"`
 	Kind           string `json:"kind"`
@@ -172,6 +174,8 @@ type BotTodoChangedPayload struct {
 	ConversationID string `json:"conversation_id"`
 	MessageID      string `json:"message_id"`
 	Action         string `json:"action"`
+	ReasonCode     string `json:"reason_code,omitempty"` // Controlled code, never display text.
+	Revision       int64  `json:"revision,omitempty"`    // blocked_work only.
 }
 
 // BotDelegationPayload stores an already validated grant or revision. For a
@@ -242,6 +246,7 @@ type BotInboxProcessedPayload struct {
 var publicBotTypes = []Type{
 	BotChanged, BotConversationChanged, BotMessageCreated, BotMessageReceipt,
 	BotConversationRead, BotMessageDelta, BotTeamChanged, BotTodoChanged, BotTurnState,
+	BotQuotaChanged, BotWorkWarningChanged,
 }
 
 // PublicBotTypes is the allowlist for the live bus and stored event replay.

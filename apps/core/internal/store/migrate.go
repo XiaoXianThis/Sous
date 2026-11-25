@@ -776,6 +776,16 @@ CREATE INDEX auto_work_bot_state ON auto_work(bot_id,state,created_at,id);
 CREATE UNIQUE INDEX auto_work_delegation ON auto_work(delegation_id) WHERE delegation_id IS NOT NULL;
 ALTER TABLE memories ADD COLUMN scope_explicit INTEGER NOT NULL DEFAULT 0 CHECK(scope_explicit IN (0,1));
 `,
+	// 31: persistent bot agent sessions, scheduling, and delivery.
+	botAgentsSchema,
+	// 32: P3 v1.1 delivery journal; v31 projections remain intact.
+	botDeliverySchema,
+	// 33: durable P3 delivery outcomes and interrupt fences.
+	botMessagingSchema,
+	// 34: immutable user merge approvals and atomic one-time consumption.
+	botMergeApprovalSchema,
+	// 35: blocked P3 work todos, with a stable ID and revisioned reason.
+	botBlockedWorkSchema,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never
@@ -811,7 +821,13 @@ func (s *Store) migrate(ctx context.Context, initial *initialSetting) error {
 		return fmt.Errorf("cannot replace the identity of an existing workspace")
 	}
 	for i := int(v); i < len(migrations); i++ {
-		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+		var err error
+		if i+1 == botBlockedWorkSchemaVersion {
+			err = migrateBotBlockedWork(ctx, tx)
+		} else {
+			_, err = tx.ExecContext(ctx, migrations[i])
+		}
+		if err != nil {
 			return fmt.Errorf("migration %d: %w", i+1, err)
 		}
 		if initial != nil && i == 0 {

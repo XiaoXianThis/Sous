@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -190,6 +191,13 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 		}
 		prompt = botchat.RenderData("task:"+j.ID, prompt)
 	}
+	return independentReview(ctx, m, prompt)
+}
+
+func independentReview(ctx context.Context, m Model, prompt string) (bool, string) {
+	if m.Provider == nil {
+		return false, "没有可用的审查模型"
+	}
 	call, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	res, err := m.Provider.Stream(call, provider.Request{Model: m.ID, Effort: m.Effort, MaxTokens: 800, System: reviewSystem, Messages: []provider.Message{provider.Text(provider.RoleUser, prompt)}}, func(provider.Delta) {})
@@ -214,6 +222,100 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 		return false, "审查认为需要你看一下：" + reason
 	}
 	return true, reason
+}
+
+// ReviewProspectiveGitDelivery inspects the exact target-to-result diff,
+// not an earlier review of the helper's own branch. Successful acceptance
+// for this exact tree is a separate trusted runner fact.
+func ReviewProspectiveGitDelivery(ctx context.Context, dir, taskID, goal, acceptance string, m Model, p PreparedDelivery) (hardOK, independentOK bool, reason string) {
+	if err := verifyGitDeliveryTree(ctx, dir, p.ResultOID, p.ResultTreeOID); err != nil {
+		return false, false, "实际合并树不匹配，需重新审查"
+	}
+	diff, err := exactDeliveryDiff(ctx, dir, p.TargetOID, p.ResultOID)
+	if err != nil {
+		return false, false, "无法校验待合并的文件"
+	}
+	blob := func(oid string) ([]byte, error) {
+		size, err := deliveryValue(ctx, dir, "cat-file", "-s", oid)
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.Atoi(size)
+		if err != nil || n < 0 || n > localrun.MaxFile {
+			return nil, fmt.Errorf("review blob exceeds limit")
+		}
+		b, err := deliveryGit(ctx, dir, nil, "cat-file", "blob", oid)
+		if err != nil || len(b) != n {
+			return nil, fmt.Errorf("review blob cannot be verified")
+		}
+		return b, nil
+	}
+	var text strings.Builder
+	tooLarge := false
+	for _, change := range diff {
+		var before, after []byte
+		if change.operation != "added" {
+			before, err = blob(change.old)
+			if err != nil {
+				return false, false, "原始文件无法完整审查"
+			}
+		}
+		if change.operation != "removed" {
+			after, err = blob(change.new)
+			if err != nil {
+				return false, false, "结果文件无法完整审查"
+			}
+		}
+		if change.newMode == "100755" && change.oldMode != change.newMode {
+			return false, false, change.path + " 新增了执行权限"
+		}
+		if why := riskyChange(localrun.Change{Path: change.path, Operation: change.operation}, before, after); why != "" {
+			return false, false, why
+		}
+		if tooLarge {
+			continue
+		}
+		if len(before)+len(after) > 128<<10 || bytes.Count(before, []byte{'\n'}) >= 2000 || bytes.Count(after, []byte{'\n'}) >= 2000 {
+			tooLarge = true
+			continue
+		}
+		fmt.Fprintf(&text, "### %s (%s)\n%s\n", change.path, change.operation, lineDiff(string(before), string(after)))
+		tooLarge = text.Len() > 60<<10
+	}
+	if tooLarge {
+		return true, false, "改动超过独立审查可检查的范围"
+	}
+	prompt := botchat.RenderData("task:"+taskID, "Goal:\n"+clip(goal, 6000)+"\n\nAcceptance criteria:\n"+clip(acceptance, 4000)+"\n\nDiff:\n"+text.String())
+	ok, reason := independentReview(ctx, m, prompt)
+	return true, ok, reason
+}
+
+func ReviewPlainDelivery(ctx context.Context, taskID, goal, acceptance string, m Model, p PlainDeliveryPlan) (hardOK, independentOK bool, reason string) {
+	if len(p.files) == 0 {
+		return false, false, "目录成果无法校验"
+	}
+	var diff strings.Builder
+	tooLarge := false
+	for _, f := range p.files {
+		if why := riskyChange(f.change, f.before, f.after); why != "" {
+			return false, false, why
+		}
+		if tooLarge {
+			continue
+		}
+		if len(f.before)+len(f.after) > 128<<10 || bytes.Count(f.before, []byte{'\n'}) >= 2000 || bytes.Count(f.after, []byte{'\n'}) >= 2000 {
+			tooLarge = true
+			continue
+		}
+		fmt.Fprintf(&diff, "### %s (%s)\n%s\n", f.change.Path, f.change.Operation, lineDiff(string(f.before), string(f.after)))
+		tooLarge = diff.Len() > 60<<10
+	}
+	if tooLarge {
+		return true, false, "改动超过独立审查可检查的范围"
+	}
+	prompt := botchat.RenderData("task:"+taskID, "Goal:\n"+clip(goal, 6000)+"\n\nAcceptance criteria:\n"+clip(acceptance, 4000)+"\n\nDiff:\n"+diff.String())
+	ok, reason := independentReview(ctx, m, prompt)
+	return true, ok, reason
 }
 
 // mergeNow merges a just-finished task before it is reported: the branch

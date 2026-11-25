@@ -168,6 +168,13 @@ func (c *Conn) write(m message) error {
 
 // Call sends a request and waits for its result, decoded into out (may be nil).
 func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
+	return c.call(ctx, method, params, out, nil, false)
+}
+
+func (c *Conn) call(ctx context.Context, method string, params, out any, sent func(), strictReply bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
@@ -190,10 +197,16 @@ func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
 		c.mu.Unlock()
 		return err
 	}
+	if sent != nil {
+		sent()
+	}
 	select {
 	case m, ok := <-ch:
 		if !ok {
 			return fmt.Errorf("acp: connection closed during %s: %w", method, c.Err())
+		}
+		if strictReply && (m.JSONRPC != "2.0" || (m.Error == nil) == (len(m.Result) == 0)) {
+			return errors.New("invalid ACP reply")
 		}
 		if m.Error != nil {
 			return m.Error

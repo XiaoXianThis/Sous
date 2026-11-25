@@ -25,6 +25,7 @@ type Served struct {
 	ContentType string
 	Body        []byte
 	Usage       Usage
+	Upstream    *UpstreamError `json:"-"` // host-side metadata, not part of the wire response
 }
 
 // ServeLimits bound a translated request.
@@ -338,15 +339,10 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 }
 
 func upstreamError(err error) Served {
-	msg := err.Error()
-	if len(msg) > 600 {
-		msg = msg[:600]
-	}
-	status := 502
-	if strings.Contains(msg, "429") || strings.Contains(strings.ToLower(msg), "rate") {
-		status = 429
-	}
-	return errorServed(status, "upstream_error", "model request failed: "+msg)
+	status, msg, upstream := upstreamFailure(err)
+	s := errorServed(status, "upstream_error", msg)
+	s.Upstream = upstream
+	return s
 }
 
 // ---- Chat Completions ----

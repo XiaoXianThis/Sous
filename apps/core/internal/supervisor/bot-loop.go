@@ -37,6 +37,10 @@ const (
 type BotOptions struct {
 	BindingVersion string
 	Tools          BotTools
+	// AgentTools publishes and revalidates the separately gated lead → agent tools.
+	AgentTools BotTools
+	// AgentSummaries runs a background refresh loop and returns on cancellation.
+	AgentSummaries func(context.Context, *Supervisor)
 	// Inbox defaults to the D router on this supervisor's log and clock.
 	Inbox BotInbox
 	// Permissions resolves effective policy from the bot row and in-memory
@@ -200,6 +204,13 @@ func (b botWork) context() BotTurnContext {
 }
 
 func (s *Supervisor) startBots(ctx context.Context) {
+	if refresh := s.opt.Bot.AgentSummaries; refresh != nil && s.opt.Log.Store.BotAgentsEnabled() {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			refresh(ctx, s)
+		}()
+	}
 	s.botWake = make(chan struct{}, 1)
 	s.botTimers = map[string]*time.Timer{}
 	s.unlisten = s.opt.Log.Listen(func(ev event.Event) {
@@ -895,7 +906,9 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 				return "", ordinal, nil
 			}
 			origin := "tool"
-			if botchat.ToolAllowed(botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode), call.Name) {
+			role, mode := botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode)
+			if botchat.ToolAllowed(role, mode, call.Name) || s.agentToolName(role, mode, call.Name) &&
+				slices.ContainsFunc(b.req.Tools, func(t provider.ToolSpec) bool { return t.Name == call.Name }) {
 				origin += ":" + call.Name
 			}
 			r := &provider.ToolResult{CallID: call.ID, IsError: result.IsError, Content: botchat.RenderData(origin, result.Content)}
@@ -1007,7 +1020,13 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 		}
 		var refusal string
 		role, mode := botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode)
-		if !botchat.ToolAllowed(role, mode, call.Name) || !slices.ContainsFunc(b.req.Tools, func(t provider.ToolSpec) bool { return t.Name == call.Name }) {
+		adapter := s.opt.Bot.Tools
+		p2 := botchat.ToolAllowed(role, mode, call.Name)
+		p3 := s.agentToolName(role, mode, call.Name)
+		if p3 {
+			adapter = s.opt.Bot.AgentTools
+		}
+		if (!p2 && !p3) || !slices.ContainsFunc(b.req.Tools, func(t provider.ToolSpec) bool { return t.Name == call.Name }) {
 			refusal = "tool_not_allowed"
 		} else if call.Name == "stay_silent" && !silent || call.Name == "ask" && asked || count > maxSameCall {
 			refusal = "tool_limit"
@@ -1015,7 +1034,7 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 			if err := botchat.ValidateRetainedArgs(botTimeSpec().Schema, call.Args); err != nil {
 				refusal = "invalid_arguments"
 			}
-		} else if slices.ContainsFunc(botchat.ToolSpecs(role, mode), func(t botchat.ToolSpec) bool { return t.Name == call.Name }) {
+		} else if !p3 && slices.ContainsFunc(botchat.ToolSpecs(role, mode), func(t botchat.ToolSpec) bool { return t.Name == call.Name }) {
 			if _, err := botchat.ParseTool(role, mode, call.Name, call.Args, s.opt.Now()); err != nil {
 				refusal = "invalid_arguments"
 			}
@@ -1024,13 +1043,13 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 		stepKey := BotStepKey{b.conv.ID, b.turn.TurnNo, ordinal}
 		if refusal == "" && call.Name != "stay_silent" && call.Name != "current_time" {
 			var denied error
-			switch checker, ok := s.opt.Bot.Tools.(BotReplayChecker); {
-			case s.opt.Bot.Tools == nil:
+			switch checker, ok := adapter.(BotReplayChecker); {
+			case adapter == nil:
 				denied = botchat.ErrDenied
 			case ok && replay && old.State == "committed":
 				denied = checker.CheckReplay(ctx, w, tc, stepKey, call)
 			default:
-				denied = s.opt.Bot.Tools.Check(ctx, w, tc, call)
+				denied = adapter.Check(ctx, w, tc, call)
 			}
 			if denied != nil {
 				refusal = "tool_denied"
@@ -1040,7 +1059,7 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 		switch {
 		case replay && old.State == "intended":
 			p.State = "uncertain"
-			if reconciler, ok := s.opt.Bot.Tools.(BotEffectReconciler); ok && refusal == "" {
+			if reconciler, ok := adapter.(BotEffectReconciler); ok && refusal == "" {
 				out, found, err := reconciler.Reconcile(ctx, w, tc, stepKey, call, old.EffectRef)
 				if err != nil {
 					return err
@@ -1073,7 +1092,7 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 			case "current_time":
 				result.Content = s.opt.Now().Format(time.RFC3339)
 			default:
-				out, err := s.opt.Bot.Tools.Execute(ctx, w, tc, stepKey, call)
+				out, err := adapter.Execute(ctx, w, tc, stepKey, call)
 				if err != nil {
 					return err
 				}
@@ -1202,7 +1221,26 @@ func (s *Supervisor) botSpecs(ctx context.Context, bot store.Bot, p botchat.BotP
 			out = append(out, spec)
 		}
 	}
+	if s.agentToolsEnabled(role, mode) {
+		specs, err := s.opt.Bot.AgentTools.Specs(ctx, bot, mode)
+		if err != nil {
+			return nil, err
+		}
+		for _, spec := range specs {
+			if s.agentToolName(role, mode, spec.Name) && !slices.ContainsFunc(out, func(t provider.ToolSpec) bool { return t.Name == spec.Name }) {
+				out = append(out, spec)
+			}
+		}
+	}
 	return out, nil
+}
+
+func (s *Supervisor) agentToolsEnabled(role botchat.Role, mode botchat.TurnMode) bool {
+	return role == botchat.RoleLead && mode == botchat.ModeChat && s.opt.Bot.AgentTools != nil && s.opt.Log.Store.BotAgentsEnabled()
+}
+
+func (s *Supervisor) agentToolName(role botchat.Role, mode botchat.TurnMode, name string) bool {
+	return s.agentToolsEnabled(role, mode) && slices.Contains(botchat.P3ToolNames(), name)
 }
 
 func botTimeSpec() provider.ToolSpec {

@@ -72,16 +72,22 @@ type Service struct {
 	// Model resolves the helper's model at run time. Without it, only
 	// tasks submitted with an explicit model (Submit) can run.
 	Model func() (Model, bool)
-	// Slots overrides the number of tasks that run at once.
+	// Slots overrides the number of execution and verification jobs that run at once.
 	Slots int
 	// runner is replaced in tests.
 	runner func(ctx context.Context, j job, g grant, m Model) (*guestwork.Result, error)
 
-	wake     chan struct{}
-	mu       sync.Mutex
-	models   map[string]Model
-	running  map[string]context.CancelFunc
-	occupied map[string]struct{} // workstation project keys held until their worker returns
+	wake          chan struct{}
+	mu            sync.Mutex
+	models        map[string]Model
+	running       map[string]context.CancelFunc
+	occupied      map[string]legacyOccupant   // workstation project keys held until their worker returns
+	verifications int                         // machine slots without a project, pool or bot reservation
+	machineFreed  chan struct{}               // closed under mu when a local machine slot is returned
+	agentDispatch map[string]string           // task -> lease, held until its P3 dispatch returns
+	agentStopping map[string]agentStopAttempt // task -> active stop or proof retry
+	agents        *agentScheduleHooks         // nil until the P3 queue and runtime are both wired
+	runStarted    bool                        // installation closes permanently when Run starts
 
 	// Helper agents in the workstation (helpers.go).
 	keyMu     sync.Mutex
@@ -93,11 +99,15 @@ type Service struct {
 
 func New(log *eventlog.Log, cfg Config) *Service {
 	s := &Service{cfg: cfg, log: log, wake: make(chan struct{}, 1), models: map[string]Model{}, running: map[string]context.CancelFunc{},
-		occupied: map[string]struct{}{}, jobs: map[string]*agentJob{}, logins: map[string]*loginSession{}}
+		occupied: map[string]legacyOccupant{}, machineFreed: make(chan struct{}), agentDispatch: map[string]string{}, agentStopping: map[string]agentStopAttempt{},
+		jobs: map[string]*agentJob{}, logins: map[string]*loginSession{}}
 	s.Identity = func() string { return "" }
 	s.runner = s.execute
+	workstationDefaultSlots() // warm the host memory probe outside any writer
 	return s
 }
+
+var workstationDefaultSlots = sync.OnceValue(DefaultSlots)
 
 // DefaultSlots is how many helpers may run at once on this computer:
 // min(4, CPUs/2, (RAM GB - 8)/4), at least 1.
@@ -395,20 +405,21 @@ func (s *Service) Submit(ctx context.Context, in Intent, m Model) (string, error
 
 type job struct {
 	ID, Project, Thread, Topic, Title, Goal, Acceptance, Verify, Kind, Helper, Epoch, Model, State string
-	Bot, Delegation, Policy                                                                        string
+	Bot, Delegation, Policy, Protocol, Reason                                                      string
+	agent                                                                                          agentClaim
 }
 
-const jobCols = `id,project_id,thread_id,topic_id,title,goal,acceptance,verify,kind,helper,epoch,model,state,COALESCE(bot_id,''),COALESCE(delegation_id,''),bot_policy`
+const jobCols = `id,project_id,thread_id,topic_id,title,goal,acceptance,verify,kind,helper,epoch,model,state,COALESCE(bot_id,''),COALESCE(delegation_id,''),bot_policy,execution_protocol,reason`
 
 func readJob(row interface{ Scan(...any) error }) (j job, err error) {
-	err = row.Scan(&j.ID, &j.Project, &j.Thread, &j.Topic, &j.Title, &j.Goal, &j.Acceptance, &j.Verify, &j.Kind, &j.Helper, &j.Epoch, &j.Model, &j.State, &j.Bot, &j.Delegation, &j.Policy)
+	err = row.Scan(&j.ID, &j.Project, &j.Thread, &j.Topic, &j.Title, &j.Goal, &j.Acceptance, &j.Verify, &j.Kind, &j.Helper, &j.Epoch, &j.Model, &j.State, &j.Bot, &j.Delegation, &j.Policy, &j.Protocol, &j.Reason)
 	return
 }
 
 // Recover runs before accepting work. A task that was running when the app
 // stopped is not re-sent: it may already have had effects.
 func (s *Service) Recover(ctx context.Context) error {
-	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE state='running' AND (? OR delegation_id IS NULL)`, s.bot.enabled())
+	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE state='running' AND execution_protocol='' AND (? OR delegation_id IS NULL)`, s.bot.enabled())
 	if err != nil {
 		return err
 	}
@@ -433,24 +444,69 @@ func (s *Service) Recover(ctx context.Context) error {
 	return nil
 }
 
-// Run schedules tasks until ctx ends, running up to Slots at once.
+// Run is the only dispatch loop for both legacy work and P3 starts or resumes.
 func (s *Service) Run(ctx context.Context) {
-	if s.bot.enabled() {
+	s.mu.Lock()
+	if s.runStarted {
+		s.mu.Unlock()
+		return
+	}
+	s.runStarted = true
+	s.mu.Unlock()
+	agentEnabled := s.agents != nil && s.log.Store.BotAgentsEnabled()
+	if agentEnabled && !s.agents.complete() {
+		slog.Warn("auto-work: incomplete agent scheduler wiring")
+		return
+	}
+	// Verification can outlive the previous service even if P3 is no longer
+	// installed. Fence it before either dispatch path or the startup signal.
+	if err := s.FenceAgentVerifications(ctx); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("auto-work: verification runtime recovery not confirmed", "err", err)
+		}
+		return
+	}
+	if s.bot.enabled() || agentEnabled {
 		defer s.log.Listen(func(ev event.Event) {
 			switch ev.Type {
-			case event.BotAutoWorkAssigned, event.BotChanged, event.BotDelegationPut:
+			case event.BotAutoWorkAssigned, event.BotChanged, event.BotDelegationPut, event.BotTeamChanged, event.BotQuotaChanged, event.BotAgentLeaseReleased:
 				s.poke()
 			}
 		})()
 	}
-	if err := s.recoverRuntime(ctx); err != nil && ctx.Err() == nil {
-		slog.Warn("auto-work: runtime recovery not confirmed")
+	if agentEnabled {
+		if err := s.agents.fenceStartup(ctx); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("auto-work: agent runtime recovery not confirmed")
+			}
+			return
+		}
+		if err := s.reconcileStartupAnchors(ctx); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("auto-work: cannot reconcile interruption anchors", "err", err)
+			}
+			return
+		}
+		if s.agents.startupReady != nil {
+			s.agents.startupReady()
+		}
+	} else {
+		live, err := s.log.Store.ActiveResourceLeases(ctx)
+		var sessions bool
+		if err == nil && len(live) == 0 {
+			sessions, err = s.hasUnsettledAgentSession(ctx)
+		}
+		if err != nil || len(live) != 0 || sessions {
+			if ctx.Err() == nil {
+				slog.Warn("auto-work: agent sessions require recovery before dispatch")
+			}
+			return // The legacy VM stop cannot fence surviving P3 sessions.
+		}
+		if err := s.recoverRuntime(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("auto-work: runtime recovery not confirmed")
+		}
 	}
-	slots := s.Slots
-	if slots <= 0 {
-		slots = DefaultSlots()
-	}
-	sem := make(chan struct{}, slots)
+	slots := s.machineSlots()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	tick := time.NewTicker(5 * time.Second)
@@ -459,56 +515,117 @@ func (s *Service) Run(ctx context.Context) {
 		if err := s.releaseDeps(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("auto-work: dependency check failed", "err", err)
 		}
-		for ctx.Err() == nil {
-			select {
-			case sem <- struct{}{}:
-			default:
-				goto wait
+		if agentEnabled {
+			targets, err := s.collectAgentStops(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("auto-work: cannot reconcile stopped agents", "err", err)
+				}
+				// Fail closed until the ownership snapshot can be read. Do not
+				// spin on wake events while the store or runtime is unavailable.
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					continue
+				}
 			}
+			for _, target := range targets {
+				wg.Go(func() {
+					err := s.stopAgentRuntime(ctx, target)
+					s.finishAgentStop(target, err)
+					if err != nil {
+						slog.Warn("auto-work: stopped agent did not settle; resources retained", "task", target.taskID())
+					}
+				})
+			}
+		}
+		var retryAt time.Time
+		for ctx.Err() == nil {
 			task, cancel := context.WithCancel(ctx)
-			j, err := s.claim(ctx, cancel)
+			j, err := s.claimWork(ctx, cancel, slots)
 			if err != nil {
 				cancel()
-				<-sem
-				if !errors.Is(err, sql.ErrNoRows) {
+				if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
 					slog.Warn("auto-work: cannot read queue", "err", err)
 				}
+				retryAt = j.agent.wakeAt
 				break
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
+				defer cancel()
+				if j.agent.lease.ID != "" {
+					// Only a host pause/exit observation may release this lease.
+					if err := s.runAgentClaim(task, j.agent); err != nil && ctx.Err() == nil {
+						slog.Warn("auto-work: agent dispatch did not settle", "task", j.agent.lease.TaskID, "err", err)
+					}
+					return
+				}
 				defer func() {
-					cancel()
 					s.mu.Lock()
 					delete(s.running, j.ID)
 					delete(s.occupied, projectKeyOf(j.Project))
+					s.signalMachineFreed()
 					s.mu.Unlock()
-					<-sem
-					s.poke()
 				}()
 				if err := s.handle(ctx, task, j); err != nil && ctx.Err() == nil {
 					slog.Warn("auto-work: result transaction failed", "task", j.ID, "err", err)
 				}
-			}()
+			})
 		}
-	wait:
+		var quotaTimer *time.Timer
+		var quotaWake <-chan time.Time
+		if !retryAt.IsZero() {
+			quotaTimer = time.NewTimer(time.Until(retryAt))
+			quotaWake = quotaTimer.C
+		}
 		select {
 		case <-ctx.Done():
-			return
 		case <-s.wake:
-		case <-tick.C:
+		case <-tick.C: // Legacy dependency polling, not a quota retry.
+		case <-quotaWake:
+		}
+		if quotaTimer != nil {
+			quotaTimer.Stop()
+		}
+		if ctx.Err() != nil {
+			return
 		}
 	}
 }
 
-// claim reserves the copy for the oldest queued task that can run. A
-// cancelled task can still hold its copy while its worker is shutting down.
 func (s *Service) claim(ctx context.Context, cancel context.CancelFunc) (job, error) {
+	return s.claimWork(ctx, cancel, s.machineSlots())
+}
+
+// A cancelled worker still occupies its machine and project until it stops.
+func (s *Service) claimWork(ctx context.Context, cancel context.CancelFunc, slots int) (job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	live, err := s.log.Store.ActiveResourceLeases(ctx)
+	if err != nil {
+		return job{}, err
+	}
+	if s.machineUsage(live) >= slots {
+		return job{}, sql.ErrNoRows
+	}
+	busy := make(map[string]bool)
+	for _, l := range live {
+		if l.Kind == store.WorkExecution {
+			busy[projectKeyOf(l.ProjectID)] = true
+		}
+	}
+	var agent agentClaim
+	agentEnabled := s.agents != nil && s.log.Store.BotAgentsEnabled()
+	if agentEnabled {
+		agent, err = s.claimAgent(ctx, slots-s.verifications)
+		if err != nil || agent.lease.ID != "" {
+			return job{agent: agent}, err
+		}
+	}
 	for {
-		j, err := s.nextQueued(ctx)
+		j, err := s.nextQueued(ctx, busy)
+		j.agent.wakeAt = agent.wakeAt
 		if err != nil {
 			return j, err
 		}
@@ -518,8 +635,27 @@ func (s *Service) claim(ctx context.Context, cancel context.CancelFunc) (job, er
 			}
 			continue
 		}
-		if err := s.transition(ctx, j, StateRunning, "正在准备安全环境", nil); err != nil {
-			return j, err
+		if !agentEnabled {
+			if err := s.transition(ctx, j, StateRunning, "正在准备安全环境", nil); err != nil {
+				return j, err
+			}
+		} else {
+			var conflict bool
+			_, err := s.log.Write(ctx, func(w *store.Writer) error {
+				var e error
+				conflict, e = s.agents.legacyConflict(ctx, w, j.Project)
+				if e != nil || conflict {
+					return e
+				}
+				return s.writeWorkState(ctx, w, j, StateRunning, "正在准备安全环境", nil, false)
+			})
+			if err != nil {
+				return j, err
+			}
+			if conflict {
+				busy[projectKeyOf(j.Project)] = true
+				continue
+			}
 		}
 		// A concurrent revocation may have interrupted the transition.
 		if j.Delegation != "" {
@@ -531,15 +667,18 @@ func (s *Service) claim(ctx context.Context, cancel context.CancelFunc) (job, er
 			}
 		}
 		j.State = StateRunning
-		s.occupied[projectKeyOf(j.Project)] = struct{}{}
+		s.occupied[projectKeyOf(j.Project)] = legacyOccupant{taskID: j.ID, botID: j.Bot, projectID: j.Project}
 		s.running[j.ID] = cancel
 		return j, nil
 	}
 }
 
 // nextQueued runs under s.mu. Close the rows before claim writes a transition.
-func (s *Service) nextQueued(ctx context.Context) (job, error) {
-	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE state='queued' AND (? OR delegation_id IS NULL) ORDER BY created_at,id`, s.bot.enabled())
+func (s *Service) nextQueued(ctx context.Context, agentProjects map[string]bool) (job, error) {
+	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+` FROM auto_work a
+	 WHERE state='queued' AND execution_protocol='' AND (? OR delegation_id IS NULL)
+	 AND NOT EXISTS(SELECT 1 FROM auto_work p WHERE p.execution_protocol=? AND p.state='running' AND p.project_id=a.project_id)
+	 ORDER BY created_at,id`, s.bot.enabled(), store.BotAgentWorkProtocol)
 	if err != nil {
 		return job{}, err
 	}
@@ -549,7 +688,8 @@ func (s *Service) nextQueued(ctx context.Context) (job, error) {
 		if err != nil {
 			return j, err
 		}
-		if _, busy := s.occupied[projectKeyOf(j.Project)]; !busy {
+		key := projectKeyOf(j.Project)
+		if _, busy := s.occupied[key]; !busy && !agentProjects[key] {
 			return j, nil
 		}
 	}
@@ -562,7 +702,7 @@ func (s *Service) nextQueued(ctx context.Context) (job, error) {
 // releaseDeps queues tasks whose dependencies are all done, and blocks
 // those with a failed dependency.
 func (s *Service) releaseDeps(ctx context.Context) error {
-	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+`,depends_on FROM auto_work WHERE state='waiting_deps' AND (? OR delegation_id IS NULL)`, s.bot.enabled())
+	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT `+jobCols+`,depends_on FROM auto_work WHERE state='waiting_deps' AND execution_protocol='' AND (? OR delegation_id IS NULL)`, s.bot.enabled())
 	if err != nil {
 		return err
 	}
@@ -574,7 +714,7 @@ func (s *Service) releaseDeps(ctx context.Context) error {
 	for rows.Next() {
 		var j job
 		var raw string
-		if err := rows.Scan(&j.ID, &j.Project, &j.Thread, &j.Topic, &j.Title, &j.Goal, &j.Acceptance, &j.Verify, &j.Kind, &j.Helper, &j.Epoch, &j.Model, &j.State, &j.Bot, &j.Delegation, &j.Policy, &raw); err != nil {
+		if err := rows.Scan(&j.ID, &j.Project, &j.Thread, &j.Topic, &j.Title, &j.Goal, &j.Acceptance, &j.Verify, &j.Kind, &j.Helper, &j.Epoch, &j.Model, &j.State, &j.Bot, &j.Delegation, &j.Policy, &j.Protocol, &j.Reason, &raw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -639,6 +779,9 @@ func (s *Service) Confirm(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if j.Protocol != "" {
+		return errors.New("此任务须通过子助手会话确认")
+	}
 	if j.State != StateAwaitingConfirm {
 		return errors.New("这个任务不需要确认")
 	}
@@ -658,6 +801,9 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 	j, err := s.job(ctx, id)
 	if err != nil {
 		return err
+	}
+	if j.Protocol != "" {
+		return errors.New("此任务须通过子助手会话停止")
 	}
 	switch j.State {
 	case StateRunning:
@@ -934,10 +1080,6 @@ func (s *Service) finishWork(ctx context.Context, j job, state, reason string, r
 
 func (s *Service) writeWorkState(ctx context.Context, w *store.Writer, j job, state, reason string, result *guestwork.Result, needsReview bool) error {
 	tx := w.Tx()
-	var from string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=?`, j.ID).Scan(&from); err != nil {
-		return err
-	}
 	if state == StateRunning || j.Delegation == "" && (state == StateDone || state == StateFailed && result != nil) {
 		var valid bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_work_grants g JOIN tasks t ON t.project_id=g.project_id JOIN projects p ON p.id=t.project_id WHERE t.id=? AND p.archived_at=0 AND g.epoch=? AND t.status IN ('planned','running'))`, j.ID, j.Epoch).Scan(&valid); err != nil {
@@ -951,6 +1093,17 @@ func (s *Service) writeWorkState(ctx context.Context, w *store.Writer, j job, st
 			reason = "项目或授权已变化，这次没有交付成果。"
 			result = nil
 		}
+	}
+	return s.persistWorkState(ctx, w, j, state, reason, result, needsReview)
+}
+
+// persistWorkState projects a transition already authorized by its P2 or P3
+// entry point. The task status, notification and to-do use the same writer.
+func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, state, reason string, result *guestwork.Result, needsReview bool) error {
+	tx := w.Tx()
+	var from, statusReason string
+	if err := tx.QueryRowContext(ctx, `SELECT status,status_reason FROM tasks WHERE id=?`, j.ID).Scan(&from, &statusReason); err != nil {
+		return err
 	}
 	var blob []byte
 	if result != nil {
@@ -974,7 +1127,8 @@ func (s *Service) writeWorkState(ctx context.Context, w *store.Writer, j job, st
 	case StateCancelled:
 		to = event.TaskCancelled
 	}
-	if from != event.TaskCancelled && from != to {
+	refreshBlockReason := j.Protocol == store.BotAgentWorkProtocol && state == StateBlocked && statusReason != reason
+	if from != event.TaskCancelled && (from != to || refreshBlockReason) {
 		ev := event.New(event.TaskStatus, event.ActorSupervisor, j.Thread, event.TaskStatusPayload{From: from, To: to, Reason: reason})
 		ev.TaskID = j.ID
 		if _, err := w.Append(ev); err != nil {

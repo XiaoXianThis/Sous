@@ -20,7 +20,7 @@ import type { Attachment, Mention, Message } from '../lib/types'
 import ApprovalCard from './ApprovalCard'
 import AutoProjectStatus from './AutoProjectStatus'
 import { helperLabel, type TeamTask } from '../lib/bot-scene'
-import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, Ring } from './BotParts'
+import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, ResultFileCount, Ring } from './BotParts'
 import ChatView from './ChatView'
 import Icon from './Icon'
 import Markdown from './Markdown'
@@ -47,7 +47,7 @@ interface Props {
   onLocate: (id: string) => void
   plans: Plan[]
   todos: Todo[]
-  locate?: { id: string; nonce: number }
+  locate?: { id: string; nonce: number; highlightEvent?: boolean }
   focusInput: number
   backLabel: string
 }
@@ -80,7 +80,7 @@ export default function ChatPanel(props: Props) {
   const page = bots.messages[remoteId]
   const live = bots.live[remoteId]
   const stored = page?.messages ?? []
-  const todoByMessage = new Map(todos.flatMap(({ remote: todo }) => todo ? [[todo.message_id, todo] as const] : []))
+  const todoByMessage = new Map(todos.flatMap(({ remote: todo }) => todo?.message_id ? [[todo.message_id, todo] as const] : []))
   const resultsBot = remote && stored.some((m) => botResultTaskId(m, todoByMessage.get(m.id))) ? remote.bot_id : undefined
   const resultItems = resultsBot ? bots.teamsWithResults[resultsBot]?.items ?? [] : []
   const timelineItems = stored.map(toTimelineMessage)
@@ -224,7 +224,7 @@ export default function ChatPanel(props: Props) {
     : limit === undefined ? c.running || '' : `${c.running}/${limit}`
   const unread = remote?.unread_count ?? 0
   const teamItem = remote?.kind === 'agent' ? tasks.find((t) => t.conversationId === remote.id || t.id === remote.subject_id) : undefined
-  const threadStatus = threadAgent ? { ...teamItem, state: threadAgent.state, phase: threadAgent.phase ?? teamItem?.phase } : teamItem
+  const threadStatus = threadAgent ? { ...teamItem, state: threadAgent.state, phase: threadAgent.phase ?? teamItem?.phase, idleSince: threadAgent.idle_since ?? teamItem?.idleSince } : teamItem
   const askDeadline = [...todoByMessage.values()].find((t) => t.kind === 'ask' && t.conversation_id === remoteId)?.deadline
   const resultId = threadAgent?.result_task_id
   const heading = agentThread ? <header className="bc-bar bc-chat-header">
@@ -363,7 +363,8 @@ export default function ChatPanel(props: Props) {
             <BotTimelineMessage key={item.message.id} message={item.message} remote={m} sender={bots.bots[m?.from.slice(4) ?? live?.from.slice(4) ?? ''] ?? c.bot}
               names={bots.bots} teamItem={teamItem} grouped={grouped}
               answer={m && stored.find((r) => r.from === 'user' && r.reply_to_id === m.id)?.body}
-              readOnly={readOnly || (agentThread && !writableAgent(threadAgent))} todo={todo} result={taskId ? resultItems.find((item) => item.task_id === taskId) : undefined}
+              readOnly={readOnly || (agentThread && !writableAgent(threadAgent))} todo={todo} stopped={m && bots.stoppedAsks[remoteId]?.has(m.id)}
+              result={taskId ? resultItems.find((item) => item.task_id === taskId) : undefined}
               warnings={warnings} onReply={m ? (text) => sendRemote(text, [], [], undefined, m) : undefined} onPlan={onPlan} onApprove={approve}
               onJump={onJump} supervisorMain={supervisorMain} onResult={onResult} onAccess={onAccess} />
             {m && warnings.filter((warning) => warning.anchor_message_id === m.id).map((warning) => <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}
@@ -379,7 +380,7 @@ export default function ChatPanel(props: Props) {
             <HelperStrip task={t} onTask={onTask} />
             {finished && <BotMessageRow name={c.name} supervisor={supervisor}><article className="bc-card bc-message-card">
               <strong className="bc-inline"><Icon name="report-solid" size={16} />{t.title}</strong>
-              {t.changes !== undefined && <span className="bc-mono">{t.changes} 文件</span>}
+              {t.changes !== undefined && <ResultFileCount count={t.changes} />}
               {t.summary && <div className="line-clamp-2"><Markdown text={t.summary} /></div>}
               <div className="bc-actions"><span className="bc-grow">{t.state === 'merged' && <span className="bc-pill">已合并</span>}</span><button type="button" className="bc-btn" onClick={() => onResult(t.id)}>详情</button></div>
             </article></BotMessageRow>}

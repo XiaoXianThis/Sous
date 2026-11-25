@@ -8,6 +8,8 @@
 
 Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `wok ls core` shows the result.
 
+- `go.mod` 保留最低版本 `go 1.26.0`，指定工具链 `go1.26.11`。Go 1.26.0 在 Darwin arm64 上跑 `-race` 时，`forkExec` 的子进程可能在 `exec` 前卡在 ThreadSanitizer；补丁版不再对 fork 后调用的 Darwin 原始系统调用做竞态插桩。
+
 | task | command | windows |
 |---|---|---|
 | install | go mod download | |
@@ -96,3 +98,4 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 - 系统图在 `internal/sysmap`：新事件类型必须加入 `EventGroups`，新帧必须加入 `FrameDown` 或 `FrameUp`，否则测试失败；新模块加入 `Modules` 并注册快速探针，探针不得执行慢操作。`eventlog.Write` 用 `sysmap.Callers` 同时记下写入方和直接调用它的模块（`call <类型>` 记录，系统页画成两个模块之间的箭头）；新加包时在 `moduleOf` 里归到一个模块，调用栈查找的停止点见 `callersOf` 和它的测试。HTTP 请求的记录按路径带上对话、任务或 Run（`refsOfPath`），机器帧带上 Run 的任务和对话。
 
 - 本机助手（决策 0037，`docs/api/core-desktop-auto-work.md`）：一台常驻工作机（`localrun/workstation_darwin_arm64.go`，运行时目录 `SOUS_HOME/vm`），每个项目一个 Linux 用户；项目副本由宿主 APFS 克隆同步（`localrun/projectcopy_darwin.go`），宿主不跟随副本里的链接、不在副本上运行 git。助手登记在 `guestwork/agents.go`（第一批 7 个，版本固定，新增时实测安装和 ACP 握手），Guest 驱动 `cmd/sous-execution-agent` 用 `internal/acp` 驱动它们；`sous` 来源经 `provider.ServeHTTPBody` 转发（含 Anthropic Messages，`provider/messages_server.go`）。设置、Key、安装和登录会话在 `autowork/helpers.go`（`/api/v1/helpers*`），独立审查和硬规则在 `autowork/review.go`；负责人没有合并工具。`sous-sandbox ws status|install|uninstall|login|stop` 供 Hub 调用。真实环境测试：`localrun` 的 `TestLiveWorkstation`、`autowork` 的 `TestLiveHelperInRealGuest`（`SOUS_TEST_LIVE_CODEX=scripted` 不需要真实模型）。
+- P3 Guest 的独立 `sous-execution-agent --session` 入口使用 `internal/guestwork.SessionPeer`；`--guest-mcp` 是 ACP 自举的私有 stdio shim，不复用旧 `sous mcp`。帧契约、能力登记及调用约定见 [P3 Guest 帧协议](../../work/specs/bot-chat/p3-guest-protocol.md)。无参数入口保持旧协议。

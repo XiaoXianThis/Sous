@@ -180,18 +180,14 @@ func serveMessages(ctx context.Context, p Provider, model, effort string, body [
 	}
 	res, err := p.Stream(ctx, Request{Model: model, Effort: effort, System: strings.TrimSpace(strings.Join([]string{blockText(in.System), extra}, "\n\n")), Messages: msgs, Tools: tools, MaxTokens: max}, func(Delta) {})
 	if err != nil {
-		s := upstreamError(err)
-		var e struct {
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(s.Body, &e)
+		status, msg, upstream := upstreamFailure(err)
 		kind := "api_error"
-		if s.Status == 429 {
+		if status == 429 {
 			kind = "rate_limit_error"
 		}
-		return anthropicError(s.Status, kind, e.Error.Message)
+		s := anthropicError(status, kind, msg)
+		s.Upstream = upstream
+		return s
 	}
 	id := "msg_" + ids.New()
 	var content []map[string]any

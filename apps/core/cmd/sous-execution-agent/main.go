@@ -20,10 +20,25 @@ import (
 )
 
 func main() {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" || len(os.Args) != 1 {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" {
 		os.Exit(2)
 	}
-	if err := loop(guestwork.Scanner(os.Stdin), os.Stdout); err != nil {
+	var err error
+	switch {
+	case len(os.Args) == 1:
+		err = loop(guestwork.Scanner(os.Stdin), os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "--session":
+		peer := guestwork.NewSessionPeer(guestwork.GuestSide, os.Stdin, os.Stdout, func() {
+			_ = os.Stdin.Close()
+			_ = os.Stdout.Close()
+		})
+		err = serveSession(context.Background(), peer)
+	case len(os.Args) == 2 && os.Args[1] == "--guest-mcp":
+		err = runGuestMCP(context.Background())
+	default:
+		os.Exit(2)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "isolated agent: no valid completion")
 		os.Exit(1)
 	}

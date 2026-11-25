@@ -180,17 +180,11 @@ func runWS(ctx context.Context, args []string) error {
 	defer s.Close()
 	switch cmd {
 	case "status":
-		installed, err := s.Installed(ctx)
+		status, err := s.Installed(ctx)
 		if err != nil {
 			return err
 		}
-		list := []string{}
-		for _, a := range guestwork.Agents {
-			if installed[a.ID] {
-				list = append(list, a.ID)
-			}
-		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"installed": list})
+		return json.NewEncoder(os.Stdout).Encode(status)
 	case "install", "uninstall":
 		return s.Install(ctx, id, cmd == "uninstall", os.Stdout)
 	case "login":

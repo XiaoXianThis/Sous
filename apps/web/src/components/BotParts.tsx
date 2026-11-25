@@ -57,6 +57,10 @@ export function EventLine({ children }: { children: ReactNode }) {
   return <div className="bc-event bc-fine">{children}</div>
 }
 
+export function ResultFileCount({ count }: { count: number }) {
+  return <span className="bc-file-count"><span className="bc-mono">{count}</span> 文件</span>
+}
+
 interface BotSender {
   name: string
   supervisor?: boolean
@@ -125,7 +129,7 @@ export function BotMessage({ message: m, messages, name, supervisor, grouped, pl
   return <div className={`bc-message-wrap bc-location-${position}`} data-locate={m.id} data-seq={m.seq} tabIndex={-1}>{content}</div>
 }
 
-export function BotAsk({ message, answer, name, onReply, beforeReply, readOnly = false }: { message: Message; answer?: string; name: string; onReply?: (text: string) => Promise<unknown>; beforeReply?: ReactNode; readOnly?: boolean }) {
+export function BotAsk({ message, answer, name, onReply, beforeReply, closedText, readOnly = false }: { message: Message; answer?: string; name: string; onReply?: (text: string) => Promise<unknown>; beforeReply?: ReactNode; closedText?: string; readOnly?: boolean }) {
   const [draft, setDraft] = useState('')
   const [sent, setSent] = useState('')
   const [error, setError] = useState('')
@@ -144,7 +148,7 @@ export function BotAsk({ message, answer, name, onReply, beforeReply, readOnly =
   return <article className="bc-card bc-message-card">
     <div className="bc-aux bc-inline"><Icon name="ask" size={16} />{name} 问</div>
     <Markdown text={message.content} />
-    {answer || sent ? <small className="bc-fine">你已答：{answer || sent}</small> : !readOnly && <>
+    {closedText ? <small className="bc-fine">{closedText}</small> : answer || sent ? <small className="bc-fine">你已答：{answer || sent}</small> : !readOnly && <>
       {!!message.options?.length && <div className="flex flex-wrap gap-1">{message.options.filter((o) => o !== '我来说').map((o) => <button key={o} type="button" className="bc-btn" disabled={busy} onClick={() => void submit(o)}>{o}</button>)}</div>}
       {beforeReply}
       <form className="bc-answer" onSubmit={(e) => { e.preventDefault(); void submit(draft) }}>

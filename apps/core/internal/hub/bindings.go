@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -33,15 +34,25 @@ var (
 // key, not supply factories, launch commands, file paths or provider secrets.
 // The empty binding is always available as "none".
 type LocalAgents struct {
-	// BotChat opts the desktop catalog in at startup, not via a request.
-	BotChat  bool
-	Default  string
-	Choices  map[string]AgentFactory
-	Models   LocalModelProfiles
-	AutoWork *autowork.Config
+	// BotChat and BotAgents opt the desktop catalog in at startup, not via a request.
+	// BotAgents additionally needs an attested runner and a qualified profile.
+	BotChat   bool
+	BotAgents bool
+	Default   string
+	Choices   map[string]AgentFactory
+	Models    LocalModelProfiles
+	AutoWork  *autowork.Config
 	// AutoModel resolves the helpers' model for the bound lead, by the
 	// lead's identity; false when the profile no longer matches it.
 	AutoModel func(identity string) (autowork.Model, bool)
+	// AgentModels resolves trusted Sous execution slots outside the DB writer.
+	AgentModels func(identity string, helper string) (DesktopAgentModel, bool)
+
+	// AgentProfiles is reserved for trusted embedded runner fixtures. The
+	// native catalog uses guestwork.SessionProfile, not process self-report.
+	AgentProfiles func(string, string, string) (guestwork.SessionCapabilities, bool)
+	// AgentProbeTimeout is an optional per-probe startup budget for those fixtures.
+	AgentProbeTimeout time.Duration
 }
 
 type bindingState struct {
@@ -257,12 +268,12 @@ func (b *agentBindings) selectAgent(ctx context.Context, request bindingRequest)
 	if before.Selection == next.Selection && before.Notice == "" && (next.Selection == "none" || (before.Module == next.Selection && !request.Reconnect)) {
 		return before, nil
 	}
-	return b.applyAgent(ctx, next, b.catalog.Choices[next.Selection], nil)
+	return b.applyAgent(ctx, next, b.catalog.Choices[next.Selection], nil, store.PoolBinding{})
 }
 
 // applyAgent requires serial. A prepared model file is committed only after
 // the same probe and idle barrier used for a normal supervisor switch.
-func (b *agentBindings) applyAgent(ctx context.Context, next bindingState, factory AgentFactory, save func() (func(bool), error)) (bindingStatus, error) {
+func (b *agentBindings) applyAgent(ctx context.Context, next bindingState, factory AgentFactory, save func() (func(bool), error), slot store.PoolBinding) (bindingStatus, error) {
 	// A model saved from the desktop form binds the lead: the prepared
 	// model is probed through its own factory, and the lead is assembled
 	// from the saved profile once it is committed.
@@ -319,7 +330,7 @@ func (b *agentBindings) applyAgent(ctx context.Context, next bindingState, facto
 	next.Generation++
 	next.Identity = m.Identity
 	encoded, _ := json.Marshal(next)
-	if err := b.deps.Log.Store.SetSetting(ctx, bindingKey, string(encoded)); err != nil {
+	if err := b.commitBinding(ctx, string(encoded), slot); err != nil {
 		if finish != nil {
 			finish(false)
 		}

@@ -22,14 +22,15 @@ type messageExcerpt struct {
 
 type conversationView struct {
 	store.Conversation
-	ProjectID string          `json:"project_id,omitempty"`
-	Title     string          `json:"title"`
-	Archived  bool            `json:"archived"`
-	ReadOnly  bool            `json:"read_only"`
-	Unread    int             `json:"unread_count"`
-	NeedsUser int             `json:"needs_user_count"`
-	Running   int             `json:"running_count"`
-	Last      *messageExcerpt `json:"last_message,omitempty"`
+	ProjectID string                 `json:"project_id,omitempty"`
+	Title     string                 `json:"title"`
+	Archived  bool                   `json:"archived"`
+	ReadOnly  bool                   `json:"read_only"`
+	Unread    int                    `json:"unread_count"`
+	NeedsUser int                    `json:"needs_user_count"`
+	Running   int                    `json:"running_count"`
+	Last      *messageExcerpt        `json:"last_message,omitempty"`
+	Agent     *AgentConversationView `json:"agent,omitempty"`
 }
 
 func excerpt(body string) string {
@@ -197,6 +198,9 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		botError(w, err)
 		return
 	}
+	if c.Kind == "agent" && s.browserBotAgents(ctx) && s.BotAgents.Conversations != nil && s.getAgentConversation(w, r, c) {
+		return
+	}
 	b, err := s.log.Store.Bot(ctx, c.BotID)
 	if err != nil {
 		botError(w, err)
@@ -255,6 +259,8 @@ type botMessageView struct {
 	Wait           bool                 `json:"wait"`
 	Deadline       int64                `json:"deadline,omitempty"`
 	OnExpire       string               `json:"on_expire,omitempty"`
+	ExpiryOutcome  string               `json:"expired_outcome,omitempty"`
+	ClosedReason   string               `json:"closed_reason,omitempty"`
 	Delivery       string               `json:"delivery,omitempty"`
 	Handoff        *botchat.HandoffLink `json:"handoff,omitempty"`
 	Options        []string             `json:"options,omitempty"`
@@ -283,6 +289,9 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 		v.Presentation = flags.Presentation
 	}
 	v.Handoff = flags.Handoff
+	if c.Kind == "agent" && s.browserBotAgents(ctx) && flags.Control != nil && (v.Kind == "steer" || v.Kind == "stop") {
+		v.DelegationID = flags.Control.DelegationID
+	}
 	if m.QuoteID != "" {
 		quote, err := s.log.Store.ResolveBotQuote(ctx, c.ID, m.ID)
 		if err != nil {
@@ -296,6 +305,16 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 		return v, err
 	}
 	v.Receipts, v.Copies = receipts, copies
+	v.ExpiryOutcome, v.ClosedReason, err = s.agentAskOutcome(ctx, c, m)
+	if err != nil {
+		return v, err
+	}
+	if !s.browserBotAgents(ctx) {
+		v.Delivery = ""
+		for i := range v.Receipts {
+			v.Receipts[i].SessionLost = false
+		}
+	}
 	for _, receipt := range receipts {
 		if len(v.To) == 0 || receipt.Recipient == "bot:"+c.BotID {
 			v.Authority = receipt.Authority

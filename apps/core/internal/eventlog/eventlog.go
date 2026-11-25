@@ -134,7 +134,7 @@ func (l *Log) Append(ctx context.Context, evs ...event.Event) ([]event.Event, er
 }
 
 func (l *Log) streamVisible(t event.Type) bool {
-	return !t.IsBot() || l.Store.BotChatEnabled() && t.BotPublic()
+	return !t.IsBot() || l.Store.BotChatEnabled() && t.BotPublic() && (!t.IsBotAgents() || l.Store.BotAgentsEnabled())
 }
 
 // Emit publishes an ephemeral event without storing it.

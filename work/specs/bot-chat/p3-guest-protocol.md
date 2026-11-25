@@ -20,6 +20,8 @@
 
 调用：`NewSessionPeer(ParentSide, in, out, closeTransport)` → `Begin` 返回带 `.ID` 的 `SessionCall` → `.Wait(ctx, &typedReply)`；`Receive(ctx)` 返回 `SessionFrame`，用 `.Decode(&typedPayload)`；`Reply(frame.ID, type, payload)`；无请求 ID 的通知用 `Notify`。先通过 `start/ready` 协商、绑定会话和落库，再发送首轮；失败不能创建路由或回执。追踪 `(task, agent, runtime_epoch, session_incarnation)` 及请求与消息 ID 的对应仅在可信父端，根据连接的服务端绑定推导，绝不从 Guest 帧或 MCP 工具入参采信。
 
+写业务回执的 Hub 父侧用 `NewOrderedParentSessionPeer(in, out, closeTransport)`：`start/ready` 仍走 `Wait`；`Begin` / `BeginBound` 为 prompt、control 分配 ID，但这两类回复只能从 `Receive` 消费。读循环在同一有界 FIFO 按到达顺序投递 `mcp_returned`、`turn_end`、`control_result`。回复必须匹配未完成的请求 ID 和类型；工具回执必须匹配已回复成功的 MCP 调用中的 `prompt_id`、`call_id` 和 `request_id`，不匹配、重复或已从有限历史窗口淘汰的回执不入队。Hub 必须用一个消费者按序应用三类事件；模型请求和阻塞 ask 可另行处理。真实晚到的回执不重排，仍由父侧按原轮次和账本验证。旧构造和 v1 帧不变。
+
 ## B、E/F、G 如何对接
 
 - **B**：只让版本匹配的 `--session` 绑定单 agent UID、挂载副本、私有可写 0700 HOME（`/home/<uid-name>`）和只读根安装树。写副本用 `/sous/projects/.sous/<project>/<agent>`，只读用 `/var/lib/sous/readonly-agents/<uid-name>/project`；驱动核对 start 的 cwd/HOME 与 runner 实际 exec 的目录和环境一致。runner 需替换 start 绑定时，用 `guestwork.SessionScanner` 保持终止符及帧大小边界。宿主磁盘布局独立于此路径。源凭据由父端/适配档显式装配，不能共享可写 HOME。控制断线 / `drain_timeout` / `stale_prompt` 竞态由 B 通过 OS/VM fence，不能凭 `turn_end` 回收副本。等待额度期间不按 idle 超时杀进程；真正的过期 / 会话回收由 B/C/F 管。驱动限制 setup 90 秒、每个 ACP prompt 55 分钟、主动 drain 10 秒，relay 每次 2 分钟、每轮最多 600 次。应对父端阻塞写设置 worker deadline 并关闭 pipe。驱动不做宿主验证、采样、Git 基线或 Git 写回。

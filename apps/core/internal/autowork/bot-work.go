@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,6 +32,13 @@ type BotBridgeOptions struct {
 	ResolveDelegate func(context.Context, *store.Writer, tool.BotTurn, *botchat.DelegateArgs) (botchat.Authorization, error)
 	Rules           BotRules
 	Router          *botchat.Router
+	// MarkAgentWork runs for a new Delegate after assignment, in the caller's
+	// writer. Report true only after marking the task; false leaves it on P2.
+	// An error must abort the caller's transaction.
+	MarkAgentWork func(w *store.Writer, taskID, helperID string) (bool, error)
+	// ResolveAgentResult runs outside the writer. Return only the completed
+	// host transfer for the exact stored candidate, not a worker-supplied path.
+	ResolveAgentResult func(context.Context, DeliveryEntry) (guestwork.Result, error)
 }
 
 type BotBridge struct {
@@ -335,10 +343,14 @@ func (b *BotBridge) Delegate(ctx context.Context, w *store.Writer, bt tool.BotTu
 	}
 	r := delegateRequest(bt, args)
 	r.ThreadID, r.SourceSeq, r.Index = c.ThreadID, seq, ordinal
-	return b.create(ctx, w, c, a, r)
+	return b.createWork(ctx, w, c, a, r, b.options.MarkAgentWork)
 }
 
 func (b *BotBridge) create(ctx context.Context, w *store.Writer, c store.Conversation, a botchat.Authorization, r Request) (BotWorkReceipt, error) {
+	return b.createWork(ctx, w, c, a, r, nil)
+}
+
+func (b *BotBridge) createWork(ctx context.Context, w *store.Writer, c store.Conversation, a botchat.Authorization, r Request, mark func(*store.Writer, string, string) (bool, error)) (BotWorkReceipt, error) {
 	var out BotWorkReceipt
 	if err := normalizeRequest(&r); err != nil {
 		return out, err
@@ -403,6 +415,19 @@ func (b *BotBridge) create(ctx context.Context, w *store.Writer, c store.Convers
 	if _, err := w.Append(ev); err != nil {
 		return out, err
 	}
+	if mark != nil {
+		marked, err := mark(w, id, r.Helper)
+		if err != nil {
+			return BotWorkReceipt{}, err
+		}
+		var protocol string
+		if err := w.Tx().QueryRowContext(ctx, `SELECT execution_protocol FROM auto_work WHERE id=?`, id).Scan(&protocol); err != nil {
+			return BotWorkReceipt{}, err
+		}
+		if marked && protocol != store.BotAgentWorkProtocol || !marked && protocol != "" {
+			return BotWorkReceipt{}, store.ErrBotConflict
+		}
+	}
 	return out, b.s.teamChange(w, c, d.BotID, id, "queued")
 }
 
@@ -454,6 +479,11 @@ func (s *Service) reportWork(ctx context.Context, w *store.Writer, j job, state,
 	why := "state"
 	if state == StateRunning {
 		why = "running"
+	} else if state == StateDone && j.Protocol == store.BotAgentWorkProtocol && r != nil && r.Changes > 0 &&
+		s.bot != nil && s.bot.options.ResolveAgentResult != nil {
+		// The Hub commits completion only after the verified artifact transfer.
+		// Invalidate the task by ID; never put either host path on the wire.
+		why = "artifact_ready"
 	}
 	if err := s.teamChange(w, c, j.Bot, j.ID, why); err != nil {
 		return err
@@ -480,6 +510,11 @@ func (s *Service) reportWork(ctx context.Context, w *store.Writer, j job, state,
 // checkJob checks the job's immutable acceptance ceiling against current
 // directory generation, root, project, policy, and all delegation revisions.
 func (b *BotBridge) checkJob(ctx context.Context, w *store.Writer, j job, stage botchat.Stage, op botchat.Operation, reviewed bool) error {
+	return b.authorizeJob(ctx, w, j, stage, op, reviewed, "", nil)
+}
+
+func (b *BotBridge) authorizeJob(ctx context.Context, w *store.Writer, j job, stage botchat.Stage, op botchat.Operation, reviewed bool,
+	action botchat.AgentAction, out *AgentJobAuthority) error {
 	if !b.enabled() || j.Delegation == "" {
 		return botchat.ErrDenied
 	}
@@ -495,18 +530,43 @@ func (b *BotBridge) checkJob(ctx context.Context, w *store.Writer, j job, stage 
 	if err != nil || g.Epoch != j.Epoch {
 		return botchat.ErrDenied
 	}
-	var state, status string
-	if err := w.Tx().QueryRowContext(ctx, `SELECT a.state,t.status FROM auto_work a JOIN tasks t ON t.id=a.id WHERE a.id=? AND a.delegation_id=?`, j.ID, j.Delegation).Scan(&state, &status); err != nil {
+	var state, status, protocol string
+	if err := w.Tx().QueryRowContext(ctx, `SELECT a.state,t.status,a.execution_protocol FROM auto_work a JOIN tasks t ON t.id=a.id WHERE a.id=? AND a.delegation_id=?`, j.ID, j.Delegation).Scan(&state, &status, &protocol); err != nil {
 		return err
 	}
-	if stage == botchat.StageStart && !(state == StateQueued && status == event.TaskPlanned || state == StateRunning && status == event.TaskRunning) || stage == botchat.StageDelivery && (state != StateRunning || status != event.TaskRunning) {
-		return botchat.ErrDenied
+	if action != "" {
+		if protocol != store.BotAgentWorkProtocol || out == nil {
+			return botchat.ErrDenied
+		}
+		out.Agent, err = agentJobState(w, j, state, status, action)
+		if err != nil {
+			return err
+		}
+	} else {
+		switch stage {
+		case botchat.StageStart:
+			if !(state == StateQueued && status == event.TaskPlanned || state == StateRunning && status == event.TaskRunning) {
+				return botchat.ErrDenied
+			}
+		case botchat.StageDelivery:
+			if state != StateRunning || status != event.TaskRunning || (protocol == store.BotAgentWorkProtocol && op == botchat.OpAutoMerge) {
+				return botchat.ErrDenied
+			}
+		case botchat.StageMerge:
+			if state != StateDone || status != event.TaskDone || protocol != store.BotAgentWorkProtocol || op != botchat.OpAutoMerge {
+				return botchat.ErrDenied
+			}
+		default:
+			return botchat.ErrDenied
+		}
 	}
 	leaf := botchat.Delegation{ID: j.Delegation}
 	if err := reloadDelegation(w, snap.Root, &leaf); err != nil {
 		return err
 	}
-	if leaf.Assignee.HelperID != j.Helper || !slices.Equal(leaf.Scope.Operations, snap.Scope.Operations) || !slices.Equal(leaf.Scope.Objects, snap.Scope.Objects) || !slices.Equal(leaf.Scope.Paths, snap.Scope.Paths) {
+	// The snapshot caps the job's authority; authorization below uses the
+	// live chain. Steer separately compares proposed changes to the live leaf.
+	if leaf.Assignee.HelperID != j.Helper || !botchat.ScopeWithin(leaf.Scope.Scope, snap.Scope) {
 		return botchat.ErrDenied
 	}
 	chain := []botchat.Delegation{leaf}
@@ -516,7 +576,25 @@ func (b *BotBridge) checkJob(ctx context.Context, w *store.Writer, j job, stage 
 	a := botchat.Authorization{Now: time.Now(), Stage: stage, Operation: op, Turn: snap.Turn, Perms: p, Grant: snap.Root, Chain: chain,
 		Directory: snap.Directory, ProjectID: j.Project, Targets: snap.Targets, Assignee: leaf.Assignee, PlanTask: snap.PlanTask}
 	if op != botchat.OpAutoMerge {
-		return b.checkAuthorization(ctx, w, &a, j.Verify)
+		if err := b.checkAuthorization(ctx, w, &a, j.Verify); err != nil {
+			return err
+		}
+		if out != nil {
+			out.Directory, out.Identity, out.Epoch = g.Directory, g.Identity, g.Epoch
+			out.ExpiresAt = a.Grant.ExpiresAt
+			if expiry := a.Directory.ExpiresAt; !expiry.IsZero() && expiry.Before(out.ExpiresAt) {
+				out.ExpiresAt = expiry
+			}
+			for _, d := range a.Chain {
+				if d.ExpiresAt.Before(out.ExpiresAt) {
+					out.ExpiresAt = d.ExpiresAt
+				}
+			}
+			if !out.ExpiresAt.After(time.Now()) || !filepath.IsAbs(g.Directory) || g.Identity == "" {
+				return botchat.ErrDenied
+			}
+		}
+		return nil
 	}
 	if !snap.AutoMerge || !slices.Contains(snap.Root.Scope.Operations, botchat.OpAutoMerge) {
 		return botchat.ErrDenied
@@ -531,6 +609,186 @@ func (b *BotBridge) checkJob(ctx context.Context, w *store.Writer, j job, stage 
 	a.Rules.GlobalMerge = settings.AutoMerge
 	a.Rules.MergeGateOK = reviewed && a.Rules.MergeGateOK
 	return botchat.Authorize(a)
+}
+
+const (
+	AgentJobLaunch  botchat.AgentAction = "launch"
+	AgentJobRecover botchat.AgentAction = "recover"
+	agentJobPublish botchat.AgentAction = "publish_branch"
+)
+
+// AgentJobAuthority is valid only inside the writer that resolved it. The
+// runtime must still check the exact session, lease and intent before sending.
+type AgentJobAuthority struct {
+	Directory, Identity, Epoch string
+	ExpiresAt                  time.Time
+	Agent                      store.AgentRef
+}
+
+// AuthorizeAgentJob resolves policy and directory authority for a P3 action
+// in the caller's writer. It never starts work, sends frames or opens a writer.
+func (b *BotBridge) AuthorizeAgentJob(ctx context.Context, w *store.Writer, taskID string, action botchat.AgentAction) (AgentJobAuthority, error) {
+	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || action == "" || action == agentJobPublish {
+		return AgentJobAuthority{}, botchat.ErrDenied
+	}
+	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, taskID))
+	if err != nil || j.Protocol != store.BotAgentWorkProtocol {
+		return AgentJobAuthority{}, botchat.ErrDenied
+	}
+	stage := botchat.StageStart
+	if action == botchat.AgentMCP || action == botchat.AgentInterrupt {
+		stage = botchat.StageDelivery
+	}
+	var out AgentJobAuthority
+	if err := b.authorizeJob(ctx, w, j, stage, botchat.OpExecute, false, action, &out); err != nil {
+		return AgentJobAuthority{}, err
+	}
+	return out, nil
+}
+
+func agentJobState(w *store.Writer, j job, state, status string, action botchat.AgentAction) (store.AgentRef, error) {
+	queued := state == StateQueued && status == event.TaskPlanned
+	running := state == StateRunning && status == event.TaskRunning
+	interrupted := state == StateInterrupted && status == event.TaskBlocked
+	a, err := w.AgentForTask(j.ID)
+	if action == AgentJobLaunch && queued && errors.Is(err, store.ErrNotFound) {
+		return store.AgentRef{}, nil
+	}
+	if err != nil || a.TaskID != j.ID || a.ProjectID != j.Project || a.BotID != j.Bot || a.DelegationID != j.Delegation ||
+		a.HelperID != j.Helper || a.RuntimeEpoch <= 0 || a.CopyID == "" {
+		return store.AgentRef{}, botchat.ErrDenied
+	}
+	bound := a.SessionIncarnation > 0 && a.ACPSessionID != ""
+	var allow bool
+	switch action {
+	case AgentJobLaunch:
+		allow = (queued || running) && a.State == "starting" && a.SessionIncarnation == 0 && a.ACPSessionID == ""
+	case AgentJobRecover:
+		allow = (queued || running || interrupted) && (a.State == "interrupted" || a.State == "recovering")
+	case agentJobPublish:
+		allow = bound && state == StateDone && status == event.TaskDone && a.State == "ended"
+	case botchat.AgentSend, botchat.AgentSteer, botchat.AgentStop:
+		allow = bound && (queued || running || interrupted) && slices.Contains([]string{"ready", "running", "idle", "waiting_quota", "waiting_answer", "recovering", "interrupted"}, a.State)
+	case botchat.AgentPrompt:
+		allow = bound && (queued || running) && slices.Contains([]string{"ready", "running", "idle", "waiting_answer", "recovering"}, a.State)
+	case botchat.AgentMCP, botchat.AgentInterrupt:
+		allow = bound && (queued || running) && slices.Contains([]string{"ready", "running", "waiting_answer", "recovering"}, a.State)
+	}
+	if !allow {
+		return store.AgentRef{}, botchat.ErrDenied
+	}
+	return a, nil
+}
+
+// WithBotMergeAuthority rechecks the live directory, confirmed task,
+// exact candidate and the original/live automatic-merge intersection in the
+// writer guarding the side effect. Manual authority is not handled here.
+func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, p PreparedDelivery, review DeliveryReview, apply func() error) error {
+	if !b.enabled() || !validDeliveryTarget(e) || e.ManualApprovalID != "" || apply == nil || !review.HardGateOK || !review.IndependentOK || !review.Verified {
+		return botchat.ErrDenied
+	}
+	j, err := b.s.job(ctx, e.TaskID)
+	if err != nil || j.Project != e.ProjectID || j.Epoch != e.DirectoryEpoch {
+		return botchat.ErrDenied
+	}
+	_, err = b.s.log.Write(ctx, func(w *store.Writer) error {
+		c, err := readMergeApplyIntent(w, e, p, review)
+		if err != nil {
+			return err
+		}
+		// An owner's enqueue intent must never silently fall back to auto if
+		// the caller has not hydrated its candidate-bound approval.
+		if _, err = w.LatestManualMergeIntent(c.TaskID, c.Revision); err == nil {
+			return ErrDeliveryTreeMismatch
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return botchat.ErrDenied
+		}
+		current, err := b.effective(ctx, w, j.Bot)
+		if err != nil || current.Version != review.PolicyVersion {
+			return botchat.ErrDenied
+		}
+		if err = b.checkJob(ctx, w, j, botchat.StageMerge, botchat.OpAutoMerge, true); err != nil {
+			return err
+		}
+		g, err := directoryGrant(ctx, w, j.Project)
+		if err != nil || g.Epoch != e.DirectoryEpoch {
+			return botchat.ErrDenied
+		}
+		if err = checkStoreMergePreparation(ctx, w, e, p, review, g); err != nil {
+			return err
+		}
+		if err = b.s.checkHostDirectory(ctx, g); err != nil {
+			return err
+		}
+		return apply()
+	})
+	return err
+}
+
+func readMergeApplyIntent(w *store.Writer, e DeliveryEntry, p PreparedDelivery, review DeliveryReview) (store.MergeCandidate, error) {
+	c, err := w.MergeCandidate(e.TaskID, e.Revision)
+	if err != nil || c.State != MergeApplying || c.Version != e.Version || c.SourceBaseOID != e.SourceBaseOID || c.ProjectID != e.ProjectID || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.TargetRef != e.TargetRef || c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef || c.RuntimeEpoch != e.RuntimeEpoch || c.ManifestDigest != e.ManifestDigest || c.ExpectedTargetOID != p.TargetOID || c.ExpectedResultOID != p.ResultOID || c.ReviewSeq != review.Seq || c.PolicyVersion != review.PolicyVersion {
+		return c, botchat.ErrDenied
+	}
+	if c.CandidateTreeOID != p.ResultTreeOID {
+		return c, ErrDeliveryTreeMismatch
+	}
+	return c, nil
+}
+
+type storeManualMergeApprovalWriter struct{ *store.Writer }
+
+func (w storeManualMergeApprovalWriter) ManualMergeApproval(id string) (botchat.ManualMergeApproval, error) {
+	return botchat.ReadManualMergeApproval(w.Writer, id)
+}
+
+// WithManualMergeAuthority is the manual arm of DeliveryBackend.WithApplyAuthority.
+// The caller holds the delivery lock and supplies the trusted journal entry
+// identity. It must not fall back to automatic authority or nest a writer.
+func (b *BotBridge) WithManualMergeAuthority(ctx context.Context, e DeliveryEntry, p PreparedDelivery, review DeliveryReview, mergeEntryID string, apply func() error) error {
+	if !b.enabled() || !validDeliveryTarget(e) {
+		return botchat.ErrManualMergeNeedsReview
+	}
+	return withManualMergeApproval(e, p, review, mergeEntryID, func(fn func(ManualMergeApprovalWriter) error) error {
+		_, err := b.s.log.Write(ctx, func(w *store.Writer) error {
+			if _, err := readMergeApplyIntent(w, e, p, review); err != nil {
+				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+			}
+			var botID string
+			if err := w.Tx().QueryRowContext(ctx, `SELECT a.bot_id FROM auto_work a JOIN tasks t ON t.id=a.id
+				WHERE a.id=? AND a.project_id=? AND a.epoch=? AND a.execution_protocol=? AND a.state=? AND t.status=?`,
+				e.TaskID, e.ProjectID, e.DirectoryEpoch, store.BotAgentWorkProtocol, StateDone, event.TaskDone).Scan(&botID); err != nil {
+				return botchat.ErrManualMergeNeedsReview
+			}
+			bot, err := w.Bot(botID)
+			if err != nil || bot.Kind != "lead" || bot.ArchivedAt != 0 || bot.ProjectID != e.ProjectID || bot.PermVersion != review.PolicyVersion {
+				return botchat.ErrManualMergeNeedsReview
+			}
+			g, err := directoryGrant(ctx, w, e.ProjectID)
+			if err != nil || g.Epoch != e.DirectoryEpoch {
+				return botchat.ErrManualMergeNeedsReview
+			}
+			if err = checkStoreMergePreparation(ctx, w, e, p, review, g); err != nil {
+				return err
+			}
+			if err = b.s.checkHostDirectory(ctx, g); err != nil {
+				return err
+			}
+			if e.TargetRef != "" {
+				if actual, err := exactTarget(ctx, g.Directory, e.TargetRef); err != nil || actual != p.TargetOID {
+					return errors.Join(ErrDeliveryMoved, err)
+				}
+				if err := checkCandidateBranch(ctx, g.Directory, e); err != nil {
+					return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+				}
+				if err := verifyGitDeliveryTree(ctx, g.Directory, p.ResultOID, p.ResultTreeOID); err != nil {
+					return err
+				}
+			}
+			return fn(storeManualMergeApprovalWriter{w})
+		})
+		return err
+	}, apply)
 }
 
 func botSettings(ctx context.Context, w *store.Writer) (HelperSettings, error) {

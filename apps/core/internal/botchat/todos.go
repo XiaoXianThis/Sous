@@ -18,6 +18,7 @@ const (
 	TodoPlan          TodoKind = "plan"
 	TodoAsk           TodoKind = "ask"
 	TodoBlockedChange TodoKind = "blocked_change"
+	TodoBlockedWork   TodoKind = "blocked_work"
 	TodoAccess        TodoKind = "access"
 )
 
@@ -129,6 +130,10 @@ func changeTodo(w *store.Writer, now time.Time, threadID string, kind TodoKind, 
 }
 
 func closeTodo(ctx context.Context, w *store.Writer, now time.Time, kind TodoKind, sourceID string) error {
+	return closeTodoWithReason(ctx, w, now, kind, sourceID, "")
+}
+
+func closeTodoWithReason(ctx context.Context, w *store.Writer, now time.Time, kind TodoKind, sourceID, reason string) error {
 	a, err := findTodo(ctx, w, kind, sourceID)
 	if errors.Is(err, store.ErrNotFound) || err == nil && a.closedAt != 0 {
 		return nil
@@ -137,7 +142,7 @@ func closeTodo(ctx context.Context, w *store.Writer, now time.Time, kind TodoKin
 		return err
 	}
 	return appendAt(w, now, event.BotTodoChanged, event.ActorSystem, "", event.BotTodoChangedPayload{
-		TodoID: a.id, Kind: string(kind), SourceID: sourceID, ConversationID: a.conversationID, MessageID: a.messageID, Action: "remove",
+		TodoID: a.id, Kind: string(kind), SourceID: sourceID, ConversationID: a.conversationID, MessageID: a.messageID, Action: "remove", ReasonCode: reason,
 	})
 }
 
@@ -253,10 +258,31 @@ func (r *Router) ExpireQuestions(ctx context.Context) error {
 			return err
 		}
 		for _, id := range due {
-			var convID, action, state string
-			if err := w.Tx().QueryRowContext(ctx, `SELECT b.conversation_id,b.expires_action,i.state FROM bot_messages b
-				JOIN bot_inbox i ON i.message_id=b.id AND i.recipient='user' AND i.copy=0 WHERE b.id=?`, id).Scan(&convID, &action, &state); err != nil {
+			var convID, action, state, origin string
+			if err := w.Tx().QueryRowContext(ctx, `SELECT b.conversation_id,b.expires_action,i.state,b.origin FROM bot_messages b
+				JOIN bot_inbox i ON i.message_id=b.id AND i.recipient='user' AND i.copy=0 WHERE b.id=?`, id).Scan(&convID, &action, &state, &origin); err != nil {
 				return err
+			}
+			if origin == string(ActorAgent) {
+				if !r.agentMessagingEnabled() {
+					continue // disabled P3 cannot close the todo without its ask CAS
+				}
+				db, err := r.agentLedger(w)
+				if err != nil {
+					return err
+				}
+				ask, err := db.AgentAsk(id)
+				if err != nil {
+					return err
+				}
+				c, err := w.Conversation(convID)
+				if err != nil {
+					return err
+				}
+				if err := r.finishAgentAsk(ctx, w, db, c, ask, "expired", "", now); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := closeTodo(ctx, w, now, TodoAsk, id); err != nil {
 				return err
@@ -398,25 +424,52 @@ func syncLegacyAsks(ctx context.Context, w *store.Writer, now time.Time) error {
 // Todos annotates the storage rows with user actions. HTTP applies its owner
 // check and derives the paging/counts envelope separately.
 func (r *Router) Todos(ctx context.Context, kind TodoKind, botID string, limit int) ([]Todo, error) {
+	return r.readTodos(ctx, r.Log.Store.DB(), kind, botID, limit)
+}
+
+// TodosInTx uses the caller's read snapshot for both the todo rows and any
+// accompanying cursor or counts. The caller owns the transaction.
+func (r *Router) TodosInTx(ctx context.Context, tx *sql.Tx, kind TodoKind, botID string, limit int) ([]Todo, error) {
+	if tx == nil {
+		return nil, ErrInvalid
+	}
+	return r.readTodos(ctx, tx, kind, botID, limit)
+}
+
+type todoReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, botID string, limit int) ([]Todo, error) {
 	if !r.Log.Store.BotChatEnabled() {
 		return nil, store.ErrBotChatDisabled
 	}
-	if kind != "" && kind != TodoPlan && kind != TodoAsk && kind != TodoBlockedChange && kind != TodoAccess || botID != "" && !validID(botID) {
+	agents := r.Log.Store.BotAgentsEnabled()
+	switch kind {
+	case "", TodoPlan, TodoAsk, TodoBlockedChange, TodoAccess:
+	case TodoBlockedWork:
+		if !agents {
+			return nil, ErrInvalid
+		}
+	default:
+		return nil, ErrInvalid
+	}
+	if botID != "" && !validID(botID) {
 		return nil, ErrInvalid
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	now := r.now().UnixMilli()
-	rows, err := r.Log.Store.DB().QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,
-		COALESCE(p.title,a.title,j.title,NULLIF(json_extract(e.payload,'$.quote'),''),q.content,m.content),
+	rows, err := q.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,
+		CASE WHEN t.kind='blocked_work' THEN m.content ELSE COALESCE(p.title,a.title,j.title,NULLIF(json_extract(e.payload,'$.quote'),''),q.content,m.content) END,
 		COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0),
-		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END
+		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END,t.reason_code,t.revision
 		FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id JOIN messages m ON m.id=t.message_id
 		LEFT JOIN messages src ON t.kind='ask' AND src.id=t.source_id LEFT JOIN events e ON e.seq=src.event_seq
 		LEFT JOIN plans p ON t.kind='plan' AND p.id=t.source_id
 		LEFT JOIN approvals a ON t.kind='access' AND a.id=t.source_id
-		LEFT JOIN auto_work j ON t.kind IN ('access','blocked_change') AND j.id=t.source_id
+		LEFT JOIN auto_work j ON t.kind IN ('access','blocked_change','blocked_work') AND j.id=t.source_id
 		LEFT JOIN bot_messages b ON t.kind='ask' AND b.id=t.source_id
 		LEFT JOIN messages q ON q.id=m.original_message_id
 		WHERE t.closed_at=0 AND c.archived_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?)
@@ -424,9 +477,10 @@ func (r *Router) Todos(ctx context.Context, kind TodoKind, botID string, limit i
 		AND (t.kind<>'plan' OR p.status='pending')
 		AND (t.kind<>'access' OR a.status='pending' AND a.review='user' OR j.state='awaiting_confirm')
 		AND (t.kind<>'blocked_change' OR j.state='done' AND COALESCE(json_extract(CAST(j.result AS TEXT),'$.changes'),0)>0)
+		AND (t.kind<>'blocked_work' OR ? AND j.state='blocked' AND j.execution_protocol=? AND j.bot_id=c.bot_id)
 		AND (e.type IS NULL OR e.type<>'trigger.fired' OR EXISTS(SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status='running' AND r.paused=0 AND r.archived=0
 			AND NOT EXISTS(SELECT 1 FROM run_messages a WHERE a.run_id=r.id AND a.delivered=1 AND a.created_at>=e.ts)))
-		ORDER BY t.created_at DESC,t.id LIMIT ?`, kind, kind, botID, botID, now+1, now, limit)
+		ORDER BY t.created_at DESC,t.id LIMIT ?`, kind, kind, botID, botID, now+1, now, agents, store.BotAgentWorkProtocol, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -434,10 +488,10 @@ func (r *Router) Todos(ctx context.Context, kind TodoKind, botID string, limit i
 	out := []Todo{}
 	for rows.Next() {
 		var t Todo
-		if err := rows.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.Title, &t.Deadline, &t.Action.ObjectID); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.Title, &t.Deadline, &t.Action.ObjectID, &t.ReasonCode, &t.Revision); err != nil {
 			return nil, err
 		}
-		t.Action.Type = map[string]string{"plan": "review_plan", "ask": "reply", "blocked_change": "review_change", "access": "open_access"}[t.Kind]
+		t.Action.Type = map[string]string{"plan": "review_plan", "ask": "reply", "blocked_change": "review_change", "blocked_work": "open_task", "access": "open_access"}[t.Kind]
 		out = append(out, t)
 	}
 	return out, rows.Err()

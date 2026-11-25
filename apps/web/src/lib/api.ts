@@ -18,11 +18,14 @@ export class ApiError extends Error {
   }
 }
 
+export function verifyWorkspaceIdentity() {
+  return desktopPage() ? unlockDesktop() : workspacePasskey()
+}
+
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res = await workspaceJSON<{ error?: { code?: string; message?: string; candidates?: unknown } }>(method, path, body)
   if (res.status === 401 && res.json?.error?.code === 'reauth') {
-    if (desktopPage()) await unlockDesktop()
-    else await workspacePasskey()
+    await verifyWorkspaceIdentity()
     res = await workspaceJSON(method, path, body)
   }
   if (res.status >= 300) {

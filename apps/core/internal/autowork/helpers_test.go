@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -160,6 +161,142 @@ func TestHelperLoginSession(t *testing.T) {
 	if !c.Done || c.Error != "" || !strings.Contains(out.String(), "https://example.com/device") || !strings.Contains(out.String(), "got:ABCD") {
 		t.Fatalf("login output %q (done=%v, error=%q)", out.String(), c.Done, c.Error)
 	}
+}
+
+func helperIntegrityRunner(t *testing.T, f *fixture) (setStatus func(string), installs func() int) {
+	t.Helper()
+	const script = `#!/bin/sh
+set -eu
+base=${0%/*}
+case "$1 $2" in
+"ws status") cat "$base/helper-status" ;;
+"ws install")
+  printf '%s\n' "$3" >> "$base/helper-installs"
+  if [ -e "$base/fail-probe" ]; then
+    printf '%s\n' 'ACP initialize 探测失败' >&2
+    exit 1
+  fi
+  printf '{"installed":["%s"]}\n' "$3" > "$base/helper-status.new"
+  mv "$base/helper-status.new" "$base/helper-status"
+  printf '%s\n' new > "$base/helper-binary"
+  ;;
+*) exit 2 ;;
+esac
+`
+	runner := filepath.Join(f.home, "integrity-runner")
+	if err := os.WriteFile(runner, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.s.cfg.Runner, f.s.cfg.RuntimeHome = runner, filepath.Join(f.home, "vm")
+	return func(status string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(f.home, "helper-status"), []byte(status), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, func() int {
+			t.Helper()
+			out, err := os.ReadFile(filepath.Join(f.home, "helper-installs"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			return len(strings.Fields(string(out)))
+		}
+}
+
+func TestHelperInstallIntegrity(t *testing.T) {
+	const helper = "codex"
+	assertRepair := func(t *testing.T, err error) {
+		t.Helper()
+		var repair *HelperNeedsReinstallError
+		if !errors.Is(err, ErrHelperNeedsReinstall) || !errors.As(err, &repair) || repair.HelperID != helper || !strings.Contains(err.Error(), "helper_needs_reinstall") {
+			t.Fatalf("expected typed repair error for %s, got %v", helper, err)
+		}
+	}
+	t.Run("missing is installed once", func(t *testing.T) {
+		f := newFixture(t, false)
+		setStatus, installs := helperIntegrityRunner(t, f)
+		// A different damaged helper does not block a genuine first install.
+		setStatus(`{"installed":[],"needs_reinstall":["claude"]}`)
+		for range 2 {
+			if err := f.s.ensureInstalled(t.Context(), helper); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := installs(); n != 1 {
+			t.Fatalf("first install ran %d times", n)
+		}
+	})
+	t.Run("damage overrides earlier healthy status", func(t *testing.T) {
+		f := newFixture(t, false)
+		setStatus, installs := helperIntegrityRunner(t, f)
+		setStatus(`{"installed":["codex"]}`)
+		if err := f.s.ensureInstalled(t.Context(), helper); err != nil {
+			t.Fatal(err)
+		}
+		setStatus(`{"installed":[],"needs_reinstall":["codex"]}`)
+		assertRepair(t, f.s.ensureInstalled(t.Context(), helper))
+		if n := installs(); n != 0 {
+			t.Fatalf("damaged helper was installed %d times", n)
+		}
+	})
+	t.Run("unparseable status never installs", func(t *testing.T) {
+		f := newFixture(t, false)
+		setStatus, installs := helperIntegrityRunner(t, f)
+		for _, status := range []string{"not json", `{}`, `{"installed":null}`, `{"installed":[],"needs_reinstall":true}`} {
+			setStatus(status)
+			assertRepair(t, f.s.ensureInstalled(t.Context(), helper))
+		}
+		if n := installs(); n != 0 {
+			t.Fatalf("invalid status triggered %d installs", n)
+		}
+	})
+	t.Run("explicit install repairs", func(t *testing.T) {
+		f := newFixture(t, false)
+		setStatus, installs := helperIntegrityRunner(t, f)
+		setStatus(`{"installed":[],"needs_reinstall":["codex"]}`)
+		assertRepair(t, f.s.ensureInstalled(t.Context(), helper))
+		mux := serve(f)
+		if code := call(t, mux, "POST", "/api/v1/helpers/codex/install", "", nil); code != 202 {
+			t.Fatalf("explicit reinstall: HTTP %d", code)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			f.s.mu.Lock()
+			j := f.s.jobs[helper]
+			done := j != nil && j.Done
+			f.s.mu.Unlock()
+			if done {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("explicit reinstall did not finish")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := f.s.ensureInstalled(t.Context(), helper); err != nil || installs() != 1 {
+			t.Fatalf("reinstalled helper not usable: %v", err)
+		}
+	})
+	t.Run("failed probe leaves old installation", func(t *testing.T) {
+		f := newFixture(t, false)
+		setStatus, installs := helperIntegrityRunner(t, f)
+		setStatus(`{"installed":["codex"]}`)
+		binary := filepath.Join(f.home, "helper-binary")
+		for _, p := range []string{binary, filepath.Join(f.home, "fail-probe")} {
+			if err := os.WriteFile(p, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.s.runInstall(t.Context(), helper, false); err == nil || !strings.Contains(err.Error(), "ACP initialize 探测失败") {
+			t.Fatalf("probe failure not reported: %v", err)
+		}
+		if b, err := os.ReadFile(binary); err != nil || string(b) != "original" {
+			t.Fatalf("original installation changed: %q %v", b, err)
+		}
+		if err := f.s.ensureInstalled(t.Context(), helper); err != nil || installs() != 1 {
+			t.Fatalf("original no longer usable: %v", err)
+		}
+	})
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }

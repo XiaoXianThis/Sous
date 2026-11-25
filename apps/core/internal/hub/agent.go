@@ -14,6 +14,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/nodehub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/supervisor"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/task"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
@@ -38,6 +39,8 @@ type AgentDeps struct {
 	// BotBridge is assembled before AutoWork recovery in bot mode. The lead
 	// binding only receives its trusted adapters, never the service directly.
 	BotBridge  *autowork.BotBridge
+	BotRouter  *botchat.Router
+	AgentTools supervisor.BotTools // Separate from the existing P2 tools.
 	beforeBind func(context.Context, string) error
 }
 

@@ -89,6 +89,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, allow func(event
 		if err != nil || !visible {
 			return err
 		}
+		ev, err = publicAgentFrame(ev)
+		if err != nil {
+			return err
+		}
 		if err := send(ctx, conn, ev); err != nil {
 			return err
 		}

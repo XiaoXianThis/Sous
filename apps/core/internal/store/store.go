@@ -28,9 +28,10 @@ var ErrNotFound = errors.New("not found")
 var memSeq atomic.Int64
 
 type Store struct {
-	db      *sql.DB
-	mu      sync.Mutex // serializes writers
-	botChat atomic.Bool
+	db        *sql.DB
+	mu        sync.Mutex // serializes writers
+	botChat   atomic.Bool
+	botAgents atomic.Bool
 }
 
 // BotChatEnabled is process-local. Reopening a database always starts in
@@ -82,7 +83,7 @@ func open(path, synchronous string, initial *initialSetting) (*Store, error) {
 	if path != ":memory:" {
 		if err := s.backupBeforeBotMigration(ctx, path); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("migrate: pre-v30 backup: %w", err)
+			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
 	if err := s.migrate(ctx, initial); err != nil {
@@ -130,12 +131,31 @@ type Writer struct {
 	events    []event.Event
 	effects   int
 	botChat   bool
+	botAgents bool
 	botPublic []event.Event
 }
 
 // Append stores ev, projects it into the views and returns it with its seq.
 // Ephemeral events are rejected; publish them on the bus instead.
 func (w *Writer) Append(ev event.Event) (event.Event, error) {
+	if ev.Type.IsBotAgents() {
+		if !w.botAgents {
+			return ev, ErrBotAgentsDisabled
+		}
+		// A scheduler can handle a claim conflict and try another task in the
+		// same writer. Do not leave any part of the rejected fact behind.
+		var saved event.Event
+		err := w.botAgentSavepoint(func() error {
+			var err error
+			saved, err = w.append(ev)
+			return err
+		})
+		return saved, err
+	}
+	return w.append(ev)
+}
+
+func (w *Writer) append(ev event.Event) (event.Event, error) {
 	if ev.Type.Ephemeral() {
 		return ev, fmt.Errorf("store: %s is ephemeral", ev.Type)
 	}
@@ -200,7 +220,7 @@ func (s *Store) Write(ctx context.Context, fn func(w *Writer) error) ([]event.Ev
 		return nil, false, err
 	}
 	defer tx.Rollback()
-	w := &Writer{tx: tx, ctx: ctx, botChat: s.botChat.Load()}
+	w := &Writer{tx: tx, ctx: ctx, botChat: s.botChat.Load(), botAgents: s.botAgents.Load()}
 	if err := fn(w); err != nil {
 		return nil, false, err
 	}
@@ -208,6 +228,7 @@ func (s *Store) Write(ctx context.Context, fn func(w *Writer) error) ([]event.Ev
 		return nil, false, err
 	}
 	s.botChat.Store(w.botChat)
+	s.botAgents.Store(w.botAgents)
 	return w.events, w.effects > 0, nil
 }
 

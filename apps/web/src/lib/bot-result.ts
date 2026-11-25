@@ -1,7 +1,7 @@
 import type { BotMessage, BotTodo } from './bot-api'
 
 export function botResultTaskId(message?: BotMessage, todo?: BotTodo): string | undefined {
-  if (todo?.kind === 'blocked_change' && todo.action.type === 'review_change') return todo.action.object_id
+  if (todo?.kind === 'blocked_change' && todo.action?.type === 'review_change') return todo.action.object_id
   if (message?.kind === 'report') return message.about.find((item) => item.type === 'task')?.id
 }
 

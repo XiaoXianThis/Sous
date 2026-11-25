@@ -226,6 +226,12 @@ func projectBotTurn(w *Writer, ev event.Event) error {
 		if p.TurnNo != n || p.BindingVersion == "" || p.AutoStreak < 0 || p.InputSeq <= 0 || p.InputSeq >= ev.Seq {
 			return ErrBotConflict
 		}
+		if w.botAgents {
+			// ReadyInbox is a scan; the claim and ask terminal fact serialize here.
+			if err := w.checkAgentAskWakeClaim(p); err != nil {
+				return err
+			}
+		}
 		if err := requireBotRow(w.tx.ExecContext(w.ctx, `INSERT INTO bot_turns(conversation_id,turn_no,bot_id,mode,inputs,snapshot,input_seq,perm_version,binding_version,state,is_auto,auto_streak,created_at)
 		 SELECT c.id,?,?,?, ?,?,?,?,?,'started',?,?,? FROM conversations c JOIN bots b ON b.id=c.bot_id
 		 WHERE c.id=? AND b.id=? AND c.archived_at=0 AND b.archived_at=0 AND b.perm_version=?`, p.TurnNo, p.BotID, p.Mode,
@@ -293,27 +299,39 @@ func projectBotTurn(w *Writer, ev event.Event) error {
 }
 
 type BotTodo struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	SourceID       string `json:"source_id"`
-	BotID          string `json:"bot_id"`
-	ConversationID string `json:"conversation_id"`
-	MessageID      string `json:"message_id"`
-	CreatedAt      int64  `json:"created_at"`
-	ClosedAt       int64  `json:"closed_at,omitempty"`
+	ID             string     `json:"id"`
+	Kind           string     `json:"kind"`
+	SourceID       string     `json:"source_id"`
+	BotID          string     `json:"bot_id"`
+	ConversationID string     `json:"conversation_id"`
+	MessageID      string     `json:"message_id"`
+	CreatedAt      int64      `json:"created_at"`
+	ClosedAt       int64      `json:"closed_at,omitempty"`
+	MergeTodo      *MergeTodo `json:"merge_todo,omitempty"`
+	ReasonCode     string     `json:"reason_code,omitempty"`
+	Revision       int64      `json:"revision,omitempty"`
 }
 
 func (s *Store) BotTodos(ctx context.Context, kind, botID string, limit int) ([]BotTodo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,t.closed_at
-	 FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id WHERE t.closed_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?) ORDER BY t.created_at DESC,t.id LIMIT ?`, kind, kind, botID, botID, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,t.closed_at,t.reason_code,t.revision,COALESCE(b.flags,'{}')
+	 FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id LEFT JOIN bot_messages b ON b.id=t.message_id AND t.kind='blocked_change'
+	 WHERE t.closed_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?) ORDER BY t.created_at DESC,t.id LIMIT ?`, kind, kind, botID, botID, limit)
 	if err != nil {
 		return nil, err
 	}
 	out := []BotTodo{}
 	err = collectRows(rows, func(r *sql.Rows) error {
 		var t BotTodo
-		if err := r.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.ClosedAt); err != nil {
+		var flags string
+		if err := r.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.ClosedAt, &t.ReasonCode, &t.Revision, &flags); err != nil {
 			return err
+		}
+		if t.Kind == mergeTodoKind {
+			var err error
+			t.MergeTodo, err = readMergeTodoFlags(flags)
+			if err != nil {
+				return err
+			}
 		}
 		out = append(out, t)
 		return nil
@@ -329,10 +347,26 @@ func projectBotTodo(w *Writer, ev event.Event) error {
 	if p.TodoID == "" || p.SourceID == "" {
 		return ErrBotConflict
 	}
+	if p.Kind == blockedWorkTodoKind {
+		return projectBlockedWorkTodo(w, ev, p)
+	}
+	if p.Revision != 0 || p.ReasonCode != "" && (p.ReasonCode != event.BotTodoReasonStopped || ev.Actor != event.ActorSystem || p.Kind != "ask" || p.Action != "remove") {
+		return ErrBotConflict
+	}
 	switch p.Action {
 	case "upsert":
-		if _, err := resolveMessage(w.ctx, w.tx, p.ConversationID, p.MessageID); err != nil {
+		m, err := resolveMessage(w.ctx, w.tx, p.ConversationID, p.MessageID)
+		if err != nil {
 			return err
+		}
+		if p.Kind == mergeTodoKind {
+			detail, err := readMergeTodoFlags(string(m.Flags))
+			if err != nil {
+				return err
+			}
+			if detail != nil {
+				return projectMergeTodoUpsert(w, ev, p, m, *detail)
+			}
 		}
 		return requireBotRow(w.tx.ExecContext(w.ctx, `INSERT INTO bot_todos(id,kind,source_id,conversation_id,message_id,created_at) VALUES(?,?,?,?,?,?)
 		 ON CONFLICT(kind,source_id) DO UPDATE SET closed_at=0 WHERE id=excluded.id AND message_id=excluded.message_id AND conversation_id=excluded.conversation_id`, p.TodoID, p.Kind, p.SourceID, p.ConversationID, p.MessageID, ev.TS))

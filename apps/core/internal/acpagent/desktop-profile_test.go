@@ -89,6 +89,65 @@ func TestDesktopProfileSaveRollbackAndCredentialScope(t *testing.T) {
 	}
 }
 
+func TestDesktopAgentSlotMigrationAndRevision(t *testing.T) {
+	p := DesktopProfile{Home: t.TempDir()}
+	const legacy = "# Keep this note\nkind: openai-chat\nmodel: lead-fixture\nbase_url: http://localhost/v1\n"
+	if err := os.WriteFile(p.path(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := parseModel(strings.NewReader(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := fingerprint(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, ok := p.AgentHelperModel(identity)
+	if !ok || !keyRefValid(first.SlotID) || first.SlotRevision != 1 {
+		t.Fatalf("legacy profile did not retain its binding and obtain a slot: ok=%v, rev=%d", ok, first.SlotRevision)
+	}
+	migrated, err := os.ReadFile(p.path())
+	if err != nil || !bytes.Contains(migrated, []byte("# Keep this note")) {
+		t.Fatalf("migration did not preserve the comment: %v", err)
+	}
+	if again, _, ok := p.AgentHelperModel(identity); !ok || again.SlotID != first.SlotID || again.SlotRevision != 1 {
+		t.Fatal("reading again changed the slot")
+	}
+	save := func(in hub.LocalModelInput, success bool) {
+		t.Helper()
+		candidate, err := p.Prepare(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finish, err := candidate.Save()
+		if err != nil {
+			t.Fatal(err)
+		}
+		finish(success)
+	}
+	in := hub.LocalModelInput{Kind: old.Kind, Model: old.ID, BaseURL: old.BaseURL, HelperModel: "helper-fixture"}
+	save(in, false)
+	if raw, err := os.ReadFile(p.path()); err != nil || !bytes.Equal(raw, migrated) {
+		t.Fatalf("rollback changed the migrated slot: %v", err)
+	}
+	save(in, true)
+	if _, _, ok := p.AgentHelperModel(identity); ok {
+		t.Fatal("old supervisor binding could load the new helper model")
+	}
+	lead, _, bound, ok, err := p.LeadModel()
+	if err != nil || !ok || lead.SlotID != first.SlotID || lead.SlotRevision != 2 {
+		t.Fatalf("helper model change did not advance the same slot: ok=%v, rev=%d, err=%v", ok, lead.SlotRevision, err)
+	}
+	if helper, _, ok := p.AgentHelperModel(bound); !ok || helper.ID != in.HelperModel || helper.SlotRevision != lead.SlotRevision {
+		t.Fatal("helper did not resolve on the new exact slot revision")
+	}
+	save(in, true)
+	if lead, _, _, ok, err := p.LeadModel(); err != nil || !ok || lead.SlotRevision != 2 {
+		t.Fatalf("identical config advanced the slot: ok=%v, rev=%d, err=%v", ok, lead.SlotRevision, err)
+	}
+}
+
 func TestDesktopProfileValidatesDestinationAndRejectsStaleFile(t *testing.T) {
 	p := DesktopProfile{Home: t.TempDir()}
 	input := hub.LocalModelInput{Mode: "local", Kind: "openai-chat", Model: "fixture"}

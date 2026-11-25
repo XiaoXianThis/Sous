@@ -245,7 +245,7 @@ func (c *cloudLink) applyModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v, err := b.applyAgent(r.Context(), bindingState{Selection: "acp", Generation: in.Generation}, p.Factory, p.Save)
+	v, err := b.applyAgent(r.Context(), bindingState{Selection: "acp", Generation: in.Generation}, p.Factory, p.Save, p.AgentSlot)
 	if err != nil {
 		writeBindingConflict(w, err)
 		return

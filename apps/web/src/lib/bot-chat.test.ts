@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { conversations, inThread, todosOf } from './bot-chat'
+import { botTodos, conversations, inThread, TODO_GROUPS, todosOf } from './bot-chat'
+import type { BotTodo } from './bot-api'
 import type { HelperTask } from './helper-tasks'
 import type { Plan } from './topics-plans'
 import type { Approval, Message, Project, Thread } from './types'
@@ -16,6 +17,26 @@ const approval = (id: string, review: Approval['review'], status: Approval['stat
 const main = thread('main', 'main')
 const latest = thread('latest', 'project', 'site', 3)
 const old = thread('old', 'chat', 'site', 2)
+
+describe('Bot blocked work todos', () => {
+  const base: BotTodo = { id: 'todo', kind: 'blocked_work', bot_id: 'lead', source_id: 'task', created_at: 1,
+    reason_code: 'detached_head', action: { type: 'open_task', object_id: 'task' } }
+
+  it('uses its own group, the failure icon and exact reason copy', () => {
+    expect(TODO_GROUPS).toEqual(['方案拍板', '提问', '挡下的改动', '受阻的工作', '登录和授权'])
+    expect(botTodos([base, { ...base, kind: 'blocked_change', title: '改动' }], [])).toMatchObject([
+      { group: '受阻的工作', icon: 'failure', title: '项目不在任何分支上，没有派出去', tip: '项目不在任何分支上，没有派出去' },
+      { group: '挡下的改动', icon: 'alert', title: '改动', tip: undefined },
+    ])
+  })
+
+  it('keeps the provided title and exposes unknown reason codes only as a tip', () => {
+    expect(botTodos([{ ...base, title: '检查项目', reason_code: 'binding_changed' }, { ...base, reason_code: 'constructor' }], [])).toMatchObject([
+      { title: '检查项目', tip: '项目目录或分支变了，工作已停下' },
+      { title: '需要处理', tip: '需要处理（constructor）' },
+    ])
+  })
+})
 
 describe('bot conversation mapping', () => {
   it('keeps the supervisor pinned and coalesces each active project without mixing its history', () => {

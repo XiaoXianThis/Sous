@@ -1,11 +1,11 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { useAnimate, useReducedMotion } from 'motion/react'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
 import type { Bot, BotPermissions } from '../lib/bot-api'
 import { botSession, useBotSession } from '../lib/bot-session'
 import { loadOverview, onHubEvent, useWb } from '../lib/app'
 import { autoFile, type AutoFile } from '../lib/auto-work'
-import { actionsFor, actionError, actOnHelper, helperStateText, type HelperAction, type HelperTask } from '../lib/helper-tasks'
+import { actionsFor, actionError, actOnHelper, helperApi, helperStateText, mergeStateStatus, refreshHelper, type HelperAction, type HelperTask } from '../lib/helper-tasks'
 import { isArchived, locationsOf } from '../lib/workbench'
 import { setArchived } from '../lib/projects'
 import { modeText } from '../lib/tasks'
@@ -65,6 +65,7 @@ export function ProfileDialog({ project, bot, initial, initialTopic = '', onClos
   const botId = bot?.id
   const botMain = botState.conversations.find((row) => row.bot_id === botId)?.id
   const editable = bot ? tab === 'bio' && !bot.archived_at : !!project && (tab === 'bio' || tab === 'perms')
+  const permissionEditor = useBotPermissionEditor(botId, botId ? botState.permissions[botId] : undefined)
   useEffect(() => {
     if (!botId) return
     let live = true
@@ -102,9 +103,13 @@ export function ProfileDialog({ project, bot, initial, initialTopic = '', onClos
   </div>
   const canArchive = !!project && tab === 'bio'
   return <BotDialog icon="info" title={bot?.name ?? project?.name ?? '主管'} size="profile" onClose={onClose} tabs={tabs('bc-desktop-only')}
-    foot={editable || canArchive ? <>{canArchive && <button type="button" className="bc-btn" onClick={() => void archive()} disabled={busy}>{project && isArchived(project) ? '激活' : '归档'}</button>}
+    foot={tab === 'perms' && bot ? (permissionEditor.editable || permissionEditor.note) && <>
+      {permissionEditor.note && <small className="bc-fine" role="status">{permissionEditor.note}</small>}
+      {permissionEditor.editable && <button className="bc-btn bc-primary ml-auto" type="button" disabled={!permissionEditor.dirty || permissionEditor.busy} onClick={() => void permissionEditor.save()}>保存</button>}
+    </> : editable || canArchive ? <>{canArchive && <button type="button" className="bc-btn" onClick={() => void archive()} disabled={busy}>{project && isArchived(project) ? '激活' : '归档'}</button>}
       {editable && <button className="bc-btn bc-primary ml-auto" type="submit" form="bot-profile" disabled={busy || !name.trim()}>保存</button>}</> : undefined}>
-    <div className="bc-body">{tabs('bc-phone-only')}
+    {tabs('bc-phone-only')}
+    <div className="bc-body">
       {tab === 'bio' && <form id="bot-profile" className="bc-form-grid" onSubmit={(e) => { e.preventDefault(); void save() }}>
         <label>名字<input className="bc-field" value={name} required readOnly={!editable} maxLength={bot ? 100 : undefined} onChange={(e) => setName(e.target.value)} /></label>
         <label>头像<input className="bc-field" readOnly={!editable || bot?.avatar.kind !== 'initial'} maxLength={bot ? 2 : undefined}
@@ -113,7 +118,8 @@ export function ProfileDialog({ project, bot, initial, initialTopic = '', onClos
         {project && <><label>仓库地址<input className="bc-field" value={repo} readOnly={!editable} onChange={(e) => setRepo(e.target.value)} /></label>
           {locations.length > 0 && <Locations locations={locations} />}</>}
       </form>}
-      {tab === 'perms' && bot && <BotPermissionFields value={botState.permissions[bot.id]} projects={data?.projects ?? []} />}
+      {tab === 'perms' && bot && <BotPermissionFields value={permissionEditor.value} projects={data?.projects ?? []} autoMerge={permissionEditor.autoMerge}
+        onAutoMergeChange={permissionEditor.editable ? permissionEditor.change : undefined} busy={permissionEditor.busy} />}
       {tab === 'perms' && !bot && <form id="bot-profile" className="bc-form-grid" onSubmit={(e) => { e.preventDefault(); void save() }}>
         <dl className="bc-form-readonly"><dt>项目范围</dt><dd>{project?.name ?? '所有项目'}</dd></dl>
         {project ? <>
@@ -147,9 +153,60 @@ const toolLabels = new Map(Object.entries({
   steer: '插话', stop: '叫停', order_delivery: '排合并顺序',
 }))
 
-export function BotPermissionFields({ value, projects }: { value?: BotPermissions; projects: Project[] }) {
+function useBotPermissionEditor(botId: string | undefined, snapshot: BotPermissions | undefined) {
+  const [draft, setDraft] = useState<{ base: BotPermissions; autoMerge: boolean }>()
+  const [notice, setNotice] = useState('')
+  const [changedElsewhere, setChangedElsewhere] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const saving = useRef(false)
+  const value = draft?.base ?? snapshot
+  const editable = !!value && typeof value.requested.auto_merge === 'boolean' && !value.unsupported.includes('auto_merge')
+  const dirty = !!draft
+
+  useEffect(() => onHubEvent((ev) => {
+    if (draft && ev.type === 'bot.changed' && ev.payload?.bot_id === botId && ev.payload.reason === 'permissions') setChangedElsewhere(true)
+  }), [botId, draft])
+
+  function change(autoMerge: boolean) {
+    if (!value || !editable || saving.current) return
+    // Keep the edited version even if a notification refreshes the shared snapshot.
+    const next = autoMerge === value.requested.auto_merge ? undefined : { base: value, autoMerge }
+    setDraft(next); setNotice('')
+    if (!next) setChangedElsewhere(false)
+  }
+
+  async function save() {
+    if (!botId || !draft || !editable || saving.current) return
+    saving.current = true
+    setNotice(''); setBusy(true)
+    try {
+      await botSession.savePermissions(botId, draft.base.version, draft.autoMerge)
+      setDraft(undefined); setChangedElsewhere(false)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'stale_version') {
+        try {
+          await botSession.permissions(botId, true)
+          setDraft(undefined); setChangedElsewhere(false)
+          setNotice('权限刚被改过，已刷新，请重新确认')
+        } catch (refreshError) { setNotice(`没保存上：${(refreshError as Error).message}`) }
+      } else setNotice(`没保存上：${(e as Error).message}`)
+    } finally { saving.current = false; setBusy(false) }
+  }
+
+  return { value, editable, dirty, busy, autoMerge: draft?.autoMerge, change, save,
+    note: notice || (changedElsewhere ? '权限在别处改过，保存时会重新确认' : '') }
+}
+
+export function BotPermissionFields({ value, projects, autoMerge, onAutoMergeChange, busy }: {
+  value?: BotPermissions; projects: Project[]; autoMerge?: boolean; onAutoMergeChange?: (checked: boolean) => void; busy?: boolean
+}) {
+  const switchId = useId()
+  const helpId = `${switchId}-help`
   if (!value) return <p className="bc-fine">正在读取权限…</p>
   const p = value.effective
+  const requested = value.requested.auto_merge
+  const limited = requested === true && p.auto_merge === false
+  const help = limited ? '已打开，但项目规则现在不允许自动合并' : '检查通过后直接合并到主干，不再等你确认'
   const budget = !p.budget ? '不限' : /^(day|daily)$/i.test(p.budget.window) && /^calls?$/i.test(p.budget.unit)
     ? `每天 ${p.budget.limit} 次调用` : `${p.budget.window}：${p.budget.limit} ${p.budget.unit}`
   const field = (label: string, content?: ReactNode) => <div className="bc-form-readonly">
@@ -164,9 +221,19 @@ export function BotPermissionFields({ value, projects }: { value?: BotPermission
       {field('工具', p.tools.length > 0 && <ul className="bc-permission-tools">{p.tools.map((tool) => <li key={tool} className="bc-pill bc-ell" data-tip={tool}>{toolLabels.get(tool) ?? tool}</li>)}</ul>)}
       {field('预算', budget)}
       {field('联网限制', p.network === 'off' ? '关' : '按配置限制')}
-      {field('自动合并', p.auto_merge ? '开' : '关')}
+      {!onAutoMergeChange && field('自动合并', requested === true ? '开' : requested === false ? '关' : undefined)}
     </dl>
-    <p className="bc-fine">当前权限只读</p>
+    {onAutoMergeChange ? <div className="bc-permission-switch">
+      <label htmlFor={switchId}>自动合并</label>
+      <div className="bc-permission-switch-row">
+        <input id={switchId} type="checkbox" role="switch" className="bc-switch" checked={autoMerge ?? requested} disabled={busy}
+          aria-describedby={helpId} onChange={(e) => onAutoMergeChange(e.target.checked)} />
+        <p id={helpId} className="bc-aux">{help}</p>
+      </div>
+    </div> : <>
+      {limited && <p className="bc-aux">{help}</p>}
+      <p className="bc-fine">当前权限只读</p>
+    </>}
   </div>
 }
 
@@ -185,9 +252,24 @@ export function PlanDialog({ id, onClose }: { id: string; onClose: () => void })
   </BotDialog>
 }
 
-export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () => void }) {
+type MergeFeedback =
+  | { kind: 'idle' }
+  | { kind: 'queued'; pin: string }
+  | { kind: 'stale'; pin: string }
+  | { kind: 'review' }
+  | { kind: 'error'; message: string }
+
+export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId?: string; onClose: () => void }) {
   const botChat = useBotSession().enabled
-  const { work } = useAutoWork(task.id, true, task.updated_at)
+  const [mergeFeedback, setMergeFeedback] = useState<MergeFeedback>({ kind: 'idle' })
+  const [missingProjection, setMissingProjection] = useState(false)
+  const [initiallyP3] = useState(() => !!task.merge)
+  const p3 = initiallyP3 || !!task.merge || mergeFeedback.kind !== 'idle' || missingProjection
+  const merge = missingProjection ? undefined : task.merge
+  const approval = merge?.approval
+  const pin = approval && JSON.stringify(approval, Object.keys(approval).sort())
+  const previewRevision = `${task.updated_at}:${task.merge?.candidate_rev ?? ''}:${pin ?? ''}`
+  const { work } = useAutoWork(task.id, true, previewRevision)
   const files = work?.changes ?? []
   const [selected, setSelected] = useState(0)
   const [tab, setTab] = useState<'files' | 'review'>('files')
@@ -202,7 +284,17 @@ export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () 
     let alive = true
     void autoFile(task.id, selected).then((v) => { if (alive) setFile(v) }, (e: Error) => { if (alive) setFileError(e.message) })
     return () => { alive = false }
-  }, [task.id, selected, available, task.updated_at])
+  }, [task.id, selected, available, previewRevision])
+  useEffect(() => {
+    if (!botChat || !p3) return
+    let live = true
+    const unsubscribe = onHubEvent((ev) => {
+      const change = ev.payload
+      if (ev.type !== 'bot.team.changed' || !change || (change.task_id ? change.task_id !== task.id : !botId || change.bot_id !== botId)) return
+      void refreshHelper(task.id).then(() => { if (live) setMissingProjection(false) }, () => { if (live) setMissingProjection(true) })
+    })
+    return () => { live = false; unsubscribe() }
+  }, [botChat, p3, botId, task.id])
   const project = useWb().data?.projects.find((p) => p.id === task.project_id)
   async function act(action: HelperAction) {
     setBusy(true); setError('')
@@ -210,6 +302,37 @@ export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () 
     catch (e) { setError(actionError(e, action)) }
     finally { setBusy(false) }
   }
+  const committing = useRef(false)
+  async function approveMerge() {
+    if (!approval || !pin || committing.current) return
+    committing.current = true
+    setBusy(true)
+    try {
+      // request() uses the existing recent-auth challenge and retries the same body.
+      await helperApi.approveMerge(task.id, approval)
+      setMergeFeedback({ kind: 'queued', pin })
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'stale_version') {
+        setMergeFeedback({ kind: 'stale', pin })
+        try { await refreshHelper(task.id); setMissingProjection(false) }
+        catch { setMissingProjection(true) }
+      } else if (e instanceof ApiError && e.status === 409 && e.code === 'needs_review') {
+        setMergeFeedback({ kind: 'review' })
+      } else {
+        setMergeFeedback({ kind: 'error', message: (e as Error).message })
+      }
+    } finally { committing.current = false; setBusy(false) }
+  }
+  const queued = !!approval && mergeFeedback.kind === 'queued' && mergeFeedback.pin === pin
+  const canApprove = !!approval && !queued && mergeFeedback.kind !== 'review' && !(mergeFeedback.kind === 'stale' && mergeFeedback.pin === pin)
+  const stateStatus = merge && !approval ? mergeStateStatus(merge) : undefined
+  const mergeStatus = approval
+    ? queued ? '已确认 · 排队合并'
+      : mergeFeedback.kind === 'stale' ? '主干刚变了，请重新确认'
+      : mergeFeedback.kind === 'review' ? '还没有可确认的结果'
+      : mergeFeedback.kind === 'error' ? `没合上：${mergeFeedback.message}`
+      : merge?.target_branch ? `等你确认 · 合并到 ${merge.target_branch}` : '等你确认合并'
+    : stateStatus?.text
   const actions = actionsFor(task)
   const previewable = file && !file.before.binary && !file.after.binary
   return <BotDialog icon="report" title={task.title} size="detail" onClose={onClose}
@@ -217,13 +340,18 @@ export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () 
       <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
       <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
     </div>}
-    foot={<><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
+    foot={p3 ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{mergeStatus}</small>
+      {(canApprove || queued) && <div className="flex shrink-0 gap-1 justify-end">
+        {canApprove && <button type="button" className="bc-btn" disabled={busy} onClick={onClose}>稍后</button>}
+        <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : '合并'}</button>
+      </div>}
+    </> : <><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
       {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => void act('undo')}>撤销合并</button>}
       {botChat && actions.includes('confirm') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('confirm')}>确认开始</button>}
       {actions.includes('discard') && <button className="bc-btn" disabled={busy} onClick={() => { if (confirm('丢弃这次成果？')) void act('discard') }}>丢弃</button>}
       {actions.includes('merge') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('merge')}>合并到项目</button>}
     </div></>}>
-    {tab === 'files' && files.length > 0 ? <div className="bc-body bc-split">
+    {tab === 'files' && files.length > 0 ? <div className="bc-body bc-result-body bc-split">
       <nav className="bc-file-list bc-scroll" aria-label="改动文件">{files.map(({ path }, index) => {
         const slash = path.lastIndexOf('/') + 1
         return <button type="button" key={path} aria-current={selected === index} aria-label={path} data-tip={path} onClick={() => setSelected(index)}>
@@ -240,7 +368,7 @@ export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () 
           </>}
         </>}
       </section>
-    </div> : <div className="bc-body bc-plan-text">
+    </div> : <div className="bc-body bc-result-body bc-plan-text">
       {tab === 'files' && <p className="bc-fine">暂无改动文件</p>}
       {task.summary && <p className="whitespace-pre-wrap selectable">{task.summary}</p>}
       {work?.reason && <p>{work.reason}</p>}

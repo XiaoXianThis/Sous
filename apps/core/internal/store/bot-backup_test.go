@@ -57,7 +57,7 @@ func TestBotMigrationBacksUpCommittedWALAndCanRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, err := backupVersion(ctx, st.db); err != nil || v != 30 {
+	if v, err := backupVersion(ctx, st.db); err != nil || v != botBlockedWorkSchemaVersion {
 		t.Fatalf("schema=%d: %v", v, err)
 	}
 	copies := backups(t, path)

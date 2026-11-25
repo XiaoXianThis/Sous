@@ -28,7 +28,7 @@ Commands run in `apps/web/`. `wok ls web` shows the resolved commands.
 
 - 登录后先探测 `GET /conversations`。仅 `404 not_found` 启用 P1 映射：主管走 `kind: main`，项目线程合并，本地 `chatSeen` 记录每线程的已读。其他错误不退回旧 API。`ChatPanel.tsx` 复用同一个 `ChatView.tsx`；不要恢复线程选择器、项目卡片网格或项目聊天侧栏。
 - Bot 模式用 `bot-api.ts` + `bot-session.ts`：会话 URL、发送对象和待办定位分别使用服务端会话 ID、稳定参与者 ID 和消息 ID；同名 `409` 只提示选择，不自动改投。用首屏 `last_seq` 建立同源 WS，重复事件不应用，`*.changed` 按资源重读；`seq=0` 的 delta 不移动游标，由持久消息替代。已读只在显示会话时向 Hub 提交；回执按实际收件人，不用旧回执推断。桌面角标用 `setBadge`。
-- Bot 团队、待办和权限分别读取 `/bots/{id}/team`、`/todos`、`/bots/{id}/permissions`，不拿旧摘要补空值。成果卡的 `file_count` 仅取 `team?include_finished=1`，缺值省略，预览不用于估算增删行。Bot 资料只读记忆使用 `/bots/{id}/memories` 的游标；笔记发送历史用 `conversation_id`、`message_id` 定位，复用待办高亮。权限只读，没有已知额度池或助手直接送达时不造数据。项目管理、话题/方案、授权和成果详情继续使用明确的业务接口；预览明确标出二进制和截断，禁止显示尚未开放的委派和方案启动。关闭开关时 P1 仍用既有 `auto_work`、本地待办投影、只读会议和话题聊天，不走 Bot 读接口。
+- Bot 团队、待办和权限分别读取 `/bots/{id}/team`、`/todos`、`/bots/{id}/permissions`，不拿旧摘要补空值。成果卡的 `file_count` 仅取 `team?include_finished=1`，缺值省略，预览不用于估算增删行。Bot 资料只读记忆使用 `/bots/{id}/memories` 的游标；笔记发送历史用 `conversation_id`、`message_id` 定位，复用待办高亮。权限除接口明确支持的自动合并开关外只读；保存自动合并前验证身份，并原样使用读取的权限版本。没有已知额度池或助手直接送达时不造数据。项目管理、话题/方案、授权和成果详情继续使用明确的业务接口；预览明确标出二进制和截断，禁止显示尚未开放的委派和方案启动。关闭开关时 P1 仍用既有 `auto_work`、本地待办投影、只读会议和话题聊天，不走 Bot 读接口。
 - `Dispatch.tsx` 复用 2.5D Canvas2D 绘制、拖动缩放、交接和看板墙，接受项目或任务筛选。只画你、主管、项目负责人及当前分配给该团队的子 agent；与团队缩略图共用 `bot-scene.ts` 的项目和任务映射。运行中的任务占并发格，排队和待确认不占；上限未知时不补空格。`dispatch.ts` / `office.ts` 维护事件与布局，`dispatch-draw.ts` 绘制。只在挂载时建绘制循环；更新 `scene.input`，尺寸变了才重设画布并在同一 ResizeObserver 回调重画。
 - `app.ts` 的 `chat`、`ui`、`wb` 是可变 store；改完调用对应的 `emit()`。状态归并在 `reduce.ts`，纯计算加 `*.test.ts`。概况和收件箱按修订号去抖重拉；Run 暂停、终止也可能让审批过期。哈希路由在 `route.ts`，由 `followHash` 处理浏览器与 Service Worker 的推送链接；同一页面上仅改哈希不刷新构建，必要时用 `location.reload()`。
 

@@ -35,6 +35,11 @@ type Router struct {
 	Files          *attach.Store
 	Now            func() time.Time
 	ResolveControl ControlResolver
+	Agents         *AgentMessaging
+}
+
+func (r *Router) agentMessagingEnabled() bool {
+	return r.Agents != nil && (r.Agents.Enabled == nil || r.Agents.Enabled())
 }
 
 func (r *Router) now() time.Time {
@@ -90,11 +95,14 @@ func (*AmbiguousMentionError) Unwrap() error { return ErrAmbiguousMention }
 // MessageFlags carry presentation and navigation only. Never use them as
 // evidence of authorship, routing, or a grant.
 type MessageFlags struct {
-	Presentation string       `json:"presentation,omitempty"`
-	Handoff      *HandoffLink `json:"handoff,omitempty"`
-	Control      *ControlLink `json:"control,omitempty"`
-	MarkerID     string       `json:"marker_id,omitempty"`
-	NoteID       string       `json:"note_id,omitempty"`
+	Presentation   string       `json:"presentation,omitempty"`
+	Handoff        *HandoffLink `json:"handoff,omitempty"`
+	Control        *ControlLink `json:"control,omitempty"`
+	MarkerID       string       `json:"marker_id,omitempty"`
+	NoteID         string       `json:"note_id,omitempty"`
+	AgentAskID     string       `json:"agent_ask_id,omitempty"`
+	AgentAskNotice bool         `json:"agent_ask_notice,omitempty"`
+	AgentAskRemind bool         `json:"agent_ask_remind,omitempty"`
 }
 
 type ControlLink struct {
@@ -161,8 +169,9 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 		if err != nil {
 			return err
 		}
-		if from.Kind == "agent" {
-			return ErrUnsupportedPhase
+		if from.Kind == "agent" || strings.HasPrefix(req.To, "agent:") {
+			result, err = r.postAgentUser(ctx, w, from, req, hash)
+			return err
 		}
 		if err := activeConversation(w, from); err != nil {
 			return err
@@ -453,7 +462,8 @@ func appendMessage(ctx context.Context, w *store.Writer, now time.Time, c store.
 	if err != nil {
 		return PostedMessage{}, err
 	}
-	if p.ReplyToID != "" {
+	// The P3 report path records its own proof-backed receipt in this writer.
+	if p.ReplyToID != "" && !(actor.Kind == ActorAgent && p.Kind == string(KindReport)) {
 		if err := recordReply(ctx, w, p.ReplyToID, p.From, p.MessageID, ev.TS); err != nil {
 			return PostedMessage{}, err
 		}

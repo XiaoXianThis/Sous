@@ -293,22 +293,33 @@ func ToolSpecs(role Role, mode TurnMode) []ToolSpec {
 	var specs []ToolSpec
 	for _, name := range P2ToolNames(role, mode) {
 		if d, ok := toolDefinitions[name]; ok {
-			raw, err := json.Marshal(d.forRole(role))
-			if err != nil {
-				panic(err) // static schema, no custom JSON encoding
-			}
-			specs = append(specs, ToolSpec{Name: name, Description: d.description, Schema: raw})
+			specs = append(specs, d.spec(role, name))
 		}
 	}
 	return specs
+}
+
+func (d toolDefinition) spec(role Role, name string) ToolSpec {
+	raw, err := json.Marshal(d.forRole(role))
+	if err != nil {
+		panic(err) // static schema, no custom JSON encoding
+	}
+	return ToolSpec{Name: name, Description: d.description, Schema: raw}
 }
 
 // ParseTool returns a pointer to the corresponding Args type. This checks only
 // syntax and bounds: adapters must separately resolve recipients, references,
 // per-turn limits, live authorization and other operation-specific constraints.
 func ParseTool(role Role, mode TurnMode, name string, raw json.RawMessage, now time.Time) (any, error) {
+	if !ToolAllowed(role, mode, name) {
+		return nil, ErrDenied
+	}
+	return parseToolArgs(role, name, raw, now)
+}
+
+func parseToolArgs(role Role, name string, raw json.RawMessage, now time.Time) (any, error) {
 	d, ok := toolDefinitions[name]
-	if !ok || !ToolAllowed(role, mode, name) {
+	if !ok {
 		return nil, ErrDenied
 	}
 	if err := d.forRole(role).validate(raw); err != nil {

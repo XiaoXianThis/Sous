@@ -133,6 +133,228 @@ func TestBotDelegateRejectsDataAndCrossProjectAndReplays(t *testing.T) {
 	}
 }
 
+func TestDelegateAgentWorkHook(t *testing.T) {
+	t.Run("nil-keeps-p2", func(t *testing.T) {
+		f := newBotWorkFixture(t)
+		f.write(func(w *store.Writer) error { return w.EnableBotAgents() })
+		r, err := f.delegate(f.args, f.turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := f.s.claim(f.ctx, func() {})
+		if err != nil || j.ID != r.TaskID || j.Protocol != "" {
+			t.Fatalf("nil hook changed P2 scheduling: %+v %v", j, err)
+		}
+	})
+	t.Run("marked-once", func(t *testing.T) {
+		f := newBotWorkFixture(t)
+		f.write(func(w *store.Writer) error { return w.EnableBotAgents() })
+		var marked string
+		f.bridge.options.MarkAgentWork = func(w *store.Writer, taskID, helperID string) (bool, error) {
+			if marked != "" || helperID != f.args.Helper {
+				t.Fatalf("incorrect hook call: task=%q helper=%q previous=%q", taskID, helperID, marked)
+			}
+			marked = taskID
+			return true, w.MarkBotAgentWork(taskID)
+		}
+		r, err := f.delegate(f.args, f.turn)
+		if err != nil || r.TaskID != marked || marked == "" {
+			t.Fatalf("mark was not part of registration: %+v %v", r, err)
+		}
+		if replay, err := f.delegate(f.args, f.turn); err != nil || replay != r {
+			t.Fatalf("delegate replay: %+v %v", replay, err)
+		}
+		if j, err := f.s.job(f.ctx, r.TaskID); err != nil || j.Protocol != store.BotAgentWorkProtocol {
+			t.Fatalf("task was not marked P3: %+v %v", j, err)
+		}
+	})
+	t.Run("error-rolls-back-registration", func(t *testing.T) {
+		f := newBotWorkFixture(t)
+		f.write(func(w *store.Writer) error { return w.EnableBotAgents() })
+		state := func() [5]int {
+			t.Helper()
+			var n [5]int
+			if err := f.st.DB().QueryRow(`SELECT (SELECT count(*) FROM auto_work),(SELECT count(*) FROM tasks),
+				(SELECT count(*) FROM bot_delegations),(SELECT count(*) FROM bot_messages),(SELECT count(*) FROM events)`).
+				Scan(&n[0], &n[1], &n[2], &n[3], &n[4]); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := state()
+		want := errors.New("fixture rejects registration after marking")
+		f.bridge.options.MarkAgentWork = func(w *store.Writer, taskID, _ string) (bool, error) {
+			if err := w.MarkBotAgentWork(taskID); err != nil {
+				return false, err
+			}
+			return false, want
+		}
+		if r, err := f.delegate(f.args, f.turn); !errors.Is(err, want) || r != (BotWorkReceipt{}) {
+			t.Fatalf("expected hook error and no receipt: %+v %v", r, err)
+		}
+		if after := state(); before != after {
+			t.Fatalf("failed hook left task, delegation, message or events: before=%v after=%v", before, after)
+		}
+		f.bridge.options.MarkAgentWork = nil
+		if r, err := f.delegate(f.args, f.turn); err != nil || r.TaskID == "" {
+			t.Fatalf("rolled-back turn could not register work again: %+v %v", r, err)
+		}
+	})
+}
+
+func TestAuthorizeAgentJobUsesLivePolicyInCallerWriter(t *testing.T) {
+	f := newBotWorkFixture(t)
+	ref := interruptedAgentForScheduler(t, f).Ref
+	f.write(func(w *store.Writer) error {
+		a, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, botchat.AgentSend)
+		if err != nil || a.Agent.ID != ref.ID || a.Agent.RuntimeEpoch != ref.RuntimeEpoch ||
+			a.Directory != f.dir || a.Identity != "id" || a.Epoch != "epoch" || a.ExpiresAt.UnixMilli() != f.args.Deadline {
+			t.Fatalf("resolved authority = %+v, error = %v", a, err)
+		}
+		for _, op := range []botchat.AgentAction{"unknown", AgentJobLaunch, AgentJobRecover} {
+			if _, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, op); !errors.Is(err, botchat.ErrDenied) {
+				t.Fatalf("wrong-state action %q: %v", op, err)
+			}
+		}
+		if _, err := w.Tx().Exec(`UPDATE auto_work_grants SET epoch='changed' WHERE project_id=?`, ref.ProjectID); err != nil {
+			return err
+		}
+		if _, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, botchat.AgentSend); !errors.Is(err, botchat.ErrDenied) {
+			t.Fatalf("stale directory was accepted inside the writer: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestAuthorizeAgentJobAfterSteerNarrowsScope(t *testing.T) {
+	f := newBotWorkFixture(t)
+	f.args.Scope.Paths = []string{"src/a"}
+	ref := interruptedAgentForScheduler(t, f).Ref
+	router := &botchat.Router{Log: f.s.log, Agents: &botchat.AgentMessaging{
+		Ledger: botchat.NewAgentLedger,
+		Authorize: func(ctx context.Context, w *store.Writer, a store.AgentRef, action botchat.AgentAction) (time.Time, error) {
+			auth, err := f.bridge.AuthorizeAgentJob(ctx, w, a.TaskID, action)
+			return auth.ExpiresAt, err
+		},
+		Modes: func(_ store.AgentRef, mode store.DeliveryMode) bool { return mode == store.DeliveryInterrupt },
+	}}
+	narrow := f.args.Scope
+	narrow.Paths = []string{"src/a/parser"}
+	req := botchat.ControlRequest{Actor: botchat.Actor{Kind: botchat.ActorBot, ID: ref.BotID}, Kind: botchat.KindSteer,
+		DelegationID: ref.DelegationID, Body: "Focus on the parser only.", Scope: &narrow, ExpectedRevision: 1}
+	f.write(func(w *store.Writer) error {
+		auth, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, botchat.AgentPrompt)
+		if err != nil || auth.Agent.ID != ref.ID {
+			t.Fatalf("job lost prompt authority with unchanged scope: %+v, %v", auth, err)
+		}
+		_, err = router.AppendControl(f.ctx, w, req)
+		return err
+	})
+	f.write(func(w *store.Writer) error {
+		for _, action := range []botchat.AgentAction{botchat.AgentPrompt, botchat.AgentSend, botchat.AgentSteer, botchat.AgentStop} {
+			auth, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, action)
+			if err != nil || auth.Agent.ID != ref.ID {
+				t.Fatalf("narrowed job lost %q authority: %+v, %v", action, auth, err)
+			}
+		}
+		req.Body, req.Scope, req.ExpectedRevision = "Go back to all of src/a.", &f.args.Scope, 2
+		if _, err := router.AppendControl(f.ctx, w, req); !errors.Is(err, botchat.ErrScopeConflict) {
+			t.Fatalf("steer restored the original scope: %v", err)
+		}
+		d, err := w.BotDelegation(ref.DelegationID)
+		if err != nil {
+			return err
+		}
+		var live botchat.Scope
+		if err := json.Unmarshal(d.Scope, &live); err != nil {
+			return err
+		}
+		if d.Revision != 2 || !slices.Equal(live.Paths, narrow.Paths) {
+			t.Fatalf("rejected steer changed the live leaf: revision=%d scope=%+v", d.Revision, live)
+		}
+		return nil
+	})
+}
+
+func TestAuthorizeAgentJobRejectsScopeBeyondOriginalCeiling(t *testing.T) {
+	f := newBotWorkFixture(t)
+	f.args.Scope.Paths = []string{"src/a"}
+	ref := interruptedAgentForScheduler(t, f).Ref
+	rollback := errors.New("discard the fixture's expanded leaf")
+	for _, tc := range []struct {
+		name  string
+		alter func(*botchat.Scope)
+	}{
+		{"extra path", func(s *botchat.Scope) { s.Paths = []string{"src/a", "docs"} }},
+		{"path boundary", func(s *botchat.Scope) { s.Paths = []string{"src/ab"} }},
+		{"unrestricted paths", func(s *botchat.Scope) { s.Paths = nil }},
+		{"extra write permission", func(s *botchat.Scope) { s.Operations = []botchat.Operation{botchat.OpExecute, botchat.OpAutoMerge} }},
+		{"extra delegation permission", func(s *botchat.Scope) { s.Operations = []botchat.Operation{botchat.OpExecute, botchat.OpDelegate} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := f.s.log.Write(f.ctx, func(w *store.Writer) error {
+				d, err := w.BotDelegation(ref.DelegationID)
+				if err != nil {
+					return err
+				}
+				expanded := f.args.Scope
+				tc.alter(&expanded)
+				d.Scope, err = json.Marshal(expanded)
+				if err != nil {
+					return err
+				}
+				d.Revision++
+				// Bypass the steer check to exercise the independent job ceiling.
+				if _, err := w.Append(event.New(event.BotDelegationPut, d.Issuer, "", d.BotDelegationPayload)); err != nil {
+					return err
+				}
+				for _, action := range []botchat.AgentAction{botchat.AgentPrompt, botchat.AgentSteer} {
+					if _, err := f.bridge.AuthorizeAgentJob(f.ctx, w, ref.TaskID, action); !errors.Is(err, botchat.ErrDenied) {
+						t.Fatalf("expanded leaf passed %q: %v", action, err)
+					}
+				}
+				return rollback
+			})
+			if !errors.Is(err, rollback) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAuthorizeAgentJobLaunchAndRevocation(t *testing.T) {
+	f := newBotWorkFixture(t)
+	f.write(func(w *store.Writer) error { return w.EnableBotAgents() })
+	f.bridge.options.MarkAgentWork = func(w *store.Writer, id, _ string) (bool, error) {
+		return true, w.MarkBotAgentWork(id)
+	}
+	r, err := f.delegate(f.args, f.turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(func(w *store.Writer) error {
+		a, err := f.bridge.AuthorizeAgentJob(f.ctx, w, r.TaskID, AgentJobLaunch)
+		if err != nil || a.Agent.ID != "" || a.ExpiresAt.UnixMilli() != f.args.Deadline {
+			t.Fatalf("unlaunched task authority = %+v, error = %v", a, err)
+		}
+		if _, err := f.bridge.AuthorizeAgentJob(f.ctx, w, r.TaskID, botchat.AgentPrompt); !errors.Is(err, botchat.ErrDenied) {
+			t.Fatalf("prompt before handshake: %v", err)
+		}
+		d, err := w.BotDelegation(r.DelegationID)
+		if err != nil {
+			return err
+		}
+		d.State, d.Revision = string(botchat.DelegationStopped), d.Revision+1
+		if _, err := w.Append(event.New(event.BotDelegationPut, d.Issuer, "", d.BotDelegationPayload)); err != nil {
+			return err
+		}
+		if _, err := f.bridge.AuthorizeAgentJob(f.ctx, w, r.TaskID, AgentJobLaunch); !errors.Is(err, botchat.ErrDenied) {
+			t.Fatalf("revoked delegation passed launch: %v", err)
+		}
+		return nil
+	})
+}
+
 func TestBotWorkIsNotClaimedByOldScheduler(t *testing.T) {
 	f := newBotWorkFixture(t)
 	r, err := f.delegate(f.args, f.turn)

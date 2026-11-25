@@ -429,18 +429,36 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) error {
 // Prompt sends one user turn and waits until the agent ends it. It returns
 // the stop reason: end_turn, max_tokens, max_turn_requests, refusal, cancelled.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string) (string, error) {
+	return c.prompt(ctx, sessionID, text, nil, false)
+}
+
+// PromptTurn is the strict form used by the persistent driver. sent fires
+// only after the request is written, so cancel cannot overtake the prompt.
+// A successful return is evidence of a matching terminal ACP response.
+func (c *Client) PromptTurn(ctx context.Context, sessionID, text string, sent func()) (string, error) {
+	return c.prompt(ctx, sessionID, text, sent, true)
+}
+
+func (c *Client) prompt(ctx context.Context, sessionID, text string, sent func(), strict bool) (string, error) {
 	var res struct {
 		StopReason string `json:"stopReason"`
 	}
-	err := c.conn.Call(ctx, "session/prompt", map[string]any{
+	err := c.conn.call(ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []map[string]string{{"type": "text", "text": text}},
-	}, &res)
+	}, &res, sent, strict)
 	if IsAuthRequired(err) {
-		return "", fmt.Errorf("%w: %v", ErrNotLoggedIn, err)
+		return "", fmt.Errorf("%w: %w", ErrNotLoggedIn, err)
 	}
 	if err != nil {
 		return "", c.withStderr(err)
+	}
+	if strict {
+		switch res.StopReason {
+		case "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled":
+		default:
+			return "", errors.New("invalid ACP stop reason")
+		}
 	}
 	return res.StopReason, nil
 }

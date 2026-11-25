@@ -38,6 +38,10 @@ func validRun(a guestwork.Agent, r *guestwork.AgentRun) error {
 	if home != r.Home || !(strings.HasPrefix(home, "/home/") || home == guestwork.AccountRoot+"/"+a.ID) {
 		return errors.New("invalid agent home")
 	}
+	return validModelSource(a, r)
+}
+
+func validModelSource(a guestwork.Agent, r *guestwork.AgentRun) error {
 	switch r.Source {
 	case guestwork.SourceSous:
 		if a.Wire == "" {
@@ -70,7 +74,7 @@ func hasValue(m map[string]string, v string) bool {
 	return false
 }
 
-func agentEnv(a guestwork.Agent, r *guestwork.AgentRun) ([]string, error) {
+func agentEnv(a guestwork.Agent, r *guestwork.AgentRun, relayURL, relayToken string) ([]string, error) {
 	env := []string{
 		"PATH=" + filepath.Dir(a.ACP[0]) + ":/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
 		"HOME=" + r.Home, "USER=" + filepath.Base(r.Home), "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=dumb", "NO_COLOR=1", "CI=1",
@@ -90,7 +94,7 @@ func agentEnv(a guestwork.Agent, r *guestwork.AgentRun) ([]string, error) {
 	if model == "" {
 		model = "sous"
 	}
-	base := "http://" + shimAddr
+	base := relayURL
 	switch a.Wire {
 	case "responses":
 		dir := filepath.Join(r.Home, ".codex-sous")
@@ -118,9 +122,9 @@ inherit = "core"
 		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
 			return nil, err
 		}
-		env = append(env, "CODEX_HOME="+dir, "SOUS_RELAY_TOKEN=guest-local", "OPENAI_API_KEY=guest-local")
+		env = append(env, "CODEX_HOME="+dir, "SOUS_RELAY_TOKEN="+relayToken, "OPENAI_API_KEY="+relayToken)
 	case "messages":
-		env = append(env, "ANTHROPIC_BASE_URL="+base, "ANTHROPIC_AUTH_TOKEN=guest-local", "ANTHROPIC_MODEL="+model,
+		env = append(env, "ANTHROPIC_BASE_URL="+base, "ANTHROPIC_AUTH_TOKEN="+relayToken, "ANTHROPIC_MODEL="+model,
 			"ANTHROPIC_SMALL_FAST_MODEL="+model, "ANTHROPIC_DEFAULT_HAIKU_MODEL="+model, "ANTHROPIC_DEFAULT_SONNET_MODEL="+model, "ANTHROPIC_DEFAULT_OPUS_MODEL="+model)
 	case "chat":
 		cfg, _ := json.Marshal(map[string]any{
@@ -130,7 +134,7 @@ inherit = "core"
 			"model":      "sous/" + model,
 			"provider": map[string]any{"sous": map[string]any{
 				"npm": "@ai-sdk/openai-compatible", "name": "Sous",
-				"options": map[string]any{"baseURL": base + "/v1", "apiKey": "guest-local"},
+				"options": map[string]any{"baseURL": base + "/v1", "apiKey": relayToken},
 				"models":  map[string]any{model: map[string]any{"name": model, "tool_call": true}},
 			}},
 		})
@@ -245,16 +249,20 @@ func runAgent(in *bufio.Scanner, out io.Writer, initial guestwork.Reply) error {
 	if r.Source == guestwork.SourceAccount {
 		syscall.Umask(0o007) // the account directory is shared by the agent group
 	}
-	env, err := agentEnv(a, r)
-	if err != nil {
-		return fail(out, "无法准备助手环境")
-	}
+	var relayURL, relayToken string
 	if r.Source == guestwork.SourceSous {
-		stop, err := serveRelay(in, out)
+		r := &relay{in: in, out: out}
+		var stop func()
+		var err error
+		relayURL, relayToken, stop, err = serveRelay(a.Wire, r.roundTrip)
 		if err != nil {
 			return fail(out, "无法启动模型转发")
 		}
 		defer stop()
+	}
+	env, err := agentEnv(a, r, relayURL, relayToken)
+	if err != nil {
+		return fail(out, "无法准备助手环境")
 	}
 	gitBaseline(r.Cwd, env)
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Minute)
@@ -275,18 +283,7 @@ func runAgent(in *bufio.Scanner, out io.Writer, initial guestwork.Reply) error {
 	if err != nil {
 		return fail(out, a.Name+" 没能开始："+err.Error())
 	}
-	for _, want := range a.Modes {
-		if want == sess.CurrentMode {
-			break
-		}
-		found := false
-		for _, m := range sess.Modes {
-			found = found || m.ID == want
-		}
-		if found && cl.SetMode(ctx, sess.ID, want) == nil {
-			break
-		}
-	}
+	chooseMode(ctx, cl, a, sess)
 	stop, err := cl.Prompt(ctx, sess.ID, agentPrompt(initial.Goal, r.Cwd))
 	if errors.Is(err, acp.ErrNotLoggedIn) {
 		return fail(out, a.Name+" 需要登录：请在设置的「助手」里登录或填写 Key")
@@ -305,4 +302,19 @@ func runAgent(in *bufio.Scanner, out io.Writer, initial guestwork.Reply) error {
 		text = string(r[:1500])
 	}
 	return guestwork.Encode(out, guestwork.Request{Kind: "done", Summary: text})
+}
+
+func chooseMode(ctx context.Context, cl *acp.Client, a guestwork.Agent, sess acp.Session) {
+	for _, want := range a.Modes {
+		if want == sess.CurrentMode {
+			break
+		}
+		found := false
+		for _, m := range sess.Modes {
+			found = found || m.ID == want
+		}
+		if found && cl.SetMode(ctx, sess.ID, want) == nil {
+			break
+		}
+	}
 }

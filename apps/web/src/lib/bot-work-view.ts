@@ -75,7 +75,8 @@ const mergeReasons = new Map(Object.entries({
   conflict: '合并有冲突', ref_moved: '主干刚变了，需重排', needs_review: '审查后规则变了，等你确认',
   tracked_local_changes: '本地有未提交改动', untracked_local_path: '本地有未跟踪文件挡路', mixed_local_changes: '本地有改动和未跟踪文件',
   local_path_already_exists: '本地已有同名文件', original_changed: '原文件已被改过', writeback_not_confirmed: '写回结果未确认，分支已保留',
-  recovery_evidence_incomplete: '重启后证据不全，分支已保留',
+  recovery_evidence_incomplete: '重启后证据不全，分支已保留', verify_failed: '合并后检查没通过，等你处理',
+  verify_unproven: '合并后检查没跑完，分支已保留',
 }))
 
 export const mergeReason = (reason: string) => mergeReasons.get(reason) ?? '需要处理'

@@ -81,7 +81,12 @@ type botE2EHub struct {
 	lead store.Conversation
 }
 
-func newBotE2EHub(t *testing.T, script provider.Provider, auto func(home string) *autowork.Config, setup func(context.Context, *hub.Hub) error) botE2EHub {
+func newBotE2EHub(t *testing.T, script provider.Provider, auto func(home string) *autowork.Config, setup func(context.Context, *hub.Hub) error, configure ...func(*hub.LocalAgents)) botE2EHub {
+	t.Helper()
+	return newBotE2EHubWithTimeout(t, 12*time.Second, script, auto, setup, configure...)
+}
+
+func newBotE2EHubWithTimeout(t *testing.T, timeout time.Duration, script provider.Provider, auto func(home string) *autowork.Config, setup func(context.Context, *hub.Hub) error, configure ...func(*hub.LocalAgents)) botE2EHub {
 	t.Helper()
 	t.Setenv("SOUS_BOT_CHAT", "1")
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -99,18 +104,23 @@ func newBotE2EHub(t *testing.T, script provider.Provider, auto func(home string)
 	if auto != nil {
 		work = auto(home)
 	}
-	h, err := hub.OpenLocalWithAgents(cfg, hub.LocalAgents{Default: leadagent.Name, BotChat: desktopBotChatEnabled(cfg.LocalDesktopAuth), AutoWork: work,
+	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: desktopBotChatEnabled(cfg.LocalDesktopAuth), BotAgents: desktopBotAgentsEnabled(cfg.LocalDesktopAuth), AutoWork: work,
+		AgentProbeTimeout: timeout,
 		AutoModel: func(identity string) (autowork.Model, bool) {
 			return autowork.Model{Identity: identity, ID: "scripted-helper", Provider: script}, identity != ""
 		},
 		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
 			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "scripted-v1", Provider: script}})
 		}},
-	})
+	}
+	for _, apply := range configure {
+		apply(&catalog)
+	}
+	h, err := hub.OpenLocalWithAgents(cfg, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	t.Cleanup(cancel)
 	for _, id := range []string{"project-one", "project-two"} {
 		if _, err := h.Log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: id, Name: id})); err != nil {

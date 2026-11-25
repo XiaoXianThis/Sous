@@ -5,10 +5,19 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { ApiError, request } from './api'
 import { notify } from './desktop-bridge'
 import { conversationMuted } from './prefs'
+import { mergeReason } from './bot-work-view'
 
 export type HelperState =
   | 'awaiting_confirm' | 'waiting_deps' | 'queued' | 'running' | 'done' | 'failed'
   | 'blocked' | 'interrupted' | 'cancelled' | 'merged' | 'discarded'
+
+export interface MergeSelection {
+  candidate_rev: number
+  candidate_oid?: string | null
+  candidate_tree_oid?: string | null
+  target_oid?: string | null
+  manifest_digest?: string | null
+}
 
 export interface HelperTask {
   id: string
@@ -20,7 +29,7 @@ export interface HelperTask {
   title: string
   state: HelperState | string
   phase?: string
-  merge?: { state: string; candidate_rev: number; target_branch?: string; blocked_code?: string; warning_id?: string }
+  merge?: { state: string; candidate_rev: number; target_branch?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection }
   summary?: string
   branch?: string
   changes: number
@@ -54,6 +63,22 @@ const tones: Record<HelperState, string> = {
 
 export const helperStateText = (s: string) => stateText[s as HelperState] ?? s
 export const helperTone = (s: string) => tones[s as HelperState] ?? 'neutral'
+
+export function mergeStateStatus(merge: { state: string; target_branch?: string; blocked_code?: string }) {
+  switch (merge.state) {
+    case 'branch_intended':
+    case 'queued': return { text: '排队合并' }
+    case 'reviewing': return { text: '合并前检查中' }
+    case 'apply_intended': return { text: '合并中' }
+    case 'uncertain': return { text: '写回结果未确认，分支已保留' }
+    case 'blocked': return { text: merge.blocked_code ? mergeReason(merge.blocked_code) : '受阻' }
+    case 'conflict': return { text: '合并有冲突' }
+    case 'merged': return { text: merge.target_branch ? `已合并到 ${merge.target_branch}` : '已合并' }
+    case 'rejected': return { text: '已放弃合并' }
+    case 'superseded': return { text: '已被新的结果替代' }
+    default: return { text: '需要处理', tip: merge.state }
+  }
+}
 
 /** Still going: counts toward "Sous 正在处理 N 件事". */
 export const isActive = (s: string) => s === 'running' || s === 'queued' || s === 'waiting_deps'
@@ -113,6 +138,8 @@ export const helperApi = {
     request<{ tasks: HelperTask[] }>('GET', `/api/v1/auto-tasks?${new URLSearchParams({ ...(projectId && { project: projectId }), active: '1' })}`),
   get: (id: string) => request<HelperTask>('GET', `/api/v1/auto-tasks/${encodeURIComponent(id)}`),
   act: (id: string, action: HelperAction) => request<{ task: HelperTask }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/${action}`, {}),
+  approveMerge: (id: string, approval: MergeSelection) =>
+    request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }
 
 // --- Store -----------------------------------------------------------------
@@ -171,13 +198,21 @@ export function loadHelpers(): Promise<void> {
 }
 
 const fetching = new Map<string, Promise<void>>()
+
+/** Reads the task without falling back to cached data on failure. */
+export async function refreshHelper(id: string) {
+  const task = await helperApi.get(id)
+  putHelper(task); emit()
+  return task
+}
+
 /** Loads one task (a report named it). */
 export function loadHelper(id: string): Promise<void> {
   if (store.missing[id]) return Promise.resolve()
   const pending = fetching.get(id)
   if (pending) return pending
-  const p = helperApi.get(id)
-    .then((t) => { putHelper(t); emit() })
+  const p = refreshHelper(id)
+    .then(() => {})
     .catch((e) => {
       if (e instanceof ApiError && e.status === 404) { store.missing[id] = true; emit() }
     })

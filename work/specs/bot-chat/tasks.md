@@ -55,13 +55,13 @@
 
 ## P3 子 agent
 
-- [ ] P3.1 每 agent 一份副本和分支；每项目合并队列；范围声明和冲突预警；非 git 单写。
-- [ ] P3.2 额度池：并发上限、429 冷却、减半和恢复、等额度、调度顺序。
-- [ ] P3.3 常驻 ACP session、三档送达、Sous MCP `report` `ask` `inbox`。
-- [ ] P3.4 重启恢复：`session/load` 或续接简报、一次自动续、幂等键。
-- [ ] P3.5 界面：团队格子的真实状态、额度表、送达切换、冲突预警条。
-- [ ] P3.6 成果卡增删行：AutoWork 在已校验成果文件处给出精确增删行数，team 接口加可选字段；不从预览或正文估算。
-- [ ] P3.7 助手安装完整性（B 道，交最终报告后做）：`guestwork/agents.go` 的 npm 安装先装到 `.new`，在 staging 里跑一次 ACP 握手探测（`initialize`）并记录主二进制的大小，通过后才原子发布；`Session.Installed` 核对记录的大小，不符报「需重装」。本机 npx 缓存不归安装器管，修复步骤见 D 的 qualification.md。
+- [x] P3.1 每 agent 一份副本和分支；每项目合并队列；范围声明和冲突预警；非 git 单写。
+- [x] P3.2 额度池：并发上限、429 冷却、减半和恢复、等额度、调度顺序。
+- [x] P3.3 常驻 ACP session、三档送达、Sous MCP `report` `ask` `inbox`。 真实助手要先过 qualification.md 的资格测试，登记进 `verifiedSessionProfiles` 后才会启用；登记前 P3 保持关闭。
+- [x] P3.4 重启恢复：`session/load` 或续接简报、一次自动续、幂等键。
+- [x] P3.5 界面：团队格子的真实状态、额度表、送达切换、冲突预警条。
+- [ ] P3.6 成果卡增删行：AutoWork 在已校验成果文件处给出精确增删行数，team 接口加可选字段；不从预览或正文估算。 暂缓，见 backlog「bot-chat P3 暂缓项」。
+- [x] P3.7 助手安装完整性（B 道，交最终报告后做）：`guestwork/agents.go` 的 npm 安装先装到 `.new`，在 staging 里跑一次 ACP 握手探测（`initialize`）并记录主二进制的大小，通过后才原子发布；`Session.Installed` 核对记录的大小，不符报「需重装」。本机 npx 缓存不归安装器管，修复步骤见 D 的 qualification.md。
 
 ## P4 bot 之间
 

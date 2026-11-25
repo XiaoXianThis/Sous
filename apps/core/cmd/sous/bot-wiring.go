@@ -23,7 +23,11 @@ func desktopBotChatEnabled(nativeAuth bool) bool {
 	return nativeAuth && os.Getenv("SOUS_BOT_CHAT") == "1"
 }
 
-func desktopLead(d hub.AgentDeps, options leadagent.Options) (hub.AgentModule, error) {
+func desktopBotAgentsEnabled(nativeAuth bool) bool {
+	return nativeAuth && os.Getenv("SOUS_BOT_AGENTS") == "1"
+}
+
+func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.PoolBinding) (hub.AgentModule, error) {
 	if !d.Log.Store.BotChatEnabled() {
 		return leadagent.New(d, options)
 	}
@@ -35,8 +39,14 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options) (hub.AgentModule, e
 		now = time.Now
 	}
 	router := &botchat.Router{Log: d.Log, Now: now}
+	if d.AgentTools != nil && d.BotRouter != nil {
+		router = d.BotRouter
+	}
 	toolOptions := leadagent.BotToolOptions{
 		Permissions: d.BotPermissions, Now: now, Handlers: botRoutingTools(router, d.BotPermissions),
+	}
+	if d.AgentTools != nil {
+		toolOptions.AgentQuestions = d.BotRouter
 	}
 	if d.BotBridge != nil {
 		toolOptions.Handlers["delegate"] = botwork.DelegateHandler(d.BotBridge)
@@ -47,8 +57,12 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options) (hub.AgentModule, e
 	if _, ok := tools.(supervisor.BotReplayChecker); !ok {
 		return hub.AgentModule{}, errors.New("bot tools must revalidate committed steps")
 	}
+	var summaryLoop func(context.Context, *supervisor.Supervisor)
+	if len(slots) > 0 {
+		summaryLoop = d.AgentSummaryLoop(slots[0])
+	}
 	m, err := leadagent.NewBot(d, options, supervisor.BotOptions{
-		Tools: tools, Permissions: d.BotPermissions,
+		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions,
 		Roots: func(ctx context.Context, t supervisor.BotTurnContext) (supervisor.BotRoots, error) {
 			var roots supervisor.BotRoots
 			if d.BotBridge != nil && t.Authorization.ProjectID != "" {

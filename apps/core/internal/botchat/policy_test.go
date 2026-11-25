@@ -181,6 +181,9 @@ func TestDelegationChainAndDelivery(t *testing.T) {
 		want   error
 	}{
 		{"delivery", func(*Authorization) {}, nil},
+		{"completed merge", func(a *Authorization) { a.Stage = StageMerge }, nil},
+		{"completed merge without current review", func(a *Authorization) { a.Stage, a.Rules.MergeGateOK = StageMerge, false }, ErrDenied},
+		{"completed merge cannot start work", func(a *Authorization) { a.Stage, a.Operation = StageMerge, OpExecute }, ErrDenied},
 		{"model call", func(a *Authorization) { a.Stage = StageTool }, ErrDenied},
 		{"global merge disabled", func(a *Authorization) { a.Rules.GlobalMerge = false }, ErrDenied},
 		{"bot merge disabled", func(a *Authorization) { a.Perms.AutoMerge = false }, ErrDenied},
@@ -225,6 +228,31 @@ func TestTopicMergeNeedsAnExplicitUserGrant(t *testing.T) {
 	a.Objects[second] = "api"
 	if err := Authorize(a); !errors.Is(err, ErrScopeConflict) {
 		t.Fatalf("topic merge across projects: %v", err)
+	}
+}
+
+func TestScopeWithinOnlyAllowsNarrowing(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		narrow func(*Scope)
+	}{
+		{"path subtree", func(s *Scope) { s.Paths = []string{"app/src", "docs"} }},
+		{"one of several paths", func(s *Scope) { s.Paths = []string{"app"} }},
+		{"execute permission removed", func(s *Scope) { s.Operations = []Operation{OpAutoMerge, OpDelegate} }},
+		{"merge permission removed", func(s *Scope) { s.Operations = []Operation{OpExecute, OpDelegate} }},
+		{"delegation capability removed", func(s *Scope) { s.Operations = []Operation{OpExecute, OpAutoMerge} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ceiling := Scope{Objects: []ObjectRef{web}, Operations: []Operation{OpExecute, OpAutoMerge, OpDelegate}, Paths: []string{"app", "docs"}}
+			child := ceiling
+			tt.narrow(&child)
+			if !ScopeWithin(child, ceiling) {
+				t.Fatal("rejected a narrowed scope")
+			}
+			if ScopeWithin(ceiling, child) {
+				t.Fatal("accepted a wider scope")
+			}
+		})
 	}
 }
 

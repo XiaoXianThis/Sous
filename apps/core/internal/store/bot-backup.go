@@ -11,15 +11,42 @@ import (
 	"runtime"
 )
 
-const botSchemaVersion = 30
+const (
+	botSchemaVersion              = 30
+	botAgentsSchemaVersion        = 31
+	botDeliverySchemaVersion      = 32
+	botMessagingSchemaVersion     = 33
+	botMergeApprovalSchemaVersion = 34
+	botBlockedWorkSchemaVersion   = 35
+)
 
-// backupBeforeBotMigration must run outside the migration transaction.
-// The Hub holds the workspace lock before opening a standalone workspace.
+// backupBeforeBotMigration uses the first gate crossed, so a workspace
+// upgrading across several gates keeps just one snapshot of its original schema.
+// It runs outside the migration transaction under the Hub's workspace lock.
 func (s *Store) backupBeforeBotMigration(ctx context.Context, path string) error {
 	v, err := backupVersion(ctx, s.db)
-	if err != nil || v <= 0 || v >= botSchemaVersion {
+	if err != nil || v <= 0 || v >= botBlockedWorkSchemaVersion {
 		return err
 	}
+	gate := botBlockedWorkSchemaVersion
+	if v < botSchemaVersion {
+		gate = botSchemaVersion
+	} else if v < botAgentsSchemaVersion {
+		gate = botAgentsSchemaVersion
+	} else if v < botDeliverySchemaVersion {
+		gate = botDeliverySchemaVersion
+	} else if v < botMessagingSchemaVersion {
+		gate = botMessagingSchemaVersion
+	} else if v < botMergeApprovalSchemaVersion {
+		gate = botMergeApprovalSchemaVersion
+	}
+	if err := s.backupBotSchema(ctx, path, v, gate); err != nil {
+		return fmt.Errorf("pre-v%d backup: %w", gate, err)
+	}
+	return nil
+}
+
+func (s *Store) backupBotSchema(ctx context.Context, path string, v int64, gate int) error {
 	identity, err := backupIdentity(ctx, s.db)
 	if err != nil {
 		return err
@@ -27,7 +54,7 @@ func (s *Store) backupBeforeBotMigration(ctx context.Context, path string) error
 	// Reserve a private directory, not just a filename. SQLite creates
 	// the snapshot inside it; other processes cannot replace the target.
 	parent := filepath.Dir(path)
-	dir, err := os.MkdirTemp(parent, "hub-pre-v30-")
+	dir, err := os.MkdirTemp(parent, fmt.Sprintf("hub-pre-v%d-", gate))
 	if err != nil {
 		return err
 	}

@@ -274,6 +274,28 @@ describe('Bot chat composer and message location', () => {
     expect(onLatestVisibility).toHaveBeenLastCalledWith(true)
   })
 
+  it('waits for the phone pane push before focusing, scrolling and highlighting the target', async () => {
+    el.className = 'bc-main'
+    el.setAttribute('data-page', '')
+    el.style.animationName = 'bc-push-in'
+    el.style.transform = 'translateX(50%)'
+    const row: Message = { id: 'target', thread_id: 'chat', role: 'assistant', seq: 1, created_at: 1, content: '目标' }
+    const content: BotView['content'] = () => <div data-locate={row.id} className="bc-location-event" tabIndex={-1}>{row.content}</div>
+    await render(undefined, { ...botView, messages: [row], content, locate: { id: row.id, nonce: 1, highlightEvent: true } })
+    const target = el.querySelector<HTMLElement>('[data-locate=target]')!
+    const scroll = vi.spyOn(el.querySelector<HTMLElement>('.bc-scroll')!, 'scrollTo')
+    const end = () => Object.assign(new Event('animationend', { bubbles: true }), { animationName: 'bc-push-in' })
+    act(() => target.dispatchEvent(end()))
+    expect(scroll).not.toHaveBeenCalled()
+    expect(document.activeElement).not.toBe(target)
+    expect(target.classList.contains('bc-located')).toBe(false)
+    el.style.transform = 'none'
+    act(() => el.dispatchEvent(end()))
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: expect.any(Number), behavior: 'smooth' })
+    expect(document.activeElement).toBe(target)
+    expect(target.classList.contains('bc-located')).toBe(true)
+  })
+
   it('replaces the previous message highlight and clears the latest after 1.2 s', async () => {
     vi.useFakeTimers()
     try {

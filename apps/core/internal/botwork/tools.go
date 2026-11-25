@@ -7,17 +7,23 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
-	"github.com/XiaoXianThis/Sous/apps/core/internal/leadagent"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/supervisor"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
 
+// ToolHandler adapts a parsed tool call to the current bot-step writer.
+type ToolHandler struct {
+	CheckReplay func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) error
+	Check       func(context.Context, *store.Writer, supervisor.BotTurnContext, any) error
+	Execute     func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) (supervisor.BotToolOutcome, error)
+}
+
 // DelegateHandler handles the lead -> helper arm only. The sup -> lead arm
 // must keep its own router and must not call AutoWork.
-func DelegateHandler(b *autowork.BotBridge) leadagent.BotToolHandler {
+func DelegateHandler(b *autowork.BotBridge) ToolHandler {
 	if b == nil {
-		return leadagent.BotToolHandler{}
+		return ToolHandler{}
 	}
 	turn := func(t supervisor.BotTurnContext) tool.BotTurn {
 		return tool.BotTurn{Policy: t.Authorization, ConversationID: t.Conversation.ID, TurnNo: t.TurnNo, SignalIDs: t.SignalIDs}
@@ -29,7 +35,7 @@ func DelegateHandler(b *autowork.BotBridge) leadagent.BotToolHandler {
 		}
 		return b.CheckDelegate(ctx, w, turn(t), a)
 	}
-	return leadagent.BotToolHandler{
+	return ToolHandler{
 		Check: check,
 		Execute: func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, key supervisor.BotStepKey, v any) (supervisor.BotToolOutcome, error) {
 			var out supervisor.BotToolOutcome

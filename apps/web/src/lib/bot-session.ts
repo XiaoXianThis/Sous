@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
-import { ApiError } from './api'
-import { botApi, type Bot, type BotAccepted, type BotConversation, type BotConversationDetail, type BotMessage, type BotMessagesPage, type BotPermissions, type BotQuotaPool, type BotReceipt, type BotSend, type BotTeamChange, type BotTeamState, type BotTodoPage, type BotWorkWarning } from './bot-api'
+import { ApiError, verifyWorkspaceIdentity } from './api'
+import { botApi, type Bot, type BotAccepted, type BotConversation, type BotConversationDetail, type BotMessage, type BotMessagesPage, type BotPermissions, type BotQuotaPool, type BotReceipt, type BotSend, type BotTeamChange, type BotTeamState, type BotTodoChange, type BotTodoPage, type BotWorkWarning } from './bot-api'
 import { machineQuota, quotaPools, workWarnings } from './bot-work-view'
 import type { Attachment, HubEvent } from './types'
 
@@ -22,6 +22,7 @@ const freshState = () => ({
   live: {} as Record<string, LiveReply>,
   turns: {} as Record<string, number>,
   todos: undefined as BotTodoPage | undefined,
+  stoppedAsks: {} as Record<string, Set<string>>,
 })
 
 const distinct = <T extends { id: string }>(items: T[]) => [...new Map(items.map((item) => [item.id, item])).values()]
@@ -156,11 +157,24 @@ export class BotSession {
     if (generation === this.generation) { this.putBot(bot); this.emit() }
   }
 
+  private putPermissions(id: string, permissions: BotPermissions) {
+    const current = this.state.permissions[id]
+    if (!current || permissions.version >= current.version) this.state.permissions[id] = permissions
+  }
+
   permissions(id: string, invalidate = false) {
     return this.refresh(`permissions:${id}`, async (alive) => {
       const { permissions } = await botApi.permissions(id)
-      if (alive()) this.state.permissions[id] = permissions
+      if (alive()) this.putPermissions(id, permissions)
     }, invalidate)
+  }
+
+  async savePermissions(id: string, version: number, autoMerge: boolean) {
+    const generation = this.generation
+    await verifyWorkspaceIdentity()
+    if (generation !== this.generation) return
+    const { permissions } = await botApi.updatePermissions(id, { version, changes: { auto_merge: autoMerge } })
+    if (generation === this.generation) { this.putPermissions(id, permissions); this.emit() }
   }
 
   team(id: string, invalidate = false) { return this.loadTeam(id, false, invalidate) }
@@ -261,6 +275,19 @@ export class BotSession {
     })
     this.emit()
     if (!this.state.messages[id].around && (before || page.last_seq < this.seq)) void this.latest(id, true).catch(() => {})
+  }
+
+  private refreshAsk(id: string, message: string) {
+    return this.refresh(`ask:${id}:${message}`, async (alive) => {
+      const page = await botApi.messages(id, { around: message })
+      if (!alive()) return
+      const current = this.state.messages[id]
+      const ask = page.messages.find((m) => m.id === message && m.kind === 'ask')
+      if (!current || (!ask?.expired_outcome && !ask?.closed_reason)) return
+      this.setPage(id, { ...current, messages: current.messages.map((m) => m.id === message ? {
+        ...m, expired_outcome: ask.expired_outcome, closed_reason: ask.closed_reason,
+      } : m) })
+    }, true)
   }
 
   private setPage(id: string, page: Timeline) {
@@ -397,14 +424,22 @@ export class BotSession {
       case 'bot.work.warning.changed':
         if (this.state.warnings[p.bot_id] || this.jobs.has(`warnings:${p.bot_id}`)) ignore(this.warnings(p.bot_id, true))
         break
-      case 'bot.todo.changed':
-        if (p.action === 'remove' && this.state.todos) {
+      case 'bot.todo.changed': {
+        const change = p as BotTodoChange
+        if (change.action === 'remove') {
           const page = this.state.todos
-          this.state.todos = { ...page, todos: page.todos.filter((todo) => todo.id !== p.todo_id) }
+          if (page) this.state.todos = { ...page, todos: page.todos.filter((todo) => todo.id !== change.todo_id) }
+          const message = change.message_id
+          if (change.kind === 'ask' && id && message) {
+            if (change.reason_code === 'stopped') (this.state.stoppedAsks[id] ??= new Set()).add(message)
+            if (this.state.messages[id]?.messages.some((m) => m.id === message)) ignore(this.refreshAsk(id, message))
+            else if (this.watching.has(id)) ignore(this.latest(id, true))
+          }
           this.emit()
         }
         ignore(this.todos(false, true))
         break
+      }
       case 'bot.turn.state': {
         if (p.state === 'started') this.state.turns[id] = p.turn_no
         else if ((this.state.turns[id] ?? 0) <= p.turn_no) {

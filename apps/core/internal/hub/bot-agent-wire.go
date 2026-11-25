@@ -1,0 +1,254 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+)
+
+type agentWireOutcome struct {
+	output     guestwork.TurnOutput
+	upstream   *provider.UpstreamError
+	throttleID string
+	modelOK    bool
+}
+
+type agentWireTurn struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan agentWireOutcome
+	upstream   *provider.UpstreamError
+	throttleID string
+	modelOK    bool
+	modelCalls int
+	mcpCalls   int
+}
+
+func newAgentWireTurn(ctx context.Context) *agentWireTurn {
+	ctx, cancel := context.WithCancel(ctx)
+	return &agentWireTurn{ctx: ctx, cancel: cancel, done: make(chan agentWireOutcome, 1)}
+}
+
+type agentControl struct {
+	intent *botchat.AgentInterruptIntent
+	done   chan guestwork.ControlOutput
+}
+
+func (s *agentSession) sendControl(ctx context.Context, action string, intent *botchat.AgentInterruptIntent) (guestwork.ControlOutput, error) {
+	s.mu.Lock()
+	if action == "cancel" && s.wireID == 0 {
+		s.mu.Unlock()
+		return guestwork.ControlOutput{}, nil
+	}
+	if intent != nil && intent.TurnNo != s.turn.TurnNo {
+		s.mu.Unlock()
+		return guestwork.ControlOutput{}, botchat.ErrStaleVersion
+	}
+	if s.wireID != 0 && s.active != nil && intent == nil {
+		s.active.cancel() // Stop: cancel blocked side calls without losing wire correlation.
+	}
+	done := make(chan guestwork.ControlOutput, 1)
+	_, err := s.peer.BeginBound(guestwork.Control, guestwork.ControlInput{Action: action, PromptID: s.wireID}, func(id uint64) error {
+		s.control[id] = agentControl{intent: intent, done: done}
+		return nil
+	})
+	s.mu.Unlock()
+	if err != nil {
+		return guestwork.ControlOutput{}, err
+	}
+	select {
+	case out := <-done:
+		return out, nil
+	case <-s.receiveDone:
+		// EOF can arrive while a ControlResult is still queued behind an
+		// earlier receipt. Wait for the ordered observer, not the transport.
+		select {
+		case out := <-done:
+			return out, nil
+		default:
+			return guestwork.ControlOutput{}, s.receiveErr
+		}
+	case <-ctx.Done():
+		return guestwork.ControlOutput{}, ctx.Err()
+	}
+}
+
+func (s *agentSession) observeControl(ctx context.Context, id uint64, out guestwork.ControlOutput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.control[id]
+	if !ok {
+		return botchat.ErrStaleVersion
+	}
+	delete(s.control, id)
+	if c.intent != nil {
+		if err := s.mcp.Router.FinishAgentInterrupt(ctx, *c.intent, out.Drained); err != nil {
+			return err
+		}
+	}
+	c.done <- out
+	return nil
+}
+
+// Guest replies/receipts share this single ordered consumer. A receipt that
+// precedes turn_end must advance delivered before the turn can mark it read.
+func (s *agentSession) serve(ctx context.Context, model autowork.Model, throttle func(context.Context, string, *provider.UpstreamError) error) (err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		s.receiveErr = err
+		close(s.receiveDone)
+		cancel()
+		s.peer.Close()
+		s.mu.Lock()
+		if s.active != nil {
+			s.active.cancel()
+		}
+		s.mu.Unlock()
+		workers.Wait()
+	}()
+	fanout := func(fn func()) {
+		workers.Add(1)
+		go func() { defer workers.Done(); fn() }()
+	}
+	for {
+		f, err := s.peer.Receive(ctx)
+		if err != nil {
+			return err
+		}
+		switch f.Type {
+		case guestwork.TurnEnd:
+			var out guestwork.TurnOutput
+			if err := f.Decode(&out); err != nil {
+				return err
+			}
+			if err := s.observeTurn(ctx, f.ID, out); err != nil {
+				return err
+			}
+		case guestwork.ControlResult:
+			var out guestwork.ControlOutput
+			if err := f.Decode(&out); err != nil {
+				return err
+			}
+			if err := s.observeControl(ctx, f.ID, out); err != nil {
+				return err
+			}
+		case guestwork.MCPReturned:
+			var p guestwork.MCPReceipt
+			if err := f.Decode(&p); err != nil {
+				return err
+			}
+			if err := s.confirmMCP(ctx, p); err != nil {
+				return err
+			}
+		case guestwork.MCPCall:
+			var in guestwork.MCPInput
+			if err := f.Decode(&in); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			if in.PromptID != s.wireID || s.active == nil || s.active.mcpCalls >= guestwork.MaxHTTPRequests {
+				s.mu.Unlock()
+				return botchat.ErrStaleVersion
+			}
+			callCtx := s.active.ctx
+			s.active.mcpCalls++
+			s.mu.Unlock()
+			fanout(func() {
+				if err := s.callMCP(callCtx, f); err != nil && callCtx.Err() == nil {
+					s.peer.Close()
+				}
+			})
+		case guestwork.ModelRequest:
+			var in guestwork.ModelInput
+			if err := f.Decode(&in); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			if in.PromptID != s.wireID || s.active == nil || s.active.modelCalls >= guestwork.MaxHTTPRequests {
+				s.mu.Unlock()
+				return botchat.ErrStaleVersion
+			}
+			a, turn := s.active, s.turn
+			a.modelCalls++
+			s.mu.Unlock()
+			fanout(func() {
+				if err := s.relay(a.ctx, f.ID, in, model, a, turn, throttle); err != nil && a.ctx.Err() == nil {
+					s.peer.Close()
+				}
+			})
+		case guestwork.Checkpoint:
+			// A Guest notice is not a host manifest. The runner samples the
+			// retained copy separately before using any checkpoint as evidence.
+		case guestwork.ProcessExit:
+			// ACP child exit may end this transport; it never releases a lease.
+			return errors.New("agent Guest process exited")
+		default:
+			return botchat.ErrInvalid
+		}
+	}
+}
+
+func (s *agentSession) relay(ctx context.Context, id uint64, in guestwork.ModelInput, model autowork.Model, active *agentWireTurn,
+	turn store.PromptIntent, throttle func(context.Context, string, *provider.UpstreamError) error) error {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	check := func(w *store.Writer) error { return s.authorize(ctx, w, botchat.AgentMCP, turn) }
+	s.mu.Lock()
+	if s.active != active || s.wireID != in.PromptID {
+		s.mu.Unlock()
+		return botchat.ErrStaleVersion
+	}
+	lease := s.leaseID
+	_, err := s.mcp.Router.Log.Write(ctx, func(w *store.Writer) error {
+		if err := check(w); err != nil {
+			return err
+		}
+		return autowork.CheckAgentEffect(ctx, w, autowork.AgentMCPReturn, s.ref, lease)
+	})
+	prior := active.upstream
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	var served provider.Served
+	if prior != nil {
+		served = provider.Served{Status: prior.Status, ContentType: "application/json", Body: []byte(`{"error":{"code":"rate_limit","message":"Pool temporarily unavailable"}}`)}
+	} else {
+		served = provider.ServeHTTPBody(ctx, model.Provider, model.ID, model.Effort, in.Path, []byte(in.Body), provider.ServeLimits{})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active != active || s.wireID != in.PromptID {
+		return botchat.ErrStaleVersion
+	}
+	if up := served.Upstream; up != nil && (up.Status == 429 || up.Status == 402) && active.upstream == nil {
+		active.upstream = up
+		active.throttleID = fmt.Sprintf("relay:%s:%d:%d", lease, turn.TurnNo, id)
+		if throttle != nil {
+			if err := throttle(ctx, active.throttleID, up); err != nil {
+				return err
+			}
+		}
+	}
+	if served.Status == 200 && in.Path != "/v1/models" && !strings.HasSuffix(in.Path, "/count_tokens") {
+		active.modelOK = true
+	}
+	if len(served.Body) >= guestwork.MaxSessionFrame/3 {
+		served = provider.Served{Status: 502, ContentType: "application/json", Body: []byte(`{"error":{"code":"response_too_large","message":"Model response exceeded the relay limit"}}`)}
+	}
+	return autowork.WithAgentEffect(ctx, s.mcp.Router.Log, autowork.AgentMCPReturn, s.ref, lease, check, func() error {
+		return s.peer.Reply(id, guestwork.ModelReply, guestwork.ModelOutput{Status: served.Status, Type: served.ContentType, Body: string(served.Body)})
+	})
+}

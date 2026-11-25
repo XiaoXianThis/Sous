@@ -219,8 +219,11 @@ func New(cfg Config) (Provider, error) {
 
 // APIError is a non-2xx answer from a provider.
 type APIError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter string
+	ResetAt    time.Time
+	ReceivedAt time.Time
 }
 
 // Error shows the provider's own message when the body is a JSON error

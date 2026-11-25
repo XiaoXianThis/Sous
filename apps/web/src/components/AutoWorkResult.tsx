@@ -4,7 +4,7 @@ import { autoFile, autoLog, autoTask, type AutoFile, type AutoPreview, type Auto
 const names: Record<AutoWork['state'], string> = { queued: '排队中', running: '进行中', done: '已完成', blocked: '受阻', failed: '失败', interrupted: '已中断' }
 const changeNames = { added: '新增', modified: '修改', removed: '删除' }
 
-export function useAutoWork(id: string, enabled: boolean, revision: number) {
+export function useAutoWork(id: string, enabled: boolean, revision: number | string) {
   const [value, setValue] = useState<{ id: string; work: AutoWork | null }>()
   const [error, setError] = useState('')
   useEffect(() => {

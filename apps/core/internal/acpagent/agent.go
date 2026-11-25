@@ -55,6 +55,10 @@ type Model struct {
 	// AllowLAN permits plaintext HTTP to a private-network IP literal. The
 	// user confirms it once; it is part of the fingerprint.
 	AllowLAN bool `yaml:"allow_insecure_lan,omitempty" json:",omitempty"`
+	// The Desktop credential slot is not part of the legacy binding fingerprint
+	// or the model config passed to the bundled ACP child.
+	SlotID       string `yaml:"slot_id,omitempty" json:"-"`
+	SlotRevision int64  `yaml:"slot_revision,omitempty" json:"-"`
 }
 
 func LoadModel(path string) (Model, error) {
@@ -92,6 +96,9 @@ func parseModel(r io.Reader) (Model, error) {
 }
 
 func validateModel(m Model) (Model, error) {
+	if (m.SlotID != "" || m.SlotRevision != 0) && (!keyRefValid(m.SlotID) || m.SlotRevision <= 0) {
+		return m, errors.New("桌面模型额度槽配置无效")
+	}
 	if !validModelID(m.ID) {
 		return m, errors.New("请填写有效的模型 ID")
 	}

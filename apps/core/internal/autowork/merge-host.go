@@ -1,0 +1,473 @@
+package autowork
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
+)
+
+// StoreMergeHostOptions supply host resources, not review or authority facts.
+// Artifacts returns the trusted receipt for this exact immutable candidate.
+// BackupDir is only required for plain folders. It must return the same unused
+// path (with an existing host-owned parent) for a task/revision on every run.
+type StoreMergeHostOptions struct {
+	RuntimeHome  string
+	LockDelivery func(ctx context.Context, runtimeHome, physicalKey string, plain bool) (func(), error)
+	Artifacts    func(context.Context, DeliveryEntry) (guestwork.Result, error)
+	BackupDir    func(context.Context, DeliveryEntry) (string, error)
+	RunVerify    func(context.Context, AgentVerifyRequest) (localrun.AgentVerifyReceipt, error)
+}
+
+func NewStoreMergeHost(bridge *BotBridge, opts StoreMergeHostOptions) DeliveryBackend {
+	return &storeMergeHost{bridge: bridge, opts: opts}
+}
+
+type storeMergeHost struct {
+	bridge *BotBridge
+	opts   StoreMergeHostOptions
+}
+
+// PublishAgentGitCandidate is for a fresh, committed branch intent after
+// FinishAgentWork. On recovery or error, observe the ref; do not replay this
+// effect. The caller records publication evidence separately.
+func (b *BotBridge) PublishAgentGitCandidate(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions) error {
+	if !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || e.State != "branch_intended" ||
+		e.Revision <= 0 || e.Version <= 0 || e.SourceCheckpointSeq <= 0 || e.TargetRef == "" {
+		return botchat.ErrDenied
+	}
+	h := storeMergeHost{bridge: b, opts: opts}
+	unlock, err := h.LockDelivery(ctx, e)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = b.s.log.Write(ctx, func(w *store.Writer) error {
+		c, err := w.MergeCandidate(e.TaskID, e.Revision)
+		if err != nil || c.State != "branch_intended" || c.Version != e.Version || c.ProjectID != e.ProjectID ||
+			c.CopyID != e.CopyID || c.RuntimeEpoch != e.RuntimeEpoch || c.SourceCheckpointSeq != e.SourceCheckpointSeq ||
+			c.TargetRef != e.TargetRef || c.SourceBaseOID != e.SourceBaseOID || c.BranchRef != e.BranchRef ||
+			c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.ManifestDigest != e.ManifestDigest {
+			return botchat.ErrDenied
+		}
+		if _, err = w.MergePublishEvidence(c.TaskID, c.Revision, c.Version); !errors.Is(err, store.ErrNotFound) {
+			return errors.Join(botchat.ErrDenied, err)
+		}
+		l, err := w.CopyLease(c.CopyID)
+		if err != nil || l.TaskID != c.TaskID || l.ProjectID != c.ProjectID || l.Mode != store.CopyIsolatedRW ||
+			l.State != "retained" || l.PhysicalKey != e.PhysicalKey || l.DirectoryEpoch != e.DirectoryEpoch ||
+			l.RuntimeEpoch != c.RuntimeEpoch || l.CandidateRev != c.Revision || l.TargetRef != c.TargetRef || l.SourceBaseOID != c.SourceBaseOID {
+			return botchat.ErrDenied
+		}
+		j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, c.TaskID))
+		if err != nil || j.Project != c.ProjectID || j.Epoch != l.DirectoryEpoch {
+			return botchat.ErrDenied
+		}
+		var a AgentJobAuthority
+		if err := b.authorizeJob(ctx, w, j, botchat.StageDelivery, botchat.OpExecute, false, agentJobPublish, &a); err != nil {
+			return err
+		}
+		if a.Agent.ID != l.AgentID || a.Agent.CopyID != l.ID || a.Agent.RuntimeEpoch != c.RuntimeEpoch {
+			return botchat.ErrDenied
+		}
+		if err := CheckAgentEffect(ctx, w, AgentWriteback, a.Agent, ""); err != nil {
+			return err
+		}
+		var previous string
+		if c.Revision > 1 {
+			prior, err := w.MergeCandidate(c.TaskID, c.Revision-1)
+			if err != nil || prior.BranchRef != c.BranchRef || prior.ProjectID != c.ProjectID {
+				return botchat.ErrDenied
+			}
+			previous = prior.CandidateOID
+		}
+		limited, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		effect, cancel := context.WithDeadline(limited, a.ExpiresAt)
+		defer cancel()
+		if err := b.s.checkBranchRepository(effect, a, l.PhysicalKey); err != nil {
+			return err
+		}
+		if err := verifyGitDeliveryTree(effect, a.Directory, c.CandidateOID, c.SourceTreeOID); err != nil {
+			return err
+		}
+		return PublishGitCandidate(effect, a.Directory, e, previous)
+	})
+	return err
+}
+
+func (s *Service) checkBranchRepository(ctx context.Context, a AgentJobAuthority, physicalKey string) error {
+	if err := s.checkHostDirectory(ctx, grant{Directory: a.Directory, Identity: a.Identity}); err != nil {
+		return err
+	}
+	top, err := deliveryValue(ctx, a.Directory, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return botchat.ErrDenied
+	}
+	if top, err = filepath.EvalSymlinks(top); err != nil || top != a.Directory {
+		return botchat.ErrDenied
+	}
+	common, err := deliveryValue(ctx, a.Directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || !filepath.IsAbs(common) {
+		return botchat.ErrDenied
+	}
+	common, err = filepath.EvalSymlinks(common)
+	if err != nil {
+		return botchat.ErrDenied
+	}
+	// Match the Git common-directory identity used to lock the copy.
+	id, err := s.identify(ctx, common)
+	if err != nil || digestHex([]byte("git:"+id)) != physicalKey {
+		return botchat.ErrDenied
+	}
+	return nil
+}
+
+type storeMergePreparation struct {
+	owner        *storeMergeHost
+	grant        grant
+	pin          botchat.MergeCandidatePin
+	resultOID    string
+	plain        PlainDeliveryPlan
+	backupDir    string
+	verification mergeVerification
+}
+
+type mergeReviewRecord struct {
+	event.TaskReviewedPayload
+	Candidate       botchat.MergeCandidatePin `json:"candidate"`
+	ResultOID       string                    `json:"result_oid,omitempty"`
+	PolicyVersion   int64                     `json:"policy_version"`
+	VerificationSeq int64                     `json:"verification_seq,omitempty"`
+	HardGateOK      bool                      `json:"hard_gate_ok"`
+	Verified        bool                      `json:"verified"`
+	IndependentOK   bool                      `json:"independent_ok"`
+}
+
+func deliveryCopyModeMatches(e DeliveryEntry, l store.CopyLease) bool {
+	if e.TargetRef == "" {
+		return l.Mode == store.CopySerialRW
+	}
+	return l.Mode == store.CopyIsolatedRW
+}
+
+func (h *storeMergeHost) directory(ctx context.Context, e DeliveryEntry) (grant, error) {
+	if !h.bridge.enabled() || !validDeliveryTarget(e) || e.PhysicalKey == "" || e.DirectoryEpoch == "" || e.RuntimeEpoch <= 0 {
+		return grant{}, botchat.ErrDenied
+	}
+	s := h.bridge.s
+	l, err := s.log.Store.CopyLease(ctx, e.CopyID)
+	if err != nil || l.ProjectID != e.ProjectID || l.TaskID != e.TaskID || l.PhysicalKey != e.PhysicalKey ||
+		l.DirectoryEpoch != e.DirectoryEpoch || l.RuntimeEpoch != e.RuntimeEpoch || l.CandidateRev != e.Revision ||
+		l.TargetRef != e.TargetRef || l.SourceBaseOID != e.SourceBaseOID || l.State == "deleted" || !deliveryCopyModeMatches(e, l) {
+		return grant{}, botchat.ErrDenied
+	}
+	var g grant
+	_, err = s.log.Write(ctx, func(w *store.Writer) error {
+		var err error
+		g, err = directoryGrant(ctx, w, e.ProjectID)
+		return err
+	})
+	if err != nil || g.Epoch != e.DirectoryEpoch || !filepath.IsAbs(g.Directory) {
+		return grant{}, botchat.ErrDenied
+	}
+	return g, s.checkHostDirectory(ctx, g)
+}
+
+func (h *storeMergeHost) LockDelivery(ctx context.Context, e DeliveryEntry) (func(), error) {
+	if h.opts.LockDelivery == nil || h.opts.RuntimeHome == "" || e.PhysicalKey == "" {
+		return nil, botchat.ErrDenied
+	}
+	unlock, err := h.opts.LockDelivery(ctx, h.opts.RuntimeHome, e.PhysicalKey, e.TargetRef == "")
+	if err == nil && unlock == nil {
+		return nil, botchat.ErrDenied
+	}
+	return unlock, err
+}
+
+func (h *storeMergeHost) artifact(ctx context.Context, e DeliveryEntry) (guestwork.Result, error) {
+	if h.opts.Artifacts == nil {
+		return guestwork.Result{}, errors.New("delivery has no host artifact resolver")
+	}
+	r, err := h.opts.Artifacts(ctx, e)
+	if err != nil || r.VerifyExit != 0 || r.Changes <= 0 {
+		return r, errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	return r, nil
+}
+
+func (h *storeMergeHost) plainPlan(ctx context.Context, e DeliveryEntry, g grant) (PlainDeliveryPlan, string, error) {
+	r, err := h.artifact(ctx, e)
+	if err != nil {
+		return PlainDeliveryPlan{}, "", err
+	}
+	p, err := h.bridge.s.PreparePlainDelivery(r)
+	if err != nil || p.ManifestDigest() != e.ManifestDigest {
+		return p, "", errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	if h.opts.BackupDir == nil {
+		return p, "", errors.New("delivery has no host backup directory resolver")
+	}
+	backup, err := h.opts.BackupDir(ctx, e)
+	if err != nil || !filepath.IsAbs(backup) || filepath.Clean(backup) != backup || filepath.Dir(backup) == backup {
+		return p, "", errors.New("delivery backup path is not an absolute child path")
+	}
+	parent, parentErr := filepath.EvalSymlinks(filepath.Dir(backup))
+	source, sourceErr := filepath.EvalSymlinks(g.Directory)
+	if err := errors.Join(parentErr, sourceErr); err != nil {
+		return p, "", err
+	}
+	backup = filepath.Join(parent, filepath.Base(backup))
+	rel, err := filepath.Rel(source, backup)
+	if err != nil || filepath.IsLocal(rel) {
+		return p, "", errors.New("delivery backup must be outside the source directory")
+	}
+	return p, backup, nil
+}
+
+func (h *storeMergeHost) PreflightDelivery(ctx context.Context, e DeliveryEntry) (PreparedDelivery, error) {
+	g, err := h.directory(ctx, e)
+	if err != nil {
+		return PreparedDelivery{}, err
+	}
+	var p PreparedDelivery
+	prep := &storeMergePreparation{owner: h, grant: g}
+	if e.TargetRef != "" {
+		p, err = PrepareGitDelivery(ctx, g.Directory, e)
+	} else {
+		prep.plain, prep.backupDir, err = h.plainPlan(ctx, e, g)
+		p.Paths = prep.plain.Paths()
+	}
+	if err != nil {
+		return p, err
+	}
+	prep.pin, prep.resultOID = deliveryCandidatePin(e, p), p.ResultOID
+	p.host = prep
+	return p, nil
+}
+
+func (h *storeMergeHost) prepared(e DeliveryEntry, p PreparedDelivery) bool {
+	return p.host != nil && p.host.owner == h && p.host.grant.Epoch == e.DirectoryEpoch &&
+		p.host.pin == deliveryCandidatePin(e, p) && p.host.resultOID == p.ResultOID
+}
+
+func sameMergeDirectory(expected, live grant) bool {
+	return expected.Directory == live.Directory && expected.Identity == live.Identity && expected.Epoch == live.Epoch
+}
+
+func (h *storeMergeHost) reviewJob(ctx context.Context, w *store.Writer, e DeliveryEntry, expected grant) (job, int64, error) {
+	g, err := directoryGrant(ctx, w, e.ProjectID)
+	if err != nil || !sameMergeDirectory(expected, g) {
+		return job{}, 0, ErrDeliveryTreeMismatch
+	}
+	c, err := w.MergeCandidate(e.TaskID, e.Revision)
+	if err != nil || c.State != MergeReviewing || c.Version != e.Version || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq ||
+		c.RuntimeEpoch != e.RuntimeEpoch || c.SourceBaseOID != e.SourceBaseOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef ||
+		deliveryCandidatePin(DeliveryEntry{MergeCandidate: c}, PreparedDelivery{}) != deliveryCandidatePin(e, PreparedDelivery{}) {
+		return job{}, 0, ErrQueueChanged
+	}
+	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, e.TaskID))
+	if err != nil || j.Project != e.ProjectID || j.Epoch != e.DirectoryEpoch || j.State != StateDone || j.Protocol != store.BotAgentWorkProtocol {
+		return j, 0, botchat.ErrDenied
+	}
+	bot, err := w.Bot(j.Bot)
+	if err != nil || bot.Kind != "lead" || bot.ProjectID != e.ProjectID || bot.ArchivedAt != 0 || bot.PermVersion <= 0 {
+		return j, 0, botchat.ErrDenied
+	}
+	return j, bot.PermVersion, nil
+}
+
+func (h *storeMergeHost) automaticMergeAllowed(ctx context.Context, e DeliveryEntry, _ DeliveryReview) (bool, error) {
+	var gateErr error
+	_, err := h.bridge.s.log.Write(ctx, func(w *store.Writer) error {
+		j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, e.TaskID))
+		if err != nil {
+			return err
+		}
+		gateErr = h.bridge.checkJob(ctx, w, j, botchat.StageMerge, botchat.OpAutoMerge, true)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if errors.Is(gateErr, botchat.ErrDenied) {
+		return false, nil
+	}
+	return gateErr == nil, gateErr
+}
+
+func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p PreparedDelivery) (DeliveryReview, error) {
+	if !h.prepared(e, p) {
+		return DeliveryReview{}, ErrDeliveryTreeMismatch
+	}
+	s := h.bridge.s
+	var j job
+	review := DeliveryReview{Candidate: p.host.pin}
+	_, err := s.log.Write(ctx, func(w *store.Writer) error {
+		var err error
+		j, review.PolicyVersion, err = h.reviewJob(ctx, w, e, p.host.grant)
+		return err
+	})
+	if err != nil {
+		return review, err
+	}
+	if err := s.checkHostDirectory(ctx, p.host.grant); err != nil {
+		return review, errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	if e.TargetRef == "" {
+		review.Verified = p.host.plain.ManifestDigest() == e.ManifestDigest
+	} else {
+		if target, err := exactTarget(ctx, p.host.grant.Directory, e.TargetRef); err != nil || target != p.TargetOID {
+			return review, errors.Join(ErrDeliveryMoved, err)
+		}
+		// The source artifact still proves provenance. Its acceptance result
+		// cannot satisfy a required command on a different tree.
+		if err := checkProspectiveVerification(e, p, verificationPolicy(j.Verify, review.PolicyVersion)); err != nil {
+			return review, err
+		}
+		if r, err := h.artifact(ctx, e); err == nil {
+			if report, err := s.manifest(r); err == nil {
+				body, err := json.Marshal(report)
+				review.Verified = err == nil && digestHex(body) == e.ManifestDigest
+			}
+		}
+	}
+	var m Model
+	if review.Verified && s.Model != nil {
+		if current, ok := s.Model(); ok {
+			m = current
+		}
+	}
+	var reason string
+	if e.TargetRef != "" {
+		review.HardGateOK, review.IndependentOK, reason = ReviewProspectiveGitDelivery(ctx, p.host.grant.Directory, j.ID, j.Goal, j.Acceptance, m, p)
+	} else {
+		review.HardGateOK, review.IndependentOK, reason = ReviewPlainDelivery(ctx, j.ID, j.Goal, j.Acceptance, m, p.host.plain)
+	}
+	if review.HardGateOK && !review.Verified {
+		reason = "缺少对本次实际写回结果的验收证据，需复核"
+	}
+	_, err = s.log.Write(ctx, func(w *store.Writer) error {
+		live, policy, err := h.reviewJob(ctx, w, e, p.host.grant)
+		if err != nil {
+			return err
+		}
+		if err := checkProspectiveVerification(e, p, verificationPolicy(live.Verify, policy)); err != nil {
+			return err
+		}
+		if policy != review.PolicyVersion {
+			return errors.Join(ErrDeliveryTreeMismatch, botchat.ErrStaleVersion)
+		}
+		payload := mergeReviewRecord{
+			TaskReviewedPayload: event.TaskReviewedPayload{Pass: review.HardGateOK && review.Verified && review.IndependentOK, Reason: reason},
+			Candidate:           review.Candidate, ResultOID: p.ResultOID, PolicyVersion: review.PolicyVersion, VerificationSeq: p.host.verification.resultSeq,
+			HardGateOK: review.HardGateOK, Verified: review.Verified, IndependentOK: review.IndependentOK,
+		}
+		ev := event.New(event.TaskReviewed, event.ActorSupervisor, j.Thread, payload)
+		ev.TaskID = j.ID
+		ev, err = w.Append(ev)
+		review.Seq = ev.Seq
+		return err
+	})
+	return review, err
+}
+
+// checkStoreMergePreparation runs inside the final authority writer. Re-read
+// the review that B actually produced rather than accepting supplied booleans.
+func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e DeliveryEntry, p PreparedDelivery, review DeliveryReview, g grant) error {
+	l, err := w.CopyLease(e.CopyID)
+	if err != nil || l.TaskID != e.TaskID || l.ProjectID != e.ProjectID || l.PhysicalKey != e.PhysicalKey || l.DirectoryEpoch != e.DirectoryEpoch ||
+		l.RuntimeEpoch != e.RuntimeEpoch || l.CandidateRev != e.Revision || l.TargetRef != e.TargetRef || l.SourceBaseOID != e.SourceBaseOID ||
+		l.State == "deleted" || !deliveryCopyModeMatches(e, l) {
+		return errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	if p.host == nil {
+		return nil // callers of the lower-level bridge provide their own trusted review
+	}
+	if !sameMergeDirectory(p.host.grant, g) {
+		return ErrDeliveryTreeMismatch
+	}
+	a, err := w.AgentForTask(e.TaskID)
+	if err != nil || a.ID != l.AgentID || a.CopyID != l.ID || a.RuntimeEpoch != e.RuntimeEpoch {
+		return errors.Join(botchat.ErrDenied, err)
+	}
+	if err := CheckAgentEffect(ctx, w, AgentWriteback, a, ""); err != nil {
+		return err
+	}
+	var raw []byte
+	if err := w.Tx().QueryRowContext(ctx, `SELECT payload FROM events WHERE seq=? AND task_id=? AND type=? AND actor=?`,
+		review.Seq, e.TaskID, event.TaskReviewed, event.ActorSupervisor).Scan(&raw); err != nil {
+		return errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	var r mergeReviewRecord
+	if err := json.Unmarshal(raw, &r); err != nil || r.Candidate != review.Candidate || r.ResultOID != p.ResultOID ||
+		r.PolicyVersion != review.PolicyVersion || r.HardGateOK != review.HardGateOK || r.Verified != review.Verified || r.IndependentOK != review.IndependentOK ||
+		r.VerificationSeq != p.host.verification.resultSeq {
+		return errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	if e.TargetRef != "" && p.ResultTreeOID != e.SourceTreeOID {
+		var command string
+		if err := w.Tx().QueryRowContext(ctx, `SELECT verify FROM auto_work WHERE id=?`, e.TaskID).Scan(&command); err != nil {
+			return errors.Join(localrun.ErrAgentVerifyUnproven, err)
+		}
+		if err := checkProspectiveVerification(e, p, verificationPolicy(command, review.PolicyVersion)); err != nil {
+			return err
+		}
+		if r.VerificationSeq != 0 {
+			v, err := latestMergeVerification(ctx, w.Tx(), e.TaskID, e.Revision)
+			if err != nil || v != p.host.verification || v.resultSeq >= review.Seq {
+				return errors.Join(localrun.ErrAgentVerifyUnproven, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (h *storeMergeHost) WithApplyAuthority(ctx context.Context, e DeliveryEntry, p PreparedDelivery, review DeliveryReview, apply func() error) error {
+	if !h.prepared(e, p) || review.Candidate != p.host.pin {
+		return ErrDeliveryTreeMismatch
+	}
+	if e.ManualApprovalID != "" {
+		return h.bridge.WithManualMergeAuthority(ctx, e, p, review, fmt.Sprintf("%s:%d", e.TaskID, e.Revision), apply)
+	}
+	return h.bridge.WithBotMergeAuthority(ctx, e, p, review, apply)
+}
+
+// ApplyDelivery runs inside the authority writer. The host inputs were read
+// before that writer; do not call the journal or a host resolver here.
+func (h *storeMergeHost) ApplyDelivery(ctx context.Context, e DeliveryEntry, p PreparedDelivery) error {
+	if !h.prepared(e, p) {
+		return ErrDeliveryTreeMismatch
+	}
+	if e.TargetRef != "" {
+		return ApplyGitDelivery(ctx, p.host.grant.Directory, e, p)
+	}
+	return ApplyPlainDelivery(ctx, p.host.grant.Directory, p.host.backupDir, e, p.host.plain)
+}
+
+func (h *storeMergeHost) ObserveDelivery(ctx context.Context, e DeliveryEntry) (DeliveryObservation, error) {
+	g, err := h.directory(ctx, e)
+	if err != nil {
+		return DeliveryObservation{}, err
+	}
+	if e.TargetRef != "" {
+		return ObserveGitDelivery(ctx, g.Directory, e)
+	}
+	p, backup, err := h.plainPlan(ctx, e, g)
+	if err != nil {
+		return DeliveryObservation{Paths: p.Paths()}, err
+	}
+	if st, err := os.Lstat(backup); err != nil || !st.IsDir() {
+		return DeliveryObservation{Paths: p.Paths()}, ErrDeliveryUncertain
+	}
+	return ObservePlainDelivery(g.Directory, backup, e, p)
+}

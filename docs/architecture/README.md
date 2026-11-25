@@ -36,6 +36,7 @@ flowchart LR
 ## Documents
 
 - [本机工作区](../guides/local-workspace.md)：桌面和 CLI 共用独立本机 Hub，负责人常驻其中。
+- [Bot 聊天与子 agent](bot-chat.md)：桌面开关、会话和授权，以及 P3 的能力准入、执行与交付边界。
 - [桌面自动工作](../guides/desktop-auto-work.md)：助手的安全环境、限额和分支交付。
 - [独立托管工作区](../guides/hosted-workspace.md)：单所有者 HTTPS 源站，独立存储；可选专用云工作机，不接入个人电脑。
 - [Hub API](../api/core-hub-http.md) 与[助手任务接口](../api/core-desktop-auto-work.md)：两种工作区均同源直连。

@@ -7,7 +7,7 @@ import { botResultTaskId } from '../lib/bot-result'
 import type { TeamTask } from '../lib/bot-scene'
 import { topicsApi, type Plan } from '../lib/topics-plans'
 import type { Message } from '../lib/types'
-import { Appear, BotAsk, BotBubble, BotMessageRow, BotPlanCard, clock, EventLine } from './BotParts'
+import { Appear, BotAsk, BotBubble, BotMessageRow, BotPlanCard, clock, EventLine, ResultFileCount } from './BotParts'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import { Attachments } from './Message'
@@ -56,7 +56,7 @@ function LinkedResult({ id, body, result, todo, warnings, onResult }: { id: stri
   const text = code ? `${mergeReason(code)}${warning ? ` · ${warning.path_count} 个文件` : ''}` : ''
   return <article className="bc-card bc-message-card">
     <strong className="bc-inline"><Icon name="report-solid" size={16} />{result?.title || todo?.title || '成果'}</strong>
-    {result?.file_count !== undefined && <span className="bc-mono">{result.file_count} 文件</span>}
+    {result?.file_count !== undefined && <ResultFileCount count={result.file_count} />}
     {text && (warning?.paths.length ? <PathListPopup data={warning} trigger={<button type="button" className="bc-fine bc-work-warning text-left">{text}</button>} />
       : <p className="bc-fine bc-work-warning">{text}</p>)}
     {body && <div className="line-clamp-2"><Markdown text={body} /></div>}
@@ -73,7 +73,7 @@ function timelineKind(message: BotMessage, todo?: BotTodo) {
   const jump = message.handoff
   if (message.presentation === 'event' && jump?.target_conversation_id && jump.target_message_id) return 'handoff'
   if (message.kind === 'ask' && !message.legacy && message.from !== 'user') return 'ask'
-  if ((todo?.action.type === 'review_plan' || message.about.some((a) => a.type === 'plan')) && (todo?.kind === 'plan' || message.presentation === 'todo')) return 'plan'
+  if ((todo?.action?.type === 'review_plan' || message.about.some((a) => a.type === 'plan')) && (todo?.kind === 'plan' || message.presentation === 'todo')) return 'plan'
   if (botResultTaskId(message, todo)) return 'result'
   if (message.kind === 'delegate' && message.from !== 'user') return 'delegate'
   return message.presentation === 'event' ? 'event' : message.from === 'user' ? 'user' : 'bubble'
@@ -84,19 +84,21 @@ export function isBotTimelineRow(message: BotMessage, todo?: BotTodo) {
   return kind !== 'user' && kind !== 'handoff' && kind !== 'event'
 }
 
-export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, grouped, answer, readOnly, todo, warnings = [], onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess }: {
+export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, grouped, answer, readOnly, todo, stopped, warnings = [], onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess }: {
   message: Message; remote?: BotMessage; sender?: Bot; names?: Record<string, Bot>; teamItem?: TeamTask; result?: BotTeamItem; warnings?: BotWorkWarning[];
-  grouped: boolean; answer?: string; readOnly: boolean; todo?: BotTodo;
+  grouped: boolean; answer?: string; readOnly: boolean; todo?: BotTodo; stopped?: boolean;
   onReply?: (text: string) => Promise<unknown>; onPlan: (id: string) => void; onApprove: (plan: Plan) => Promise<void>;
   onJump?: (conversation: string, message: string) => void; supervisorMain?: string; onResult: (id: string) => void; onAccess?: (id: string) => void;
 }) {
   const name = sender?.name ?? 'Sous'
   const row = { name, avatar: sender?.avatar, supervisor: sender?.kind === 'supervisor', grouped,
     agent: remote?.from.startsWith('agent:') ? teamItem?.helper ?? '' : undefined }
-  const planId = todo?.action.type === 'review_plan' ? todo.action.object_id : remote?.about.find((a) => a.type === 'plan')?.id
+  const planId = todo?.action?.type === 'review_plan' ? todo.action.object_id : remote?.about.find((a) => a.type === 'plan')?.id
   const taskId = botResultTaskId(remote, todo)
   const kind = remote ? timelineKind(remote, todo) : message.role === 'user' ? 'user' : 'bubble'
-  const deadline = useDeadline(kind === 'ask' && remote?.from.startsWith('agent:') ? todo?.deadline ?? remote.deadline : undefined)
+  const recordedOutcome = remote?.expired_outcome
+  const explicitlyStopped = stopped || remote?.closed_reason === 'stopped'
+  const deadline = useDeadline(kind === 'ask' && !explicitlyStopped && !recordedOutcome ? todo?.deadline ?? remote?.deadline : undefined)
   const jump = remote?.handoff
   const receipts = remote?.receipts ?? []
   const eventRow = kind === 'event' || kind === 'handoff'
@@ -106,16 +108,19 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
     content = <Handoff jump={() => onJump(target_conversation_id, target_message_id)}>{message.content}</Handoff>
   } else if (kind === 'ask' && remote) {
     const answered = receipts.some((r) => r.recipient === 'user' && r.state === 'replied')
-    content = <BotMessageRow {...row}><BotAsk message={message} name={row.agent || name} answer={answer} onReply={onReply}
-      beforeReply={deadline.left && !deadline.expired ? <p className="bc-fine">{deadline.left} 分后过期</p> : undefined}
-      readOnly={readOnly || !onReply || !remote.to.includes('user') || answered || deadline.expired || (!!remote.deadline && remote.deadline <= Date.now())} /></BotMessageRow>
+    const closedText = explicitlyStopped ? '已叫停 · 已关闭' : recordedOutcome === 'reminded' ? '已过期 · 已提醒负责人'
+      : recordedOutcome === 'closed' ? '已过期 · 已关闭' : deadline.expired && !answer && !answered ? '已过期' : undefined
+    content = <BotMessageRow {...row}><BotAsk message={message} name={row.agent || name} answer={answer} onReply={onReply} closedText={closedText}
+      beforeReply={deadline.left && remote.from.startsWith('agent:') ? <p className="bc-fine">{deadline.left} 分后过期</p> : undefined}
+      readOnly={readOnly || !onReply || !remote.to.includes('user') || answered} /></BotMessageRow>
   } else if (kind === 'plan' && planId) {
     content = <BotMessageRow {...row}><LinkedPlan key={planId} id={planId} title={todo?.title ?? message.content} pending={!readOnly && todo?.kind === 'plan'} onPlan={onPlan} onApprove={onApprove} /></BotMessageRow>
   } else if (kind === 'result' && taskId) {
     content = <BotMessageRow {...row}><LinkedResult key={taskId} id={taskId} body={message.content} result={result} todo={todo} warnings={warnings} onResult={onResult} /></BotMessageRow>
-  } else if (todo?.kind === 'access' && onAccess && !readOnly) {
+  } else if (todo?.kind === 'access' && todo.action?.type === 'open_access' && onAccess && !readOnly) {
+    const accessId = todo.action.object_id
     content = <BotMessageRow {...row}><article className="bc-card bc-message-card"><strong className="bc-inline"><Icon name="shield" size={16} />{todo.title}</strong>
-      <div className="bc-actions"><span className="bc-grow" /><button type="button" className="bc-btn" onClick={() => onAccess(todo.action.object_id)}>查看授权</button></div></article></BotMessageRow>
+      <div className="bc-actions"><span className="bc-grow" /><button type="button" className="bc-btn" onClick={() => onAccess(accessId)}>查看授权</button></div></article></BotMessageRow>
   } else if (eventRow) {
     content = <details className="bc-system-event"><summary><EventLine>{message.content.split('\n')[0] || '告知'}</EventLine></summary>
       <div className="bc-event-copy"><Markdown text={message.content} /></div></details>

@@ -8,6 +8,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/leadagent"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
 // desktopAgents is the desktop catalog: the resident lead ("Sous", the
@@ -24,6 +25,9 @@ func desktopAgents(profile acpagent.DesktopProfile, agent string, auto *autowork
 		Models:    profile,
 		AutoWork:  auto,
 		AutoModel: helperModel(profile),
+		AgentModels: func(identity, _ string) (hub.DesktopAgentModel, bool) {
+			return desktopHelperSlot(profile, identity)
+		},
 	}
 }
 
@@ -37,11 +41,24 @@ func leadFactory(profile acpagent.DesktopProfile) hub.AgentFactory {
 		if !ok {
 			return hub.AgentModule{}, errors.New("还没有配置负责人的模型")
 		}
+		var compactor store.PoolBinding
+		if m.KeyEnv == "" {
+			compactor = (hub.DesktopAgentModel{SlotID: m.SlotID, SlotRevision: m.SlotRevision}).PoolBinding()
+		}
 		return desktopLead(d, leadagent.Options{
 			Model: leadagent.Model{ID: m.ID, Effort: m.Effort, Identity: identity, Provider: prov},
 			Probe: func(ctx context.Context) error { return acpagent.ProbeModel(ctx, prov, m) },
-		})
+		}, compactor)
 	}
+}
+
+func desktopHelperSlot(profile acpagent.DesktopProfile, identity string) (hub.DesktopAgentModel, bool) {
+	m, prov, ok := profile.AgentHelperModel(identity)
+	if !ok {
+		return hub.DesktopAgentModel{}, false
+	}
+	return hub.DesktopAgentModel{SlotID: m.SlotID, SlotRevision: m.SlotRevision,
+		Model: autowork.Model{Identity: identity, ID: m.ID, Effort: m.Effort, Provider: prov}}, true
 }
 
 // helperModel gives local helpers the profile's helper model (the lead's

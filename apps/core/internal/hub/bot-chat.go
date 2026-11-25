@@ -17,9 +17,10 @@ import (
 // can run under a Store writer: it never reads the database or widens policy
 // from profile text. Only committed lifecycle events update the read scope.
 type botReadPolicy struct {
-	mu       sync.RWMutex
-	projects map[string]botProjectAccess
-	work     bool
+	mu           sync.RWMutex
+	projects     map[string]botProjectAccess
+	work         bool
+	agentEnabled func() bool
 }
 
 type botProjectAccess struct {
@@ -54,10 +55,13 @@ func (p *botReadPolicy) resolve(_ context.Context, row store.Bot) (botchat.BotPe
 		return name == "topic_merge" || !work && (name == "delegate" || name == "plan_start")
 	})
 	if work {
-		// Match the workstation's helper catalogue and one worker per project.
-		// Actual execution still needs the live directory, root and rules checks.
+		// The scheduler still enforces the machine, pool and physical limits.
 		a.Operations = []botchat.Operation{botchat.OpDelegate, botchat.OpExecute}
 		a.MaxParallel = 1
+		if p.agentEnabled != nil && p.agentEnabled() {
+			applyDesktopBotMergePermission(row, &a)
+			a.MaxParallel = desktopAgentBotLimit
+		}
 		a.Helpers = []string{guestwork.HelperLite}
 		for _, helper := range guestwork.Agents {
 			a.Helpers = append(a.Helpers, helper.ID)
@@ -123,7 +127,7 @@ func (h *Hub) wakeBotDelivery() {
 // runBotDelivery advances receipts independently of an AI binding. It cannot
 // claim messages, run tools, or mark a bot's messages read.
 func (h *Hub) runBotDelivery(ctx context.Context) {
-	router := botchat.Router{Log: h.Log}
+	router := h.botRouter
 	unlisten := h.Log.Listen(func(ev event.Event) {
 		if ev.Type == event.BotMessageCreated {
 			h.wakeBotDelivery()

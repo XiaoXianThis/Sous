@@ -1,0 +1,226 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+)
+
+func mergeApprovalFixture(c MergeCandidate, at int64) ManualMergeApproval {
+	return ManualMergeApproval{ID: "approval", ProjectID: c.ProjectID, TaskID: c.TaskID, Revision: c.Revision,
+		TargetRef: c.TargetRef, TargetOID: c.ExpectedTargetOID, CandidateOID: c.CandidateOID, CandidateTreeOID: c.CandidateTreeOID, PolicyRev: 2, At: at}
+}
+
+func (f agentStoreFixture) blockForManualMergeApproval(t *testing.T, c MergeCandidate) MergeCandidate {
+	t.Helper()
+	c = f.reviewForMergePins(t, c)
+	botWrite(t, f.st, func(w *Writer) error {
+		c.State, c.CandidateTreeOID, c.ExpectedTargetOID = "blocked", "prepared-result-tree", "displayed-target"
+		todo := MergeTodo{TaskID: c.TaskID, Revision: c.Revision, Code: "review_required", Reason: "needs_review"}
+		if err := writeMergePinChange(w, c, nil, &todo); err != nil {
+			return err
+		}
+		var err error
+		c, err = w.MergeCandidate(c.TaskID, c.Revision)
+		return err
+	})
+	return c
+}
+
+func TestBotManualMergeApprovalRequiresUserAndExactCandidate(t *testing.T) {
+	f := newAgentStoreFixture(t)
+	a := f.start(t, f.task(t, "p", "a", true))
+	queued := f.deliveryCandidate(t, a)
+	unblocked := mergeApprovalFixture(queued, f.now)
+	unblocked.TargetOID, unblocked.CandidateTreeOID = "displayed-target", "prepared-result-tree"
+	agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error { return w.RecordManualMergeApproval(unblocked) })
+	c := f.blockForManualMergeApproval(t, queued)
+	approved := mergeApprovalFixture(c, f.now)
+	botWrite(t, f.st, func(w *Writer) error {
+		ev := event.New(event.BotAgentMergeApproved, event.ActorSystem, "", approved)
+		ev.TS, ev.TaskID = approved.At, approved.TaskID
+		if _, err := w.Append(ev); !errors.Is(err, ErrBotConflict) {
+			t.Fatalf("non-user approval: %v", err)
+		}
+		if _, err := w.ManualMergeApproval(approved.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rejected approval leaked: %v", err)
+		}
+		return nil
+	})
+	for _, tc := range []struct {
+		name   string
+		change func(*ManualMergeApproval)
+	}{
+		{"missing tree", func(a *ManualMergeApproval) { a.CandidateTreeOID = "" }},
+		{"two result pins", func(a *ManualMergeApproval) { a.ManifestDigest = "manifest" }},
+		{"wrong project", func(a *ManualMergeApproval) { a.ProjectID = "other" }},
+		{"wrong revision", func(a *ManualMergeApproval) { a.Revision++ }},
+		{"wrong commit", func(a *ManualMergeApproval) { a.CandidateOID = "other" }},
+		{"wrong target", func(a *ManualMergeApproval) { a.TargetRef = "refs/heads/other" }},
+		{"missing target tip", func(a *ManualMergeApproval) { a.TargetOID = "" }},
+		{"different target tip with same tree", func(a *ManualMergeApproval) { a.TargetOID = "empty-commit-after-target" }},
+		{"missing policy", func(a *ManualMergeApproval) { a.PolicyRev = 0 }},
+		{"missing time", func(a *ManualMergeApproval) { a.At = 0 }},
+		{"preconsumed", func(a *ManualMergeApproval) { a.ConsumedBy = "entry" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := approved
+			tc.change(&bad)
+			agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error { return w.RecordManualMergeApproval(bad) })
+		})
+	}
+	if evs := botWrite(t, f.st, func(w *Writer) error { return w.RecordManualMergeApproval(approved) }); len(evs) != 1 || evs[0].Type != event.BotAgentMergeApproved || evs[0].Actor != event.ActorUser || evs[0].TS != approved.At {
+		t.Fatalf("missing user approval audit: %+v", evs)
+	}
+	botWrite(t, f.st, func(w *Writer) error {
+		changed := approved
+		changed.PolicyRev++
+		changed.CandidateTreeOID = "different-result-tree"
+		for _, duplicate := range []ManualMergeApproval{approved, changed} {
+			if err := w.RecordManualMergeApproval(duplicate); !errors.Is(err, ErrBotConflict) {
+				t.Fatalf("reapproval can replace immutable decision: %v", err)
+			}
+		}
+		if got, err := w.ManualMergeApproval(approved.ID); err != nil || got != approved {
+			t.Fatalf("immutable approval changed: %+v %v", got, err)
+		}
+		return nil
+	})
+}
+
+func TestBotManualMergeApprovalPinsPlainDirectoryManifest(t *testing.T) {
+	f := newAgentStoreFixture(t)
+	a := f.task(t, "p", "plain", true)
+	c := MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: a.CopyID, Revision: 1,
+		RuntimeEpoch: a.RuntimeEpoch, ManifestDigest: "plain-manifest", State: "queued"}
+	botWrite(t, f.st, func(w *Writer) error {
+		if err := w.AcquireResourceLease(f.lease(a, "plain-lease"), f.limits()); err != nil {
+			return err
+		}
+		if err := w.PutCopyLease(CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID,
+			PhysicalKey: "plain-source", DirectoryEpoch: "epoch", Mode: CopySerialRW, State: "active",
+			BaseManifestDigest: "base-manifest", RuntimeEpoch: a.RuntimeEpoch, CandidateRev: c.Revision}, 0); err != nil {
+			return err
+		}
+		var err error
+		c.SourceCheckpointSeq, err = w.RecordCheckpoint(Checkpoint{CopyID: a.CopyID, RuntimeEpoch: a.RuntimeEpoch,
+			CandidateRev: c.Revision, ManifestDigest: "plain-source", Paths: []string{"a.txt"}, ObservedAt: f.now})
+		if err != nil {
+			return err
+		}
+		return w.PutMergeCandidate(c, 0)
+	})
+	approval := mergeApprovalFixture(c, f.now)
+	approval.ManifestDigest = c.ManifestDigest
+	withTarget := approval
+	withTarget.TargetOID = "git-target"
+	agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error { return w.RecordManualMergeApproval(withTarget) })
+	for _, digest := range []string{"", "different-manifest"} {
+		bad := approval
+		bad.ManifestDigest = digest
+		agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error { return w.RecordManualMergeApproval(bad) })
+	}
+	botWrite(t, f.st, func(w *Writer) error {
+		if err := w.RecordManualMergeApproval(approval); err != nil {
+			return err
+		}
+		if got, err := w.ManualMergeApproval(approval.ID); err != nil || got != approval {
+			t.Fatalf("plain directory approval not preserved: %+v %v", got, err)
+		}
+		return nil
+	})
+}
+
+func TestBotManualMergeApprovalAndEnqueueShareTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	f := newAgentStoreFixtureAt(t, path)
+	a := f.start(t, f.task(t, "p", "a", true))
+	c := f.blockForManualMergeApproval(t, f.deliveryCandidate(t, a))
+	approved := mergeApprovalFixture(c, f.now)
+	intent := ManualMergeIntent{ID: "enqueue", ProjectID: c.ProjectID, TaskID: c.TaskID, Revision: c.Revision, RuntimeEpoch: c.RuntimeEpoch}
+	abort := errors.New("rollback the user transaction")
+	apply := func(w *Writer) error {
+		if err := w.RecordManualMergeApproval(approved); err != nil {
+			return err
+		}
+		if got, err := w.ManualMergeApproval(approved.ID); err != nil || got != approved {
+			t.Fatalf("approval not visible in originating writer: %+v %v", got, err)
+		}
+		if _, err := w.EnqueueManualMerge(intent, c.Version); err != nil {
+			return err
+		}
+		if got, err := w.MergeCandidate(c.TaskID, c.Revision); err != nil || got.State != "queued" || hasApprovalPins(got) {
+			t.Fatalf("intent without its own approval kept blocked pins: %+v %v", got, err)
+		}
+		return nil
+	}
+	agentWriteError(t, f.st, abort, func(w *Writer) error {
+		if err := apply(w); err != nil {
+			return err
+		}
+		if err := w.ConsumeManualMergeApproval(approved.ID, "rolled-back-entry"); err != nil {
+			return err
+		}
+		return abort
+	})
+	botWrite(t, f.st, func(w *Writer) error {
+		if _, err := w.ManualMergeApproval(approved.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rollback left approval: %v", err)
+		}
+		if _, err := w.LatestManualMergeIntent(intent.TaskID, intent.Revision); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rollback left enqueue: %v", err)
+		}
+		if q, err := w.MergeQueue(c.ProjectID); err != nil || q.Version != c.Version {
+			t.Fatalf("rollback changed queue: %+v %v", q, err)
+		}
+		return nil
+	})
+	recorded := botWrite(t, f.st, apply)
+	if len(recorded) < 2 || recorded[0].Type != event.BotAgentMergeApproved || recorded[1].Type != event.BotAgentManualMerge {
+		t.Fatalf("approval and enqueue not journaled separately: %+v", recorded)
+	}
+	agentWriteError(t, f.st, abort, func(w *Writer) error {
+		if err := w.ConsumeManualMergeApproval(approved.ID, "failed-final-writer"); err != nil {
+			return err
+		}
+		return abort
+	})
+	const entry = "merge-entry"
+	used := botWrite(t, f.st, func(w *Writer) error {
+		if _, err := w.ManualMergeApproval(intent.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("enqueue id was accepted as approval: %v", err)
+		}
+		if err := w.ConsumeManualMergeApproval(approved.ID, entry); err != nil {
+			return err
+		}
+		for _, id := range []string{entry, "other-entry"} {
+			if err := w.ConsumeManualMergeApproval(approved.ID, id); !errors.Is(err, ErrBotConflict) {
+				t.Fatalf("repeat consumption with %q: %v", id, err)
+			}
+		}
+		return nil
+	})
+	if len(used) != 1 || used[0].Type != event.BotAgentMergeApprovalUsed || used[0].Actor != event.ActorSystem {
+		t.Fatalf("consumption was not journaled exactly once: %+v", used)
+	}
+	st := messagingStoreReopen(t, f.st, path)
+	botWrite(t, st, func(w *Writer) error {
+		want := approved
+		want.ConsumedBy = entry
+		if got, err := w.ManualMergeApproval(approved.ID); err != nil || got != want {
+			t.Fatalf("saved consumption changed immutable fields: %+v %v", got, err)
+		}
+		if got, err := w.LatestManualMergeIntent(intent.TaskID, intent.Revision); err != nil || got.ID != intent.ID {
+			t.Fatalf("enqueue did not survive reopen: %+v %v", got, err)
+		}
+		return nil
+	})
+	if evs, err := st.EventsSince(t.Context(), recorded[0].Seq-1, 100); err != nil || slices.ContainsFunc(evs, func(ev event.Event) bool {
+		return ev.Type == event.BotAgentMergeApproved || ev.Type == event.BotAgentMergeApprovalUsed
+	}) {
+		t.Fatalf("private approval journal leaked into public replay: %+v %v", evs, err)
+	}
+}

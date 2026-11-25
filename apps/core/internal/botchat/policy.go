@@ -212,6 +212,7 @@ const (
 	StageApproval Stage = "approval" // automatic registration for an approved plan task
 	StageStart    Stage = "start"
 	StageDelivery Stage = "delivery"
+	StageMerge    Stage = "merge" // completed P3 candidate; caller binds the exact reviewed tree
 )
 
 // ExecutionRules is the live decision from the actual execution path (mode,
@@ -340,12 +341,15 @@ func Authorize(a Authorization) error {
 			return ErrScopeConflict
 		}
 	case OpExecute, OpAutoMerge:
-		if (a.Stage != StageStart && a.Stage != StageDelivery) || !hasParent || !parent.Assignee.isHelper() ||
-			a.Assignee != parent.Assignee || p.BotID == SupervisorID || !slices.Contains(p.Helpers, a.Assignee.HelperID) ||
-			ParallelLimit(p.MaxParallel, a.Rules.Slots) == 0 {
+		if !hasParent || !parent.Assignee.isHelper() || a.Assignee != parent.Assignee || p.BotID == SupervisorID ||
+			!slices.Contains(p.Helpers, a.Assignee.HelperID) || ParallelLimit(p.MaxParallel, a.Rules.Slots) == 0 {
 			return ErrDenied
 		}
-		if op == OpAutoMerge && (a.Stage != StageDelivery || !p.AutoMerge || !a.Rules.GlobalMerge || !a.Rules.MergeGateOK) {
+		if op == OpExecute {
+			if a.Stage != StageStart && a.Stage != StageDelivery {
+				return ErrDenied
+			}
+		} else if (a.Stage != StageDelivery && a.Stage != StageMerge) || !p.AutoMerge || !a.Rules.GlobalMerge || !a.Rules.MergeGateOK {
 			return ErrDenied
 		}
 	case OpTopicMerge:
@@ -522,6 +526,12 @@ func scopeShape(s Scope) bool {
 		}
 	}
 	return true
+}
+
+// ScopeWithin reports whether a well-formed scope is contained in a
+// well-formed ceiling. It does not resolve project or object ownership.
+func ScopeWithin(s, ceiling Scope) bool {
+	return scopeShape(s) && scopeShape(ceiling) && scopeWithin(s, ceiling)
 }
 
 func scopeWithin(s, ceiling Scope) bool {

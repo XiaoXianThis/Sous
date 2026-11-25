@@ -1,13 +1,14 @@
 package main
 
-// The model relay: an agent inside the Guest talks a model API to a
-// loopback endpoint, and every request is relayed, as one frame, to the
-// host over this process's stdin/stdout. The host answers with the user's
-// chosen model. No key, no upstream address and no host capability is ever
-// inside the Guest.
+// Model relays live on one ephemeral loopback port per process with a
+// per-incarnation credential. No upstream address or credential enters Guest.
 
 import (
 	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -18,8 +19,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
-const shimAddr = "127.0.0.1:18080"
-
+// relay is only the legacy one-shot child's synchronous wire adapter.
 type relay struct {
 	mu    sync.Mutex
 	in    *bufio.Scanner
@@ -27,7 +27,7 @@ type relay struct {
 	count int
 }
 
-func (r *relay) roundTrip(path string, body []byte) (*guestwork.HTTPReply, error) {
+func (r *relay) roundTrip(_ context.Context, path string, body []byte) (*guestwork.HTTPReply, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.count++
@@ -38,47 +38,89 @@ func (r *relay) roundTrip(path string, body []byte) (*guestwork.HTTPReply, error
 		return nil, err
 	}
 	reply, err := next(r.in)
-	if err != nil || reply.HTTP == nil || reply.Message != nil || reply.Goal != "" {
+	if err != nil || reply.HTTP == nil || reply.Message != nil || reply.Goal != "" || reply.HTTP.Status < 200 || reply.HTTP.Status > 599 {
 		return nil, errors.New("invalid relay reply")
 	}
 	return reply.HTTP, nil
 }
 
-func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if req.Method == http.MethodGet && req.URL.Path == "/v1/models" {
-		r.answer(w, "/v1/models", nil)
-		return
+func relayPath(wire, path string) bool {
+	switch path {
+	case "/v1/models":
+		return true
+	case "/v1/responses":
+		return wire == "responses"
+	case "/v1/chat/completions":
+		return wire == "chat"
+	case "/v1/messages", "/v1/messages/count_tokens":
+		return wire == "messages"
 	}
-	if req.Method != http.MethodPost || !guestwork.HTTPPath(req.URL.Path) {
-		http.NotFound(w, req)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, guestwork.MaxFrame/2))
-	if err != nil || len(body) >= guestwork.MaxFrame/2 {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	r.answer(w, req.URL.Path, body)
+	return false
 }
 
-func (r *relay) answer(w http.ResponseWriter, path string, body []byte) {
-	resp, err := r.roundTrip(path, body)
+// serveRelay returns the actual URL, credential and close function for one
+// agent. Even another agent in the same loopback namespace can't authenticate.
+func serveRelay(wire string, roundTrip func(context.Context, string, []byte) (*guestwork.HTTPReply, error)) (string, string, func(), error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		return "", "", nil, err
+	}
+	var b [32]byte
+	rand.Read(b[:])
+	token := hex.EncodeToString(b[:])
+	slots := make(chan struct{}, 8)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(req.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 &&
+			(wire != "messages" || subtle.ConstantTimeCompare([]byte(req.Header.Get("X-Api-Key")), []byte(token)) != 1) {
+			http.Error(w, "invalid relay credential", http.StatusUnauthorized)
+			return
+		}
+		path := req.URL.Path
+		method := http.MethodPost
+		if path == "/v1/models" {
+			method = http.MethodGet
+		}
+		if req.Method != method || !relayPath(wire, path) {
+			http.NotFound(w, req)
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			http.Error(w, "relay busy", http.StatusServiceUnavailable)
+			return
+		}
+		var body []byte
+		if method == http.MethodPost {
+			body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, guestwork.MaxFrame/2))
+			if err != nil {
+				http.Error(w, "invalid model body", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if len(body) == 0 {
+				http.Error(w, "missing model body", http.StatusBadRequest)
+				return
+			}
+			answerModel(w, req, roundTrip, path, body)
+			return
+		}
+		answerModel(w, req, roundTrip, path, body)
+	})
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 3 * time.Minute, MaxHeaderBytes: 16 << 10}
+	go srv.Serve(ln)
+	return "http://" + ln.Addr().String(), token, func() { _ = srv.Close() }, nil
+}
+
+func answerModel(w http.ResponseWriter, req *http.Request, roundTrip func(context.Context, string, []byte) (*guestwork.HTTPReply, error), path string, body []byte) {
+	ctx, cancel := context.WithTimeout(req.Context(), 2*time.Minute)
+	defer cancel()
+	resp, err := roundTrip(ctx, path, body)
+	if err != nil {
+		http.Error(w, "model relay unavailable", http.StatusBadGateway)
 		return
 	}
 	w.Header().Set("Content-Type", resp.Type)
 	w.WriteHeader(resp.Status)
 	io.WriteString(w, resp.Body)
-}
-
-// serveRelay starts the loopback endpoint; the returned func stops it.
-func serveRelay(in *bufio.Scanner, out io.Writer) (func(), error) {
-	ln, err := net.Listen("tcp", shimAddr)
-	if err != nil {
-		return nil, err
-	}
-	srv := &http.Server{Handler: &relay{in: in, out: out}, ReadHeaderTimeout: 10 * time.Second}
-	go srv.Serve(ln)
-	return func() { _ = srv.Close() }, nil
 }

@@ -39,8 +39,9 @@ describe('Bot result card', () => {
     const onResult = vi.fn()
     await render(<BotTimelineMessage message={toTimelineMessage(report)} remote={report} result={{ ...task, file_count }} grouped={false}
       readOnly onResult={onResult} onPlan={vi.fn()} onApprove={vi.fn()} />)
-    const count = el.querySelector('.bc-mono')
+    const count = el.querySelector('.bc-file-count')
     expect(count?.textContent).toBe(file_count === undefined ? undefined : `${file_count} 文件`)
+    expect(count?.querySelector('.bc-mono')?.textContent).toBe(file_count === undefined ? undefined : String(file_count))
     expect(el.querySelector('[data-locate="report"] .bc-avatar')).not.toBeNull()
     expect(el.textContent).not.toMatch(/[+−]\d/)
     expect(el.textContent).toContain(task.title)
@@ -83,8 +84,22 @@ it('uses the child todo deadline and removes the reply input at expiry without c
     expect(el.querySelector('[aria-label="回答"]')).not.toBeNull()
     await act(async () => vi.advanceTimersByTime(3_000))
     expect(el.querySelector('[aria-label="回答"]')).toBeNull()
+    expect(el.querySelector('.bc-message-card .bc-fine:last-child')?.textContent).toBe('已过期')
     expect(el.textContent).not.toMatch(/已提醒负责人|已关闭/)
   } finally { vi.useRealTimers() }
+})
+
+it.each([
+  ['reminded', undefined, false, '已过期 · 已提醒负责人'],
+  ['closed', undefined, false, '已过期 · 已关闭'],
+  [undefined, 'stopped', false, '已叫停 · 已关闭'],
+  [undefined, undefined, true, '已叫停 · 已关闭'],
+] as const)('shows only the recorded ask disposition (%s, closed_reason=%s, stopped=%s)', async (expired_outcome, closed_reason, stopped, text) => {
+  const ask: BotMessage = { ...report, id: 'ask', from: 'agent:worker', kind: 'ask', about: [], deadline: Date.now() + 300_000, expired_outcome, closed_reason }
+  await render(<BotTimelineMessage message={toTimelineMessage(ask)} remote={ask} stopped={stopped} grouped={false} readOnly={false}
+    onReply={vi.fn()} onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)
+  expect(el.querySelector('.bc-message-card .bc-fine:last-child')?.textContent).toBe(text)
+  expect(el.querySelector('[aria-label="回答"]')).toBeNull()
 })
 
 it('uses the design’s tool names and exposes the original ids', async () => {

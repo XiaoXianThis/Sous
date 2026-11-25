@@ -64,6 +64,8 @@ type Hub struct {
 	AutoWork        *autowork.Service
 	Plans           *plans.Service
 	botPolicy       *botReadPolicy
+	botRouter       *botchat.Router
+	botAgents       *desktopAgentRuntime
 	botWake         chan struct{}
 	stopBotPolicy   func()
 	cloud           *cloudLink // desktop Sous cloud link (cloud_link.go)
@@ -138,14 +140,18 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		}
 		return sysmap.Status{State: state, Summary: fmt.Sprintf("最近 15 分钟 %d 次", sysmap.Sum("web>search", 900))}
 	}))
+	database, err := filepath.Abs(DBPath(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace database: %w", err)
+	}
 	var st *store.Store
 	switch {
 	case identity.initialize:
-		st, err = store.OpenInitialized(DBPath(cfg), identity.key, identity.value, cfg.HostedWorkspace)
+		st, err = store.OpenInitialized(database, identity.key, identity.value, cfg.HostedWorkspace)
 	case cfg.HostedWorkspace:
-		st, err = store.OpenDurable(DBPath(cfg))
+		st, err = store.OpenDurable(database)
 	default:
-		st, err = store.Open(DBPath(cfg))
+		st, err = store.Open(database)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
@@ -225,16 +231,27 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	}
 	deps := AgentDeps{Config: cfg, Log: h.Log, Tools: tools, Tasks: h.Tasks, Nodes: h.Nodes, Auth: h.Auth, AutoWork: h.AutoWork, Plans: h.Plans}
 	if botOptIn {
-		h.botPolicy = &botReadPolicy{work: h.AutoWork != nil}
+		h.botPolicy = &botReadPolicy{work: h.AutoWork != nil, agentEnabled: st.BotAgentsEnabled}
 		deps.BotPermissions = h.botPolicy.resolve
 		deps.beforeBind = h.enableBotChat
+		h.botRouter = &botchat.Router{Log: h.Log}
+		deps.BotRouter = h.botRouter
 		if h.AutoWork != nil {
-			router := &botchat.Router{Log: h.Log}
-			deps.BotBridge = autowork.NewBotBridge(h.AutoWork, autowork.BotBridgeOptions{
-				Permissions: deps.BotPermissions,
-				Rules:       autowork.NewWorkstationRules(),
-				Router:      router,
-			})
+			h.botAgents = h.desktopAgentCandidate(catalog)
+			opts := autowork.BotBridgeOptions{Permissions: deps.BotPermissions, Rules: autowork.NewWorkstationRules(), Router: h.botRouter}
+			if h.botAgents != nil {
+				if err := h.botAgents.probe(context.Background()); err != nil {
+					h.botAgents.probePending = true
+					slog.Warn("bot agents: runner did not attest the required protocol", "deadline_exceeded", errors.Is(err, context.DeadlineExceeded))
+				}
+				opts.MarkAgentWork = h.botAgents.queue.markAgentWork
+				opts.ResolveDelegate = h.botAgents.queue.resolveDesktopBotDelegate
+				opts.ResolveAgentResult = (agentCandidateHost{queue: h.botAgents.queue}).artifacts
+			}
+			deps.BotBridge = autowork.NewBotBridge(h.AutoWork, opts)
+			if h.botAgents != nil {
+				h.botAgents.attach(deps.BotBridge, &deps, database)
+			}
 		}
 	}
 	if cfg.HostedWorkspace && catalog != nil {
@@ -265,7 +282,15 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 	}
 	if botOptIn {
 		ctx := context.Background()
-
+		if h.botAgents != nil && !st.BotChatEnabled() {
+			h.botAgents = nil
+		}
+		if h.botAgents != nil && !h.botAgents.probePending {
+			if err := h.activateBotAgents(ctx, false); err != nil {
+				st.Close()
+				return nil, fmt.Errorf("enable bot agent runtime: %w", err)
+			}
+		}
 		if h.AutoWork != nil {
 			if err := h.AutoWork.Recover(ctx); err != nil {
 				st.Close()
@@ -273,8 +298,7 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 			}
 		}
 		if st.BotChatEnabled() {
-			router := botchat.Router{Log: h.Log}
-			if err := router.ReconcileTodos(ctx); err != nil {
+			if err := h.botRouter.ReconcileTodos(ctx); err != nil {
 				st.Close()
 				return nil, fmt.Errorf("reconcile bot chat todos: %w", err)
 			}
@@ -385,6 +409,9 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		h.HTTP.BotInboxChanged = func(string) { h.wakeBotDelivery() }
 		h.HTTP.BotPermissions = h.botPolicy.resolve
 	}
+	if h.botAgents != nil {
+		h.HTTP.BotAgents = h.botAgents.sources()
+	}
 	if h.bindings != nil {
 		h.HTTP.SetAPIFallback(h.bindings)
 	}
@@ -462,7 +489,7 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 	h.Tasks.Start(runCtx)
 	if h.AutoWork != nil {
 		autoDone := make(chan struct{})
-		go func() { defer close(autoDone); h.AutoWork.Run(runCtx) }()
+		go func() { defer close(autoDone); h.runAutoWork(runCtx) }()
 		defer func() { cancel(); <-autoDone }()
 	}
 	if h.Store.BotChatEnabled() {

@@ -62,9 +62,10 @@ func ListModels(ctx context.Context, cfg Config) ([]string, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	receivedAt := time.Now()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode/100 != 2 {
-		return nil, &APIError{Status: resp.StatusCode, Body: string(raw)}
+		return nil, newAPIError(resp, raw, receivedAt)
 	}
 	var body struct {
 		Data []struct {

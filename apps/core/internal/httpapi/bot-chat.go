@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,9 @@ func (s *Server) botRoutes() {
 		"GET /api/v1/bots/{id}/permissions":        s.getBotPermissions,
 		"PATCH /api/v1/bots/{id}/permissions":      s.patchBotPermissions,
 		"GET /api/v1/bots/{id}/team":               s.getBotTeam,
+		"GET /api/v1/bots/{id}/work-warnings":      s.getWorkWarnings,
+		"GET /api/v1/quota-pools":                  s.getQuotaPools,
+		"PATCH /api/v1/quota-pools/{id}":           s.patchQuotaPool,
 		"GET /api/v1/bots/{id}/memories":           s.listBotMemories,
 		"GET /api/v1/conversations":                s.listConversations,
 		"GET /api/v1/conversations/{id}":           s.getConversation,
@@ -49,7 +53,7 @@ func botError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &ambiguous):
 		writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "ambiguous_mention", "message": "请指定收件人", "candidates": ambiguous.Candidates}})
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrBotChatDisabled):
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, sql.ErrNoRows), errors.Is(err, store.ErrBotChatDisabled):
 		writeError(w, 404, "not_found", "找不到")
 	case errors.Is(err, botchat.ErrInvalid):
 		writeError(w, 400, "invalid", "请求无效")
@@ -57,13 +61,21 @@ func botError(w http.ResponseWriter, err error) {
 		writeError(w, 403, "forbidden", "不允许此操作")
 	case errors.Is(err, botchat.ErrArchived):
 		writeError(w, 409, "archived", "已归档")
+	case errors.Is(err, botchat.ErrAskAnswered):
+		writeError(w, 409, "ask_already_answered", "这个问题已经回答")
 	case errors.Is(err, botchat.ErrStaleVersion):
 		writeError(w, 409, "stale_version", "资料或权限已更新，请刷新后重试")
+	case errors.Is(err, botchat.ErrManualMergeNeedsReview):
+		writeError(w, 409, "needs_review", "交付候选需要重新审查")
+	case errors.Is(err, botchat.ErrAgentBusy), errors.Is(err, botchat.ErrAskPending):
+		writeError(w, 409, "agent_busy", "助手当前无法接受此操作")
+	case errors.Is(err, botchat.ErrUnsupportedDelivery):
+		writeError(w, 422, "unsupported_delivery", "这个助手不支持此送达方式")
 	case errors.Is(err, botchat.ErrIdempotencyConflict):
 		writeError(w, 409, "idempotency_conflict", "请求与已有记录冲突")
 	case errors.Is(err, botchat.ErrScopeConflict), errors.Is(err, store.ErrBotConflict):
 		writeError(w, 409, "scope_conflict", "请求与已有记录冲突")
-	case errors.Is(err, botchat.ErrUnsupportedPhase):
+	case errors.Is(err, botchat.ErrUnsupportedPhase), errors.Is(err, store.ErrBotAgentsDisabled):
 		writeError(w, 422, "unsupported_phase", "当前不支持此操作")
 	default:
 		internal(w, err)
@@ -243,7 +255,8 @@ func (s *Server) patchBot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) postBotMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
-	if _, err := s.userConversation(ctx, id); err != nil {
+	c, err := s.userConversation(ctx, id)
+	if err != nil {
 		botError(w, err)
 		return
 	}
@@ -252,9 +265,42 @@ func (s *Server) postBotMessage(w http.ResponseWriter, r *http.Request) {
 		botError(w, err)
 		return
 	}
-	router := botchat.Router{Log: s.log, Files: s.files}
+	var router AgentMessageSource = &botchat.Router{Log: s.log, Files: s.files}
+	agentID, routed := strings.CutPrefix(req.To, "agent:")
+	agentRoute := routed || c.Kind == "agent"
+	if agentRoute && s.browserBotAgents(ctx) && s.BotAgents.Messages != nil {
+		if req.Kind == botchat.KindSteer || req.Kind == botchat.KindStop {
+			if req.DelegationID == "" {
+				botError(w, botchat.ErrInvalid)
+				return
+			}
+		}
+		if routed {
+			var visible bool
+			err := s.log.Store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_agent_sessions a
+				JOIN conversations c ON c.id=a.conversation_id AND c.kind='agent' AND c.bot_id=a.bot_id AND c.subject_id=a.task_id
+				JOIN conversation_members u ON u.conversation_id=c.id AND u.participant='user'
+				WHERE a.id=? AND a.bot_id=? AND (?='main' OR (?='agent' AND c.id=?)))`, agentID, c.BotID, c.Kind, c.Kind, c.ID).Scan(&visible)
+			if err != nil || !visible {
+				if err == nil {
+					err = store.ErrNotFound
+				}
+				botError(w, err)
+				return
+			}
+		}
+		router = s.BotAgents.Messages
+	} else if agentRoute {
+		// Don't let a P3 idempotency key replay through the unconfigured P2 router.
+		botError(w, botchat.ErrUnsupportedPhase)
+		return
+	}
 	posted, err := router.PostUser(ctx, id, req)
 	if err != nil {
+		if agentRoute && errors.Is(err, botchat.ErrDenied) {
+			writeError(w, 409, "agent_unavailable", "助手权限已变更或会话已关闭")
+			return
+		}
 		botError(w, err)
 		return
 	}

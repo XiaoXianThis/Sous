@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -160,7 +161,7 @@ func (w Workstation) labels() map[string]string {
 	if n != NetworkLimited {
 		n = NetworkOpen
 	}
-	return map[string]string{"sous.workstation": wsVersion, "sous.image": strings.TrimPrefix(helperDigest, "sha256:")[:16], "sous.network": n, "sous.projects": digest([]byte(w.Projects))[:16]}
+	return map[string]string{"sous.workstation": wsVersion, "sous.image": strings.TrimPrefix(helperDigest, "sha256:")[:16], "sous.network": n, "sous.projects": digest([]byte(w.Projects))[:16], "sous.private-copies": "1"}
 }
 
 func wsResources() (cpus uint8, memMiB uint32) {
@@ -174,8 +175,9 @@ func wsResources() (cpus uint8, memMiB uint32) {
 
 // Session is one task's (or one command's) hold on the running workstation.
 type Session struct {
-	Box *msb.Sandbox
-	use *os.File
+	Box           *msb.Sandbox
+	use           *os.File
+	privateCopies bool
 }
 
 func (s *Session) Close() {
@@ -195,8 +197,11 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	if w.Projects == "" || !filepath.IsAbs(w.Projects) {
 		return nil, errors.New("缺少项目副本目录")
 	}
-	if err := privateDir(w.Projects); err != nil {
-		return nil, err
+	readonly := filepath.Join(filepath.Dir(w.Projects), "project-readonly")
+	for _, dir := range []string{w.Projects, readonly} {
+		if err := privateDir(dir); err != nil {
+			return nil, err
+		}
 	}
 	life, err := lockFile(w.Home, ".ws-life.lock")
 	if err != nil {
@@ -221,6 +226,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	want := w.labels()
 	h, err := msb.GetSandbox(ctx, wsName)
 	found := err == nil
+	privateCopies := !found
 	if err != nil && !msb.IsKind(err, msb.ErrSandboxNotFound) {
 		return nil, fmt.Errorf("无法读取工作机状态：%w", err)
 	}
@@ -230,6 +236,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 		for k, v := range want {
 			stale = stale || cfg.Labels[k] != v
 		}
+		privateCopies = !stale
 		// Rebuild only when no task holds the old one; otherwise keep
 		// using it until it goes idle.
 		if stale && unix.Flock(int(use.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
@@ -239,6 +246,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 		}
 	}
 	if !found {
+		privateCopies = true
 		if err := importHelperImage(ctx, w.Home, w.ImageArchive); err != nil {
 			return nil, err
 		}
@@ -246,7 +254,10 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 		box, err := msb.CreateSandbox(ctx, wsName, msb.WithImage(helperImage), msb.WithPullPolicy(msb.PullPolicyNever), msb.WithRegistryAnonymous(),
 			msb.WithNetwork(w.network()), msb.WithCPUs(cpus), msb.WithMemory(mem), msb.WithRootDisk(msb.RootDisk.Managed(40960)),
 			msb.WithDetached(), msb.WithIdleTimeout(wsIdle), msb.WithLabels(want), msb.WithHostname("sous"),
-			msb.WithMounts(map[string]msb.MountConfig{guestwork.ProjectRoot: msb.Mount.Bind(w.Projects, msb.MountOptions{Nosuid: true, Nodev: true, Owner: &msb.MountOwner{UID: 0, GID: 0}})}))
+			msb.WithMounts(map[string]msb.MountConfig{
+				guestwork.ProjectRoot: msb.Mount.Bind(w.Projects, msb.MountOptions{Nosuid: true, Nodev: true, Owner: &msb.MountOwner{UID: 0, GID: 0}}),
+				guestReadOnlyRoot:     msb.Mount.Bind(readonly, msb.MountOptions{Readonly: true, Nosuid: true, Nodev: true, Owner: &msb.MountOwner{UID: 0, GID: 0}}),
+			}))
 		if err != nil {
 			return nil, fmt.Errorf("无法启动工作机：%w", err)
 		}
@@ -259,7 +270,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("无法连接工作机：%w", err)
 	}
-	s := &Session{Box: box, use: use}
+	s := &Session{Box: box, use: use, privateCopies: privateCopies}
 	if err := s.setup(ctx, w.Driver); err != nil {
 		_ = box.Close()
 		return nil, err
@@ -519,22 +530,34 @@ func (s *Session) AccountHome(ctx context.Context, id string) (string, error) {
 	return d, nil
 }
 
-// Installed lists the installed agents.
-func (s *Session) Installed(ctx context.Context) (map[string]bool, error) {
-	var script strings.Builder
-	for _, a := range guestwork.Agents {
-		script.WriteString("test -e " + a.Check + " && echo " + a.ID + "\n")
+// Installed reports usable installations separately from helpers that need
+// explicit repair. A damaged installation is not a missing helper.
+func (s *Session) Installed(ctx context.Context) (guestwork.InstallStatus, error) {
+	return s.installed(ctx, guestwork.Agents)
+}
+
+func (s *Session) installed(ctx context.Context, agents []guestwork.Agent) (guestwork.InstallStatus, error) {
+	var status guestwork.InstallStatus
+	code, out, err := s.Run(ctx, "root", "/", nil, guestwork.InstallStatusCommand(agents), nil)
+	if err != nil || code != 0 || json.Unmarshal([]byte(out), &status) != nil {
+		return status, errors.New("无法读取助手安装状态")
 	}
-	script.WriteString("true\n")
-	code, out, err := s.Run(ctx, "root", "/", nil, script.String(), nil)
-	if err != nil || code != 0 {
-		return nil, errors.New("无法读取助手安装状态")
+	return status, nil
+}
+
+func (s *Session) checkAgentInstall(ctx context.Context, id string) error {
+	a, ok := guestwork.AgentByID(id)
+	if !ok {
+		return nil // The driver handles built-in and unsupported helpers.
 	}
-	got := map[string]bool{}
-	for _, l := range strings.Fields(out) {
-		got[l] = true
+	status, err := s.installed(ctx, []guestwork.Agent{a})
+	if err != nil {
+		return err
 	}
-	return got, nil
+	if len(status.NeedsReinstall) != 0 {
+		return fmt.Errorf("%s 需重装", a.Name)
+	}
+	return nil
 }
 
 // Install installs or removes an agent, streaming the installer's output.
@@ -543,9 +566,9 @@ func (s *Session) Install(ctx context.Context, id string, remove bool, out io.Wr
 	if !ok {
 		return errors.New("未知的助手")
 	}
-	script := a.Install
+	script := a.InstallCommand()
 	if remove {
-		script = a.Uninstall
+		script = a.UninstallCommand()
 	}
 	env := map[string]string{"HOME": "/root", "npm_config_update_notifier": "false", "CI": "1"}
 	code, err := s.Stream(ctx, "root", "/", env, []string{"/bin/bash", "-c", script}, nil, out, 20*time.Minute)
@@ -564,6 +587,9 @@ func (s *Session) Login(ctx context.Context, id string, in io.Reader, out io.Wri
 	a, ok := guestwork.AgentByID(id)
 	if !ok || len(a.Login) == 0 {
 		return -1, errors.New("这个助手不支持在这里登录")
+	}
+	if err := s.checkAgentInstall(ctx, id); err != nil {
+		return -1, err
 	}
 	home, err := s.AccountHome(ctx, id)
 	if err != nil {
@@ -661,6 +687,22 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 		return nil, err
 	}
 	defer s.Close()
+	if err := s.checkAgentInstall(ctx, a.Helper); err != nil {
+		return nil, err
+	}
+	physicalKey, _, err := ProjectPhysicalKey(ctx, t.Source, t.SourceIdentity)
+	if err != nil {
+		return nil, err
+	}
+	physical, err := lockWorkspacePhysical(ctx, w.Home, physicalKey, unix.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	defer physical.Close()
+	writerMarker := activeWriterMarker(w.Home, physicalKey)
+	if previous, err := os.ReadFile(writerMarker); err == nil && string(previous) != ProjectUser(t.Project)+"\n" || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("真实项目位置已有未排空的写入者")
+	}
 	// The Hub reserves projects before dispatch. Also refuse a second local
 	// caller here so it cannot reap a task that is still using the copy.
 	lock, err := lockFile(w.Home, ".ws-project-"+t.Project+".lock")
@@ -700,6 +742,12 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 			}
 		}
 	}
+	if err := os.Remove(writerMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := newProcessMarker(writerMarker, user); err != nil {
+		return nil, err
+	}
 	r := &guestwork.Result{BaselineExit: -1, VerifyExit: -1}
 	var logs []byte
 	verify := func() (int, []byte, error) {
@@ -714,7 +762,11 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 			defer cancel()
 			if cleanupErr := s.stopProjectProcesses(cleanup, user); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
+				return
 			}
+		}
+		if markerErr := os.Remove(writerMarker); markerErr != nil {
+			err = errors.Join(err, markerErr)
 		}
 	}()
 	if a.Verify == "" {

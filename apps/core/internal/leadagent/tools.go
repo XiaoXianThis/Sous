@@ -15,6 +15,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
@@ -202,15 +203,12 @@ type BotToolOptions struct {
 	Permissions       func(context.Context, store.Bot) (botchat.BotPerms, error)
 	Plan              plans.BotPlanHooks
 	AuthorizeDelegate func(context.Context, *store.Writer, tool.BotTurn, *botchat.DelegateArgs) (botchat.Authorization, error)
+	AgentQuestions    *botchat.Router // P3 only; nil preserves the P2 reply adapter
 	Handlers          map[string]BotToolHandler
 	Now               func() time.Time
 }
 
-type BotToolHandler struct {
-	CheckReplay func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) error
-	Check       func(context.Context, *store.Writer, supervisor.BotTurnContext, any) error
-	Execute     func(context.Context, *store.Writer, supervisor.BotTurnContext, supervisor.BotStepKey, any) (supervisor.BotToolOutcome, error)
-}
+type BotToolHandler = botwork.ToolHandler
 
 type botTools struct {
 	deps     hub.AgentDeps
@@ -277,7 +275,11 @@ func (b *botTools) hasHandler(name string) bool {
 		if b.opt.AuthorizeDelegate == nil {
 			return false
 		}
-	case "send", "ask", "reply", "steer", "stop", "handoff":
+	case "reply":
+		if r := b.opt.AgentQuestions; r != nil && r.Agents != nil {
+			return true
+		}
+	case "send", "ask", "steer", "stop", "handoff":
 	default:
 		return false
 	}
@@ -359,6 +361,24 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 		return res, err
 	case "stay_silent":
 		return res, nil
+	case "reply":
+		if r := b.opt.AgentQuestions; r != nil {
+			posted, handled, err := r.ReplyAgentAsk(ctx, w, row.ID, t.Conversation.ID, *args.(*botchat.ReplyArgs), execute)
+			if handled {
+				if errors.Is(err, botchat.ErrAskAnswered) {
+					if execute {
+						res.Content, res.IsError = "这条提问已有人回答。", true
+					}
+					return res, nil // report the business conflict rather than a generic tool denial
+				}
+				if err != nil || !execute {
+					return res, err
+				}
+				raw, err := json.Marshal(posted)
+				res.Content, res.EffectRef = string(raw), posted.MessageID
+				return res, err
+			}
+		}
 	case "delegate":
 		if !tool.HasBotInstruction(ctx, w, bt) && len(bt.Policy.ApprovalSeqs) == 0 {
 			return res, botchat.ErrDenied
@@ -383,6 +403,9 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 		}
 	}
 	h := b.opt.Handlers[c.Name]
+	if h.Check == nil || h.Execute == nil {
+		return res, botchat.ErrDenied
+	}
 	if replay && h.CheckReplay != nil {
 		return res, h.CheckReplay(ctx, w, t, key, args)
 	}

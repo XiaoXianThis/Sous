@@ -206,3 +206,19 @@ P3 内部 session/load、投递 intent/ACK、quota 信号原始证据、恢复�
 - **幂等**：键是 `(agent_id, request_id)` 加规范参数 SHA-256（排除帧 ID、ACP ID 等转瞬字段），不用帧 ID，也不用调用序号；同键同哈希返回原结果，同键不同哈希拒绝为冲突。E 和 F 共用 E 的规范算法，D 不加 ordinal 字段。适用范围：agent→host 的全部 MCP 工具调用（report/ask/inbox），正常轮和恢复轮一样；`request_id` 是工具入参（toolID 校验），只在本 agent 内唯一，持久化为 A 的 `AgentCall` 键，由 E 经 `PutAgentCall` 对接，F 恢复时按同键查。host→agent 的 prompt 另用 A 的 prompt intent 键（`AgentPromptByKey`），不和工具键混用。模型重试时换了 request_id 就当新调用，不做内容猜重。
 - **后台摘要额度**：workquota 最低优先级档，走所属池，遵守冷却和上限，不占机器位，池满就跳过本次。
 - **G 接线清单**：P3 的 lead→agent 工具（插话、叫停等）只在 `SOUS_BOT_AGENTS` 打开且适配器通过 `SessionProfile` 时登记；`supervisor.botSpecs`、调度过滤和 `cmd/sous/bot-wiring.go` 的 `resolveControl` 由 G 改成按能力集合（P2 集合 ∪ 有门控的 P3 集合），P2 下不露出；E 的 `botchat.Router.Agents`（`*AgentMessaging`）、F 的 `RecoverAgent` 和 `RefreshAgentSummary`、B 的 `NewMergeQueue`、C 的 scheduler 和 hook、D 的 `SessionPeer` 在 hub 装配；能力矩阵为空时 P3 路由不开。另接：`leadagent.BotToolOptions.AgentQuestions = router`；HTTP 把 `ErrAskAnswered` 映射为 409 `ask_already_answered`；B 的 `ResolveAgentCopyPin` 在持久 copy intent 前调用；E 的 `botwork.AgentMCP{Router,Binding}.Call/Confirm/ObserveTurn`，父连接在回帧前保存 `PendingAgentMCP` 并关联 turn/prompt/call/request；E 依赖 A 的 ⑥⑦⑧⑩⑮⑱⑳（候选与阻塞回答、历史 prompt/claim 查询、interrupt CAS/fence、未发出释放、has_more、bot 回答与回复回执投影、晚到证据），A 交付后由 G 在 writer 内接通；合并队列用 B 的 `DeliveryQueueFromStore` / `StoreMergeOrderStep` / `WriteDeliveryProjection` 桥接 A 的 `MergeQueueSnapshot` / `ApplyMergeQueueChange`，通知和待办走同一个 writer。
+- **G 装配期间的拍板**：
+  - 额度池来源：首期每个助手的一个凭据来源（订阅账号登录，或一把 provider key）就是一个池，ID 由 C 的 `QuotaPoolForSource` 按稳定来源生成。上限默认取 P2 该助手的槽位数，最小为 1。用户可在 1–64 之间修改，越界返回 400。claim 时在 lease writer 里把 HelperID、AdapterVersion、PoolID、BindingRevision 写进 AgentRef。
+  - 目标 ref 和副本模式：不看模型的输出。首次 copy intent 时，宿主读取项目目录当前检出的分支和 HEAD OID。HEAD 处于 detached 状态时，写任务在开工前就转为 blocked（`detached_head`），并生成待办「项目当前没有检出分支，切到一个分支后重试」，不造目标 ref。第一期只读委派也同样阻塞。非 Git 项目用单写副本。委派没有写权限时用只读副本。恢复时沿用原来的 pin。
+  - 默认送达档：请求不带 `delivery` 时，该子 agent 有捎带档就用 piggyback，否则用 queue。显式请求不支持的档位时返回 422，不降级。`default_delivery` 按同一规则给出。
+  - 人工审批绑定的结果树：条目停在需要人工处理时，B 把预检算出的预期合并树写进 `CandidateTreeOID`。冲突状态没有结果树，不提供审批。没有结果树时，GET 省略 approval，POST 返回 409。
+  - 排空证据：宿主侧有持久的 drain receipt，绑定 agent 和 physical pin，成功和异常清理后都能验证。fence 只凭持久的副本身份，不依赖当前 grant。Guest 的 process_exit 和 pipe EOF 不算排空证据。
+  - 父侧接收顺序：同一个 session 的 turn_end、control_result 和 MCPReturned 必须按到达顺序观察，同一轮里先确认送达再标已读。
+  - 首期来源范围：P3 只接可信的 Sous provider 槽（`SourceSous`，`Run.Env` 为空）。订阅账户档在宿主支持原有安全边界之前，继续走 P2 串行路径。桌面模型配置增加非秘密的 `slot_id`（首次保存时随机生成，之后不变）和 `slot_revision`（kind、base_url、key、model 任一项变化时加 1）。池的 `SourceRef` 是 `sous:<slot_id>`。revision 变化后，已 pin 的 agent 停下，reason 为 `binding_changed`，等用户重新启动。
+  - 过期提问：`GET /todos` 默认只列未结的提问，`?include_expired=1` 时一并返回过期条目，带 `expired_outcome`（`reminded` 或 `closed`），不带 `action`。原提问消息也带同一字段。
+  - P3 任务状态转换归 C，只提供带证据校验的窄函数，都用调用方 writer：`MarkAgentRunning`（授权走 B 的 `AuthorizeAgentJob`，不走 P2 StageStart）、`FinishAgentWork`（必须带 B 的候选 intent）、`BlockAgentWork`、`CancelAgentWork`（drain 证据匹配才释放 lease）。不导出通用的状态写入口。
+  - 等额度暂停：只认宿主的同会话 quiesce 回执，ACK 和 `Drained` 都不能作为证据。回执落地之前，等额度的 agent 保留 lease，状态显示为等额度，不声称已暂停。quiesce 失败或结果不明时，改走终止式 drain。
+  - 无改动完成：可写副本拿最终 checkpoint 和 baseline 对比，只读委派可以没有 checkpoint，两种都要有 drain 证据。实际有漂移时记为 blocked（`unreported_changes`），正常提交，不回滚。
+  - 合并后验收：只有合并后的预期树和带验证回执的源树完全相同，才能复用原验收。树不同、且策略要求验证时，由 runner 的 `agent-verify` 在预期树上重跑验证：通过就写回；不通过就停在 `needs_user`（`verify_failed`），并通知负责人。`agent-verify` 落地之前一律 fail closed。验证命令用持久化的 `job.Verify`，超时沿用 10m，不新增可保存的规则；重启打断后只自动重跑一次，第二次仍没有回执就停在 `verify_unproven`。
+  - 人工审批要绑定目标 OID：`ManualMergeApproval.TargetOID` 必须等于用户审批时看到的 `ExpectedTargetOID`；非 Git 项目留空。GET 返回 `target_oid`，POST 要原样回传，对不上就返回 409。消费审批时也要比对这个 OID。原因是目标分支只多一个空提交时，预期树可能完全不变。
+  - scope 收窄之后的授权：实时 leaf scope 只要是初始 scope 的子集就接受，生效范围以当前 leaf 为准；扩大一律拒绝，包括收窄后再恢复回去。
+  - 只读委派：第一期不新增只读权限位。只有可执行委派（OpExecute）接成可写副本，只读分支不投产。不从目标文案、paths 或缺少 auto_merge 推断只读。

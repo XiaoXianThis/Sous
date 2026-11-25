@@ -95,6 +95,39 @@ describe('Bot work snapshots', () => {
   })
 })
 
+describe('Bot todo invalidation', () => {
+  it('removes blocked work and rereads the separate count', async () => {
+    const todos = vi.mocked(botApi.todos)
+    const counts = { ...((await botApi.todos()).counts), blocked: 1 }
+    todos.mockResolvedValueOnce({ todos: [{ id: 'blocked', source_id: 'task', kind: 'blocked_work', bot_id: lead.id, created_at: 1 }], counts, last_seq: 7 })
+    await session.start()
+    expect(session.state.todos?.counts.blocked).toBe(1)
+    todos.mockResolvedValueOnce({ todos: [], counts: { ...counts, blocked: 0 }, last_seq: 8 })
+    session.event(event('bot.todo.changed', 8, { kind: 'blocked_work', todo_id: 'blocked', action: 'remove' }))
+    expect(session.state.todos?.todos).toEqual([])
+    await vi.waitFor(() => expect(session.state.todos?.counts.blocked).toBe(0))
+    expect(todos).toHaveBeenLastCalledWith({ cursor: undefined })
+  })
+
+  it.each([
+    { expired_outcome: 'reminded' },
+    { closed_reason: 'stopped' },
+  ] as const)('keeps the stopped frame scoped and updates the ask snapshot in place (%j)', async (outcome) => {
+    const first = { ...msg('first-ask', 3, 'agent:worker'), kind: 'ask' } as const
+    const second = { ...msg('second-ask', 4, 'agent:worker'), kind: 'ask' } as const
+    const get = vi.spyOn(botApi, 'messages').mockResolvedValue(page([first, second], 'before'))
+    await session.start()
+    await session.page(id, 'around', first.id)
+    get.mockImplementation(async (_, params) => page(params?.around === second.id ? [{ ...second, ...outcome }] : [first]))
+    session.event(event('bot.todo.changed', 8, { kind: 'ask', todo_id: 'ask:1', message_id: first.id, action: 'remove', reason_code: 'stopped' }))
+    session.event(event('bot.todo.changed', 9, { kind: 'ask', todo_id: 'ask:2', message_id: second.id, action: 'remove' }))
+    expect([...session.state.stoppedAsks[id]]).toEqual([first.id])
+    await vi.waitFor(() => expect(session.state.messages[id]).toMatchObject({
+      around: first.id, next_before: 'before', messages: [first, { ...second, ...outcome }],
+    }))
+  })
+})
+
 describe('Bot timeline', () => {
   it('ignores replay and stale deltas, replacing the partial with exactly one final message', async () => {
     const user = msg('user-message', 8, 'user', [receipt('sending')])

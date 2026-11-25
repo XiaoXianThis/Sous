@@ -9,6 +9,9 @@ import (
 // project updates the views for one stored event, inside the write transaction.
 func project(w *Writer, ev event.Event) error {
 	ctx, tx := w.ctx, w.tx
+	if ev.Type.IsBotAgents() {
+		return projectBotAgents(w, ev)
+	}
 	if err := enqueueEffects(w, ev); err != nil {
 		return err
 	}

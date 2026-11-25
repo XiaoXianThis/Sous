@@ -2,7 +2,8 @@ package httpapi
 
 import (
 	"cmp"
-	"errors"
+	"context"
+	"database/sql"
 	"net/http"
 	"slices"
 	"time"
@@ -59,6 +60,12 @@ func (s *Server) getBotPermissions(w http.ResponseWriter, r *http.Request) {
 	if b.ArchivedAt != 0 {
 		effective.ProjectIDs = []string{}
 	}
+	unsupported := []string{"max_parallel", "helpers", "pool_ids", "tools", "network", "auto_merge", "budget"}
+	supportsAutoMerge := s.canSetBotAutoMerge(r.Context(), b)
+	if supportsAutoMerge {
+		requested.AutoMerge = botchat.RequestedAutoMerge(b)
+		unsupported = slices.DeleteFunc(unsupported, func(field string) bool { return field == "auto_merge" })
+	}
 	if s.BotPermissions != nil {
 		p, err := s.BotPermissions(r.Context(), b)
 		if err != nil {
@@ -69,11 +76,11 @@ func (s *Server) getBotPermissions(w http.ResponseWriter, r *http.Request) {
 		effective.Tools = botArray(p.Tools)
 		effective.Helpers = botArray(p.Helpers)
 		effective.MaxParallel = p.MaxParallel
+		effective.AutoMerge = supportsAutoMerge && requested.AutoMerge && p.AutoMerge
 		requested.Tools, requested.Helpers, requested.MaxParallel = effective.Tools, effective.Helpers, effective.MaxParallel
 	}
 	writeJSON(w, 200, map[string]any{"permissions": map[string]any{
-		"version": b.PermVersion, "requested": requested, "effective": effective,
-		"unsupported": []string{"max_parallel", "helpers", "pool_ids", "tools", "network", "auto_merge", "budget"},
+		"version": b.PermVersion, "requested": requested, "effective": effective, "unsupported": unsupported,
 	}, "last_seq": seq})
 }
 
@@ -111,6 +118,9 @@ func (s *Server) patchBotPermissions(w http.ResponseWriter, r *http.Request) {
 		botError(w, botchat.ErrArchived)
 	case b.PermVersion != req.Version:
 		botError(w, botchat.ErrStaleVersion)
+	case s.canSetBotAutoMerge(r.Context(), b) && req.Changes.AutoMerge != nil && req.Changes.MaxParallel == nil &&
+		req.Changes.Helpers == nil && req.Changes.PoolIDs == nil && req.Changes.Tools == nil && req.Changes.Network == nil && req.Changes.Budget == nil:
+		s.patchBotAutoMerge(w, r, b.ID, req.Version, *req.Changes.AutoMerge)
 	default:
 		// In the absence of an enforcement adapter no policy write is safe.
 		botError(w, botchat.ErrUnsupportedPhase)
@@ -132,6 +142,10 @@ type botTeamItem struct {
 
 func (s *Server) getBotTeam(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if s.browserBotAgents(ctx) && s.BotAgents.Team != nil {
+		s.getAgentTeam(w, r)
+		return
+	}
 	seq, ok := s.botWatermark(w, r)
 	if !ok {
 		return
@@ -198,8 +212,17 @@ func (s *Server) getBotTeam(w http.ResponseWriter, r *http.Request) {
 var todoKinds = []botchat.TodoKind{botchat.TodoPlan, botchat.TodoAsk, botchat.TodoBlockedChange, botchat.TodoAccess}
 
 type todoCursor struct {
-	At int64  `json:"at"`
-	ID string `json:"id"`
+	At             int64  `json:"at"`
+	ID             string `json:"id"`
+	IncludeExpired bool   `json:"include_expired,omitempty"`
+}
+
+type botTodoView struct {
+	store.BotTodo
+	Title          string              `json:"title"`
+	Deadline       int64               `json:"deadline,omitempty"`
+	Action         *botchat.TodoAction `json:"action,omitempty"`
+	ExpiredOutcome string              `json:"expired_outcome,omitempty"`
 }
 
 func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
@@ -207,79 +230,123 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 	kind, botID, raw := q.Get("kind"), q.Get("bot_id"), q.Get("cursor")
 	limit, err := botLimit(r)
 	var cursor todoCursor
-	if err != nil || kind != "" && !slices.Contains(todoKinds, botchat.TodoKind(kind)) ||
-		raw != "" && (parseBotCursor(raw, &cursor) != nil || cursor.ID == "" || cursor.At <= 0) {
+	agents := s.browserBotAgents(ctx)
+	groups := todoKinds
+	if agents {
+		groups = append(slices.Clone(todoKinds), botchat.TodoBlockedWork)
+	}
+	includeExpired := agents && q.Get("include_expired") == "1"
+	if err != nil || kind != "" && !slices.Contains(groups, botchat.TodoKind(kind)) ||
+		agents && q.Get("include_expired") != "" && !includeExpired ||
+		raw != "" && (parseBotCursor(raw, &cursor) != nil || cursor.ID == "" || cursor.At <= 0 || cursor.IncludeExpired != includeExpired) {
 		botError(w, botchat.ErrInvalid)
 		return
 	}
-	seq, ok := s.botWatermark(w, r)
-	if !ok {
-		return
-	}
-	st := s.log.Store
-	if botID != "" {
-		if _, err := st.Bot(ctx, botID); err != nil {
-			botError(w, err)
-			return
-		}
-	}
-	// Router.Todos owns source validity, expiry, titles and action targets.
-	// It can only provide the newest 200 per kind; report a possible cap
-	// rather than presenting a bounded count as a workspace-wide total.
-	const window = 200
 	now := time.Now()
 	router := botchat.Router{Log: s.log, Now: func() time.Time { return now }}
-	counts := make(map[botchat.TodoKind]int, len(todoKinds))
-	var capped []botchat.TodoKind
+	db := s.log.Store.DB()
+	var page map[string]any
+	var seq int64
+	if agents {
+		page, seq, err = botSnapshot(ctx, db, func(tx *sql.Tx) (map[string]any, error) {
+			return botTodoPage(ctx, tx, func(ctx context.Context, kind botchat.TodoKind, id string, n int) ([]botchat.Todo, error) {
+				return router.TodosInTx(ctx, tx, kind, id, n)
+			}, groups, kind, botID, cursor, limit, agents, includeExpired)
+		})
+	} else {
+		seq, err = s.log.Store.LastSeq(ctx)
+		if err == nil {
+			page, err = botTodoPage(ctx, db, router.Todos, groups, kind, botID, cursor, limit, agents, includeExpired)
+		}
+	}
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	page["last_seq"] = seq
+	writeJSON(w, 200, page)
+}
+
+func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, botchat.TodoKind, string, int) ([]botchat.Todo, error),
+	groups []botchat.TodoKind, kind, botID string, cursor todoCursor, limit int, agents, includeExpired bool) (map[string]any, error) {
+	if botID != "" {
+		var exists bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bots WHERE id=?)`, botID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, store.ErrNotFound
+		}
+	}
+	// Router owns source validity, expiry, titles and action targets. Report
+	// a possible cap rather than treating a bounded count as the total.
+	const window = 200
+	counts := make(map[string]int, len(groups))
+	var capped []string
 	visible := map[string]bool{}
-	out := []botchat.Todo{}
-	for _, group := range todoKinds {
-		todos, err := router.Todos(ctx, group, botID, window)
+	out := []botTodoView{}
+	for _, group := range groups {
+		countName := string(group)
+		if group == botchat.TodoBlockedWork {
+			countName = "blocked"
+		}
+		todos, err := load(ctx, group, botID, window)
 		if err != nil {
-			botError(w, err)
-			return
+			return nil, err
 		}
 		if len(todos) == window {
-			capped = append(capped, group)
+			capped = append(capped, countName)
 		}
-		counts[group] = 0
+		counts[countName] = 0
 		for _, t := range todos {
 			allowed, checked := visible[t.ConversationID]
 			if !checked {
-				_, err := s.userConversation(ctx, t.ConversationID)
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					botError(w, err)
-					return
+				if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conversation_id=? AND participant='user')`, t.ConversationID).Scan(&allowed); err != nil {
+					return nil, err
 				}
-				allowed = err == nil
 				visible[t.ConversationID] = allowed
 			}
 			if !allowed {
 				continue
 			}
-			counts[group]++
+			if !agents && group == botchat.TodoAsk {
+				var p3 bool
+				if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_agent_asks WHERE message_id=?)`, t.SourceID).Scan(&p3); err != nil {
+					return nil, err
+				}
+				if p3 {
+					continue
+				}
+			}
+			counts[countName]++
 			if (kind == "" || botchat.TodoKind(kind) == group) &&
 				(cursor.ID == "" || t.CreatedAt < cursor.At || t.CreatedAt == cursor.At && t.ID > cursor.ID) {
-				t.Title = excerpt(t.Title)
-				out = append(out, t)
+				out = append(out, botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Deadline: t.Deadline, Action: &t.Action})
 			}
 		}
 	}
-	slices.SortFunc(out, func(a, b botchat.Todo) int {
+	if includeExpired && (kind == "" || kind == string(botchat.TodoAsk)) {
+		expired, err := expiredAgentTodos(ctx, db, botID, cursor, limit+1)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, expired...)
+	}
+	slices.SortFunc(out, func(a, b botTodoView) int {
 		if n := cmp.Compare(b.CreatedAt, a.CreatedAt); n != 0 {
 			return n
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	res := map[string]any{"counts": counts, "last_seq": seq}
+	res := map[string]any{"counts": counts}
 	if len(capped) > 0 {
 		res["counts_truncated"] = capped
 	}
 	if len(out) > limit {
 		last := out[limit-1]
-		res["next_cursor"] = botCursor(todoCursor{At: last.CreatedAt, ID: last.ID})
+		res["next_cursor"] = botCursor(todoCursor{At: last.CreatedAt, ID: last.ID, IncludeExpired: includeExpired})
 		out = out[:limit]
 	}
 	res["todos"] = out
-	writeJSON(w, 200, res)
+	return res, nil
 }

@@ -550,6 +550,27 @@ func TestRouteAskDeadlineReplyAndOneReminder(t *testing.T) {
 	}
 }
 
+func TestRouteTodosInTxKeepsTheCallersSnapshot(t *testing.T) {
+	f := newRouteFixture(t, filepath.Join(t.TempDir(), "todos.db"))
+	c := f.project("p", "App")
+	tx, err := f.Log.Store.DB().BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if got, err := f.TodosInTx(f.ctx, tx, TodoAsk, c.BotID, 10); err != nil || len(got) != 0 {
+		t.Fatalf("unexpected initial snapshot: %+v / %v", got, err)
+	}
+	ask := f.output(Output{ConversationID: c.ID, Actor: Actor{Kind: ActorBot, ID: c.BotID}, To: "user", Kind: KindAsk,
+		Body: "Question", Deadline: f.clock.Load() + 2000, OnExpire: "close"})
+	if got, err := f.TodosInTx(f.ctx, tx, TodoAsk, c.BotID, 10); err != nil || len(got) != 0 {
+		t.Fatalf("transaction saw a todo beyond its snapshot: %+v / %v", got, err)
+	}
+	if got, err := f.Todos(f.ctx, TodoAsk, c.BotID, 10); err != nil || len(got) != 1 || got[0].Action != (TodoAction{Type: "reply", ObjectID: ask.MessageID}) {
+		t.Fatalf("fresh read did not see the committed todo: %+v / %v", got, err)
+	}
+}
+
 func TestRoutePlanTodoStableAndSameTransaction(t *testing.T) {
 	f := newRouteFixture(t, ":memory:")
 	c := f.project("p", "App")

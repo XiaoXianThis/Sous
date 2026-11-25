@@ -57,6 +57,7 @@ type Server struct {
 	// conversation. Set it before serving; the durable inbox is authoritative.
 	BotInboxChanged func(conversationID string)
 	BotPermissions  func(context.Context, store.Bot) (botchat.BotPerms, error)
+	BotAgents       BotAgentSources
 }
 
 // Routes lets other packages add endpoints. protect wraps a handler so it
@@ -97,7 +98,7 @@ func New(cfg *config.Hub, log *eventlog.Log, a *auth.Auth, extra ...Routes) *Ser
 			s.mux.Handle(pattern, a.SessionStream(h))
 			return
 		}
-		s.mux.Handle(pattern, a.Require(GuardLegacyChat(s.log.Store, h)))
+		s.mux.Handle(pattern, a.Require(GuardLegacyChat(s.log.Store, s.guardAutoTask(pattern, h))))
 	}
 	protect("GET /api/v1/threads", s.listThreads)
 	protect("POST /api/v1/threads", s.createThread)

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
 // LocalModelProfiles belongs to the trusted desktop assembly. The WebUI can
@@ -13,6 +16,21 @@ import (
 type LocalModelProfiles interface {
 	View() LocalModelView
 	Prepare(LocalModelInput) (PreparedLocalModel, error)
+}
+
+// DesktopAgentModel is constructed from the locally managed provider slot, not
+// from an agent's prompt, model name, token, or web request.
+type DesktopAgentModel struct {
+	SlotID       string
+	SlotRevision int64
+	Model        autowork.Model
+}
+
+func (m DesktopAgentModel) PoolBinding() store.PoolBinding {
+	if m.SlotID == "" || m.SlotRevision <= 0 {
+		return store.PoolBinding{}
+	}
+	return store.PoolBinding{Source: store.PoolProvider, SourceRef: "sous:" + m.SlotID, BindingRevision: m.SlotRevision}
 }
 
 type LocalModelView struct {
@@ -46,6 +64,9 @@ type LocalModelInput struct {
 type PreparedLocalModel struct {
 	View    LocalModelView
 	Factory AgentFactory
+	// AgentSlot is set only for a managed desktop credential, never for an
+	// environment key. It changes with the same commit as the binding.
+	AgentSlot store.PoolBinding
 	// Save is called only once a probe succeeds and the outgoing agent is idle.
 	// Finish publishes cleanup on success and rolls the file back on failure.
 	Save func() (finish func(success bool), err error)
@@ -109,7 +130,7 @@ func (b *agentBindings) modelRoutes(protect func(string, http.HandlerFunc)) {
 				return
 			}
 		}
-		v, err := b.applyAgent(r.Context(), bindingState{Selection: "acp", Generation: in.Generation}, p.Factory, p.Save)
+		v, err := b.applyAgent(r.Context(), bindingState{Selection: "acp", Generation: in.Generation}, p.Factory, p.Save, p.AgentSlot)
 		if err != nil {
 			writeBindingConflict(w, err)
 			return

@@ -50,7 +50,7 @@ export function conversations(projects: Project[], threads: Thread[], messages: 
     build(p.id, p.name, active.filter((t) => t.project_id === p.id), p)).sort((a, b) => b.time - a.time)]
 }
 
-export const TODO_GROUPS = ['方案拍板', '提问', '挡下的改动', '登录和授权'] as const
+export const TODO_GROUPS = ['方案拍板', '提问', '挡下的改动', '受阻的工作', '登录和授权'] as const
 export interface Todo {
   id: string
   title: string
@@ -59,18 +59,31 @@ export interface Todo {
   at: number
   group: typeof TODO_GROUPS[number]
   icon: string
+  tip?: string
   message?: Message
   plan?: Plan
   approval?: Approval
   remote?: BotTodo
 }
 
-const todoKinds = { plan: ['方案拍板', 'plan'], ask: ['提问', 'ask'], blocked_change: ['挡下的改动', 'alert'], access: ['登录和授权', 'shield'] } as const
+const todoKinds = { plan: ['方案拍板', 'plan'], ask: ['提问', 'ask'], blocked_change: ['挡下的改动', 'alert'], blocked_work: ['受阻的工作', 'failure'], access: ['登录和授权', 'shield'] } as const
+const blockedWorkReasons = new Map(Object.entries({
+  detached_head: '项目不在任何分支上，没有派出去',
+  binding_changed: '项目目录或分支变了，工作已停下',
+  unreported_changes: '助手说没改，副本里却有改动',
+  recovery_uncertain: '重启后接不上，不确定做到哪了',
+  recovery_evidence_incomplete: '重启后证据不全，分支已保留',
+  evidence_incomplete: '收尾证据不全，没有合并',
+}))
 
 export function botTodos(todos: BotTodo[], all: Conversation[]): Todo[] {
   return todos.map((remote) => {
     const [group, icon] = todoKinds[remote.kind]
-    return { id: remote.id, title: remote.title, at: remote.created_at, project: all.find((c) => c.remote?.bot_id === remote.bot_id)?.id ?? '', group, icon, remote }
+    const code = remote.kind === 'blocked_work' ? remote.reason_code : undefined
+    const reason = code ? blockedWorkReasons.get(code) : undefined
+    const title = remote.title?.trim() ? remote.title : remote.kind === 'blocked_work' ? reason ?? '需要处理' : ''
+    const tip = remote.kind === 'blocked_work' ? reason ?? (code ? `需要处理（${code}）` : '需要处理') : undefined
+    return { id: remote.id, title, tip, at: remote.created_at, project: all.find((c) => c.remote?.bot_id === remote.bot_id)?.id ?? '', group, icon, remote }
   })
 }
 
