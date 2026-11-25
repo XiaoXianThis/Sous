@@ -24,6 +24,7 @@ func (s *Server) botRoutes() {
 		"GET /api/v1/bots/{id}/permissions":        s.getBotPermissions,
 		"PATCH /api/v1/bots/{id}/permissions":      s.patchBotPermissions,
 		"GET /api/v1/bots/{id}/team":               s.getBotTeam,
+		"GET /api/v1/bots/{id}/memories":           s.listBotMemories,
 		"GET /api/v1/conversations":                s.listConversations,
 		"GET /api/v1/conversations/{id}":           s.getConversation,
 		"GET /api/v1/conversations/{id}/messages":  s.listBotMessages,

@@ -1,0 +1,251 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { useAnimate, useReducedMotion } from 'motion/react'
+import { api } from '../lib/api'
+import type { Bot, BotPermissions } from '../lib/bot-api'
+import { botSession, useBotSession } from '../lib/bot-session'
+import { loadOverview, onHubEvent, useWb } from '../lib/app'
+import { autoFile, type AutoFile } from '../lib/auto-work'
+import { actionsFor, actionError, actOnHelper, helperStateText, type HelperAction, type HelperTask } from '../lib/helper-tasks'
+import { isArchived, locationsOf } from '../lib/workbench'
+import { setArchived } from '../lib/projects'
+import { modeText } from '../lib/tasks'
+import { diffLines } from '../lib/bot-result'
+import type { Project } from '../lib/types'
+import { useAutoWork } from './AutoWorkResult'
+import BotMemories from './BotMemories'
+import { IconButton } from './BotParts'
+import Icon from './Icon'
+import Memories from './Memories'
+import Locations from './Locations'
+import PlanDoc from './PlanDoc'
+import { topicsApi, touchesTopics } from '../lib/topics-plans'
+import ProjectTopics from './ProjectTopics'
+import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
+import { SheetPageContext } from './Sheet'
+
+export function BotDialog({ icon, title, size, tabs, children, foot, onClose }: {
+  icon: string; title: string; size?: 'detail' | 'profile'; tabs?: ReactNode; children: ReactNode; foot?: ReactNode; onClose: () => void
+}) {
+  const [scope, animate] = useAnimate<HTMLDivElement>()
+  const reduced = useReducedMotion()
+  useEffect(() => {
+    if (scope.current && !reduced) void animate(scope.current, { opacity: [0, 1], scale: [.98, 1] }, { duration: .14, ease: 'easeOut' })
+  }, [animate, reduced, scope])
+  return <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <DialogContent ref={scope} overlay="backdrop bc-scrim" className={`bc-dialog ${size ? `bc-${size}` : ''}`}>
+      <header className="bc-bar"><Icon name={icon} size={16} /><DialogTitle className="bc-grow bc-ell">{title}</DialogTitle>{tabs}
+        <IconButton icon="x" label="关闭" data-back onClick={onClose} />
+      </header>
+      {children}{foot && <footer className="bc-foot">{foot}</footer>}
+    </DialogContent>
+  </Dialog>
+}
+
+const pages = [ ['bio', '资料', 'user'], ['perms', '权限', 'shield'], ['topics', '话题与方案', 'plan'], ['signals', '线索', 'inbox'], ['memory', '记忆', 'brain'] ] as const
+export type ProfileTab = (typeof pages)[number][0]
+
+export function ProfileDialog({ project, bot, initial, initialTopic = '', onClose, onPlan, onConversation }: {
+  project?: Project; bot?: Bot; initial: ProfileTab; initialTopic?: string; onClose: () => void; onPlan: (id: string) => void; onConversation?: (id: string) => void
+}) {
+  const [tab, setTab] = useState<ProfileTab>(initial)
+  const [section, setSection] = useState<'topics' | 'plans'>('topics')
+  const [topic, setTopic] = useState(initialTopic)
+  const botState = useBotSession()
+  const [name, setName] = useState(bot?.name ?? project?.name ?? '主管')
+  const [avatar, setAvatar] = useState(bot?.avatar.kind === 'initial' ? bot.avatar.value : '')
+  const [version] = useState(bot?.profile_version)
+  const [repo, setRepo] = useState(project?.repo_url ?? '')
+  const [notes, setNotes] = useState(bot?.persona ?? project?.notes ?? '')
+  const [mode, setMode] = useState(project?.default_mode ?? '')
+  const [persona, setPersona] = useState(project?.default_persona ?? '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const data = useWb().data
+  const locations = project ? locationsOf(project, new Map(data?.nodes.map((n) => [n.id, n]))) : []
+  const botId = bot?.id
+  const botMain = botState.conversations.find((row) => row.bot_id === botId)?.id
+  const editable = bot ? tab === 'bio' && !bot.archived_at : !!project && (tab === 'bio' || tab === 'perms')
+  useEffect(() => {
+    if (!botId) return
+    let live = true
+    const load = tab === 'perms' ? botSession.permissions(botId) : tab === 'topics' && botMain ? botSession.detail(botMain) : undefined
+    void load?.catch((e: Error) => { if (live) setError(e.message) })
+    return () => { live = false }
+  }, [botId, botMain, tab])
+  async function save() {
+    if (!editable) return
+    setError(''); setBusy(true)
+    try {
+      if (bot && version !== undefined) {
+        const changes = {
+          ...(name !== bot.name ? { name } : {}), ...(notes !== bot.persona ? { persona: notes } : {}),
+          ...(bot.avatar.kind === 'initial' && avatar.trim() && avatar !== bot.avatar.value ? { avatar: { kind: 'initial' as const, value: avatar } } : {}),
+        }
+        if (Object.keys(changes).length) await botSession.saveProfile(bot.id, { profile_version: version, ...changes })
+        if (project && repo !== project.repo_url && (repo || project.repo_url)) await api.updateProject(project.id, { repo_url: repo })
+      } else if (project) {
+        await api.updateProject(project.id, tab === 'bio' ? { name, notes, repo_url: repo } : { default_mode: mode, default_persona: persona })
+      }
+      await loadOverview(); onClose()
+    } catch (e) { setError((e as Error).message) }
+    finally { setBusy(false) }
+  }
+  async function archive() {
+    if (!project) return
+    setBusy(true); setError('')
+    try { await setArchived(project, !isArchived(project)); onClose() }
+    catch (e) { setError((e as Error).message) }
+    finally { setBusy(false) }
+  }
+  const tabs = (visibility: string) => <div className={`bc-segmented bc-profile-tabs ${visibility}`} role="group" aria-label="资料页签">
+    {pages.map(([key, label, icon]) => <button key={key} type="button" aria-pressed={key === tab} onClick={() => { setTab(key); setError('') }}><Icon name={icon} size={14} />{label}</button>)}
+  </div>
+  const canArchive = !!project && tab === 'bio'
+  return <BotDialog icon="info" title={bot?.name ?? project?.name ?? '主管'} size="profile" onClose={onClose} tabs={tabs('bc-desktop-only')}
+    foot={editable || canArchive ? <>{canArchive && <button type="button" className="bc-btn" onClick={() => void archive()} disabled={busy}>{project && isArchived(project) ? '激活' : '归档'}</button>}
+      {editable && <button className="bc-btn bc-primary ml-auto" type="submit" form="bot-profile" disabled={busy || !name.trim()}>保存</button>}</> : undefined}>
+    <div className="bc-body">{tabs('bc-phone-only')}
+      {tab === 'bio' && <form id="bot-profile" className="bc-form-grid" onSubmit={(e) => { e.preventDefault(); void save() }}>
+        <label>名字<input className="bc-field" value={name} required readOnly={!editable} maxLength={bot ? 100 : undefined} onChange={(e) => setName(e.target.value)} /></label>
+        <label>头像<input className="bc-field" readOnly={!editable || bot?.avatar.kind !== 'initial'} maxLength={bot ? 2 : undefined}
+          value={bot ? bot.avatar.kind === 'initial' ? avatar : bot.avatar.kind === 'image' ? '图片头像' : '图案头像' : project ? Array.from(name.trim())[0] ?? '' : 'S'} onChange={(e) => setAvatar(e.target.value)} /></label>
+        <label>人格与职责<textarea className="bc-field" value={bot || project ? notes : '跨项目协调，派活和移交。'} readOnly={!editable} maxLength={bot ? 2000 : undefined} onChange={(e) => setNotes(e.target.value)} /></label>
+        {project && <><label>仓库地址<input className="bc-field" value={repo} readOnly={!editable} onChange={(e) => setRepo(e.target.value)} /></label>
+          {locations.length > 0 && <Locations locations={locations} />}</>}
+      </form>}
+      {tab === 'perms' && bot && <BotPermissionFields value={botState.permissions[bot.id]} projects={data?.projects ?? []} />}
+      {tab === 'perms' && !bot && <form id="bot-profile" className="bc-form-grid" onSubmit={(e) => { e.preventDefault(); void save() }}>
+        <dl className="bc-form-readonly"><dt>项目范围</dt><dd>{project?.name ?? '所有项目'}</dd></dl>
+        {project ? <>
+          <label>默认预设<select className="bc-field" value={persona} onChange={(e) => setPersona(e.target.value)}><option value="">不指定</option>{(data?.personas ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+          <label>权限模式<select className="bc-field" value={mode} onChange={(e) => setMode(e.target.value as Project['default_mode'])}><option value="">按全局默认</option>{Object.entries(modeText).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        </> : null}
+        <p className="bc-fine">暂无独立的 bot 权限设置</p>
+      </form>}
+      {tab === 'topics' && (project ? <>
+        <div className="bc-segmented mb-3" role="group" aria-label="话题与方案">
+          <button aria-pressed={section === 'topics'} onClick={() => setSection('topics')}>话题</button>
+          <button aria-pressed={section === 'plans'} onClick={() => setSection('plans')}>方案</button>
+        </div>
+        <ProjectTopics project={project.id} section={section} topicId={topic} planId="" onTopic={(id) => { setTopic(id); setSection('topics') }} onPlan={onPlan}
+          botThread={bot ? { find: (id) => botState.details[botMain ?? '']?.children.find((c) => c.kind === 'topic' && c.subject_id === id)?.id, open: onConversation } : undefined}
+          onSection={(next) => { if (next === 'inbox') setTab('signals'); else setSection(next) }} />
+      </> : <p className="bc-fine">暂无话题与方案</p>)}
+      {tab === 'signals' && (project ? <ProjectTopics project={project.id} section="inbox" topicId="" planId="" onTopic={(id) => { setTopic(id); setSection('topics'); setTab('topics') }} onPlan={onPlan} onSection={() => setTab('topics')} /> : <p className="bc-fine">暂无线索</p>)}
+      {tab === 'memory' && (bot ? <BotMemories key={`${bot.id}:${bot.perm_version}`} id={bot.id} projects={data?.projects ?? []} /> : project ? <p className="bc-fine">暂无项目记忆</p> : <SheetPageContext.Provider value={true}><div className="embed"><Memories onClose={onClose} /></div></SheetPageContext.Provider>)}
+      {error && <p className="bc-fine" role="alert">{error}</p>}
+    </div>
+  </BotDialog>
+}
+
+const toolLabels = new Map(Object.entries({
+  send: '发消息', ask: '提问', reply: '回复', thread_read: '读线程', thread_search: '搜线程', stay_silent: '不回复',
+  current_time: '查时间', project_list: '项目列表', topic_list: '话题列表', topic_get: '读话题', topic_create: '建话题',
+  topic_update: '改话题', topic_link: '关联话题', topic_close: '关话题', topic_post: '话题发言', plan_get: '读方案',
+  plan_draft: '起草方案', plan_revise: '改方案', plan_submit: '提交方案', memory_search: '搜记忆', memory_save: '记下',
+  memory_forget: '忘掉', inbox_list: '看收件箱', signal_triage: '分拣线索', handoff: '移交', delegate: '委派',
+  steer: '插话', stop: '叫停', order_delivery: '排合并顺序',
+}))
+
+export function BotPermissionFields({ value, projects }: { value?: BotPermissions; projects: Project[] }) {
+  if (!value) return <p className="bc-fine">正在读取权限…</p>
+  const p = value.effective
+  const budget = !p.budget ? '不限' : /^(day|daily)$/i.test(p.budget.window) && /^calls?$/i.test(p.budget.unit)
+    ? `每天 ${p.budget.limit} 次调用` : `${p.budget.window}：${p.budget.limit} ${p.budget.unit}`
+  const field = (label: string, content?: ReactNode) => <div className="bc-form-readonly">
+    <dt>{label}</dt><dd>{content || <span className="bc-readonly-empty">无</span>}</dd>
+  </div>
+  return <div className="bc-form-grid">
+    <dl className="bc-form-grid">
+      {field('项目范围', p.project_ids.map((id) => projects.find((item) => item.id === id)?.name ?? id).join('、'))}
+      {field('并行上限', String(p.max_parallel))}
+      {field('可用助手', p.helpers.join('、'))}
+      {field('额度池', p.pool_ids.join('、'))}
+      {field('工具', p.tools.length > 0 && <ul className="bc-permission-tools">{p.tools.map((tool) => <li key={tool} className="bc-pill bc-ell" data-tip={tool}>{toolLabels.get(tool) ?? tool}</li>)}</ul>)}
+      {field('预算', budget)}
+      {field('联网限制', p.network === 'off' ? '关' : '按配置限制')}
+      {field('自动合并', p.auto_merge ? '开' : '关')}
+    </dl>
+    <p className="bc-fine">当前权限只读</p>
+  </div>
+}
+
+export function PlanDialog({ id, onClose }: { id: string; onClose: () => void }) {
+  const [version, setVersion] = useState(id)
+  const [rev, setRev] = useState(0)
+  const [title, setTitle] = useState('')
+  useEffect(() => onHubEvent((ev) => { if (touchesTopics(ev.type)) setRev((n) => n + 1) }), [])
+  useEffect(() => {
+    let alive = true
+    void topicsApi.plan(version).then(({ plan }) => { if (alive) setTitle(plan.title) }, () => {})
+    return () => { alive = false }
+  }, [version])
+  return <BotDialog icon="plan" title={title || '方案'} size="detail" onClose={onClose}>
+    <div className="bc-body"><PlanDoc key={version} id={version} rev={rev} onOpenVersion={setVersion} /></div>
+  </BotDialog>
+}
+
+export function ResultDialog({ task, onClose }: { task: HelperTask; onClose: () => void }) {
+  const botChat = useBotSession().enabled
+  const { work } = useAutoWork(task.id, true, task.updated_at)
+  const files = work?.changes ?? []
+  const [selected, setSelected] = useState(0)
+  const [tab, setTab] = useState<'files' | 'review'>('files')
+  const [file, setFile] = useState<AutoFile | null>(null)
+  const [fileError, setFileError] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const available = files[selected]?.path
+  useEffect(() => {
+    setFile(null); setFileError('')
+    if (!available) return
+    let alive = true
+    void autoFile(task.id, selected).then((v) => { if (alive) setFile(v) }, (e: Error) => { if (alive) setFileError(e.message) })
+    return () => { alive = false }
+  }, [task.id, selected, available, task.updated_at])
+  const project = useWb().data?.projects.find((p) => p.id === task.project_id)
+  async function act(action: HelperAction) {
+    setBusy(true); setError('')
+    try { await actOnHelper(task.id, action) }
+    catch (e) { setError(actionError(e, action)) }
+    finally { setBusy(false) }
+  }
+  const actions = actionsFor(task)
+  const previewable = file && !file.before.binary && !file.after.binary
+  return <BotDialog icon="report" title={task.title} size="detail" onClose={onClose}
+    tabs={<div className="bc-segmented bc-detail-tab" role="group" aria-label="成果详情">
+      <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
+      <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
+    </div>}
+    foot={<><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
+      {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => void act('undo')}>撤销合并</button>}
+      {botChat && actions.includes('confirm') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('confirm')}>确认开始</button>}
+      {actions.includes('discard') && <button className="bc-btn" disabled={busy} onClick={() => { if (confirm('丢弃这次成果？')) void act('discard') }}>丢弃</button>}
+      {actions.includes('merge') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('merge')}>合并到项目</button>}
+    </div></>}>
+    {tab === 'files' && files.length > 0 ? <div className="bc-body bc-split">
+      <nav className="bc-file-list bc-scroll" aria-label="改动文件">{files.map(({ path }, index) => {
+        const slash = path.lastIndexOf('/') + 1
+        return <button type="button" key={path} aria-current={selected === index} aria-label={path} data-tip={path} onClick={() => setSelected(index)}>
+          <Icon name="file" size={12} /><span className="bc-file-name bc-ell">{path.slice(slash)}</span><small className="bc-fine bc-ell">{path.slice(0, slash)}</small>
+        </button>
+      })}</nav>
+      <section className="bc-diff bc-scroll" aria-label="改动对比">
+        {fileError ? <p className="bc-fine" role="alert">{fileError}</p> : !file ? <p className="bc-fine">正在读取文件…</p> : <>
+          <p className="bc-mono">{file.path}</p>
+          {!previewable ? <p className="bc-fine">此文件无法预览</p> : <>
+            {(file.before.truncated || file.after.truncated) && <p className="bc-fine">预览已截断</p>}
+            <pre className="bc-diff-lines bc-mono">{diffLines(file.before.text ?? '', file.after.text ?? '').map(([kind, text], i) =>
+              <span key={i} className={`bc-${kind}`}>{kind === 'added' ? '+ ' : kind === 'removed' ? '− ' : '  '}{text}</span>)}</pre>
+          </>}
+        </>}
+      </section>
+    </div> : <div className="bc-body bc-plan-text">
+      {tab === 'files' && <p className="bc-fine">暂无改动文件</p>}
+      {task.summary && <p className="whitespace-pre-wrap selectable">{task.summary}</p>}
+      {work?.reason && <p>{work.reason}</p>}
+      {tab === 'review' && work?.verify_exit !== undefined && <p>验证退出码：{work.verify_exit}</p>}
+    </div>}
+    {error && <p className="bc-fine px-4 py-2" role="alert">{error}</p>}
+  </BotDialog>
+}

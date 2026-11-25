@@ -1,0 +1,179 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from './api'
+import { botApi, type Bot, type BotConversation, type BotMessage, type BotMessagesPage, type BotReceipt } from './bot-api'
+import { BotSession } from './bot-session'
+import type { HubEvent } from './types'
+
+const lead: Bot = { id: 'lead', kind: 'lead', project_id: 'project', name: '官网', avatar: { kind: 'initial', value: '官' }, persona: '', profile_version: 7, perm_version: 7 }
+const row: BotConversation = { id: 'conversation', kind: 'main', bot_id: lead.id, project_id: lead.project_id, title: lead.name,
+  archived: false, read_only: false, updated_at: 1000, last_message_seq: 0, unread_count: 0, needs_user_count: 0, running_count: 0 }
+const id = row.id
+const receipt = (state: BotReceipt['state'], session_lost = false): BotReceipt => ({ recipient: 'bot:lead', authority: 'instruction', state, session_lost })
+const msg = (key: string, seq: number, from: string, receipts: BotReceipt[] = []): BotMessage => ({ id: key, seq, conversation_id: id, from,
+  to: from === 'user' ? ['bot:lead'] : ['user'], kind: 'chat', copies: [], about: [], authority: 'instruction', body: key, attachments: [], refs: [], urgent: false, wait: false,
+  presentation: 'bubble', legacy: false, receipts, created_at: 1000 })
+const page = (messages: BotMessage[] = [], next_before?: string, last_seq = 7): BotMessagesPage => ({ messages, next_before, parts: [], last_seq })
+const event = (type: string, seq: number, payload: object): HubEvent => ({ seq, type, id: `${type}-${seq}`, ts: 1000, actor: 'system', payload: { conversation_id: id, bot_id: lead.id, ...payload } })
+
+let session: BotSession
+beforeEach(() => {
+  session = new BotSession()
+  vi.spyOn(botApi, 'conversations').mockResolvedValue({ conversations: [row], last_seq: 7 })
+  vi.spyOn(botApi, 'bots').mockResolvedValue({ bots: [lead], last_seq: 10 })
+  vi.spyOn(botApi, 'todos').mockResolvedValue({ todos: [], counts: { access: 0, plan: 0, ask: 0, blocked_change: 0 }, last_seq: 11 })
+})
+afterEach(() => { session.reset(); vi.restoreAllMocks() })
+
+describe('Bot source selection', () => {
+  it('falls back only on the documented disabled response', async () => {
+    vi.mocked(botApi.conversations).mockRejectedValueOnce(new ApiError(404, 'not_found', '找不到'))
+    expect(await session.start()).toBe(false)
+    expect(botApi.bots).not.toHaveBeenCalled()
+    vi.mocked(botApi.conversations).mockRejectedValueOnce(new ApiError(503, 'unavailable', '暂不可用'))
+    await expect(session.start()).rejects.toThrow('暂不可用')
+  })
+
+  it('takes the replay watermark only from the first conversation snapshot', async () => {
+    vi.mocked(botApi.conversations).mockResolvedValueOnce({ conversations: [row], next_cursor: 'next', last_seq: 7 })
+      .mockResolvedValueOnce({ conversations: [{ ...row, id: 'other' }], last_seq: 10 })
+    expect(await session.start()).toBe(true)
+    expect(botApi.conversations).toHaveBeenLastCalledWith({ cursor: 'next' })
+    expect(session.state.conversations.map((r) => r.id)).toEqual([id, 'other'])
+    expect(session.seq).toBe(7)
+  })
+})
+
+describe('Bot result teams', () => {
+  it('keeps finished items out of the live team and refreshes both views on a change', async () => {
+    const base = { bot_id: lead.id, max_parallel: 1, running_count: 0, queued_count: 0, pools: [] as [], last_seq: 7 }
+    const item = { id: 'work', task_id: 'work', helper_id: '', title: '成果', state: 'done' as const, updated_at: 1 }
+    let files = 12
+    const team = vi.spyOn(botApi, 'team').mockImplementation(async (_, finished) => ({ ...base, items: finished ? [{ ...item, file_count: files }] : [] }))
+    await session.start()
+    await Promise.all([session.team(lead.id), session.teamWithResults(lead.id)])
+    expect(team.mock.calls).toEqual([[lead.id, false], [lead.id, true]])
+    expect(session.state.teams[lead.id].items).toEqual([])
+    expect(session.state.teamsWithResults[lead.id].items[0].file_count).toBe(12)
+    files = 0
+    session.event(event('bot.team.changed', 8, {}))
+    await vi.waitFor(() => expect(session.state.teamsWithResults[lead.id].items[0].file_count).toBe(0))
+    expect(team.mock.calls.slice(2)).toEqual([[lead.id, false], [lead.id, true]])
+  })
+})
+
+describe('Bot work snapshots', () => {
+  it('refetches protected quota and warning snapshots on change and clears failed reads', async () => {
+    const pool = { id: 'shared', label: '共享池', source: 'provider', state: 'normal', config_version: 1,
+      active_leases: 1, configured_limit: 2, effective_limit: 2, waiting_count: 0 } as const
+    const warning = { id: 'warn', project_id: 'project', kind: 'declared_overlap', state: 'active', revision: 1, updated_at: 1,
+      tasks: [{ task_id: 'task', title: '改登录' }], paths: ['login.ts'], path_count: 1 } as const
+    const quota = vi.spyOn(botApi, 'quotaPools').mockResolvedValue({ pools: [pool], last_seq: 8 })
+    const warnings = vi.spyOn(botApi, 'workWarnings').mockResolvedValue({ warnings: [{ ...warning, tasks: [...warning.tasks], paths: [...warning.paths] }], last_seq: 8 })
+    await session.start()
+    await Promise.all([session.quota(), session.warnings(lead.id)])
+    expect(session.state.quotaPools).toEqual([pool])
+    expect(session.state.warnings[lead.id]).toEqual([warning])
+    quota.mockRejectedValueOnce(new ApiError(404, 'not_found', '找不到'))
+    warnings.mockRejectedValueOnce(new ApiError(403, 'forbidden', '不可见'))
+    session.event(event('bot.quota.changed', 9, { pool_id: pool.id, reason: 'available' }))
+    session.event(event('bot.work.warning.changed', 10, { warning_id: warning.id, revision: 2, action: 'resolve' }))
+    await vi.waitFor(() => {
+      expect(session.state.quotaPools).toEqual([])
+      expect(session.state.warnings[lead.id]).toEqual([])
+    })
+  })
+
+  it('does not fabricate a Bot receipt for an accepted agent send', async () => {
+    vi.spyOn(botApi, 'messages').mockResolvedValue(page())
+    const send = vi.spyOn(botApi, 'send').mockResolvedValue({ conversation_id: id, message_id: 'saved', seq: 8, receipt_state: 'sending', replayed: false })
+    await session.start()
+    await session.latest(id)
+    const draft = { client_message_id: 'client', body: '继续', to: 'agent:worker', delivery: 'interrupt' } as const
+    await session.send(id, draft)
+    expect(send).toHaveBeenCalledWith(id, draft)
+    expect(session.state.messages[id].messages).toEqual([])
+  })
+})
+
+describe('Bot timeline', () => {
+  it('ignores replay and stale deltas, replacing the partial with exactly one final message', async () => {
+    const user = msg('user-message', 8, 'user', [receipt('sending')])
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([user]))
+    await session.start(); session.watch(id)
+    await session.latest(id)
+    session.event(event('bot.message.receipt', 12, { message_id: user.id, receipt: receipt('read') }))
+    session.event(event('bot.message.receipt', 9, { message_id: user.id, receipt: receipt('delivered') }))
+    expect(session.state.messages[id].messages[0].receipts[0].state).toBe('read')
+    const delta = (index: number, text: string) => event('bot.message.delta', 0, { message_id: 'reply', turn_no: 1, delta_index: index, text })
+    session.event(delta(0, '局部')); session.event(delta(0, '重复')); session.event(delta(1, '回复'))
+    expect(session.state.live[id].text).toBe('局部回复')
+    expect(session.seq).toBe(12)
+    const reply = { ...msg('reply', 13, 'bot:lead'), body: '最终回复' }
+    messages.mockResolvedValue(page([user, reply], undefined, 15))
+    session.event(event('bot.message.created', 14, { message_id: reply.id }))
+    await vi.waitFor(() => expect(session.state.messages[id].messages.map((m) => m.body)).toEqual(['user-message', '最终回复']))
+    expect(session.state.messages[id].messages[0].receipts[0].state).toBe('read')
+    session.event(delta(2, '迟到'))
+    expect(session.state.live[id]).toBeUndefined()
+    expect(session.seq).toBe(14)
+  })
+
+  it('keeps opaque paging cursors and server order, even when seq goes backwards across parts', async () => {
+    const older = { ...msg('legacy', 101, 'system'), legacy: true }
+    const newer = msg('current', 80, 'bot:lead')
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValueOnce(page([newer], 'older-token'))
+      .mockResolvedValueOnce(page([older], 'more-token')).mockResolvedValue(page([newer], 'older-token'))
+    await session.start()
+    await session.page(id, 'latest')
+    await session.page(id, 'earlier')
+    expect(messages).toHaveBeenCalledWith(id, { before: 'older-token', around: undefined })
+    expect(session.state.messages[id].next_before).toBe('more-token')
+    expect(session.state.messages[id].messages.map((m) => m.id)).toEqual(['legacy', 'current'])
+    messages.mockResolvedValue(page([older]))
+    await session.page(id, 'around', older.id)
+    expect(messages).toHaveBeenLastCalledWith(id, { around: older.id, before: undefined })
+    await session.latest(id, true)
+    expect(session.state.messages[id].around).toBe(older.id)
+  })
+
+  it('resumes live updates only when the anchored page contains the reached tail', async () => {
+    const anchor = msg('anchor', 8, 'bot:lead')
+    const tail = msg('tail', 9, 'bot:lead')
+    const next = msg('next', 10, 'bot:lead')
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValueOnce(page([anchor, tail], 'older'))
+      .mockResolvedValue(page([tail, next], undefined, 10))
+    await session.start()
+    await session.page(id, 'around', anchor.id)
+    session.resumeAtTail(id, 'not-loaded')
+    expect(session.state.messages[id].around).toBe(anchor.id)
+    expect(messages).toHaveBeenCalledTimes(1)
+    session.resumeAtTail(id, tail.id)
+    expect(session.state.messages[id].around).toBeUndefined()
+    await vi.waitFor(() => expect(session.state.messages[id].messages.map((m) => m.id)).toEqual([anchor.id, tail.id, next.id]))
+    expect(session.state.messages[id].next_before).toBe('older')
+  })
+
+  it('renders accepted sending state without exposing it to other conversations', async () => {
+    vi.spyOn(botApi, 'messages').mockResolvedValue(page())
+    vi.spyOn(botApi, 'send').mockResolvedValue({ conversation_id: id, message_id: 'accepted', seq: 8, receipt_state: 'sending', replayed: false })
+    await session.start()
+    await session.page(id, 'latest')
+    const body = { client_message_id: 'draft', body: ' 原文 ', to: 'bot:lead' }
+    await session.send('supervisor', body)
+    expect(botApi.send).toHaveBeenCalledWith('supervisor', body)
+    expect(session.state.messages[id].messages[0]).toMatchObject({ body: body.body, receipts: [expect.objectContaining({ state: 'sending' })] })
+    expect(session.state.messages.supervisor).toBeUndefined()
+  })
+
+  it('deduplicates read markers and drops a partial on disconnect', async () => {
+    vi.spyOn(botApi, 'read').mockResolvedValue({ conversation_id: id, read_seq: 12, unread_count: 0, last_seq: 18 })
+    await session.start(); session.watch(id)
+    await Promise.all([session.markRead(id, 12), session.markRead(id, 12)])
+    await session.markRead(id, 11)
+    expect(botApi.read).toHaveBeenCalledExactlyOnceWith(id, 12)
+    session.event(event('bot.message.delta', 0, { message_id: 'draft', turn_no: 3, delta_index: 0, text: '部分' }))
+    session.disconnected()
+    expect(session.state.live).toEqual({})
+    expect(session.seq).toBe(7)
+  })
+})

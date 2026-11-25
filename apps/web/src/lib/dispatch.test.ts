@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { brief, columnOf, DONE_MS, floorOf, focusOf, inFocus, moveOf, seatingOf, spotName } from './dispatch'
-import type { Approval, HubEvent, Node, Overview, Run, Task } from './types'
+import { botMoveOf, brief, columnOf, DONE_MS, floorOf, focusOf, inFocus, moveOf, seatingOf, spotName } from './dispatch'
+import type { Approval, HubEvent, Node, Overview, Project, Run, Task, Thread } from './types'
 
 const node = (id: string, extra: Partial<Node> = {}): Node => ({ id, name: id.toUpperCase(), online: true, concurrency: 2, ...extra }) as Node
 const run = (id: string, extra: Partial<Run> = {}): Run => ({ id, node_id: 'a', agent: 'claude', status: 'running', task_id: '', thread_id: '', started_at: 1, created_at: 1, ...extra }) as Run
@@ -96,6 +96,24 @@ describe('moves', () => {
   })
 })
 
+describe('bot scene events', () => {
+  const overview = data({ projects: [{ id: 'site', name: '官网' } as Project] })
+  const threads = [{ id: 'site-thread', project_id: 'site' }, { id: 'main-thread' }] as Thread[]
+
+  it('routes project conversation activity through its own lead, not the supervisor', () => {
+    const move = botMoveOf(ev('message.assistant', { content: '好了' }, { thread_id: 'site-thread' }), overview, threads)!
+    expect(move.from).toEqual({ kind: 'project', id: 'site' })
+    expect(spotName(move.from, overview)).toBe('官网')
+    expect(botMoveOf(ev('message.user', {}, { thread_id: 'main-thread' }), overview, threads)?.to).toEqual({ kind: 'actor', actor: 'sup' })
+    expect(focusOf('project:site', overview, threads)?.threads).toEqual(new Set(['site-thread']))
+  })
+
+  it('does not assign work from retired roles to people who did not do it', () => {
+    expect(botMoveOf(ev('inspector.finding'), overview, threads)).toBeNull()
+    expect(botMoveOf(ev('approval.escalated'), overview, threads)).toBeNull()
+  })
+})
+
 describe('focus', () => {
   const d = data({ runs: [run('r1', { task_id: 't1' }), run('r2', { thread_id: 'th' })], tasks: [task('t1', { origin_thread_id: 'th' })] })
   it('covers a task, its runs and the conversation it came from', () => {
@@ -107,6 +125,13 @@ describe('focus', () => {
     expect(inFocus(t, { run_id: 'r2' })).toBe(true)
     expect(inFocus(focusOf('run:r1', d), { task_id: 't1' })).toBe(true)
     expect(inFocus(null, {})).toBe(true)
+  })
+  it('includes only the tasks, runs and links belonging to the focused project', () => {
+    const f = focusOf('project:p', data({
+      tasks: [task('t1', { project_id: 'p', origin_thread_id: 'th' }), task('t2', { project_id: 'q' })],
+      runs: [run('r1', { task_id: 't1' }), run('r2', { project_id: 'p' }), run('r3', { project_id: 'q' })],
+    }))
+    expect(f).toEqual({ tasks: new Set(['t1']), runs: new Set(['r1', 'r2']), threads: new Set(['th']) })
   })
   it('shortens text to one line', () => {
     expect(brief('第一行\n第二行', 20)).toBe('第一行 第二行')

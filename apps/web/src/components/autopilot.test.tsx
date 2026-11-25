@@ -187,7 +187,7 @@ describe('messages', () => {
 })
 
 describe('unread badge', () => {
-  it('counts unread replies on the chat tab and tells the desktop', async () => {
+  it('counts unread replies in the conversation list and tells the desktop', async () => {
     phone = true
     const setBadge = vi.fn()
     window.sousDesktop = { setBadge }
@@ -204,11 +204,11 @@ describe('unread badge', () => {
     ui.state.tab = 'work'
     try {
       await act(async () => root.render(<Shell onLogout={() => {}} />))
-      const tab = el.querySelector('.tabbar-item[aria-label=对话]')!
-      expect(tab.querySelector('.badge')?.textContent).toBe('2')
+      const row = el.querySelector('.bc-row')!
+      expect(row.querySelector('.bc-unread')?.textContent).toBe('2')
       expect(setBadge).toHaveBeenLastCalledWith(2)
-      await click(tab)
-      expect(tab.querySelector('.badge')).toBeNull()
+      await click(row)
+      expect(el.querySelector('.bc-unread')).toBeNull()
       expect(setBadge).toHaveBeenLastCalledWith(0)
     } finally {
       phone = false

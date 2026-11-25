@@ -67,7 +67,7 @@
 ### 5.1 常驻执行与投递
 
 - 每个工作任务有一个 Sous 逻辑 agent 和一个子线程，ACP session incarnation 可变；首次 `session/new` 成功且绑定归属入库后才宣告可投递。P2 的 `helper:<id>` 仍是委派目标档案，不改为假收件人；P3 把任务/委派与真实 agent 会话关联，向其子线程发一条有原任务/引用定位的初始委派，不为同一委派制造第二条可授权根。活跃期间复用 driver/ACP 子进程，初始、插话、回答、验收返工及冲突返工走同一个 per-agent prompt actor。一个 helper 进程/会话只属于一个受控 copy，不能因为适配器相同而跨项目复用。任务关闭后允许读历史，新的执行要有有效委派；何时结束已完成任务的进程见 D2。
-- 版本化 Hub ↔ runner ↔ Guest 帧：单读循环 + 严格解帧 + 串行写出，按关联 ID 异步分派 `model_request/reply`、`prompt/control/turn_end`、`mcp_call/result`、检查点与进程退出。仅可信父连接能关联 `(task,agent,runtime_epoch)`；不信 Guest 声明的项目/会话/凭据，重置 token 后拒绝旧代回调。ACP `session/update` 只做短处理并丢弃/合并超额进度，不在读回调里阻塞写库或等待 `ask`。单独计 prompt、转发请求、执行、空闲与 drain 限额；版本不匹配/帧未知失败关闭。沿用 0037 VM、验证与文件采集边界，不扩大 VM 外的命令/文件/网络能力。
+- 版本化 Hub ↔ runner ↔ Guest 帧：单读循环 + 严格解帧 + 串行写出，按关联 ID 异步分派 `model_request/reply`、`prompt/control/turn_end`、`mcp_call/result`、检查点与进程退出。所有帧携带版本；不识别版本时拒绝并尝试发终止帧 `protocol_error {code:unsupported_version,supported_version}`，不用 `process_exit` 代替，也不降级。未知类型同样失败关闭。仅可信父连接能关联 `(task,agent,runtime_epoch)`；不信 Guest 声明的项目/会话/凭据，重置 token 后拒绝旧代回调。ACP `session/update` 只做短处理并丢弃/合并超额进度，不在读回调里阻塞写库或等待 `ask`。单独计 prompt、转发请求、执行、空闲与 drain 限额。`model_request` 的配额扣减、可信 429 和冷却由宿主 C 道判定，Guest 只原样转发宿主回的 HTTP 状态和错误内容，不从 ACP 或模型文字推断额度。沿用 0037 VM、验证与文件采集边界，不扩大 VM 外的命令/文件/网络能力；见 [D 道帧契约](p3-guest-protocol.md)。
 - 入库并推送 `sending` 后，按实际收件 agent 串行 claim；闲时送下一 prompt；完整处理才 `read`，明确回复才 `replied`。用户从子线程或负责人主线显式以稳定 `to=agent:<id>` 发往该 agent，正文只存在子线程，负责人同事务 CC、一律数据且无回执，不依正文推导根授权。没有有效目标、撤权或档位不支持返回结构化错误；不落盘假的已送达。`steer` 只改变原委派内行动，若涉及结构化范围/期限就只可收窄，按版本切换，旧 prompt 不得继续使用更宽权力；不扩大写权限。`stop` 撤销/关闭执行并 cancel/drain，没有新 prompt，不用普通 `interrupt` 去假装撤权。二者及后台继续都要重查实时授权。
 
 | `delivery`（同一会话） | 何时真正送达 | 失败或竞态 |
@@ -76,7 +76,22 @@
 | `piggyback`（默认） | 下次调用 Sous `report/ask/inbox` 时，以结构化消息列表附在其正常结果；不是接管任意 adapter shell/tool。若本轮没再调 Sous 工具，转为本轮结束后的下一 prompt，保持原档位记录。 | 阻塞 `ask` 正在等待时，一般消息不冒充答案；等回答/过期结果或下一 prompt。已经被 inbox 返回的 ID 不能同时被 prompt claim。 |
 | `interrupt` | 先落控制 intent，再发 ACP `session/cancel`；等原 `Prompt` 终止、确认旧轮已 fence 后，在原 session 发新 prompt，包含触发消息和未处理项。 | `Cancel` 是通知，[`acp.Prompt`](../../../apps/core/internal/acp/client.go#L429) 等整轮响应，并无通用的即时接受 ACK；发出通知/写完管道不算终止或送达。超时不并发发第二条 prompt，标无法打断并保留消息供核对；用户 `stop` 优先。 |
 
-`delivered` 只认匹配当前代次、可证实接受的 ACP 更新/响应，或 shim 已返回该批 MCP 结果（不代表模型已读）；不支持可识别早期 ACK 的适配器，到匹配的响应才记。`read` 只认完成的处理轮或可信的显示确认（如在后续 `inbox` 明确确认此前返回的 ID）；中途取消和空回合不凭 UI 收到事件算已读。`reply_to_id` 必须指真正发给该 agent 且仍可答的消息，普通 refs 不算回复；与 P2 回执前进规则一致。
+**D 道附表：cancel / stop 和送达证据**（`prompt_id` 是当前可信连接上的传输关联 ID，不替代持久轮次或授权）。
+
+| 控制 | Guest 行为 / 证据 | B、E 后续 |
+|---|---|---|
+| `cancel` | 带当前 `prompt_id`；先停该轮的本地 relay/MCP 等待，等原 prompt 已写出才发 ACP `session/cancel`。必须等原 ACP Prompt 的匹配终止响应，且确认没有尚未写完的 cancel，才在 `turn_end` 后回 `control_result{drained:true}`。在此之前新 prompt 返回 `prompt_active`。 | E 只在旧轮对账完成、代次和授权仍有效后为 `interrupt` 发同 session 的下一轮；cancel 和 drain ACK 均不是送达/已读。 |
+| `stop` | 运行中使用目标 `prompt_id`，同样 cancel/drain；同轮已有 cancel 时 stop 优先，终止后不再接受 prompt。空闲可传 0；与刚结束的轮竞态可传最后一个已结束的 ID。 | E 先持久化 stop/撤权意图，不重发或自动续接。B 仍以 Guest UID/进程树确实退出为准；`drained:true` 只证明 ACP prompt 停止，`process_exit` 只证明 ACP 直接子进程已退出。 |
+| 旧 ID、超时或不确定 | 不匹配当前轮的 cancel/stop 返回 `stale_prompt`，不作用到新轮；超时回 `drain_timeout` 后关闭该 incarnation。缺失或不匹配的终止证据不算 drained。 | E 保留未确认消息，不以写完管道为准；B 先 fence/验证进程树，再释放租约或允许接管。 |
+
+| 帧 / 证据 | Guest 何时发送 | 宿主如何入账 |
+|---|---|---|
+| `turn_end` · `outcome=cancel_drained` | 原 prompt 有匹配的终止响应，且本地 drain 没有未完成的 cancel 写入；ACP 自行返回 `cancelled` 也归此类。保持真实 `stop_reason`，并带 `evidence=acp_response, cancelled=true`。 | 证明旧轮已终止，不等于 `read`，也不证明 cancel 改变了 ACP 的结局或进程树已退出。若有控制请求，先对账旧轮，再应用 drain ACK。 |
+| `turn_end` · `outcome=normal_end` | 未走取消路径且原 prompt 有匹配的 ACP 终止响应；保留 `stop_reason` 并带 `evidence=acp_response`。 | 可证明这条 prompt 被接受；成功处理、拒答、空输出和配额失败不能混作 `read`。 |
+| `turn_end` · `outcome=not_accepted` | 明确未接受：driver 自身拒绝并发/排空中的请求（`prompt_active`），或 ACP 对该 prompt 明确返回认证拒绝（`not_logged_in`）。不带终止证据，也不发 checkpoint。 | 保持未送达。已经写出但超时、断链、响应无效或关联不明不属于此类；不发推断的 `turn_end`，由 B/E/F 围栏与对账。 |
+| `mcp_returned` · `{prompt_id,call_id,request_id,evidence:"acp_tool_result"}` | 同一结果的私有标记出现在 ACP 子进程报告的已完成工具结构化输出，且 shim 确认同一结果已写出；两者缺一不可。仅写进 pipe、通用工具完成状态或模型文本都不算。 | 在可信连接内关联轮次、调用和业务请求 ID，与已提交 claim 及实际回给本调用的批次一致才记 `delivered`；不是模型 `read`。未验收出该结果证据的适配档不开放 P3。 |
+
+`delivered` 只认可代次匹配的接受或上述 MCP 返回证据；`read` 另需确实处理的轮次或可信的明确确认（如后续 `inbox` 确认此前返回的 ID）。中途取消和空回合不凭 UI 收到事件算已读。`reply_to_id` 必须指真正发给该 agent 且仍可答的消息，普通 refs 不算回复；与 P2 回执前进规则一致。
 
 ### 5.2 Sous MCP 工具与待办
 
@@ -174,3 +189,20 @@ P3 内部 session/load、投递 intent/ACK、quota 信号原始证据、恢复�
 2. A 的 DTO 定下来以后，B、E、F 再开工。
 3. G 最后装配，并扩展端到端测试。
 4. 界面（P3.5）由设计负责人在 design.md §9.5–9.6 补规范后，再派 web 执行。
+
+### 实现期间的拍板（设计负责人）
+
+- **A v1.1 增量**（不改 v1 签名）：①合并队列原子版本、稳定排序、人工合并入队；②分支更新通知去重键和待办同事务；③按项目/agent 查 copy、未消费证据、未结束委派；④发布前 branch intent 证据可读；⑤`MergeCandidate.CandidateTreeOID`（审查所针对的预期合并树，实际树不同就复审）和 `RuntimeEpoch`；⑥事务内候选投递查询（mode、claim、已返回 ack）；⑦interrupt 意图持久化和失败收口；⑧MCP 未返回时释放已 claim 投递；⑨代次：先 bump epoch 再处理旧 intent，所有转换在存储里校验调用方 owner epoch == 当前 epoch（含 terminal），intent 记 `CreatedEpoch`；⑩`AgentCall.ResultHasMore`，Writer 侧 `AgentForTask/AgentForDelegation/ActiveAgentPrompt/AgentPromptByKey`；⑪摘要水位可指向同 agent、同会话的 P3 事件；⑫recovering + 未消费 ResumeIntent + 实时 lease + 无活跃 prompt 时，同 epoch 内 incarnation+1；⑬ACP ready 前允许空 SessionID，崩溃时全新启动并计入一次自动续；⑭`ScopeWarning` 可选 `PathDigest`（完整冲突路径集合的摘要，用于去重和解除判断，不出浏览器 API），`Paths` 最多 100 条，`PathTotal` 记完整条数；⑰`MergeCandidate.SourceCheckpointSeq`，副本可删 = 最新 checkpoint seq 等于终态候选的该序号、无更新未消费 checkpoint、lease 已 drain，用序号关联，不比对摘要；⑮bot 回答 ask 写在真实子会话，sender=bot、唯一收件为该 agent、data、`flags.agent_ask_id` + refs 指原问题，不填 ReplyToID，回答身份由落盘 sender 推导；⑯ask 终态在同事务给 bot 主线的唤醒通知（`flags.agent_ask_notice`）写 processed_at，不写已读，claim/统计/ReadyInbox 不再重入；⑱`Writer.RecordAgentReplyReference`，只认显式 `reply_to_id`，校验真实子会话、当前 agent、原消息已送达且非抄送，单调幂等；⑲`MergeTodo` 加 `Reason`（固定代码：合并阶段 `conflict`/`ref_moved`/`needs_review`；写回阶段 `tracked_local_changes`/`untracked_local_path`/`mixed_local_changes`/`local_path_already_exists`/`original_changed`/`writeback_not_confirmed`/`recovery_evidence_incomplete`；其他通知留空）、`Paths`（≤100，与 ScopeWarning 一致，已验证相对路径）、`PathCount`（完整条数），新 Revision 覆盖旧原因；⑳cancel 后晚到的有效 `mcp_returned`（epoch、incarnation 与 claim 一致）接受为送达，状态单调，claim 已释放重投时首个有效证据生效、后到的幂等，代次不符拒绝；⑫守卫：同 epoch 内 incarnation+1 只在 `old.State=="recovering"` 时允许；㉑`BotTodoChangedPayload.ReasonCode`（`json:"reason_code,omitempty"`），叫停关闭 ask 时写 `stopped`；㉒人工合并审批记录 `ManualMergeApproval{ID, ProjectID, TaskID, Revision, CandidateOID, CandidateTreeOID 或非 Git 的 ManifestDigest, TargetRef, PolicyRev, At}`，只由真实用户入口写（`ActorUser` 事件），不可改、只能消费一次（`ConsumedBy` = merge entry ID）；Writer 提供 `RecordManualMergeApproval`、`ManualMergeApproval(id)`、`ConsumeManualMergeApproval(id, mergeEntryID)`。`ManualMergeIntent` 仍只表示入队，不算审批；⑬补充：副本仅 `reserved` 时，同一 writer 内能落 `starting` 身份（ACP ID 空、incarnation 0）和未发送 prompt 的 interrupted 锚点；㉓独立的 `Writer.MarkRecoverySessionLost(ref, runtimeEpoch, incarnation, intent)`：受当前 owner epoch 约束，核对原中断和旧 incarnation，只给旧 incarnation 已读/已回复回执加标注，不改状态、时间和回复关联，幂等；不依赖 `PutAgent` 换代成功，也不要求执行租约仍在。现有随 `PutAgent` 换代触发的私有投影改为调用同一逻辑，不重复标注。
+- **能力档位**：适配器的 completed tool `rawOutput._meta` 不能原样带回一次性标记时，捎带档拿不到送达证据，该适配器只登记「排队 / 打断」，界面不显示「捎带」。`SessionProfile` 把基础准入（排队、打断）和捎带拆成两道门控，捎带默认关闭。marker 路径按「适配器 + 精确版本」登记：Codex ACP 2.10.0 为 `rawOutput.result._meta`，其余为顶层 `rawOutput._meta`，nonce 和一次性标记的要求不变，v1 帧不改。Codex 的捎带要等资格测试实测通过后再打开；Claude ACP 0.110.1、OpenCode 1.19.6 只开基础档（见 D 的 qualification.md）。
+- **后台摘要接口**：`supervisor.AgentSummaryBudget.TryAgentSummary(ctx, agent store.AgentRef, run func(context.Context) error) (started bool, err error)`，C 实现。池满、冷却、前台优先时不调用 run，返回 `(false, nil)`；F 据此返回 `more=true`，不动水位和版本。
+- **附件**：P3 子 agent 不收附件，服务端拒绝；Web 收件人是子 agent 时附件按钮置灰，提示「子 agent 暂不支持附件」。
+- **副本位置**：`SOUS_HOME/projects/.sous/<key>/<agent>`，索引和清单不挂载；只读基线单独 RO virtiofs。
+- **合并授权**：E 在 botchat 加 `StageMerge`。自动合并 = 全局开关 ∧ bot 权限 ∧ 授权根 ∧ 0037 审查门，并绑定授权和政策版本，审查后有变化就停在「待人工」零写入。人工合并要求真实用户发起 + 审查门，绑定审批 ID 和 `CandidateTreeOID`。审批来自 A ㉒ 的 `ManualMergeApproval`：B 在最终写回的 authority writer 里按 ID 重读，核对项目、任务、revision、候选 OID、树（非 Git 为清单摘要）与本次要写回的完全一致、未被消费，再在同一 writer 里消费；任何一项不符就停在「待人工」（`needs_review`）零写入。人工审批只代替独立审查的结论，0037 代码硬规则和 P2 现有的用户验证照旧。`ref_moved` 或审查树不符时不自动重排，等人工。
+- **D3 写回**：`read-tree -m -u` 两树合并 + 目标 ref CAS；不能可靠协调就保留分支、生成待办，不回滚、不重试、不 force。
+- **ask 通知**：E 在 bot 主线写数据权威的唤醒锚点（固定短文 + 子消息 ref，有回执，只在 ask 创建和 remind_once；固定短文「子 agent 提问，待回答」/「子 agent 提问仍待回答」，sender=system、data、refs 恰好一个、`flags.agent_ask_id` + `agent_ask_notice`，remind 加 `agent_ask_remind`；report 不写锚点）。F 在 bot 上下文动态层按 ref 展开为 `<data>`，2KB 截断，跨 bot/项目 ref 无效。bot 和用户谁先有效回答谁生效，后到的按重复拒绝。用户直接对子 agent 说话只抄送，不唤醒、无回执。
+- **发给子 agent 的回执**：已送达 = 正文进了已被 ACP 接受的 prompt，或捎带批次有 `mcp_returned`。已读 = 送达所在的那一轮以 `acp_response` 证据、`end_turn` 正常结束且未取消，或 agent 用 inbox `ack_ids` 显式确认已送达给它的 ID；取消、出错、无证据都停在已送达。已回复 = 该 agent 之后的 report 用显式 `reply_to_id`（ask 在 v1 工具里没有该参数，不推进已回复） 指向这条已送达消息（不看泛用 refs，不改 P2 `projectBotReceipt`），由 A 的窄方法 `RecordAgentReplyReference` 校验并单调推进。不凭 agent 自述改回执。
+- **叫停**：不设独立 stop intent。E 在原事务撤销委派并关闭 ask；C 观察撤权后 cancel → drain → 必要时 stop（以 OS/VM drain 为准），每次最终发送前复核授权；重启时撤销的委派不续跑。
+- **恢复**：C 持有启动恢复循环，按 agent 串行调 F 的 `RecoverAgent`；`BeginAgentResume` 只由 F 领取；C 在第一个副作用前落中断锚点，否则按 D7 blocked。C 提供聚合 hook（Inspect/Reconcile/Open/MarkSessionLost/Continue/Block），MarkSessionLost 在新建失败时也可调。
+- **幂等**：键是 `(agent_id, request_id)` 加规范参数 SHA-256（排除帧 ID、ACP ID 等转瞬字段），不用帧 ID，也不用调用序号；同键同哈希返回原结果，同键不同哈希拒绝为冲突。E 和 F 共用 E 的规范算法，D 不加 ordinal 字段。适用范围：agent→host 的全部 MCP 工具调用（report/ask/inbox），正常轮和恢复轮一样；`request_id` 是工具入参（toolID 校验），只在本 agent 内唯一，持久化为 A 的 `AgentCall` 键，由 E 经 `PutAgentCall` 对接，F 恢复时按同键查。host→agent 的 prompt 另用 A 的 prompt intent 键（`AgentPromptByKey`），不和工具键混用。模型重试时换了 request_id 就当新调用，不做内容猜重。
+- **后台摘要额度**：workquota 最低优先级档，走所属池，遵守冷却和上限，不占机器位，池满就跳过本次。
+- **G 接线清单**：P3 的 lead→agent 工具（插话、叫停等）只在 `SOUS_BOT_AGENTS` 打开且适配器通过 `SessionProfile` 时登记；`supervisor.botSpecs`、调度过滤和 `cmd/sous/bot-wiring.go` 的 `resolveControl` 由 G 改成按能力集合（P2 集合 ∪ 有门控的 P3 集合），P2 下不露出；E 的 `botchat.Router.Agents`（`*AgentMessaging`）、F 的 `RecoverAgent` 和 `RefreshAgentSummary`、B 的 `NewMergeQueue`、C 的 scheduler 和 hook、D 的 `SessionPeer` 在 hub 装配；能力矩阵为空时 P3 路由不开。另接：`leadagent.BotToolOptions.AgentQuestions = router`；HTTP 把 `ErrAskAnswered` 映射为 409 `ask_already_answered`；B 的 `ResolveAgentCopyPin` 在持久 copy intent 前调用；E 的 `botwork.AgentMCP{Router,Binding}.Call/Confirm/ObserveTurn`，父连接在回帧前保存 `PendingAgentMCP` 并关联 turn/prompt/call/request；E 依赖 A 的 ⑥⑦⑧⑩⑮⑱⑳（候选与阻塞回答、历史 prompt/claim 查询、interrupt CAS/fence、未发出释放、has_more、bot 回答与回复回执投影、晚到证据），A 交付后由 G 在 writer 内接通；合并队列用 B 的 `DeliveryQueueFromStore` / `StoreMergeOrderStep` / `WriteDeliveryProjection` 桥接 A 的 `MergeQueueSnapshot` / `ApplyMergeQueueChange`，通知和待办走同一个 writer。

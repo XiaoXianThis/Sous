@@ -2,8 +2,10 @@
 // keyed by our own short names so call sites stay unchanged.
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import {
-  Activity01Icon, Add01Icon, AiBrain01Icon, Alert02Icon, Archive02Icon, ArchiveArrowUpIcon, ArrowDown01Icon,
-  ArrowExpand01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowUp02Icon, Attachment01Icon, BarChartIcon, BulbIcon,
+  AlertCircleIcon, ArrowLeft02Icon, CheckmarkSquare02Icon, ClipboardListIcon, CubeIcon,
+  HelpCircleIcon, HourglassIcon, InformationCircleIcon, StarIcon, TickDoubleIcon,
+  Activity01Icon, Add01Icon, AiBrain01Icon, Alert02Icon, Archive02Icon, ArchiveArrowUpIcon, ArrowDown01Icon, ArrowDown02Icon,
+  ArrowExpand01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowTurnBackwardIcon, ArrowUp02Icon, Attachment01Icon, BarChartIcon, BulbIcon,
   Calendar03Icon, Cancel01Icon, CheckmarkCircle02Icon, CircleIcon, Clock01Icon, CommandLineIcon, Copy01Icon,
   CpuIcon, DashboardSquare01Icon, DashedLineCircleIcon, Delete02Icon, Dish01Icon, Download01Icon, FavouriteIcon,
   File01Icon, FileDiffIcon, FilterIcon, FingerPrintIcon, FlashIcon, Folder01Icon, Folder02Icon, FolderOpenIcon, GitBranchIcon,
@@ -17,6 +19,19 @@ import {
 } from '@hugeicons/core-free-icons'
 
 const icons: Record<string, IconSvgElement> = {
+  todo: CheckmarkSquare02Icon,
+  scene: CubeIcon,
+  quota: BarChartIcon,
+  info: InformationCircleIcon,
+  ask: HelpCircleIcon,
+  plan: ClipboardListIcon,
+  report: CheckmarkCircle02Icon,
+  read: TickDoubleIcon,
+  reply: ArrowTurnBackwardIcon,
+  hourglass: HourglassIcon,
+  failure: AlertCircleIcon,
+  star: StarIcon,
+  previous: ArrowLeft02Icon,
   grid: DashboardSquare01Icon,
   system: HierarchySquare02Icon,
   folders: Folder02Icon,
@@ -48,6 +63,7 @@ const icons: Record<string, IconSvgElement> = {
   forward: ArrowRight01Icon,
   send: ArrowUp02Icon,
   chevron: ArrowDown01Icon,
+  down: ArrowDown02Icon,
   panel: SidebarRightIcon,
   message: Comment01Icon,
   stop: StopIcon,
@@ -115,6 +131,12 @@ export default function Icon({ name, size = 18, label = '', className = '' }: {
     'aria-label': label || undefined,
     'aria-hidden': label ? undefined : true,
     className: `flex-none block ${className}`,
+  }
+  if (name === 'report-solid') {
+    return <svg width={size} height={size} viewBox="0 0 24 24" {...a11y}>
+      <circle cx="12" cy="12" r="10" fill="currentColor" stroke="currentColor" />
+      <path d="M8 12.5L10.5 15L16 9" fill="none" stroke="var(--panel)" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   }
   const icon = icons[name]
   if (!icon) {

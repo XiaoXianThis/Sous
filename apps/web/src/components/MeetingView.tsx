@@ -31,13 +31,10 @@ export default function MeetingView() {
 
   return <ChatView
     threadId={id}
-    threads={[meeting]}
+
     title={`会议记录 · ${meeting.title}`}
     avatar={null}
-    threadLabel={(t) => t.title}
-    threadIcon={() => 'meeting'}
-    onPick={() => {}}
-    onNew={() => {}}
+
     onSend={async () => {}}
     placeholder=""
     empty={<p className="text-[13px] text-muted m-0">没有保存的会议消息。</p>}
@@ -45,6 +42,6 @@ export default function MeetingView() {
     disabled
     focusSeq={meetingSeq}
     label="会议记录"
-    picker={false}
+
   />
 }

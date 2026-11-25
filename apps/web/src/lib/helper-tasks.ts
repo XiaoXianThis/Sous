@@ -4,6 +4,7 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { ApiError, request } from './api'
 import { notify } from './desktop-bridge'
+import { conversationMuted } from './prefs'
 
 export type HelperState =
   | 'awaiting_confirm' | 'waiting_deps' | 'queued' | 'running' | 'done' | 'failed'
@@ -19,6 +20,7 @@ export interface HelperTask {
   title: string
   state: HelperState | string
   phase?: string
+  merge?: { state: string; candidate_rev: number; target_branch?: string; blocked_code?: string; warning_id?: string }
   summary?: string
   branch?: string
   changes: number
@@ -144,7 +146,7 @@ export function helperState(): HelperStore {
 export function putHelper(t: HelperTask) {
   const before = store.tasks[t.id]
   store.tasks[t.id] = t
-  if (before && before.state !== t.state && t.state === 'failed') {
+  if (before && before.state !== t.state && t.state === 'failed' && !conversationMuted(t.project_id === 'misc' ? '' : t.project_id)) {
     notify('failed', `任务失败：${t.title}`, t.summary || '打开 Sous 查看原因。', `task-${t.id}`)
   }
 }
@@ -206,10 +208,11 @@ export function resetHelpers() {
  * (task events, new reports), asks for reported ids it does not have, and
  * polls every 15 s while any task is still going.
  */
-export function useHelperSync(reported: string[], rev: number) {
+export function useHelperSync(reported: string[], rev: number, enabled = true) {
   const s = useHelpers()
   const key = reported.join(',')
   useEffect(() => {
+    if (!enabled) return
     const t = setTimeout(() => {
       void loadHelpers()
       for (const id of key ? key.split(',') : []) {
@@ -218,15 +221,15 @@ export function useHelperSync(reported: string[], rev: number) {
       }
     }, 120)
     return () => clearTimeout(t)
-  }, [key, rev])
+  }, [key, rev, enabled])
   const busy = Object.values(s.tasks).some((t) => isActive(t.state))
   useEffect(() => {
-    if (!busy || s.unavailable) return
+    if (!enabled || !busy || s.unavailable) return
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return
       void loadHelpers()
       for (const t of Object.values(store.tasks)) if (isActive(t.state)) void loadHelper(t.id)
     }, 15000)
     return () => clearInterval(timer)
-  }, [busy, s.unavailable])
+  }, [busy, s.unavailable, enabled])
 }

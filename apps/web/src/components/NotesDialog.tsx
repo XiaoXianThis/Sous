@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { openTopic, ui, useChat, useWb } from '../lib/app'
 import { MAX_FILES } from '../lib/attachments'
+import { useBotSession } from '../lib/bot-session'
 import { noteGroups } from '../lib/notes'
 import { ago } from '../lib/time'
 import type { Attachment, Note } from '../lib/types'
@@ -28,7 +29,7 @@ const EMPTY: Record<Note['status'], string> = {
  * The notepad: write a thought down at any time, then hand some of them to
  * sous when ready (work/specs/notes-meetings-agent-chat). A modal over the page.
  */
-export default function NotesDialog() {
+export default function NotesDialog({ onMessage }: { onMessage: (conversation: string, message: string) => void }) {
   const chat = useChat()
   const wb = useWb()
   const projects = (wb.data?.projects ?? []).filter((p) => !p.archived_at)
@@ -36,7 +37,10 @@ export default function NotesDialog() {
   const [notes, setNotes] = useState<Note[]>([])
   const [text, setText] = useState('')
   const [files, setFiles] = useState<Attachment[]>([])
-  const [project, setProject] = useState(ui.state.route.view === 'project' ? ui.state.route.id : '')
+  const bot = useBotSession()
+  const route = ui.state.route
+  const [project, setProject] = useState(route.view === 'project' ? route.id : route.view === 'conversation' ?
+    bot.conversations.find((c) => c.id === route.id)?.project_id ?? bot.details[route.id]?.conversation.project_id ?? '' : '')
   const [filter, setFilter] = useState('')
   const [query, setQuery] = useState('')
   const [tab, setTab] = useState<Note['status']>('open')
@@ -57,16 +61,13 @@ export default function NotesDialog() {
     setTimeout(() => setFlash(''), 2400)
   }
   useEffect(() => {
-    const timer = setTimeout(
-      () => {
-        api
-          .notes({ ...(filter && { project_id: filter }), ...(query && { q: query }) })
-          .then((x) => setNotes(x.notes))
-          .catch((e) => say(e instanceof Error ? e.message : String(e)))
-      },
-      query ? 300 : 0,
-    )
-    return () => clearTimeout(timer)
+    let active = true
+    const timer = setTimeout(() => {
+      void api.notes({ ...(filter && { project_id: filter }), ...(query && { q: query }) })
+        .then((x) => { if (active) setNotes(x.notes ?? []) })
+        .catch((e) => { if (active) say(e instanceof Error ? e.message : String(e)) })
+    }, query ? 300 : 0)
+    return () => { active = false; clearTimeout(timer) }
   }, [query, filter, chat.notesRev])
 
   const grow = (el: HTMLTextAreaElement) => {
@@ -126,15 +127,17 @@ export default function NotesDialog() {
       <Dialog open onOpenChange={(o) => !o && close()}>
         <DialogContent
           aria-label="记事本"
-          className="sheet wide !p-0 overflow-hidden !flex-none grid grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] h-[min(760px,88dvh)]"
+          overlay="backdrop bc-scrim"
+          className="bc-dialog bc-detail bc-notes overflow-hidden"
           onOpenAutoFocus={(e) => {
             e.preventDefault()
             input.current?.focus()
           }}
         >
-          <header className="flex items-center gap-3 px-5 pt-4 pb-3">
-            <DialogTitle className="text-[17px] font-semibold m-0">记事本</DialogTitle>
-            <span className="text-[13px] text-muted">{groups.open.length} 条没发出</span>
+          <header className="bc-bar">
+            <Icon name="note" size={16} />
+            <DialogTitle>记事本</DialogTitle>
+            <span className="bc-fine">{groups.open.length} 条没发出</span>
             {flash && <span className="pill rise">{flash}</span>}
             <span className="flex-1" />
             <button className="icon-btn" data-back aria-label="关闭记事本" onClick={close}>
@@ -226,11 +229,19 @@ export default function NotesDialog() {
                         </span>
                       )}
                       <span>{ago(n.updated_at)}</span>
-                      {n.sends?.map((s) => (
-                        <button key={s.message_id} className="link text-[12px]" onClick={() => (close(), void openTopic(s.topic_id))}>
+                      {n.sends?.map((s) => {
+                        if (bot.enabled) {
+                          if (!('conversation_id' in s) || !s.conversation_id || !s.message_id) return null
+                          const c = bot.conversations.find((row) => row.id === s.conversation_id) ?? bot.details[s.conversation_id]?.conversation
+                          const name = c?.kind === 'main' ? bot.bots[c.bot_id]?.name ?? c.title : c?.title
+                          return <button key={s.message_id} type="button" className="link text-[12px]" title={ago(s.at)}
+                            onClick={() => { close(); onMessage(s.conversation_id, s.message_id) }}>发到 {name ?? '对话'}</button>
+                        }
+                        if (!('topic_id' in s)) return null
+                        return <button key={s.message_id} type="button" className="link text-[12px]" onClick={() => { close(); void openTopic(s.topic_id) }}>
                           发到 {chat.threads.find((t) => t.id === s.thread_id)?.title ?? '对话'}
                         </button>
-                      ))}
+                      })}
                     </div>
                   </div>
                   <div className="flex items-start gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">

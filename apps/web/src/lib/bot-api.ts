@@ -1,0 +1,249 @@
+// Public Bot chat transport; see docs/api/core-bot-chat.md.
+import { request } from './api'
+import type { Attachment, Memory } from './types'
+import type { HelperState } from './helper-tasks'
+
+export interface Bot {
+  id: string
+  kind: 'supervisor' | 'lead'
+  project_id?: string
+  name: string
+  avatar: { kind: 'initial' | 'pattern' | 'image'; value: string }
+  persona: string
+  profile_version: number
+  perm_version: number
+  archived_at?: number
+}
+
+export interface BotConversation {
+  id: string
+  kind: 'main' | 'topic' | 'agent'
+  bot_id: string
+  project_id?: string
+  parent_id?: string
+  subject_id?: string
+  title: string
+  archived: boolean
+  read_only: boolean
+  updated_at: number
+  last_message_seq: number
+  unread_count: number
+  needs_user_count: number
+  running_count: number
+  last_message?: { id: string; seq: number; kind: BotMessage['kind']; body_excerpt: string; at: number }
+  agent?: BotAgent
+}
+
+export interface BotReceipt {
+  recipient: string
+  authority: 'instruction' | 'data'
+  state: 'sending' | 'delivered' | 'read' | 'replied'
+  delivered_at?: number
+  read_at?: number
+  replied_at?: number
+  reply_message_id?: string
+  session_lost?: boolean
+}
+
+export interface BotMessage {
+  id: string
+  seq: number
+  conversation_id: string
+  from: string
+  to: string[]
+  copies: string[]
+  kind: 'chat' | 'info' | 'ask' | 'delegate' | 'report' | 'steer' | 'stop'
+  authority: 'instruction' | 'data'
+  body: string
+  attachments: Attachment[]
+  refs: string[]
+  reply_to_id?: string
+  quote?: { message_id: string; body: string; attachments: Attachment[] }
+  handoff?: { by?: string; original_message_id?: string; target_conversation_id?: string; target_message_id?: string }
+  about: { type: string; id: string }[]
+  urgent: boolean
+  wait: boolean
+  deadline?: number
+  options?: string[]
+  presentation: 'bubble' | 'event' | 'todo'
+  legacy: boolean
+  receipts: BotReceipt[]
+  created_at: number
+  client_message_id?: string
+}
+
+export interface BotPart {
+  id: string
+  kind: 'legacy' | 'meeting' | 'compacted'
+  first_seq?: number
+  covers_up_to: number
+  created_at: number
+  read_only: boolean
+  summary?: string
+}
+
+interface PermissionValues {
+  project_ids: string[]
+  max_parallel: number
+  helpers: string[]
+  pool_ids: string[]
+  tools: string[]
+  network: 'off' | 'configured'
+  auto_merge: boolean
+  budget?: { limit: number; unit: string; window: string }
+}
+
+export interface BotPermissions {
+  version: number
+  requested: PermissionValues
+  effective: PermissionValues
+  unsupported: string[]
+}
+
+export type BotDelivery = 'queue' | 'piggyback' | 'interrupt'
+
+export interface BotAgent {
+  id: string
+  task_id: string
+  state: string
+  phase?: string
+  delivery_modes?: BotDelivery[]
+  default_delivery?: BotDelivery
+  can_stop?: boolean
+  result_task_id?: string
+}
+
+export interface BotMachine {
+  configured_slots: number
+  active_leases: number
+}
+
+export interface BotQuotaPool {
+  id: string
+  label: string
+  source: 'provider' | 'account'
+  configured_limit: number
+  effective_limit: number
+  active_leases: number
+  waiting_count: number
+  state: 'normal' | 'full' | 'cooldown' | 'unavailable'
+  retry_at?: number
+  config_version: number
+}
+
+export interface BotWorkWarning {
+  id: string
+  project_id: string
+  kind: 'declared_overlap' | 'observed_overlap' | 'merge_conflict'
+  tasks: { task_id: string; agent_id?: string; conversation_id?: string; title: string }[]
+  paths: string[]
+  path_count: number
+  state: 'active' | 'resolved'
+  revision: number
+  anchor_message_id?: string
+  updated_at: number
+}
+
+export interface BotTeamItem {
+  id: string
+  task_id: string
+  helper_id: string
+  agent_id?: string
+  conversation_id?: string
+  title: string
+  state: HelperState
+  phase?: string
+  reason_code?: string
+  pool_id?: string
+  retry_at?: number
+  started_at?: number
+  idle_since?: number
+  machine_queue_pos?: number
+  merge_queue_pos?: number
+  updated_at: number
+  delivery_modes?: BotDelivery[]
+  file_count?: number
+}
+
+export interface BotTeamState {
+  bot_id: string
+  max_parallel: number
+  running_count: number
+  queued_count: number
+  items: BotTeamItem[]
+  pools?: BotQuotaPool[]
+  machine?: BotMachine
+  waiting_counts?: Record<string, number>
+}
+
+export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'access'
+export interface BotTodo {
+  id: string
+  kind: BotTodoKind
+  source_id: string
+  bot_id: string
+  conversation_id: string
+  message_id: string
+  title: string
+  created_at: number
+  deadline?: number
+  action: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access'; object_id: string }
+}
+
+export interface BotCandidate { project_id: string; bot_id: string; conversation_id: string; name: string }
+export interface BotSend {
+  client_message_id: string
+  body: string
+  attachment_ids?: string[]
+  reply_to_id?: string
+  to?: string
+  note_ids?: string[]
+  delivery?: BotDelivery
+  kind?: BotMessage['kind']
+  delegation_id?: string
+}
+export interface BotAccepted {
+  message_id: string
+  conversation_id: string
+  seq: number
+  receipt_state: 'sending'
+  replayed: boolean
+}
+
+interface Watermark { last_seq: number }
+export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string }
+export type BotTodoPage = Watermark & { todos: BotTodo[]; counts: Record<BotTodoKind, number>; counts_truncated?: BotTodoKind[]; next_cursor?: string }
+export type BotConversationPage = Watermark & { conversations: BotConversation[]; next_cursor?: string }
+export type BotConversationDetail = Watermark & { conversation: BotConversation; bot: Bot; children: BotConversation[]; agent?: BotAgent }
+export type BotQuotaPage = Watermark & { pools: BotQuotaPool[] }
+export type BotWarningPage = Watermark & { warnings: BotWorkWarning[]; next_cursor?: string }
+export type BotTeamChange = { bot_id: string; task_id?: string; conversation_id?: string; reason: 'queued' | 'running' | 'state' | 'permissions' | 'session' | 'wait' | 'merge' }
+export type BotMemoryPage = Watermark & { memories: (Memory & { scope?: string })[]; next_cursor?: string }
+
+function path(base: string, params: Record<string, string | undefined> = {}) {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) if (value) query.set(key, value)
+  return `/api/v1/${base}${query.size ? `?${query}` : ''}`
+}
+const botPath = (id: string) => `bots/${encodeURIComponent(id)}`
+const conversationPath = (id: string) => `conversations/${encodeURIComponent(id)}`
+
+export const botApi = {
+  conversations: (params?: { cursor?: string; q?: string; include_archived?: '1' }) => request<BotConversationPage>('GET', path('conversations', params)),
+  conversation: (id: string) => request<BotConversationDetail>('GET', path(conversationPath(id))),
+  messages: (id: string, params?: { before?: string; around?: string; q?: string }) => request<BotMessagesPage>('GET', path(`${conversationPath(id)}/messages`, params)),
+  send: (id: string, body: BotSend) => request<BotAccepted>('POST', path(`${conversationPath(id)}/messages`), body),
+  read: (id: string, through_seq: number) => request<Watermark & { conversation_id: string; read_seq: number; unread_count: number }>('POST', path(`${conversationPath(id)}/read`), { through_seq }),
+  bots: (includeArchived = false) => request<Watermark & { bots: Bot[] }>('GET', path('bots', { include_archived: includeArchived ? '1' : undefined })),
+  bot: (id: string) => request<Watermark & { bot: Bot }>('GET', path(botPath(id))),
+  updateBot: (id: string, body: Pick<Bot, 'profile_version'> & Partial<Pick<Bot, 'name' | 'avatar' | 'persona'>>) =>
+    request<Watermark & { bot: Bot }>('PATCH', path(botPath(id)), body),
+  permissions: (id: string) => request<Watermark & { permissions: BotPermissions }>('GET', path(`${botPath(id)}/permissions`)),
+  team: (id: string, includeFinished = false) => request<Watermark & BotTeamState>('GET', path(`${botPath(id)}/team`, { include_finished: includeFinished ? '1' : undefined })),
+  quotaPools: () => request<BotQuotaPage>('GET', path('quota-pools')),
+  updateQuotaPool: (id: string, body: Pick<BotQuotaPool, 'config_version' | 'configured_limit'>) =>
+    request<unknown>('PATCH', path(`quota-pools/${encodeURIComponent(id)}`), body),
+  workWarnings: (id: string, params?: { cursor?: string; limit?: string; active?: '1' }) => request<BotWarningPage>('GET', path(`${botPath(id)}/work-warnings`, params)),
+  memories: (id: string, params?: { limit?: string; cursor?: string }) => request<BotMemoryPage>('GET', path(`${botPath(id)}/memories`, params)),
+  todos: (params?: { cursor?: string; kind?: BotTodoKind; bot_id?: string }) => request<BotTodoPage>('GET', path('todos', params)),
+}

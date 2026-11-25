@@ -19,7 +19,7 @@ Bot 聊天由独立桌面 Hub 提供；仅在 `SOUS_BOT_CHAT=1` 且启动绑定�
 | `Message` | `{id,seq,conversation_id,from,to:[],copies:[],kind:chat\|info\|ask\|delegate\|report\|steer\|stop,authority:instruction\|data,body,attachments:[],refs:[],reply_to_id?,quote?:{message_id,body,attachments:[]},about:[{type,id}],urgent,wait,deadline?,on_expire?,delivery?,handoff?:{by?,original_message_id?,target_conversation_id?,target_message_id?},options?:[],presentation:bubble\|event\|todo,legacy,receipts:[Receipt],created_at,delegation_id?,client_message_id?}`。`Attachment={id,name,mime,size}`，不含磁盘位置。主要收件人的权威置于顶层；每个实际收件人的权威各看其回执。历史消息为 `data` 且无回执。引用不等于回复。|
 | `Receipt` | `{recipient,authority,state:sending\|delivered\|read\|replied,delivered_at?,read_at?,replied_at?,reply_message_id?,session_lost?}`。参与者为 `user`、`bot:<id>`、`agent:<session_id>`，系统生成的消息可有 `from:system`；抄送不产生回执。|
 | `Part` | `{id,kind:legacy\|meeting\|compacted,first_seq?,covers_up_to,created_at,read_only,summary?}`。时间线标记；旧段与旧会议只读，不计入新收件箱。|
-| `TeamItem` | `{id,task_id,helper_id,conversation_id?,title,state,phase?,reason_code?,updated_at}`。`id=task_id`，状态取真实 AutoWork：`awaiting_confirm`、`waiting_deps`、`queued`、`running`、`done`、`failed`、`blocked`、`interrupted`、`cancelled`、`merged`、`discarded`。没有确证时不填 session 或排队原因。|
+| `TeamItem` | `{id,task_id,helper_id,conversation_id?,title,state,phase?,reason_code?,updated_at,file_count?}`。`id=task_id`，状态取真实 AutoWork：`awaiting_confirm`、`waiting_deps`、`queued`、`running`、`done`、`failed`、`blocked`、`interrupted`、`cancelled`、`merged`、`discarded`。没有确证时不填 session 或排队原因。有已记录的成果文件数时返回 `file_count`，包括 0；不存在成果记录时省略。|
 | `Todo` | `{id,kind:plan\|ask\|blocked_change\|access,source_id,bot_id,conversation_id,message_id,title,created_at,deadline?,action:{type,object_id}}`。动作类型 `review_plan\|reply\|review_change\|open_access`，不含任意 URL。|
 
 ## HTTP
@@ -36,6 +36,8 @@ Bot 聊天由独立桌面 Hub 提供；仅在 `SOUS_BOT_CHAT=1` 且启动绑定�
 | `GET /bots/{id}/permissions` | `200 {permissions:Permissions,last_seq}`。不返回目录授权、底层策略存储或凭据。|
 | `PATCH /bots/{id}/permissions` | `{version,changes:{max_parallel?,helpers?,pool_ids?,tools?,network?,auto_merge?,budget?}}`。另需近期身份验证；版本不符为 `409 stale_version`。不接受无法实际强制的配置，合法的新配置请求返回 `422 unsupported_phase`，不改变权限。|
 | `GET /bots/{id}/team` | `?include_finished=1` 可包含已结束项。`200 {bot_id,max_parallel,running_count,queued_count,items:[TeamItem],pools:[],last_seq}`。主管无执行团队；未证实的机器/额度指标不填。|
+| `GET /bots/{id}/memories` | `?limit=&cursor=`。`200 {memories:[{id,kind,content,scope?,created_at,updated_at}],next_cursor?,last_seq}`。按更新时间降序、ID 升序；游标绑定 bot 和权限版本。负责人仅见自己获准项目的记忆及全局 `profile` 偏好；主管只见全局记忆。全局记录省略 `scope`。已归档或无权读取时返回 404。只读。|
+| `GET /notes`（Bot 模式） | `?status=&project_id=&q=`，筛选和笔记主体与旧笔记列表一致。`200 {notes:[Note],last_seq}`，其中 `sends:[{conversation_id,message_id,at}]` 只包含可定位到当前所有者可见的 Bot 会话和消息的发送记录，不含旧线程或话题 ID。使用 `GET /conversations/{id}/messages?around=<message_id>` 跳转；笔记增删改仍走既有路由。|
 | `GET /todos` | `?kind=&bot_id=&limit=&cursor=`。`200 {todos:[Todo],counts:{plan,ask,blocked_change,access},counts_truncated?:[],next_cursor?,last_seq}`。只列当前可见的未结项，按时间降序、ID 升序；分组计数不受 `kind` 或页大小影响。每组读取最近 200 项，触及上限的类型列在 `counts_truncated` 中，该组计数是下界，游标只在此读取范围内翻页。Bot 问答用发消息的 `reply_to_id`；现有方案、交付、登录或真实旧 Run 的操作仍走对应业务接口，不提供任意关闭待办的入口。|
 
 列表分页默认 `limit=50`，最大 200。会话和待办会在分页期间变化，收到 WS 提示时刷新首屏。

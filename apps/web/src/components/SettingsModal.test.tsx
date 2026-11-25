@@ -91,7 +91,7 @@ describe('SettingsModal on a phone', () => {
     await set('home')
     await render()
     const rows = [...el.querySelectorAll('.ios-row')].map((r) => r.textContent)
-    expect(rows).toEqual(['模型', '项目', '账号与设备', '通用'])
+    expect(rows).toEqual(['模型', '账号与设备', '通用'])
     expect(el.querySelectorAll('.ios-group').length).toBe(2)
     expect(el.querySelector('[data-back]')).toBeNull()
 

@@ -1,13 +1,12 @@
-// Draws the dispatch floor on a 2D canvas: your office, the dispatch room
-// (the supervisor, its helpers and the task board), a workshop per machine
-// with an agent at each busy seat, and a courier for every move from
-// dispatch.ts walking from one spot to another. Layout and geometry are in
+// Draws the dispatch floor on a 2D canvas: your office, the supervisor and
+// task board, one area per project team, and a courier from one mapped spot
+// to another. Layout and geometry are in
 // office.ts. Colors come from the page's CSS variables, so it follows the
 // light and dark themes; state is shown only in black, white, gray and the
 // accent (wood and the cork board are decor, agent logos are identity).
-import { AGENT_MARKS, agentTitle } from './agents'
-import { ACTOR_NAME, COLUMNS, type Actor, type Floor, type Move, type Spot } from './dispatch'
-import { oneLine, type Live } from './live'
+import { AGENT_MARKS } from './agents'
+import { helperLabel, teamRoom, type SceneTeam } from './bot-scene'
+import { COLUMNS, type Actor, type Floor, type Move, type Spot } from './dispatch'
 import {
   DESK_W,
   getProjection,
@@ -16,7 +15,6 @@ import {
   floorToScreen,
   iso,
   mix,
-  queueSpot,
   roomAt,
   route,
   screenToFloor,
@@ -29,7 +27,6 @@ import {
   type Pt,
   type Room,
 } from './office'
-import type { Overview, Run } from './types'
 
 const BOARD_TOP = 56
 const CARD_PITCH = 7.5
@@ -84,21 +81,19 @@ export function readPalette(): Palette {
 /** What a click lands on. */
 export type Target =
   | { kind: 'staff'; actor: Actor }
-  | { kind: 'run'; id: string }
+  | { kind: 'project'; id: string }
+  | { kind: 'helper'; project: string; id: string }
   | { kind: 'column'; col: number }
-  | { kind: 'machine'; node: string }
   | { kind: 'move'; move: Move }
 
 export interface SceneInput {
   layout: Layout
   floor: Floor
-  data: Overview
-  live: Live
+  teams: SceneTeam[]
   /** The supervisor is answering someone. */
   supBusy: boolean
-  /** In focus: tasks, runs and conversations (null: everything). */
-  isFocused: (refs: { task_id?: string; run_id?: string; thread_id?: string }) => boolean
-  focused: boolean
+  supName?: string
+  isTeamFocused: (project: string) => boolean
 }
 
 interface Walker {
@@ -142,31 +137,23 @@ export class DispatchScene {
   /** Where a spot is on the floor: the drop-off point, and where a bubble about it floats. */
   where(s: Spot): { hand: Pt; head: Pt } | null {
     const l = this.input?.layout
-    const f = this.input?.floor
-    if (!l || !f) return null
+    if (!l) return null
     switch (s.kind) {
       case 'actor': {
-        const p = l.staff[s.actor]
-        return { hand: p.hand, head: p.at }
+        const p = s.actor === 'you' ? l.staff.you : s.actor === 'sup' ? l.shops[teamRoom('')]?.seats[0] ?? l.staff.sup : undefined
+        return p ? { hand: p.hand, head: p.at } : null
+      }
+      case 'project': {
+        const p = l.shops[teamRoom(s.id)]?.seats[0]
+        return p ? { hand: p.hand, head: p.at } : null
       }
       case 'board': {
         const i = COLUMNS.findIndex((c) => c.id === s.col)
         const c = l.columns[Math.max(0, i)]
         return { hand: c, head: { x: c.x, y: c.y - 1 } }
       }
-      case 'run': {
-        const shop = f.shops.find((x) => x.node.id === s.node)
-        const i = shop?.seats.findIndex((r) => r?.id === s.run) ?? -1
-        const seat = i >= 0 ? l.shops[s.node]?.seats[i] : undefined
-        if (seat) return { hand: seat.hand, head: seat.at }
-        return this.where({ kind: 'machine', node: s.node })
-      }
-      case 'machine': {
-        const shop = l.shops[s.node]
-        if (!shop) return null
-        const r = shop.room
-        return { hand: shop.door, head: { x: r.x0 + r.w / 2, y: r.y0 + r.d / 2 } }
-      }
+      default:
+        return null
     }
   }
 
@@ -211,7 +198,8 @@ export class DispatchScene {
     const l = this.input?.layout
     if (!l) return null
     const room = roomAt(l, screenToFloor(this.cam, x, y))
-    if (room?.kind === 'shop' && room.node) return { kind: 'machine', node: room.node }
+    const team = this.input?.teams.find((t) => teamRoom(t.id) === room?.node)
+    if (team) return { kind: 'project', id: team.id }
     if (room?.kind === 'office') return { kind: 'staff', actor: 'you' }
     return null
   }
@@ -235,12 +223,11 @@ export class DispatchScene {
     ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy)
 
     const d = new Draw(ctx, pal, !this.reduced, now)
-    const { layout, floor, data } = input
+    const { layout, floor, teams } = input
     d.ground(layout)
     for (const r of layout.rooms) {
-      const shop = r.node ? floor.shops.find((s) => s.node.id === r.node) : undefined
-      const hover = this.hover?.kind === 'machine' && this.hover.node === r.node
-      d.roomFloor(r, !shop || shop.node.online, hover)
+      const hover = this.hover?.kind === 'project' && teamRoom(this.hover.id) === r.node
+      d.roomFloor(r, true, hover)
     }
 
     const items: Drawable[] = []
@@ -248,49 +235,27 @@ export class DispatchScene {
     // The board stands at the back of the dispatch area; nothing is behind it.
     add(-0.5, () => d.board(layout, floor, -Infinity, Infinity))
 
-    // Your office.
     const you = layout.staff.you
-    const ox0 = layout.rooms[0]
     add(you.at.x + you.at.y, () => d.person(you.at, mix(pal.text, pal.panel, 0.35), { sit: true }))
     add(you.at.x + you.at.y + 0.9, () => d.desk(you.at, floor.mine.length))
 
-    // The dispatch room.
-    const clock = layout.staff.clock
-    add(clock.at.x + clock.at.y, () => d.clock(clock.at, input.supBusy))
-    const sup = layout.staff.sup
+    const sup = layout.shops[teamRoom('')]?.seats[0] ?? layout.staff.sup
     add(sup.at.x + sup.at.y, () => d.person(sup.at, input.supBusy ? pal.accent : mix(pal.text, pal.panel, 0.45), { sit: true, typing: input.supBusy, idle: !input.supBusy }))
     add(sup.at.x + sup.at.y + 1, () => d.desk(sup.at, 0, layout.supDesk))
-    for (const k of ['reviewer', 'approver'] as const) {
-      const p = layout.staff[k]
-      const busy = this.recent(k, now)
-      add(p.at.x + p.at.y, () => d.person(p.at, busy ? pal.accent : mix(pal.text, pal.panel, 0.55), { sit: true, typing: busy, idle: !busy }))
-      add(p.at.x + p.at.y + 0.9, () => d.desk(p.at, k === 'approver' ? floor.theirs.length : 0, 1.4))
-    }
-    // The inspector walks a beat along the front of the room; its tag goes with it.
-    const beat = d.motion ? (Math.sin(now / 2200) + 1) / 2 : 0.5
-    const inspector = { x: layout.staff.inspector.at.x + beat * layout.beat, y: layout.staff.inspector.at.y }
-    add(inspector.x + inspector.y, () => d.person(inspector, mix(pal.text, pal.panel, 0.3), { walking: d.motion, phase: 1.3 }))
 
-    // Workshops.
-    for (const shop of floor.shops) {
-      const ls = layout.shops[shop.node.id]
-      if (!ls) continue
-      shop.seats.forEach((run, i) => {
-        const seat = ls.seats[i]
-        if (!seat) return
-        const focus = !run || input.isFocused({ run_id: run.id, task_id: run.task_id || undefined, thread_id: run.thread_id || undefined })
-        const asking = !!run && data.approvals.some((a) => a.status === 'pending' && a.run_id === run.id)
-        if (run) {
-          add(seat.at.x + seat.at.y, () => d.fade(focus, () => d.person(seat.at, run.paused ? mix(pal.text, pal.panel, 0.55) : pal.accent, { sit: true, typing: !run.paused && !asking, hand: asking, idle: !!run.paused })))
-        } else {
-          add(seat.at.x + seat.at.y, () => d.chair(seat.at))
-        }
-        add(seat.desk.x + DESK_W / 2 + seat.desk.y + 0.35, () => d.fade(focus, () => d.workDesk(seat.desk, !!run && shop.node.online && !run.paused)))
-      })
-      shop.queue.slice(0, 4).forEach((run, k) => {
-        const at = queueSpot(layout, shop.node.id, k)!
-        const focus = input.isFocused({ run_id: run.id, task_id: run.task_id || undefined })
-        add(at.x + at.y, () => d.fade(focus, () => d.person(at, mix(pal.text, pal.panel, 0.5), { carry: 'ticket', phase: k })))
+    for (const team of teams) {
+      const seats = layout.shops[teamRoom(team.id)].seats
+      const focus = input.isTeamFocused(team.id)
+      const leader = seats[0]
+      if (team.id) {
+        add(leader.at.x + leader.at.y, () => d.fade(focus, () => d.person(leader.at, mix(pal.text, pal.panel, 0.45), { sit: true, idle: true })))
+        add(leader.at.x + leader.at.y + 0.9, () => d.fade(focus, () => d.desk(leader.at, 0)))
+      }
+      team.tasks.forEach((task, i) => {
+        const seat = seats[i + 1]
+        const running = task.state === 'running'
+        add(seat.at.x + seat.at.y, () => d.fade(focus, () => d.person(seat.at, running ? pal.accent : mix(pal.text, pal.panel, 0.55), { sit: true, typing: running, idle: !running })))
+        add(seat.desk.x + DESK_W / 2 + seat.desk.y + 0.35, () => d.fade(focus, () => d.workDesk(seat.desk, running)))
       })
     }
 
@@ -310,39 +275,20 @@ export class DispatchScene {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     const t = new Words(ctx, pal, this.cam, this.hits)
     t.columns(layout, floor)
-    for (const shop of floor.shops) {
-      const ls = layout.shops[shop.node.id]
-      if (!ls) continue
-      const busy = shop.seats.filter(Boolean).length
-      t.plate(ls.room, shop.node.name, shop.node.online ? `${busy}/${shop.seats.length} 个工位在干活${shop.queue.length ? ` · ${shop.queue.length} 个排队` : ''}` : '离线', shop.node.online ? (busy ? 'busy' : 'ok') : 'down', this.hover?.kind === 'machine' && this.hover.node === shop.node.id, { kind: 'machine', node: shop.node.id })
-    }
-    // Zoomed far out (a phone), only tags that ask for something stay.
+    t.tag(you.at, '你', floor.mine.length ? `${floor.mine.length} 件待你批` : '', floor.mine.length > 0,
+      { kind: 'staff', actor: 'you' }, this.hover?.kind === 'staff' && this.hover.actor === 'you')
+    t.tag(sup.at, input.supName ?? '主管', input.supBusy ? '忙着回复' : '', false, { kind: 'project', id: '' }, this.hover?.kind === 'project' && !this.hover.id)
     const tiny = this.cam.scale < 0.32
-    const tag = (a: Actor, extra = '', lit = false) => (tiny && !lit && a !== 'sup') ? undefined : t.tag(a === 'inspector' ? inspector : layout.staff[a].at, ACTOR_NAME[a], extra, lit, { kind: 'staff', actor: a }, this.hover?.kind === 'staff' && this.hover.actor === a)
-    tag('you', floor.mine.length ? `${floor.mine.length} 件待你批` : '', floor.mine.length > 0)
-    tag('sup', input.supBusy ? '忙着回复' : '')
-    tag('reviewer')
-    tag('approver', floor.theirs.length ? `${floor.theirs.length} 件在看` : '', floor.theirs.length > 0)
-    tag('inspector')
-    const detail = this.cam.scale >= 0.85
-    for (const shop of floor.shops) {
-      const ls = layout.shops[shop.node.id]
-      if (!ls) continue
-      shop.seats.forEach((run, i) => {
-        if (!run || !ls.seats[i]) return
-        const focus = input.isFocused({ run_id: run.id, task_id: run.task_id || undefined, thread_id: run.thread_id || undefined })
-        const hovered = this.hover?.kind === 'run' && this.hover.id === run.id
-        const acts = input.live[run.id]
-        const line = acts?.length ? oneLine(acts[acts.length - 1], 40) : ''
-        t.agent(ls.seats[i].at, run, this.path(run.agent), (detail || hovered) && focus ? headline(run, line, data) : '', focus, hovered, false, tiny)
-      })
-      shop.queue.slice(0, 4).forEach((run, k) => {
-        const at = queueSpot(layout, shop.node.id, k)!
-        t.agent(at, run, this.path(run.agent), '', input.isFocused({ run_id: run.id, task_id: run.task_id || undefined }), false, true, tiny)
-      })
+    for (const team of teams) {
+      const seats = layout.shops[teamRoom(team.id)].seats
+      const focus = input.isTeamFocused(team.id)
+      if (team.id) d.fade(focus, () => t.tag(seats[0].at, team.name, '', false,
+        { kind: 'project', id: team.id }, this.hover?.kind === 'project' && this.hover.id === team.id))
+      team.tasks.forEach((task, i) => t.agent(seats[i + 1].at, helperLabel(task), task.helper, this.path(task.helper), focus,
+        this.hover?.kind === 'helper' && this.hover.id === task.id, { kind: 'helper', project: team.id, id: task.id }, tiny))
     }
     for (const b of this.bubbles) t.bubble(b.at, b.move, (now - b.start) / BUBBLE_MS, this.bubbles.filter((x) => x.at === b.at && x.start > b.start).length)
-    if (input.supBusy && !this.bubbles.some((b) => b.at === layout.staff.sup.at)) t.thinking(layout.staff.sup.at, now)
+    if (input.supBusy && !this.bubbles.some((b) => b.at === sup.at)) t.thinking(sup.at, now)
     for (const w of this.walkers) {
       const k = (now - w.start) / w.dur
       if (k < 0) continue
@@ -350,12 +296,6 @@ export class DispatchScene {
       const text = w.more ? `${clip(w.move.text, 10)} 等 ${w.more + 1} 件` : w.move.text
       t.label(p, text, Math.min(1, k / 0.08, (1 - k) / 0.1), w.move)
     }
-  }
-
-  /** Whether a helper handled something in the last few seconds (it looks busy). */
-  private recent(a: Actor, now: number): boolean {
-    const hit = (s: Spot) => s.kind === 'actor' && s.actor === a
-    return this.walkers.some((w) => (hit(w.move.from) && now - w.start < 1500) || (hit(w.move.to) && now - (w.start + w.dur) > -400)) || this.bubbles.some((b) => hit(b.move.to))
   }
 
   private path(agent: string): { mark: (typeof AGENT_MARKS)[string] | undefined; path: Path2D | undefined } {
@@ -369,13 +309,6 @@ export class DispatchScene {
     }
     return { mark, path: p }
   }
-}
-
-/** What an agent is on, in a line: its task, then the latest thing it did. */
-function headline(run: Run, line: string, data: Overview): string {
-  const task = run.task_id ? data.tasks.find((t) => t.id === run.task_id) : undefined
-  const what = clip(task?.title || run.title || '', 14)
-  return line ? `${what}${what ? '：' : ''}${clip(line, 18)}` : what
 }
 
 /** World-space drawing (the camera transform is on the context). */
@@ -828,16 +761,15 @@ class Words {
     this.hits.push({ x: Math.min(x, p.x - 12 * this.cam.scale), y, w: Math.max(w, 24 * this.cam.scale), h: foot.y - y, target })
   }
 
-  /** An agent's badge and name over its head, and what it is on (when there is room). */
-  agent(at: Pt, run: Run, m: Mark, line: string, focus: boolean, hover: boolean, queued = false, tiny = false) {
+  /** An agent's badge and assignment over its head. */
+  agent(at: Pt, name: string, agent: string, m: Mark, focus: boolean, hover: boolean, target: Target, tiny: boolean) {
     const { ctx, pal } = this
     const p = floorToScreen(this.cam, at.x, at.y, 38)
-    const name = agentTitle(run.agent)
     ctx.save()
     ctx.globalAlpha = focus ? 1 : 0.35
     ctx.font = `600 11px ${pal.font}`
     // Tiny: just the logo.
-    const label = tiny ? '' : queued ? `${name} 排队` : name
+    const label = tiny ? '' : clip(name, 24)
     const w = tiny ? 22 : ctx.measureText(label).width + 30
     const h = 20
     const x = p.x - w / 2
@@ -867,27 +799,16 @@ class Words {
       ctx.font = `700 9px ${pal.font}`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
-      ctx.fillText((run.agent || '?').slice(0, 1).toUpperCase(), bx + s / 2, by + s / 2 + 0.5)
+      ctx.fillText((agent || '?').slice(0, 1).toUpperCase(), bx + s / 2, by + s / 2 + 0.5)
     }
     ctx.fillStyle = pal.text
     ctx.font = `600 11px ${pal.font}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
     ctx.fillText(label, bx + s + 5, y + h / 2 + 0.5)
-    let top = y
-    if (line) {
-      ctx.font = `11px ${pal.font}`
-      const lw = Math.min(260, ctx.measureText(line).width + 14)
-      const ly = y - 22
-      this.pill(p.x - lw / 2, ly, lw, 19, withAlpha(pal.raised, 0.92), pal.line, 6)
-      ctx.fillStyle = pal.muted
-      ctx.textAlign = 'center'
-      ctx.fillText(line, p.x, ly + 10)
-      top = ly
-    }
     ctx.restore()
     const foot = floorToScreen(this.cam, at.x, at.y)
-    this.hits.push({ x: Math.min(x, p.x - 12), y: top, w: Math.max(w, 24), h: foot.y - top, target: { kind: 'run', id: run.id } })
+    this.hits.push({ x: Math.min(x, p.x - 12), y, w: Math.max(w, 24), h: foot.y - y, target })
   }
 
   /** A tag over a courier's head: what it carries. */

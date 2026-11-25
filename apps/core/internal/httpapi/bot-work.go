@@ -127,6 +127,7 @@ type botTeamItem struct {
 	Phase          string `json:"phase,omitempty"`
 	ReasonCode     string `json:"reason_code,omitempty"`
 	UpdatedAt      int64  `json:"updated_at"`
+	FileCount      *int   `json:"file_count,omitempty"`
 }
 
 func (s *Server) getBotTeam(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +152,10 @@ func (s *Server) getBotTeam(w http.ResponseWriter, r *http.Request) {
 		maxParallel = p.MaxParallel
 	}
 	if b.Kind == "lead" {
-		rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT a.id,a.helper,a.title,a.state,a.reason,a.updated_at,COALESCE(c.id,'') FROM auto_work a
+		rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT a.id,a.helper,a.title,a.state,a.reason,a.updated_at,COALESCE(c.id,''),
+			CASE WHEN json_valid(CAST(a.result AS TEXT)) THEN CASE
+			WHEN json_type(CAST(a.result AS TEXT),'$.changes')='integer' AND json_extract(CAST(a.result AS TEXT),'$.changes') BETWEEN 0 AND 2048
+			THEN json_extract(CAST(a.result AS TEXT),'$.changes') END END FROM auto_work a
 			LEFT JOIN conversations c ON c.kind='agent' AND c.subject_id=a.id AND c.bot_id=a.bot_id
 			AND EXISTS(SELECT 1 FROM conversation_members WHERE conversation_id=c.id AND participant='user')
 			WHERE a.bot_id=? AND a.project_id=? AND (? OR a.state IN ('awaiting_confirm','waiting_deps','queued','running'))
@@ -164,7 +168,7 @@ func (s *Server) getBotTeam(w http.ResponseWriter, r *http.Request) {
 		for rows.Next() {
 			var i botTeamItem
 			var reason string
-			if err := rows.Scan(&i.ID, &i.HelperID, &i.Title, &i.State, &reason, &i.UpdatedAt, &i.ConversationID); err != nil {
+			if err := rows.Scan(&i.ID, &i.HelperID, &i.Title, &i.State, &reason, &i.UpdatedAt, &i.ConversationID, &i.FileCount); err != nil {
 				botError(w, err)
 				return
 			}

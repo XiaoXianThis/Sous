@@ -37,6 +37,18 @@ export function prefs(): Prefs {
   return current
 }
 
+const muteKey = (projectId = '') => `sous.mute.${projectId || 'supervisor'}`
+
+export function conversationMuted(projectId?: string): boolean {
+  try { return localStorage.getItem(muteKey(projectId)) === '1' }
+  catch { return false }
+}
+
+export function muteConversation(projectId: string, muted: boolean) {
+  try { localStorage.setItem(muteKey(projectId), muted ? '1' : '0') }
+  catch { /* storage may be unavailable */ }
+}
+
 export function setPrefs(patch: Partial<Prefs>) {
   current = { ...current, ...patch }
   try {

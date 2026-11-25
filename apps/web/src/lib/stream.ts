@@ -33,10 +33,12 @@ export class EventStream {
     const ws = new WorkspaceSocket(`/ws?since=${this.since()}`)
     this.ws = ws
     ws.onopen = () => {
+      if (this.stopped || this.ws !== ws) return
       this.retry = 0
       this.onStatus('online')
     }
     ws.onmessage = (m) => {
+      if (this.stopped || this.ws !== ws) return
       try {
         this.onEvent(JSON.parse(m.data))
       } catch (e) {

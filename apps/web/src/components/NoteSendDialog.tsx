@@ -1,12 +1,13 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { chat, sendToProject, ui, useWb } from '../lib/app'
+import { botSession, useBotSession } from '../lib/bot-session'
 import { joinNotes } from '../lib/notes'
 import type { Note } from '../lib/types'
 import Icon from './Icon'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 
-type Target = { id: string; icon: string; name: string; desc: string }
+type Target = { id: string; botId?: string; icon: string; name: string; desc: string }
 
 /** Hands the chosen notes to sous: pick where, edit the joined text, send. */
 export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; close: () => void; sent: () => void }) {
@@ -16,8 +17,13 @@ export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; 
   const [text, setText] = useState(joined.text)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const bot = useBotSession()
+  const retry = useRef<{ signature: string; key: string } | undefined>(undefined)
   const projects = (wb.data?.projects ?? []).filter((p) => !p.archived_at)
-  const targets: Target[] = [
+  const targets: Target[] = bot.enabled ? bot.conversations.filter((c) => !c.read_only && !c.archived).map((c) => ({
+    id: c.id, botId: c.bot_id, icon: c.project_id ? 'folder' : 'chat', name: bot.bots[c.bot_id]?.name ?? c.title,
+    desc: c.project_id ? '项目对话：只看这个项目' : '主管会话',
+  })) : [
     { id: '', icon: 'chat', name: '主线', desc: 'sous 看得到所有项目' },
     ...projects.map((p) => ({ id: p.id, icon: 'folder', name: p.name, desc: '项目对话：只看这个项目' })),
   ]
@@ -29,7 +35,13 @@ export default function NoteSendDialog({ notes, close, sent }: { notes: Note[]; 
     try {
       const ids = notes.map((n) => n.id)
       const files = joined.attachments.map((a) => a.id)
-      if (target.id === '') {
+      if (target.botId) {
+        const signature = JSON.stringify([target.id, text, ids, files])
+        if (retry.current?.signature !== signature) retry.current = { signature, key: crypto.randomUUID() }
+        await botSession.send(target.id, { client_message_id: retry.current.key, to: `bot:${target.botId}`, body: text,
+          note_ids: ids, attachment_ids: files, attachmentViews: joined.attachments })
+        retry.current = undefined
+      } else if (target.id === '') {
         const main = chat.state.threads.find((t) => t.kind === 'main')
         if (!main) throw new Error('找不到主线')
         await api.send(main.id, text, { note_ids: ids }, files)

@@ -41,7 +41,9 @@ function useLoad<T>(load: () => Promise<T>, deps: unknown[]): { data: T | null; 
   return { data, error, reload: () => setN((x) => x + 1) }
 }
 
-export default function ProjectTopics({ project, section, topicId, planId, onTopic, onPlan, onSection }: {
+type BotTopicThread = { find: (topic: string) => string | undefined; open?: (id: string) => void }
+
+export default function ProjectTopics({ project, section, topicId, planId, onTopic, onPlan, onSection, botThread }: {
   project: string
   section: ProjectSection
   topicId: string
@@ -49,11 +51,12 @@ export default function ProjectTopics({ project, section, topicId, planId, onTop
   onTopic: (id: string) => void
   onPlan: (id: string) => void
   onSection: (s: ProjectSection) => void
+  botThread?: BotTopicThread
 }) {
   const rev = useTopicsRev()
   if (section === 'inbox') return <InboxPane project={project} rev={rev} onTopic={(id) => { onSection('topics'); onTopic(id) }} />
   if (section === 'plans') return <PlansPane project={project} rev={rev} planId={planId} onPlan={onPlan} />
-  return <TopicsPane project={project} rev={rev} topicId={topicId} onTopic={onTopic} onPlan={(id) => { onSection('plans'); onPlan(id) }} />
+  return <TopicsPane project={project} rev={rev} topicId={topicId} onTopic={onTopic} onPlan={(id) => { onSection('plans'); onPlan(id) }} botThread={botThread} />
 }
 
 const pane = 'grid grid-cols-[320px_minmax(0,1fr)] min-h-0 h-full border-t border-line max-[760px]:grid-cols-1'
@@ -83,7 +86,7 @@ export function TopicList({ topics, selected, onTopic }: { topics: ProjectTopic[
   )
 }
 
-function TopicsPane({ project, rev, topicId, onTopic, onPlan }: { project: string; rev: number; topicId: string; onTopic: (id: string) => void; onPlan: (id: string) => void }) {
+function TopicsPane({ project, rev, topicId, onTopic, onPlan, botThread }: { project: string; rev: number; topicId: string; onTopic: (id: string) => void; onPlan: (id: string) => void; botThread?: BotTopicThread }) {
   const { data, error, reload } = useLoad(() => topicsApi.topics(project), [project, rev])
   const [title, setTitle] = useState('')
   const [adding, setAdding] = useState(false)
@@ -114,7 +117,7 @@ function TopicsPane({ project, rev, topicId, onTopic, onPlan }: { project: strin
         )}
       </div>
       <div className="min-h-0 min-w-0 overflow-hidden">
-        {shown ? <TopicDetail key={shown} id={shown} rev={rev} onPlan={onPlan} onBack={() => onTopic('')} /> : (
+        {shown ? <TopicDetail key={shown} id={shown} rev={rev} onPlan={onPlan} onBack={() => onTopic('')} botThread={botThread} /> : (
           <div className="grid place-items-center h-full text-muted text-[13px] max-[760px]:hidden"><span className="grid justify-items-center gap-2"><Icon name="bulb" size={28} />选一个话题</span></div>
         )}
       </div>
@@ -122,18 +125,18 @@ function TopicsPane({ project, rev, topicId, onTopic, onPlan }: { project: strin
   )
 }
 
-function TopicDetail({ id, rev, onPlan, onBack }: { id: string; rev: number; onPlan: (id: string) => void; onBack: () => void }) {
+function TopicDetail({ id, rev, onPlan, onBack, botThread }: { id: string; rev: number; onPlan: (id: string) => void; onBack: () => void; botThread?: BotTopicThread }) {
   const { data, error } = useLoad(() => topicsApi.topic(id), [id, rev])
   const [thread, setThread] = useState<Thread | null>(null)
   const [closing, setClosing] = useState(false)
   const [reason, setReason] = useState('no_conclusion')
   const topic = data?.topic
   useEffect(() => {
-    if (!topic?.thread_id) return
+    if (botThread || !topic?.thread_id) return
     let alive = true
     Promise.all([api.thread(topic.thread_id), loadThread(topic.thread_id)]).then(([t]) => { if (alive) setThread(t) }).catch(() => {})
     return () => { alive = false }
-  }, [topic?.thread_id])
+  }, [topic?.thread_id, !!botThread])
   if (error) return <p role="alert" className="text-[13px] text-muted p-4">{error}</p>
   if (!topic) return <p role="status" className="text-[13px] text-muted p-4">正在打开话题…</p>
   const send = (text: string, attachments: string[] = []) => api.send(topic.thread_id, text, undefined, attachments)
@@ -154,7 +157,7 @@ function TopicDetail({ id, rev, onPlan, onBack }: { id: string; rev: number; onP
         <span>线索 {data?.signals.length ?? 0} · 方案 {topic.plans.length} · 任务 {topic.tasks.length}</span>
         {topic.plans.map((p) => <button key={p.id} className="link accent text-[12.5px]" onClick={() => onPlan(p.id)}>《{p.title}》v{p.version} {planStatusText[p.status]}</button>)}
         <span className="flex-1"></span>
-        {topic.status === 'open' && !topic.plans.some((p) => p.status === 'pending' || p.status === 'draft') && (
+        {!botThread && topic.status === 'open' && !topic.plans.some((p) => p.status === 'pending' || p.status === 'draft') && (
           <button className="btn small" onClick={() => void send('可以出方案了，请起草一份方案。')}>出方案</button>
         )}
         {topic.status === 'open' && (closing ? (
@@ -173,24 +176,22 @@ function TopicDetail({ id, rev, onPlan, onBack }: { id: string; rev: number; onP
       )}
     </div>
   )
+  const botId = botThread?.find(topic.id)
   return (
     <div className="grid grid-rows-[auto_minmax(0,1fr)] h-full min-h-0">
       {header}
-      {thread ? (
+      {botThread ? (botId && botThread.open ? <div className="p-3"><button type="button" className="bc-btn" onClick={() => botThread.open?.(botId)}>打开讨论</button></div> : <p className="bc-fine p-3">暂无讨论会话</p>) : thread ? (
         <ChatView
           threadId={thread.id}
-          threads={[thread]}
+
           title={topic.title}
           avatar={null}
-          threadLabel={(t) => t.title}
-          threadIcon={() => 'bulb'}
-          onPick={() => {}}
-          onNew={() => {}}
+
           onSend={(text, attachments) => send(text, attachments)}
           placeholder="随时说一句，Sous 有想法或调研结果回来了再回复…"
           empty={<p className="text-[13px] text-muted m-0">这里是「{topic.title}」的讨论区。</p>}
           label={`话题 ${topic.title} 的讨论`}
-          picker={false}
+
         />
       ) : <p role="status" className="text-[13px] text-muted p-4">正在打开讨论…</p>}
     </div>

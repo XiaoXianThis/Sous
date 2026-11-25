@@ -23,6 +23,10 @@ func GuardLegacyChat(st *store.Store, h http.HandlerFunc) http.HandlerFunc {
 			h(w, r)
 			return
 		}
+		if enabled && r.URL.Path == "/api/v1/notes" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			listBotNotes(st, w, r)
+			return
+		}
 		if id == "" {
 			if (family == "threads" || family == "meetings") && r.Method == http.MethodPost {
 				writeError(w, 409, "legacy_read_only", "请使用 Bot 会话")

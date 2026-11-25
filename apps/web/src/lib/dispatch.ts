@@ -5,7 +5,8 @@
 // workbench overview, a move from one Hub event. office.ts lays it out,
 // dispatch-draw.ts draws it.
 import { agentTitle } from './agents'
-import type { Approval, HubEvent, Node, Overview, Run, Task, TaskStatus } from './types'
+import type { Bot } from './bot-api'
+import type { Approval, HubEvent, Node, Overview, Run, Task, TaskStatus, Thread } from './types'
 
 /** A column of the task board on the dispatch room's wall. */
 export type Column = 'todo' | 'doing' | 'approval' | 'review' | 'blocked' | 'done'
@@ -101,6 +102,7 @@ export const ACTOR_NAME: Record<Actor, string> = {
 /** Where a move starts or ends. */
 export type Spot =
   | { kind: 'actor'; actor: Actor }
+  | { kind: 'project'; id: string }
   | { kind: 'board'; col: Column }
   | { kind: 'run'; run: string; node: string }
   | { kind: 'machine'; node: string }
@@ -232,11 +234,47 @@ export function moveOf(ev: HubEvent, data: Overview | null): Move | null {
   }
 }
 
+/** Keep the real handoff, but use the project conversation's seat for its replies and tools. */
+export function botMoveOf(ev: HubEvent, data: Overview | null, threads: Thread[]): Move | null {
+  const move = moveOf(ev, data)
+  if (!move) return null
+  const project = threads.find((t) => t.id === move.thread_id)?.project_id ||
+    data?.tasks.find((t) => t.id === move.task_id)?.project_id ||
+    data?.runs.find((r) => r.id === move.run_id)?.project_id || ev.payload?.project_id
+  const active = data?.projects.some((p) => p.id === project && p.id !== 'misc' && !p.archived_at)
+  const spot = (s: Spot): Spot | null => {
+    if (s.kind !== 'actor' || s.actor === 'you') return s
+    if (s.actor !== 'sup') return null
+    return active ? { kind: 'project', id: project } : s
+  }
+  const from = spot(move.from)
+  const to = spot(move.to)
+  return from && to ? { ...move, from, to } : null
+}
+
+export function botChatMoveOf(ev: HubEvent, bots: Record<string, Bot>): Move | null {
+  if (ev.type !== 'bot.message.created') return null
+  const p = ev.payload
+  const participant = (id: string): Spot | undefined => {
+    if (id === 'user') return actor('you')
+    if (id === 'bot:sup') return actor('sup')
+    const project = id.startsWith('bot:') ? bots[id.slice(4)]?.project_id : undefined
+    if (project) return { kind: 'project', id: project }
+  }
+  const from = participant(p.from)
+  const to = p.to.map(participant).find((s: Spot | undefined) => !!s)
+  if (!from || !to) return null
+  const text = p.kind === 'ask' ? '提问' : p.kind === 'report' ? '汇报' : '消息'
+  return { id: ev.id, ts: ev.ts, from, to, item: 'bubble', text, thread_id: p.conversation_id }
+}
+
 /** A spot's name for the feed. */
 export function spotName(s: Spot, data: Overview | null): string {
   switch (s.kind) {
     case 'actor':
       return ACTOR_NAME[s.actor]
+    case 'project':
+      return data?.projects.find((p) => p.id === s.id)?.name ?? '项目负责人'
     case 'board':
       return `看板·${COLUMNS.find((c) => c.id === s.col)!.name}`
     case 'run': {
@@ -249,13 +287,21 @@ export function spotName(s: Spot, data: Overview | null): string {
 }
 
 /** What a focus key ("task:<id>", "run:<id>", "thread:<id>") covers. */
-export function focusOf(key: string, data: Overview | null): { tasks: Set<string>; runs: Set<string>; threads: Set<string> } | null {
+export function focusOf(key: string, data: Overview | null, projectThreads: Thread[] = []): { tasks: Set<string>; runs: Set<string>; threads: Set<string> } | null {
   if (!key) return null
   const [kind, id] = key.split(':')
   const tasks = new Set<string>()
   const runs = new Set<string>()
   const threads = new Set<string>()
   const allRuns = data?.runs ?? []
+  if (kind === 'project') {
+    for (const t of projectThreads) if (t.project_id === id) threads.add(t.id)
+    for (const t of data?.tasks ?? []) if (t.project_id === id) {
+      tasks.add(t.id)
+      if (t.origin_thread_id) threads.add(t.origin_thread_id)
+    }
+    for (const r of allRuns) if (r.project_id === id) runs.add(r.id)
+  }
   if (kind === 'task') tasks.add(id)
   if (kind === 'run') {
     runs.add(id)

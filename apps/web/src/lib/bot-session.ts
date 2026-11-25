@@ -1,0 +1,432 @@
+import { useSyncExternalStore } from 'react'
+import { ApiError } from './api'
+import { botApi, type Bot, type BotAccepted, type BotConversation, type BotConversationDetail, type BotMessage, type BotMessagesPage, type BotPermissions, type BotQuotaPool, type BotReceipt, type BotSend, type BotTeamChange, type BotTeamState, type BotTodoPage, type BotWorkWarning } from './bot-api'
+import { machineQuota, quotaPools, workWarnings } from './bot-work-view'
+import type { Attachment, HubEvent } from './types'
+
+interface Draft extends BotSend { attachmentViews?: Attachment[] }
+interface LiveReply { id: string; from: string; turn: number; index: number; text: string; at: number }
+interface Timeline extends BotMessagesPage { around?: string }
+
+const freshState = () => ({
+  enabled: false,
+  conversations: [] as BotConversation[],
+  bots: {} as Record<string, Bot>,
+  details: {} as Record<string, BotConversationDetail>,
+  messages: {} as Record<string, Timeline>,
+  teams: {} as Record<string, BotTeamState>,
+  teamsWithResults: {} as Record<string, BotTeamState>,
+  quotaPools: [] as BotQuotaPool[],
+  warnings: {} as Record<string, BotWorkWarning[]>,
+  permissions: {} as Record<string, BotPermissions>,
+  live: {} as Record<string, LiveReply>,
+  turns: {} as Record<string, number>,
+  todos: undefined as BotTodoPage | undefined,
+})
+
+const distinct = <T extends { id: string }>(items: T[]) => [...new Map(items.map((item) => [item.id, item])).values()]
+const receiptStates = ['sending', 'delivered', 'read', 'replied']
+
+function withReceipt(message: BotMessage, receipt: BotReceipt): BotMessage {
+  const previous = message.receipts.find((r) => r.recipient === receipt.recipient)
+  if (previous && (receiptStates.indexOf(previous.state) > receiptStates.indexOf(receipt.state) || (previous.state === receipt.state && previous.session_lost && !receipt.session_lost))) return message
+  return { ...message, receipts: [...message.receipts.filter((r) => r.recipient !== receipt.recipient), receipt] }
+}
+
+/** Uses the session's same-origin EventStream. HTTP watermarks never advance the replay cursor. */
+export class BotSession {
+  state = freshState()
+  seq = 0
+  private generation = 0
+  private version = 0
+  private listeners = new Set<() => void>()
+  private jobs = new Map<string, { again: boolean; promise: Promise<void> }>()
+  private receipts = new Map<string, Map<string, BotReceipt>>()
+  private reading = new Map<string, number>()
+  private readThrough = new Map<string, number>()
+  private timelineRequest = new Map<string, number>()
+  private watching = new Set<string>()
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+  snapshot = () => this.version
+  private emit() { this.version++; for (const f of this.listeners) f() }
+
+  reset() {
+    this.generation++
+    this.state = freshState()
+    this.seq = 0
+    this.jobs.clear(); this.receipts.clear(); this.reading.clear(); this.readThrough.clear(); this.timelineRequest.clear(); this.watching.clear()
+    this.emit()
+  }
+
+  async start(): Promise<boolean> {
+    this.reset()
+    const generation = this.generation
+    let first
+    try { first = await botApi.conversations() }
+    catch (e) {
+      if (e instanceof ApiError && e.status === 404 && e.code === 'not_found') return false
+      throw e
+    }
+    const [conversations, { bots }, todos] = await Promise.all([this.allConversations(first), botApi.bots(true), botApi.todos()])
+    if (generation !== this.generation) return false
+    this.seq = first.last_seq
+    this.state.enabled = true
+    this.state.conversations = conversations
+    this.state.bots = Object.fromEntries(bots.map((bot) => [bot.id, bot]))
+    this.state.todos = todos
+    this.emit()
+    return true
+  }
+
+  private async allConversations(first: Awaited<ReturnType<typeof botApi.conversations>>) {
+    const all = [...first.conversations]
+    for (let cursor = first.next_cursor; cursor;) {
+      const page = await botApi.conversations({ cursor })
+      all.push(...page.conversations)
+      cursor = page.next_cursor
+    }
+    return distinct(all)
+  }
+
+  // Serialize reads per resource, then repeat if a WS change arrived while the read was in flight.
+  private refresh(key: string, run: (alive: () => boolean) => Promise<void>, invalidate = false) {
+    const existing = this.jobs.get(key)
+    if (existing) {
+      if (invalidate) existing.again = true
+      return existing.promise
+    }
+    const generation = this.generation
+    const alive = () => generation === this.generation
+    const job = { again: false, promise: Promise.resolve() }
+    job.promise = Promise.resolve().then(async () => {
+      do {
+        job.again = false
+        await run(alive)
+        if (alive()) this.emit()
+      } while (alive() && job.again)
+    }).finally(() => { if (alive()) this.jobs.delete(key) })
+    this.jobs.set(key, job)
+    return job.promise
+  }
+
+  list(invalidate = false) {
+    return this.refresh('list', async (alive) => {
+      const items = await this.allConversations(await botApi.conversations())
+      if (alive()) this.state.conversations = items
+    }, invalidate)
+  }
+
+  detail(id: string, invalidate = false) {
+    return this.refresh(`detail:${id}`, async (alive) => {
+      try {
+        const result = await botApi.conversation(id)
+        if (!alive()) return
+        this.state.details[id] = result
+        this.putBot(result.bot)
+      } catch (e) {
+        const old = this.state.details[id]
+        if (alive() && (old?.agent || old?.conversation.agent)) {
+          this.state.details[id] = { ...old, agent: undefined, conversation: { ...old.conversation, agent: undefined } }
+          this.emit()
+        }
+        throw e
+      }
+    }, invalidate)
+  }
+
+  private putBot(bot: Bot) {
+    const old = this.state.bots[bot.id]
+    if (!old || (bot.profile_version >= old.profile_version && bot.perm_version >= old.perm_version)) this.state.bots[bot.id] = bot
+  }
+
+  profile(id: string, invalidate = false) {
+    return this.refresh(`profile:${id}`, async (alive) => {
+      const { bot } = await botApi.bot(id)
+      if (alive()) this.putBot(bot)
+    }, invalidate)
+  }
+
+  async saveProfile(id: string, data: Parameters<typeof botApi.updateBot>[1]) {
+    const generation = this.generation
+    const { bot } = await botApi.updateBot(id, data)
+    if (generation === this.generation) { this.putBot(bot); this.emit() }
+  }
+
+  permissions(id: string, invalidate = false) {
+    return this.refresh(`permissions:${id}`, async (alive) => {
+      const { permissions } = await botApi.permissions(id)
+      if (alive()) this.state.permissions[id] = permissions
+    }, invalidate)
+  }
+
+  team(id: string, invalidate = false) { return this.loadTeam(id, false, invalidate) }
+
+  teamWithResults(id: string, invalidate = false) { return this.loadTeam(id, true, invalidate) }
+
+  private loadTeam(id: string, includeFinished: boolean, invalidate: boolean) {
+    const teams = includeFinished ? this.state.teamsWithResults : this.state.teams
+    return this.refresh(`${includeFinished ? 'team-with-results' : 'team'}:${id}`, async (alive) => {
+      try {
+        const team = await botApi.team(id, includeFinished)
+        if (alive()) teams[id] = { ...team, pools: quotaPools(team.pools), machine: machineQuota(team.machine) }
+      } catch (e) {
+        if (alive() && teams[id]) { delete teams[id]; this.emit() }
+        throw e
+      }
+    }, invalidate)
+  }
+
+  quota(invalidate = false) {
+    return this.refresh('quota', async (alive) => {
+      const result = await botApi.quotaPools().catch(() => undefined)
+      if (alive()) this.state.quotaPools = quotaPools(result?.pools)
+    }, invalidate)
+  }
+
+  warnings(id: string, invalidate = false) {
+    return this.refresh(`warnings:${id}`, async (alive) => {
+      const warnings: BotWorkWarning[] = []
+      let cursor: string | undefined
+      const seen = new Set<string>()
+      do {
+        const result = await botApi.workWarnings(id, { cursor }).catch(() => undefined)
+        if (!alive()) return
+        if (!result) { this.state.warnings[id] = []; return }
+        warnings.push(...workWarnings(result.warnings))
+        cursor = result.next_cursor
+        if (!cursor || seen.has(cursor)) break
+        seen.add(cursor)
+      } while (true)
+      this.state.warnings[id] = distinct(warnings)
+    }, invalidate)
+  }
+
+  todos(more = false, invalidate = false) {
+    return this.refresh('todos', async (alive) => {
+      const old = this.state.todos
+      const cursor = more && !invalidate ? old?.next_cursor : undefined
+      const page = await botApi.todos({ cursor })
+      if (alive()) this.state.todos = cursor ? { ...page, todos: distinct([...(old?.todos ?? []), ...page.todos]) } : page
+      // A changed list must be reread from the first page, even if a paging request was in flight.
+      more = false
+    }, invalidate)
+  }
+
+  watch(id: string) {
+    this.watching.add(id)
+    return () => { this.watching.delete(id) }
+  }
+
+  resumeAtTail(id: string, tail: string) {
+    const page = this.state.messages[id]
+    if (!page?.around || !page.messages.some((m) => m.id === tail)) return
+    this.state.messages[id] = { ...page, around: undefined }
+    this.emit()
+    void this.latest(id, true).catch(() => {})
+  }
+
+  latest(id: string, invalidate = false) {
+    return this.refresh(`messages:${id}`, async (alive) => {
+      const request = this.timelineRequest.get(id)
+      const page = await botApi.messages(id)
+      if (!alive() || this.timelineRequest.get(id) !== request) return
+      const old = this.state.messages[id]
+      if (old?.around) return
+      const first = page.messages[0]?.id
+      const prefix = old?.messages.findIndex((m) => m.id === first) ?? -1
+      const pending = old?.messages.filter((m) => m.seq > page.last_seq) ?? []
+      this.setPage(id, { ...page,
+        next_before: prefix > 0 ? old?.next_before : page.next_before,
+        messages: distinct([...(prefix > 0 ? old!.messages.slice(0, prefix) : []), ...page.messages, ...pending.filter((m) => !page.messages.some((v) => v.id === m.id))]),
+      })
+    }, invalidate)
+  }
+
+  async page(id: string, mode: 'around' | 'earlier' | 'latest', anchor?: string) {
+    const generation = this.generation
+    const request = (this.timelineRequest.get(id) ?? 0) + 1
+    this.timelineRequest.set(id, request)
+    const before = mode === 'earlier' ? this.state.messages[id]?.next_before : undefined
+    if (mode === 'earlier' && !before) return
+    const around = mode === 'around' ? anchor : undefined
+    const page = await botApi.messages(id, { before, around })
+    if (generation !== this.generation || request !== this.timelineRequest.get(id)) return
+    const old = this.state.messages[id]
+    this.setPage(id, { ...page, around: around ?? (before ? old?.around : undefined),
+      messages: before ? distinct([...page.messages, ...(old?.messages ?? [])]) : page.messages,
+    })
+    this.emit()
+    if (!this.state.messages[id].around && (before || page.last_seq < this.seq)) void this.latest(id, true).catch(() => {})
+  }
+
+  private setPage(id: string, page: Timeline) {
+    this.state.messages[id] = { ...page, messages: page.messages.map((message) => {
+      if (this.state.live[id]?.id === message.id) delete this.state.live[id]
+      const receipts = this.receipts.get(message.id)
+      for (const receipt of receipts?.values() ?? []) message = withReceipt(message, receipt)
+      return message
+    }) }
+  }
+
+  async send(id: string, { attachmentViews, ...body }: Draft): Promise<BotAccepted> {
+    const generation = this.generation
+    const accepted = await botApi.send(id, body)
+    if (generation !== this.generation) return accepted
+    const target = accepted.conversation_id
+    const c = this.state.conversations.find((row) => row.id === target) ?? this.state.details[target]?.conversation
+    const current = this.state.messages[target]
+    if (c && current && !body.to?.startsWith('agent:') && !current.around && !accepted.replayed && !current.messages.some((m) => m.id === accepted.message_id)) {
+      const recipient = `bot:${c.bot_id}`
+      const m: BotMessage = { id: accepted.message_id, seq: accepted.seq, conversation_id: target, from: 'user', to: [recipient], copies: [],
+        kind: 'chat', authority: 'instruction', body: body.body, attachments: attachmentViews ?? [], refs: [], reply_to_id: body.reply_to_id,
+        about: [], urgent: false, wait: false, presentation: 'bubble', legacy: false,
+        receipts: [{ recipient, authority: 'instruction', state: accepted.receipt_state }], created_at: Date.now(), client_message_id: body.client_message_id }
+      const insert = current.messages.findIndex((message) => !message.legacy && message.seq > m.seq)
+      const messages = [...current.messages]
+      messages.splice(insert < 0 ? messages.length : insert, 0, m)
+      this.setPage(target, { ...current, messages })
+      this.emit()
+    }
+    if (this.watching.has(target)) void this.latest(target, true).catch(() => {})
+    return accepted
+  }
+
+  async markRead(id: string, seq: number) {
+    if (!seq || Math.max(this.readThrough.get(id) ?? 0, this.reading.get(id) ?? 0) >= seq) return
+    const generation = this.generation
+    this.reading.set(id, seq)
+    try {
+      const read = await botApi.read(id, seq)
+      if (generation !== this.generation) return
+      this.readThrough.set(id, Math.max(this.readThrough.get(id) ?? 0, read.read_seq))
+      void this.list(true).catch(() => {})
+    } finally {
+      if (generation === this.generation && this.reading.get(id) === seq) this.reading.delete(id)
+    }
+  }
+
+  disconnected() {
+    this.state.live = {}
+    this.state.turns = {}
+    this.emit()
+  }
+
+  reconnected() {
+    const pending = [this.list(true), this.todos(false, true), this.quota(true), ...Object.keys(this.state.teams).map((id) => this.team(id, true)),
+      ...Object.keys(this.state.warnings).map((id) => this.warnings(id, true)),
+      ...Object.keys(this.state.teamsWithResults).map((id) => this.teamWithResults(id, true)),
+      ...Object.keys(this.state.permissions).map((id) => this.permissions(id, true)),
+      ...Object.keys(this.state.bots).map((id) => this.profile(id, true)),
+      ...[...this.watching].flatMap((id) => [this.latest(id, true), this.detail(id, true)])]
+    void Promise.allSettled(pending)
+  }
+
+  private invalidateTeams(id: string, load: (promise: Promise<void>) => void) {
+    if (this.state.teams[id] || this.jobs.has(`team:${id}`)) load(this.team(id, true))
+    if (this.state.teamsWithResults[id] || this.jobs.has(`team-with-results:${id}`)) load(this.teamWithResults(id, true))
+  }
+
+  event(ev: HubEvent) {
+    if (!this.state.enabled) return
+    if (ev.seq > 0) {
+      if (ev.seq <= this.seq) return
+      this.seq = ev.seq
+    }
+    const p = ev.payload
+    if (!p || !ev.type.startsWith('bot.')) return
+    const id: string = p.conversation_id
+    const ignore = (promise: Promise<void>) => { void promise.catch(() => {}) }
+    switch (ev.type) {
+      case 'bot.changed':
+        ignore(this.profile(p.bot_id, true)); ignore(this.list(true))
+        if (this.state.permissions[p.bot_id] || this.jobs.has(`permissions:${p.bot_id}`)) ignore(this.permissions(p.bot_id, true))
+        this.invalidateTeams(p.bot_id, ignore)
+        break
+      case 'bot.conversation.changed':
+        ignore(this.list(true))
+        if (this.watching.has(id) || this.state.details[id]) ignore(this.detail(id, true))
+        if (p.parent_id && this.state.details[p.parent_id]) ignore(this.detail(p.parent_id, true))
+        break
+      case 'bot.message.created':
+        ignore(this.list(true))
+        if (this.watching.has(id)) ignore(this.latest(id, true))
+        break
+      case 'bot.message.receipt': {
+        const page = this.state.messages[id]
+        if (page || this.watching.has(id)) {
+          const byRecipient = this.receipts.get(p.message_id) ?? new Map<string, BotReceipt>()
+          byRecipient.set(p.receipt.recipient, p.receipt)
+          this.receipts.set(p.message_id, byRecipient)
+          if (this.receipts.size > 1000) this.receipts.delete(this.receipts.keys().next().value!)
+          if (page) this.setPage(id, page)
+          this.emit()
+        }
+        break
+      }
+      case 'bot.conversation.read':
+        this.readThrough.set(id, Math.max(this.readThrough.get(id) ?? 0, p.read_seq))
+        this.state.conversations = this.state.conversations.map((c) => c.id === id ? { ...c, unread_count: p.unread_count } : c)
+        this.emit(); ignore(this.list(true))
+        break
+      case 'bot.message.delta': {
+        if (this.state.messages[id]?.messages.some((m) => m.id === p.message_id)) break
+        const last = this.state.live[id]
+        if (last && p.turn_no < last.turn) break
+        const prefix = last?.id === p.message_id ? last : undefined
+        // After reconnect, an incomplete stream waits for the saved message.
+        if (p.delta_index !== (prefix ? prefix.index + 1 : 0)) break
+        this.state.live[id] = { id: p.message_id, from: `bot:${p.bot_id}`, turn: p.turn_no, index: p.delta_index, text: (prefix?.text ?? '') + p.text, at: ev.ts }
+        if (this.watching.has(id)) this.emit()
+        break
+      }
+      case 'bot.team.changed': {
+        const change = p as BotTeamChange
+        this.invalidateTeams(change.bot_id, ignore)
+        if (id && (this.watching.has(id) || this.state.details[id] || this.jobs.has(`detail:${id}`))) ignore(this.detail(id, true))
+        ignore(this.list(true))
+        break
+      }
+      case 'bot.quota.changed':
+        ignore(this.quota(true))
+        for (const botId of Object.keys(this.state.bots)) this.invalidateTeams(botId, ignore)
+        break
+      case 'bot.work.warning.changed':
+        if (this.state.warnings[p.bot_id] || this.jobs.has(`warnings:${p.bot_id}`)) ignore(this.warnings(p.bot_id, true))
+        break
+      case 'bot.todo.changed':
+        if (p.action === 'remove' && this.state.todos) {
+          const page = this.state.todos
+          this.state.todos = { ...page, todos: page.todos.filter((todo) => todo.id !== p.todo_id) }
+          this.emit()
+        }
+        ignore(this.todos(false, true))
+        break
+      case 'bot.turn.state': {
+        if (p.state === 'started') this.state.turns[id] = p.turn_no
+        else if ((this.state.turns[id] ?? 0) <= p.turn_no) {
+          delete this.state.turns[id]
+          const generation = this.generation
+          const finish = () => {
+            if (generation === this.generation && this.state.live[id]?.turn <= p.turn_no) {
+              delete this.state.live[id]; this.emit()
+            }
+          }
+          if (this.watching.has(id)) void this.latest(id, true).then(finish, finish)
+          else finish()
+        }
+        this.emit()
+        break
+      }
+    }
+  }
+}
+
+export const botSession = new BotSession()
+export function useBotSession() {
+  useSyncExternalStore(botSession.subscribe, botSession.snapshot)
+  return botSession.state
+}

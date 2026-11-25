@@ -1,175 +1,417 @@
-import { lazy, Suspense, useEffect } from 'react'
-import { useTheme } from '../lib/theme'
-import { closeSheet, followHash, go, loadInbox, loadOverview, openThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
-import { unreadCount } from '../lib/chat-view'
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { api } from '../lib/api'
+import { go, followHash, loadInbox, loadOverview, loadThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
+import { botConversation, botTodos, conversations, isSupervisor, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
+import { botApi, type BotConversation, type BotMachine, type BotQuotaPool } from '../lib/bot-api'
+import { QuotaTable } from './BotWorkParts'
+import { botSession, useBotSession } from '../lib/bot-session'
+import { firstText } from '../lib/chat-view'
 import { setBadge } from '../lib/desktop-bridge'
-import { useStoredWidth } from '../lib/resize'
+import { useDirectWorkspace } from '../lib/direct-workspace'
+import { helperState, loadHelper, useHelpers, useHelperSync } from '../lib/helper-tasks'
 import { usePhone } from '../lib/phone'
+import { focus, useFocus } from '../lib/project-focus'
+import { home } from '../lib/route'
+import { useTheme } from '../lib/theme'
+import { topicsApi } from '../lib/topics-plans'
+import { BotDialog, PlanDialog, ProfileDialog, ResultDialog, type ProfileTab } from './BotDialogs'
+import { botTeamTask, teamTasksOf, type TeamTask } from '../lib/bot-scene'
+import { BotAvatar, clock, IconButton, ReorderRows, Ring } from './BotParts'
+import BotTeam, { QuotaRows } from './BotTeam'
+import BotThread from './BotThread'
 import ChatPanel from './ChatPanel'
 import Icon from './Icon'
-import ProjectSheet from './ProjectSheet'
-import ResizeHandle from './ResizeHandle'
+import ProjectEditor from './ProjectEditor'
 import RunSheet from './RunSheet'
+import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
+
+const Dispatch = lazy(() => import('./Dispatch'))
 const SettingsModal = lazy(() => import('./SettingsModal'))
 const NotesDialog = lazy(() => import('./NotesDialog'))
-import TaskDetail from './TaskDetail'
-import Workbench from './Workbench'
+const TaskView = lazy(() => import('./TaskView'))
 
-const badge = 'absolute min-w-[17px] h-[17px] rounded-full px-[4px] bg-warm text-white text-[10.5px] leading-[17px] text-center font-bold shadow-[0_0_0_2px_var(--chrome)] tabular-nums'
+const tabs = [['chat', 'chat', '消息'], ['todo', 'todo', '待办'], ['scene', 'scene', '现场']] as const
+type Page = (typeof tabs)[number][0]
+type Modal = { kind: 'profile'; project: string; bot?: string; tab: ProfileTab; topic?: string } | { kind: 'result' | 'plan'; id: string } | { kind: 'new' }
+
+function useWide() {
+  const [wide, setWide] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(min-width: 1100px)').matches)
+  useEffect(() => {
+    if (typeof matchMedia === 'undefined') return
+    const mq = matchMedia('(min-width: 1100px)')
+    const change = () => setWide(mq.matches)
+    mq.addEventListener('change', change)
+    return () => mq.removeEventListener('change', change)
+  }, [])
+  return wide
+}
+
+function RailQuota({ data, pools, machine, settings }: { data?: ReturnType<typeof useWb>['data']; pools?: BotQuotaPool[]; machine?: BotMachine; settings?: () => void }) {
+  const [open, setOpen] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const cancel = () => clearTimeout(timer.current)
+  const closeSoon = (e: React.PointerEvent) => {
+    if (e.pointerType !== 'mouse') return
+    cancel(); timer.current = setTimeout(() => setOpen(false), 160)
+  }
+  useEffect(() => () => clearTimeout(timer.current), [])
+  if (pools?.length === 0) return null
+  return <Popover open={open} onOpenChange={setOpen}>
+    <PopoverTrigger asChild><button type="button" className="bc-rail-item bc-quota-rail" aria-label="额度" data-tip="额度"
+      data-cooldown={pools?.some((p) => p.state === 'cooldown') ? '' : undefined}
+      onPointerEnter={(e) => { if (e.pointerType === 'mouse') { cancel(); setOpen(true) } }} onPointerLeave={closeSoon}><Icon name="quota" size={20} /></button></PopoverTrigger>
+    <PopoverContent side="right" align="end" className={pools ? 'bc-popup bc-quota-popup' : 'bc-popup w-[264px]'} onOpenAutoFocus={(e) => e.preventDefault()}
+      onPointerEnter={cancel} onPointerLeave={closeSoon}>
+      {pools ? <><QuotaTable pools={pools} machine={machine} />
+        {settings && <p className="bc-fine mt-2">上限在 <button type="button" className="link" onClick={() => { setOpen(false); settings() }}>设置 · 额度</button> 里调</p>}
+      </> : <QuotaRows data={data ?? null} />}
+    </PopoverContent>
+  </Popover>
+}
 
 export default function Shell({ onLogout }: { onLogout: () => void }) {
   const phone = usePhone()
+  const wide = useWide()
   const chat = useChat()
-  const uiState = useUi()
+  const state = useUi()
   const wb = useWb()
+  const helperStore = useHelpers()
+  const workspace = useDirectWorkspace()
+  const projectFocus = useFocus()
+  const seen = useSeen()
+  useTheme()
+  const bot = useBotSession()
+  const { plans, setPlans } = useConversationsData(wb.data?.projects ?? [], chat.threads, !bot.enabled)
+  const tasks = bot.enabled ? [] : Object.values(helperStore.tasks)
+  useHelperSync([], chat.tasksRev, !bot.enabled)
+  const all = bot.enabled ? bot.conversations.map((c) => botConversation(c, bot.bots, wb.data?.projects ?? []))
+    : conversations(wb.data?.projects ?? [], chat.threads, chat.messages, seen.bySeq, tasks)
+  const todos = bot.enabled ? botTodos(bot.todos?.todos ?? [], all) : todosOf(all, chat.messages, plans, wb.inbox, wb.data)
+  const [project, setProject] = useState('')
+  const [helper, setHelper] = useState('')
+  const [phoneList, setPhoneList] = useState(true)
+  const [team, setTeam] = useState<boolean>()
+  const [mobileTeam, setMobileTeam] = useState(false)
+  const [modal, setModal] = useState<Modal | null>(null)
+  const [query, setQuery] = useState('')
+  const [startTask, setStartTask] = useState(0)
+  const [locate, setLocate] = useState<{ id: string; nonce: number }>()
+  const [taskClosed, setTaskClosed] = useState('')
+  const [botError, setBotError] = useState('')
+  const [todoLoading, setTodoLoading] = useState(false)
+  const [searchResult, setSearchResult] = useState<{ query: string; rows: BotConversation[] }>()
+  const route = state.route
+  const page: Page = route.view === 'system' ? 'scene' : route.view === 'inbox' ? 'todo' : 'chat'
+  const remoteId = bot.enabled ? (route.view === 'conversation' ? route.id : route.view === 'inbox' ? project : '') : ''
+  const remote = bot.conversations.find((item) => item.id === remoteId) ?? bot.details[remoteId]?.conversation
+  const pendingConversation = !!remoteId && !remote
+  const projectRow = route.view === 'project' ? all.find((row) => bot.enabled ? row.remote?.project_id === route.id : row.id === route.id) : undefined
+  const c: Conversation = (remote ? botConversation(remote, bot.bots, wb.data?.projects ?? []) : projectRow ?? all.find((item) => item.id === project))
+    ?? all[0] ?? { id: '', name: '主管', threads: [], time: 0, unread: 0, running: 0 }
+  const supervisor = isSupervisor(c)
+  const botId = c.remote?.bot_id ?? ''
+  const botTeam = bot.teams[botId]
+  const teamTasks = bot.enabled ? (botTeam?.items ?? []).map(botTeamTask) : teamTasksOf(c.id, tasks)
+  // The legacy workstation serializes per project copy. In Bot mode zero is
+  // the reported absence of an execution grant, not a default legacy slot.
+  const limit = bot.enabled ? botTeam?.max_parallel : c.id && workspace?.local_auto_work ? 1 : undefined
+  const teamOpen = !phone && (team ?? wide)
+  const leadRows = bot.enabled && supervisor ? bot.conversations.filter((row) => row.kind === 'main' && row.project_id && !row.archived) : []
+  const leads = leadRows.map((row) => {
+    const lead = bot.bots[row.bot_id]
+    return { id: row.id, name: lead?.name ?? row.title, avatar: lead?.avatar, running: row.running_count, limit: bot.teams[row.bot_id]?.max_parallel }
+  })
+  const busyLeads = leadRows.filter((row) => row.running_count > 0).map((row) => row.bot_id).sort().join(',')
+  const unread = all.reduce((n, row) => n + row.unread, 0)
+  const search = query.trim()
+  const searchRows = bot.enabled && search && searchResult?.query === search ? searchResult.rows : []
 
   useEffect(() => {
-    void followHash(location.hash)
-    const onHash = () => void followHash(location.hash)
+    if (!remoteId || remote) return
+    let live = true
+    setBotError('')
+    void botSession.detail(remoteId).catch((e: Error) => { if (live) setBotError(e.message) })
+    return () => { live = false }
+  }, [remoteId, !!remote])
+  const extendedTeam = !!(botTeam?.machine || botTeam?.waiting_counts || botTeam?.items.some((item) => item.agent_id))
+  useEffect(() => {
+    if (botId) void botSession.team(botId).catch((e: Error) => setBotError(e.message))
+  }, [botId])
+  useEffect(() => { if (bot.enabled) void botSession.quota() }, [bot.enabled])
+  useEffect(() => { if (botId && extendedTeam) void botSession.teamWithResults(botId).catch(() => {}) }, [botId, extendedTeam])
+  useEffect(() => {
+    for (const id of busyLeads.split(',').filter(Boolean)) {
+      if (!botSession.state.teams[id]) void botSession.team(id).catch(() => {})
+    }
+  }, [busyLeads])
+  useEffect(() => {
+    if (!bot.enabled || !search) return
+    let live = true
+    const timer = setTimeout(() => {
+      void (async () => {
+        const rows: BotConversation[] = []
+        let cursor: string | undefined
+        do {
+          const result = await botApi.conversations({ q: search, include_archived: '1', cursor })
+          rows.push(...result.conversations); cursor = result.next_cursor
+        } while (live && cursor)
+        if (live) setSearchResult({ query: search, rows })
+      })().catch((e: Error) => { if (live) setBotError(e.message) })
+    }, 150)
+    return () => { live = false; clearTimeout(timer) }
+  }, [bot.enabled, search, bot.conversations])
+
+  useEffect(() => {
+    const onHash = () => { void followHash(location.hash).catch(() => {}) }
+    onHash()
     addEventListener('hashchange', onHash)
-    addEventListener('popstate', onHash)
     const onSW = (e: MessageEvent) => {
-      if (e.data?.type === 'open' && typeof e.data.url === 'string') void followHash(new URL(e.data.url, location.origin).hash)
+      if (e.data?.type === 'open' && typeof e.data.url === 'string') void followHash(new URL(e.data.url, location.origin).hash).catch(() => {})
     }
     navigator.serviceWorker?.addEventListener('message', onSW)
     return () => {
       removeEventListener('hashchange', onHash)
-      removeEventListener('popstate', onHash)
       navigator.serviceWorker?.removeEventListener('message', onSW)
     }
   }, [])
 
   useEffect(() => {
-    const key = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'n') { e.preventDefault(); ui.state.notesOpen = true; ui.emit() } }
-    window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key)
+    const shortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault(); ui.state.notesOpen = true; ui.emit()
+      }
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
   }, [])
 
-  // The workbench follows tasks, machines, approvals and Run lifecycle events.
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void loadOverview()
-      void loadInbox()
-    }, 150)
+    const timer = setTimeout(() => { void loadOverview(); if (!bot.enabled) void loadInbox() }, 150)
     return () => clearTimeout(timer)
-  }, [chat.tasksRev, chat.nodesRev, chat.inboxRev, chat.runsRev])
-
-  const view = uiState.route.view
-  const [chatWidth, setChatWidth, resetChatWidth] = useStoredWidth('sous.chatWidth', 400)
-  useTheme()
-  const seen = useSeen()
-  const unread = chat.threads
-    .filter((t) => !t.project_id && t.kind !== 'meeting')
-    .reduce((n, t) => n + unreadCount(chat.messages[t.id] ?? [], seen.bySeq[t.id] ?? 0), 0)
+  }, [bot.enabled, chat.tasksRev, chat.nodesRev, chat.inboxRev, chat.runsRev])
   useEffect(() => { setBadge(unread) }, [unread])
-  const pending = (wb.inbox?.approvals.filter((a) => a.review === 'user').length ?? 0) + (wb.inbox?.tasks.length ?? 0)
-  const openSettings = (tab = 'model') => {
-    ui.state.settings = tab
-    ui.emit()
-  }
-  const setTab = (tab: 'chat' | 'work') => {
-    ui.state.tab = tab
-    ui.state.settings = ''
-    ui.emit()
-  }
-  const tabs = [
-    { key: 'work', icon: 'grid', text: '工作台', count: pending, on: uiState.tab === 'work' && !uiState.settings, act: () => setTab('work') },
-    { key: 'chat', icon: 'chat', text: '对话', count: unread, on: uiState.tab === 'chat' && !uiState.settings, act: () => setTab('chat') },
-    { key: 'settings', icon: 'settings', text: '设置', count: 0, on: !!uiState.settings, act: () => openSettings('home') },
-  ]
-  const tabIndex = Math.max(0, tabs.findIndex((t) => t.on))
-  const closeTask = () => {
-    ui.state.newTask = ''
-    ui.emit()
-  }
 
-  return (
-    <>
-      <div
-        className={`shell ${uiState.chatOpen ? '' : 'chat-closed'}`}
-        data-tab={uiState.tab}
-        data-settings={uiState.settings ? '' : undefined}
-        style={{ '--chat-w': `${chatWidth}px` } as React.CSSProperties}>
-        <main className="work overflow-y-auto min-w-0 min-h-0 pt-[var(--safe-t)]" aria-label="工作台">
-          <Workbench />
-        </main>
+  useEffect(() => {
+    if (route.view === 'project' || route.view === 'conversation') { setProject(route.id); setPhoneList(false) }
+    else if (route.view === 'supervisor') { setProject(''); setPhoneList(false) }
+    else if (route.view === 'inbox' || route.view === 'overview' || route.view === 'projects') {
+      setPhoneList(true); setHelper(''); setMobileTeam(false); setLocate(undefined)
+      if (route.view !== 'inbox') setProject('')
+    }
+    if (route.view === 'task') setTaskClosed('')
+  }, [route.view, route.id])
 
-        <aside className="side min-h-0 min-w-0">
-          <ResizeHandle
-            label="调整对话栏宽度"
-            width={chatWidth}
-            min={300}
-            max={() => Math.min(900, window.innerWidth - 420)}
-            onWidth={setChatWidth}
-            onReset={resetChatWidth}
-          />
-          <ChatPanel
-            onCollapse={() => {
-              ui.state.chatOpen = false
-              ui.emit()
+  // Push links and links in existing cards still open the matching conversation.
+  useEffect(() => {
+    if (!state.openProject) return
+    const id = state.openProject
+    ui.state.openProject = ''
+    ui.state.openProjectChat = false
+    ui.emit()
+    setProject(id); setHelper(''); setPhoneList(false); setLocate(undefined)
+    if (projectFocus.project === id) {
+      if (projectFocus.plan) setModal({ kind: 'plan', id: projectFocus.plan })
+      else if (projectFocus.section) setModal({ kind: 'profile', project: id, bot: bot.conversations.find((row) => row.project_id === id)?.bot_id, tab: projectFocus.section === 'inbox' ? 'signals' : 'topics', topic: projectFocus.topic })
+      Object.assign(focus.state, { project: '', section: '', topic: '', plan: '' }); focus.emit()
+    }
+    go({ view: 'project', id })
+  }, [state.openProject, projectFocus.project, projectFocus.section, projectFocus.topic, projectFocus.plan])
+  useEffect(() => {
+    if (bot.enabled || (!state.openTopic && !state.meeting)) return
+    setPhoneList(false)
+    if (state.openTopic) {
+      const message = Object.values(chat.messages).flat().find((m) => m.topic_id === state.openTopic)
+      if (message) {
+        setLocate({ id: message.id, nonce: Date.now() })
+        ui.state.openTopic = ''; ui.emit()
+      }
+    }
+  }, [state.openTopic, state.meeting, chat.lastSeq, chat.messages])
+
+  function showPage(next: Page) {
+    setHelper(''); setStartTask(0); setPhoneList(true); setMobileTeam(false); setLocate(undefined)
+    if (ui.state.settings || ui.state.meeting) { ui.state.settings = ''; ui.state.meeting = ''; ui.emit() }
+    go(next === 'chat' ? home : { view: next === 'todo' ? 'inbox' : 'system', id: '' })
+  }
+  function showConversation(id: string, message?: string) {
+    setProject(id); setHelper(''); setStartTask(0); setPhoneList(false); setMobileTeam(false); setBotError('')
+    setLocate(message ? { id: message, nonce: Date.now() } : undefined)
+    if (ui.state.meeting) { ui.state.meeting = ''; ui.emit() }
+    if (bot.enabled) go({ view: 'conversation', id })
+    else if (id) go({ view: 'project', id })
+    else go({ view: 'supervisor', id: '' })
+  }
+  function showProjectConversation(id: string) {
+    if (!bot.enabled) { showConversation(id); return }
+    const row = all.find((item) => id ? item.remote?.project_id === id : isSupervisor(item))
+    if (row) showConversation(row.id)
+    else if (id) { // ProjectEditor just created it; refresh the Bot projection before navigating.
+      void botSession.list(true).then(() => {
+        const target = botSession.state.conversations.find((item) => item.project_id === id)
+        if (target) showConversation(target.id)
+      }).catch((e: Error) => setBotError(e.message))
+    }
+  }
+  function openTodo(item: Todo) {
+    setProject(item.remote?.conversation_id ?? item.project); setHelper(''); setStartTask(0); setPhoneList(false); setBotError('')
+    setLocate({ id: item.remote?.message_id ?? (item.plan ? `plan-${item.plan.id}` : item.id), nonce: Date.now() })
+    if (item.thread) void loadThread(item.thread).catch(() => {})
+  }
+  const completedTasks = extendedTeam ? (bot.teamsWithResults[botId]?.items ?? []).filter((t) => t.state === 'merged').map(botTeamTask) : []
+  function showHelper(id: string, items: TeamTask[] = [...teamTasks, ...completedTasks]) {
+    if (bot.enabled) {
+      const child = items.find((t) => t.id === id)?.conversationId
+      if (child) showConversation(child)
+      return
+    }
+    setMobileTeam(false); setPhoneList(false); setHelper(id); setStartTask(0); setLocate(undefined)
+    void loadHelper(id)
+  }
+  const close = () => setModal(null)
+  const profile = () => {
+    setMobileTeam(false)
+    const show = () => setModal({ kind: 'profile', project: c.remote?.project_id ?? (bot.enabled ? '' : c.id), bot: c.remote?.bot_id, tab: 'bio' })
+    if (botId && !c.bot) void botSession.profile(botId).then(show, (e: Error) => setBotError(e.message))
+    else show()
+  }
+  const showPlan = (id: string) => setModal({ kind: 'plan', id })
+  const showResult = (id: string) => { setModal({ kind: 'result', id }); if (bot.enabled) void loadHelper(id) }
+  function showAccess(id: string) {
+    void Promise.all([api.approvals(), loadHelper(id)]).then(([{ approvals }]) => {
+      const approval = approvals.find((a) => a.id === id && a.review === 'user')
+      if (approval) { ui.state.runSheet = approval.run_id; ui.emit() }
+      else if (helperState().tasks[id]?.state === 'awaiting_confirm') setModal({ kind: 'result', id })
+      else setBotError('这个授权已变化，请查看最新待办。')
+    }, (e: Error) => setBotError(e.message))
+  }
+  const openSettings = (key = 'home') => { ui.state.settings = key; ui.emit() }
+  const showNotes = () => { ui.state.notesOpen = true; ui.emit() }
+  const selectedHelper = helperStore.tasks[helper]
+  const mobileList = phone && phoneList && !state.meeting
+  const todoCount = bot.enabled ? Object.values(bot.todos?.counts ?? {}).reduce((n, count) => n + count, 0) : todos.length
+  const showTeam = () => phone ? setMobileTeam(true) : setTeam(!teamOpen)
+  const teamProps = {
+    name: c.bot?.name ?? c.name, supervisor, avatar: c.bot?.avatar, tasks: teamTasks, data: bot.enabled ? null : wb.data, limit, running: botTeam?.running_count,
+    pools: botTeam?.pools, machine: botTeam?.machine, finished: completedTasks, todos: bot.todos?.todos,
+    onClose: () => phone ? setMobileTeam(false) : setTeam(false), onTask: showHelper, onProfile: profile, remote: bot.enabled, leads, onLead: showConversation,
+    onNew: bot.enabled && !extendedTeam ? undefined : () => {
+      if (c.remote?.kind === 'agent' && c.remote.parent_id) showConversation(c.remote.parent_id)
+      else { setMobileTeam(false); setHelper(''); setPhoneList(false) }
+      setStartTask(Date.now())
+    },
+    onScene: () => { setMobileTeam(false); const id = c.remote?.project_id ?? (bot.enabled ? '' : c.id); go({ view: 'system', id: id ? `project:${id}` : '' }) },
+  }
+  const needle = search.toLocaleLowerCase()
+  const archivedMatches = !bot.enabled && search ? wb.data?.projects.filter((p) => p.archived_at && p.name.toLocaleLowerCase().includes(needle)) ?? [] : []
+  const rows = bot.enabled ? (search ? searchRows.map((row) => botConversation(row, bot.bots, wb.data?.projects ?? [])) : all)
+    : all.filter((row) => !search || `${row.name} ${row.last?.content ?? ''}`.toLocaleLowerCase().includes(needle))
+  const navButton = (key: Page, icon: string, label: string, mobile: boolean) => <button type="button" key={key}
+    className={mobile ? 'tabbar-item' : 'bc-rail-item'} aria-current={page === key && (!mobile || !state.settings) ? 'page' : undefined}
+    aria-label={label} data-tip={label} onClick={() => showPage(key)}>
+    <Icon name={icon} size={20} />{mobile && <span>{label}</span>}
+    {key === 'todo' && !!todoCount && <span className="bc-badge" aria-label={`${todoCount} 项待办`}>{todoCount > 99 ? '99+' : todoCount}</span>}
+  </button>
+  const me = (mobile: boolean) => <button type="button" className={mobile ? 'tabbar-item' : 'bc-rail-item'} aria-label="我" data-tip="我" aria-current={mobile && state.settings ? 'page' : undefined} onClick={() => openSettings()}>
+    <BotAvatar name="我" />{mobile && <span>我</span>}
+  </button>
+  const tabIndex = state.settings ? 3 : tabs.findIndex(([key]) => key === page)
+
+  return <>
+    <div className="bc-shell" data-settings={state.settings ? '' : undefined}>
+      <nav className="bc-rail" aria-label="主导航">
+        {tabs.map(([key, icon, text]) => navButton(key, icon, text, false))}
+        <button type="button" className="bc-rail-item" aria-label="记事本" data-tip="记事本" onClick={showNotes}><Icon name="note" size={20} /></button>
+        <span className="bc-grow" />
+        {bot.enabled ? <RailQuota pools={bot.quotaPools} machine={botTeam?.machine} settings={() => openSettings('quota')} /> : <RailQuota data={wb.data} />}
+        <button type="button" className="bc-rail-item" aria-label="设置" data-tip="设置" onClick={() => openSettings()}><Icon name="settings" size={20} /></button>
+        {me(false)}
+      </nav>
+      {page === 'scene' ? <main className="bc-scene" aria-label="现场"><Suspense fallback={null}><Dispatch trace={route.id} onConversation={showProjectConversation} onHelper={(projectId, taskId) => {
+        if (bot.enabled) {
+          const row = bot.conversations.find((item) => item.project_id === projectId)
+          const items = row ? bot.teams[row.bot_id]?.items.map(botTeamTask) ?? [] : []
+          showHelper(taskId, items)
+        } else { showConversation(projectId); showHelper(taskId) }
+      }} /></Suspense></main> : <>
+        {(!phone || mobileList) && <aside className="bc-list" data-kind={page} aria-label={page === 'chat' ? '会话列表' : '待办'}>
+          {page === 'chat' ? <><h1 className="bc-phone-only bc-list-headline">消息</h1><header className="bc-bar bc-list-bar">
+            <label className="bc-search bc-grow"><Icon name="search" size={16} /><input type="search" placeholder="搜索" aria-label="搜索会话" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+            <IconButton icon="plus" label="新建项目" onClick={() => setModal({ kind: 'new' })} />
+          </header></> : <header className="bc-bar bc-list-bar"><h1>待办</h1></header>}
+          <ReorderRows>
+            {page === 'chat' ? rows.map((row) => {
+              const pinned = isSupervisor(row)
+              const pending = row.remote ? row.remote.needs_user_count > 0 : todos.some((t) => t.project === row.id)
+              const summary = row.last && firstText(row.last.content)
+              return <div key={row.id} data-bot-row={row.id}>
+                <button type="button" className="bc-row" aria-current={!phone && row.id === c.id} onClick={() => showConversation(row.id)}>
+                  <BotAvatar name={row.name} avatar={row.bot?.avatar} size="list-size" supervisor={pinned} running={row.running > 0} waiting={pending} />
+                  <span className="bc-row-copy"><span className="bc-row-line"><span className="bc-ell"><strong>{row.name}</strong>{pinned && <> <small className="bc-fine">{row.remote ? '主管' : 'Sous'}</small></>}</span><time className="bc-fine">{clock(row.time, true)}</time></span>
+                    <span className="bc-row-line"><span className="bc-aux bc-ell">{row.last?.kind === 'ask' && pending && <span className="bc-list-prefix"><Icon name="ask" size={12} /></span>}{row.remote?.archived ? '已归档' : summary ?? '暂无消息'}</span>
+                      {row.unread > 0 ? <span className="bc-unread bc-pill" data-tip={`未读 ${row.unread}`}>{row.unread}</span>
+                        : row.running > 0 && <small className="bc-inline bc-fine" data-tip={`运行中 ${row.running}`}><Ring />{row.running}</small>}
+                    </span>
+                  </span>
+                </button>
+                {pinned && <div className="bc-pinned-rule" />}
+              </div>
+            }) : TODO_GROUPS.map((group) => {
+              const items = todos.filter((t) => t.group === group)
+              return items.length > 0 && <section key={group}><h3 className="bc-todo-group bc-aux">{group}</h3>
+                {items.map((item) => <button type="button" className="bc-row" key={item.id} data-bot-row={item.id} aria-current={!phone && locate?.id === (item.remote?.message_id ?? item.id)} onClick={() => openTodo(item)}>
+                  <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
+                    <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
+                  </span>
+                </button>)}
+              </section>
+            })}
+            {page === 'chat' && archivedMatches.map((p) => <button type="button" key={p.id} className="bc-row" data-bot-row={p.id}
+              onClick={() => setModal({ kind: 'profile', project: p.id, tab: 'bio' })}>
+              <BotAvatar name={p.name} size="list-size" /><span className="bc-row-copy"><strong className="bc-ell block">{p.name}</strong><small className="bc-fine block">已归档</small></span>
+            </button>)}
+            {page === 'todo' && !todoCount && <p className="bc-fine px-2.5 py-3">暂无待办</p>}
+            {page === 'todo' && bot.todos?.next_cursor && <button type="button" className="bc-btn mx-2.5 my-2" disabled={todoLoading} onClick={() => {
+              setTodoLoading(true); void botSession.todos(true).catch((e: Error) => setBotError(e.message)).finally(() => setTodoLoading(false))
+            }}>加载更多待办</button>}
+          </ReorderRows>
+        </aside>}
+        {!mobileList && <main className="bc-main" aria-label="聊天" data-page={phone ? '' : undefined}>
+          {bot.enabled && (pendingConversation || !c.remote) ? <p className="bc-fine px-4 py-3">{botError ? '无法读取会话' : '正在读取会话…'}</p>
+          : selectedHelper && !bot.enabled ? <BotThread key={selectedHelper.id} task={selectedHelper} name={c.name} supervisor={supervisor}
+            onBack={() => setHelper('')} onTeam={showTeam} onResult={() => showResult(selectedHelper.id)} />
+          : <ChatPanel key={c.id} conversation={c} tasks={teamTasks} limit={limit} running={botTeam?.running_count} teamOpen={teamOpen} onTeam={showTeam} onBack={() => {
+              if (c.remote?.parent_id) showConversation(c.remote.parent_id)
+              else if (page === 'todo') setPhoneList(true)
+              else showPage('chat')
             }}
-          />
-        </aside>
-
-        <nav
-          className="tabbar glass"
-          aria-label="主导航"
-          style={{ '--tabs': tabs.length, '--tab-i': tabIndex } as React.CSSProperties}
-        >
-          <span className="tabbar-lens" aria-hidden="true"></span>
-          {tabs.map((t) => (
-            <button
-              key={t.key}
-              className="tabbar-item"
-              aria-label={t.text}
-              aria-current={t.on ? 'page' : undefined}
-              onClick={() => t.act()}
-            >
-              <Icon name={t.icon} size={24} />
-              <span>{t.text}</span>
-              {t.count > 0 && <span className={`badge ${badge} top-[5px] left-[calc(50%+6px)] shadow-none`}>{t.count > 99 ? '99+' : t.count}</span>}
-            </button>
-          ))}
-        </nav>
-      </div>
-
-      {view === 'project' ? (
-        <ProjectSheet id={uiState.route.id} onClose={closeSheet} />
-      ) : null}
-
-      {uiState.newTask !== '' && (
-        <TaskDetail
-          id="new"
-          projectId={uiState.newTask}
-          onClose={closeTask}
-          onOpenTask={(id) => {
-            closeTask()
-            go({ view: 'task', id })
-          }}
-          onOpenThread={(tid) => {
-            closeTask()
-            void openThread(tid)
-            ui.state.chatOpen = true
-            ui.emit()
-          }}
-        />
-      )}
-
-      {uiState.runSheet !== '' && (
-        <RunSheet
-          id={uiState.runSheet}
-          onClose={() => {
-            ui.state.runSheet = ''
-            ui.emit()
-          }}
-        />
-      )}
-      {uiState.notesOpen && <Suspense fallback={null}><NotesDialog /></Suspense>}
-      {uiState.settings !== '' && <Suspense fallback={null}><SettingsModal onLogout={onLogout} /></Suspense>}
-      {wb.error && !wb.data && (
-        <p className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-panel shadow-pop text-danger px-4 py-2.5 rounded-[16px] m-0 z-40 flex items-center gap-2" role="alert">
-          <Icon name="alert" size={16} />{wb.error}
-        </p>
-      )}
-    </>
-  )
+            onProfile={profile} onTask={showHelper} onPlan={showPlan} onResult={showResult} onArchive={() => showPage('chat')}
+            onJump={showConversation} onAccess={showAccess}
+            onLocate={(id) => setLocate({ id, nonce: Date.now() })} plans={plans} todos={todos} locate={locate} focusInput={startTask}
+            onApprove={async (plan, via) => {
+              const result = await topicsApi.approve(plan.id, via)
+              if (bot.enabled) void botSession.todos(false, true).catch((e: Error) => setBotError(e.message))
+              else setPlans((list) => list.map((p) => p.id === plan.id ? result.plan : p))
+            }}
+            backLabel={page === 'todo' ? '返回待办' : '返回会话列表'} />}
+        </main>}
+        {teamOpen && <BotTeam {...teamProps} />}
+      </>}
+      <nav className="tabbar glass" aria-label="主导航" style={{ '--tabs': 4, '--tab-i': tabIndex } as CSSProperties}>
+        <span className="tabbar-lens" aria-hidden="true" />{tabs.map(([key, icon, text]) => navButton(key, icon, text, true))}{me(true)}
+      </nav>
+    </div>
+    {phone && mobileTeam && <BotTeam phone {...teamProps} />}
+    {modal?.kind === 'new' && <ProjectEditor onClose={close} onCreated={showProjectConversation} />}
+    {modal?.kind === 'profile' && <ProfileDialog key={`${modal.bot ?? modal.project}:${modal.tab}:${modal.topic ?? ''}`} bot={bot.bots[modal.bot ?? '']} project={wb.data?.projects.find((p) => p.id === modal.project)} initial={modal.tab} initialTopic={modal.topic} onClose={close} onPlan={showPlan}
+      onConversation={(id) => { close(); showConversation(id) }} />}
+    {modal?.kind === 'plan' && <PlanDialog key={modal.id} id={modal.id} onClose={close} />}
+    {modal?.kind === 'result' && helperStore.tasks[modal.id] && <ResultDialog key={modal.id} task={helperStore.tasks[modal.id]} onClose={close} />}
+    {route.view === 'task' && route.id !== taskClosed && <BotDialog icon="todo" title={wb.data?.tasks.find((t) => t.id === route.id)?.title ?? '任务'} size="detail" onClose={() => setTaskClosed(route.id)}>
+      <div className="bc-body"><Suspense fallback={null}><TaskView id={route.id} /></Suspense></div>
+    </BotDialog>}
+    {state.runSheet && <RunSheet id={state.runSheet} onClose={() => { ui.state.runSheet = ''; ui.emit() }} />}
+    {state.notesOpen && <Suspense fallback={null}><NotesDialog onMessage={showConversation} /></Suspense>}
+    {state.settings && <Suspense fallback={null}><SettingsModal onLogout={onLogout} /></Suspense>}
+    {(botError || (wb.error && !wb.data)) && <p className="fixed bottom-4 left-1/2 -translate-x-1/2 bc-card p-3 z-40" role="alert">{botError || wb.error}</p>}
+  </>
 }

@@ -32,7 +32,7 @@ export interface Attachment {
   size: number
 }
 
-export interface NoteSend { thread_id: string; topic_id: string; message_id: string; at: number }
+export type NoteSend = { message_id: string; at: number } & ({ conversation_id: string } | { thread_id: string; topic_id: string })
 export interface Note {
   id: string; text: string; project_id?: string; status: 'open' | 'sent' | 'archived'
   attachments?: Attachment[]; sends?: NoteSend[]; created_at: number; updated_at: number

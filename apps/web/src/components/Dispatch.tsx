@@ -1,11 +1,14 @@
 import { WorkspaceSocket } from '../lib/workspace-transport'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { chat, go, onHubEvent, ui, useChat, useWb, wb } from '../lib/app'
-import { COLUMNS, FEED_MAX, floorOf, focusOf, inFocus, moveOf, seatingOf, type Move, type Seating } from '../lib/dispatch'
+import { chat, go, onHubEvent, useChat, useWb, wb } from '../lib/app'
+import { helperLabel, remoteSceneTeams, sceneTeams, teamRoom } from '../lib/bot-scene'
+import { botChatMoveOf, botMoveOf, COLUMNS, FEED_MAX, floorOf, focusOf, inFocus, type Move } from '../lib/dispatch'
+import { botSession, useBotSession } from '../lib/bot-session'
+import { useHelpers } from '../lib/helper-tasks'
 import { DispatchScene, readPalette, type Target } from '../lib/dispatch-draw'
 import { fit, layout, setProjection, startView, zoomAt, type Camera, type Projection } from '../lib/office'
 import type { HubEvent } from '../lib/types'
-import { ColumnDialog, FeedDialog, MachineDialog, MoveDialog, StaffDialog } from './DispatchDialogs'
+import { ColumnDialog, FeedDialog, MoveDialog, StaffDialog } from './DispatchDialogs'
 import Icon from './Icon'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu'
 
@@ -19,6 +22,7 @@ function useFocusName() {
   return (key: string): string => {
     if (!key) return '全部'
     const [kind, id] = key.split(':')
+    if (kind === 'project') return wbState.data?.projects.find((p) => p.id === id)?.name ?? '项目'
     if (kind === 'task') return wbState.data?.tasks.find((t) => t.id === id)?.title ?? `任务 ${id.slice(-6)}`
     if (kind === 'thread') {
       const t = chatState.threads.find((x) => x.id === id)
@@ -60,6 +64,11 @@ function backfill(upTo: number, toMove: (ev: HubEvent) => Move | null): Promise<
   })
 }
 
+function dispatchMove(ev: HubEvent) {
+  const bot = botSession.state
+  return bot.enabled && ev.type.startsWith('bot.') ? botChatMoveOf(ev, bot.bots) : botMoveOf(ev, wb.state.data, chat.state.threads)
+}
+
 type Open = Target | { kind: 'feed' } | null
 
 const PROJ_KEY = 'sous.sceneView'
@@ -77,16 +86,13 @@ function storedProjection(): Projection {
   return window.innerWidth <= 760 ? 'flat' : 'iso'
 }
 
-/**
- * The workbench's "现场" view. Who hands what to whom, live: your office, the dispatch room (the
- * supervisor, its helpers and the task board) and a workshop per machine with
- * an agent at each busy seat. Every hand-off is a courier carrying a note, a
- * ticket, a request, a stamp or a parcel (work/specs/system-map).
- */
-export default function Dispatch({ trace, lead }: {
+/** The existing dispatch floor, with crews grouped by project instead of machine. */
+export default function Dispatch({ trace, lead, onConversation, onHelper }: {
   trace: string
   /** Drawn at the left of the toolbar (the phone's summary, merged into the scene's top bar). */
   lead?: ReactNode
+  onConversation: (project: string) => void
+  onHelper: (project: string, task: string) => void
 }) {
   const wbState = useWb()
   const chatState = useChat()
@@ -104,21 +110,26 @@ export default function Dispatch({ trace, lead }: {
   useEffect(() => setFocus(trace), [trace])
   setProjection(proj)
 
-  const seating = useRef<Seating>({})
-  const floor = useMemo(() => {
-    if (!data) return null
-    const f = floorOf(data, Date.now(), seating.current)
-    seating.current = seatingOf(f)
-    return f
-  }, [data])
-  const shape = floor ? floor.shops.map((s) => `${s.node.id}:${s.seats.length}`).join(',') : ''
+  const floor = useMemo(() => data ? floorOf(data, Date.now()) : null, [data])
+  const helpers = useHelpers()
+  const bot = useBotSession()
+  const botIDs = bot.enabled ? bot.conversations.map((r) => r.bot_id).sort().join(',') : ''
+  useEffect(() => {
+    if (!botIDs) return
+    for (const id of botIDs.split(',')) void botSession.team(id).catch(() => {})
+  }, [botIDs])
+  const teams = bot.enabled ? remoteSceneTeams(bot.conversations, bot.bots, bot.teams) : sceneTeams(data?.projects ?? [], Object.values(helpers.tasks))
+  const shape = JSON.stringify(teams.map((t) => ({ id: teamRoom(t.id), seats: t.tasks.length + 1 })))
   // 2D plans the floor for the panel's shape; 2.5D keeps its fixed plan.
-  const plan = useMemo(
-    () => layout(floor ? floor.shops.map((s) => ({ id: s.node.id, seats: s.seats.length })) : [], proj === 'flat' && aspect ? aspect : undefined),
-    [shape, proj, aspect], // eslint-disable-line react-hooks/exhaustive-deps
-  )
-  const focusSet = useMemo(() => focusOf(focus, data), [focus, data])
-  const supBusy = Object.keys(chatState.answering).length > 0
+  const plan = useMemo(() => layout(JSON.parse(shape), proj === 'flat' && aspect ? aspect : undefined), [shape, proj, aspect])
+  const focusSet = focusOf(focus, data, chatState.threads)
+  if (bot.enabled && focusSet && focus.startsWith('project:')) {
+    for (const row of bot.conversations) if (focus === `project:${row.project_id}`) focusSet.threads.add(row.id)
+  }
+  const supBusy = bot.enabled ? bot.conversations.some((r) => r.bot_id === 'sup' && !!bot.turns[r.id])
+    : Object.keys(chatState.answering).some((id) => chatState.threads.some((t) => t.id === id && !t.project_id))
+  const navigation = useRef({ onConversation, onHelper })
+  navigation.current = { onConversation, onHelper }
 
   const scene = useRef(new DispatchScene()).current
   const box = useRef<HTMLDivElement>(null)
@@ -144,11 +155,11 @@ export default function Dispatch({ trace, lead }: {
     scene.input = {
       layout: plan,
       floor,
-      data,
-      live: wb.state.live,
+      teams,
       supBusy,
-      focused: !!focusSet,
-      isFocused: (refs) => inFocus(focusSet, refs),
+      supName: bot.enabled ? bot.bots.sup?.name : undefined,
+      isTeamFocused: (id) => !focusSet || (focus.startsWith('project:') ? focus === `project:${id}` :
+        data.tasks.some((t) => (t.project_id === id || (!id && t.project_id === 'misc')) && inFocus(focusSet, { task_id: t.id }))),
     }
     if ((first || moved) && !userCam.current && scene.width) refit()
   })
@@ -157,7 +168,7 @@ export default function Dispatch({ trace, lead }: {
   useEffect(
     () =>
       onHubEvent((ev) => {
-        const m = moveOf(ev, wb.state.data)
+        const m = dispatchMove(ev)
         if (!m) return
         setFeed((f) => [...f, m].slice(-FEED_MAX))
         const { focusSet: fs, paused: p } = live.current
@@ -172,7 +183,7 @@ export default function Dispatch({ trace, lead }: {
   useEffect(() => {
     if (!ready || !seqKnown) return
     let stop = false
-    void backfill(chat.state.lastSeq, (ev) => moveOf(ev, wb.state.data)).then((old) => {
+    void backfill(bot.enabled ? botSession.seq : chat.state.lastSeq, dispatchMove).then((old) => {
       if (stop || !old.length) return
       setFeed((f) => {
         const seen = new Set(f.map((m) => m.id))
@@ -293,10 +304,9 @@ export default function Dispatch({ trace, lead }: {
       start = null
       if (moved) return
       const h = scene.hit(p.x, p.y)
-      if (h?.kind === 'run') {
-        ui.state.runSheet = h.id
-        ui.emit()
-      } else if (h) setOpen(h)
+      if (h?.kind === 'project') navigation.current.onConversation(h.id)
+      else if (h?.kind === 'helper') navigation.current.onHelper(h.project, h.id)
+      else if (h) setOpen(h)
     }
     const leave = () => {
       scene.hover = null
@@ -350,21 +360,20 @@ export default function Dispatch({ trace, lead }: {
         ref={canvas}
         className={`absolute inset-0 w-full h-full touch-none select-none ${pointer ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'}`}
         role="img"
-        aria-label="现场：你的办公室、主管的调度室和每台机器的工位；送东西的小人是一次交接"
+        aria-label="现场：你、主管、项目负责人及子 agent 的工位；送东西的小人是一次交接"
       />
 
       {/* The same places as buttons, for keyboards and screen readers. */}
       <div className="sr-only">
         <button onClick={() => setOpen({ kind: 'staff', actor: 'you' })}>你的桌面</button>
-        <button onClick={() => setOpen({ kind: 'staff', actor: 'sup' })}>主管</button>
+        <button onClick={() => onConversation('')}>主管</button>
+        {teams.map((team) => <div key={team.id}>
+          {team.id && <button onClick={() => onConversation(team.id)}>{team.name}负责人</button>}
+          {team.tasks.map((task) => <button key={task.id} onClick={() => onHelper(team.id, task.id)}>{helperLabel(task)}</button>)}
+        </div>)}
         {COLUMNS.map((c, i) => (
           <button key={c.id} onClick={() => setOpen({ kind: 'column', col: i })}>
             看板：{c.name}
-          </button>
-        ))}
-        {floor.shops.map((s) => (
-          <button key={s.node.id} onClick={() => setOpen({ kind: 'machine', node: s.node.id })}>
-            机器 {s.node.name}
           </button>
         ))}
       </div>
@@ -392,12 +401,13 @@ export default function Dispatch({ trace, lead }: {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="max-h-[60dvh] overflow-y-auto">
             <DropdownMenuItem onSelect={() => setFocus('')}>全部</DropdownMenuItem>
+            {teams.filter((t) => t.id).map((t) => <DropdownMenuItem key={t.id} onSelect={() => setFocus(`project:${t.id}`)}>{t.name}</DropdownMenuItem>)}
             {choices.map((t) => (
               <DropdownMenuItem key={t.id} onSelect={() => setFocus(`task:${t.id}`)}>
                 <span className="truncate max-w-[280px]">{t.title}</span>
               </DropdownMenuItem>
             ))}
-            {focus && !choices.some((t) => `task:${t.id}` === focus) && <DropdownMenuItem disabled>{name(focus)}</DropdownMenuItem>}
+            {focus && !teams.some((t) => t.id && `project:${t.id}` === focus) && !choices.some((t) => `task:${t.id}` === focus) && <DropdownMenuItem disabled>{name(focus)}</DropdownMenuItem>}
           </DropdownMenuContent>
         </DropdownMenu>
         <button
@@ -438,8 +448,6 @@ export default function Dispatch({ trace, lead }: {
         </button>
       </div>
 
-      {floor.shops.length === 0 && <div className="absolute top-3 left-3 pill pointer-events-none">目前没有可显示的机器活动</div>}
-
       {paused > 0 && (
         <button className="absolute bottom-3 left-1/2 -translate-x-1/2 pill shadow-soft" onClick={() => setPaused(0)}>
           已暂停动画{waiting ? ` · 期间 ${waiting} 次交接（见动态）` : ''}，回到实时
@@ -463,7 +471,6 @@ export default function Dispatch({ trace, lead }: {
       )}
       {open?.kind === 'staff' && <StaffDialog actor={open.actor} floor={floor} data={data} feed={feed} onClose={() => setOpen(null)} onMove={showMove} />}
       {open?.kind === 'column' && <ColumnDialog col={open.col} floor={floor} onClose={() => setOpen(null)} />}
-      {open?.kind === 'machine' && <MachineDialog node={open.node} floor={floor} data={data} feed={feed} onClose={() => setOpen(null)} onMove={showMove} />}
       {open?.kind === 'move' && (
         <MoveDialog
           move={open.move}

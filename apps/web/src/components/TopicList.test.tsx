@@ -226,8 +226,8 @@ describe('a topic a message just started', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}))
     vi.spyOn(api, 'topics').mockResolvedValue({ topics: [topic('a'), topic('b')], earlier: { count: 0 } })
     await act(async () => root.render(
-      <ChatView label="对话" threadId="t1" threads={[]} title="sous" avatar={null} threadLabel={(t) => t.title} threadIcon={() => 'chat'}
-        onPick={() => {}} onNew={() => {}} onSend={async () => 'b'} onSendIn={async () => {}} placeholder="说点什么" empty={null} />,
+      <ChatView label="对话" threadId="t1" title="sous" avatar={null}
+        onSend={async () => 'b'} onSendIn={async () => {}} placeholder="说点什么" empty={null} />,
     ))
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     // One topic open before sending.

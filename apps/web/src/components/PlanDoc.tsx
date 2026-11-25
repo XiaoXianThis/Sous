@@ -3,6 +3,7 @@
 // the one decision: 通过 / 改一下 / 否决.
 import { useEffect, useState } from 'react'
 import { helperStateText } from '../lib/helper-tasks'
+import { useBotSession } from '../lib/bot-session'
 import {
   changedParagraphs, deliveryText, paragraphs, planStatusText, removedParagraphs, SECTIONS, taskKindText, topicsApi,
   type PlanView, type Section,
@@ -23,6 +24,7 @@ export function usePlan(id: string, rev = 0) {
 
 export default function PlanDoc({ id, rev = 0, onOpenVersion }: { id: string; rev?: number; onOpenVersion?: (id: string) => void }) {
   const { view, setView, error } = usePlan(id, rev)
+  const botChat = useBotSession().enabled
   const [commenting, setCommenting] = useState<{ section: Section; index: number } | null>(null)
   const [draft, setDraft] = useState('')
   const [mode, setMode] = useState<'' | 'change' | 'reject'>('')
@@ -118,12 +120,13 @@ export default function PlanDoc({ id, rev = 0, onOpenVersion }: { id: string; re
           ))}
         </section>
       )}
-      {plan.status === 'approved' && view.tasks.length === 0 && (
+      {!botChat && plan.status === 'approved' && view.tasks.length === 0 && (
         <button className="btn justify-self-start" disabled={busy} onClick={() => void act(() => topicsApi.start(plan.id))}>开始执行</button>
       )}
       {pending && (
         <footer className="grid gap-2 border-t border-line pt-3">
-          <p className="m-0 text-[12.5px] text-muted">{plan.body.tasks.length} 个任务 · {deliveryText[plan.body.delivery]}。通过后自动按顺序执行，这就是你需要做的唯一决定。</p>
+          {plan.body.tasks?.length ? <p className="m-0 text-[12.5px] text-muted">{plan.body.tasks.length} 个任务 · {deliveryText[plan.body.delivery]}。通过后自动按顺序执行，这就是你需要做的唯一决定。</p>
+            : <p className="m-0 text-[12.5px] text-muted">暂无拆分任务</p>}
           {mode === '' && (
             <div className="flex gap-2">
               <button className="btn" disabled={busy} onClick={() => void act(() => topicsApi.approve(plan.id, 'plan_page'))}>通过</button>

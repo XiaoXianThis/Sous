@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import { loadOverview, showProject, ui, useUi, useWb } from '../lib/app'
-import { canExportDiagnostics, canPickProject, exportDiagnostics, hasDesktop, pickProject } from '../lib/desktop-bridge'
+import { botApi, type BotQuotaPool } from '../lib/bot-api'
+import { botSession, useBotSession } from '../lib/bot-session'
+import { ui, useUi } from '../lib/app'
+import { canExportDiagnostics, exportDiagnostics, hasDesktop } from '../lib/desktop-bridge'
 import { setPrefs, usePrefs } from '../lib/prefs'
 import type { SupervisorModelView } from '../lib/types'
 import CloudAccount from './CloudAccount'
 import Helpers from './Helpers'
 import ModelSetup from './ModelSetup'
-import ProjectEditor from './ProjectEditor'
 import { useDirectWorkspace } from '../lib/direct-workspace'
 import { usePhone } from '../lib/phone'
 import { setTheme, useTheme, type ThemePref } from '../lib/theme'
@@ -24,12 +25,11 @@ import Usage from './Usage'
 import SystemList from './SystemList'
 import Versions from './Versions'
 
-// Four tabs (design §8); some have pages of their own, shown as a row of
+// Settings tabs; some have pages of their own, shown as a row of
 // small tabs. ui.settings is "tab", "tab:page" or "general:advanced:page".
 type Sub = { key: string; text: string }
 const allTabs = [
   { key: 'model', text: '模型', icon: 'brain' },
-  { key: 'projects', text: '项目', icon: 'folders' },
   { key: 'account', text: '账号与设备', icon: 'key' },
   { key: 'general', text: '通用', icon: 'settings' },
 ]
@@ -108,43 +108,6 @@ function ModelPage() {
       {view?.configured && <p className="m-0 text-sm text-muted">现在用的是 <strong className="text-ink">{view.model}</strong>。要换就在下面重新选。</p>}
       {binding?.notice && <p className="m-0 text-sm text-danger" role="status">{binding.notice}</p>}
       <ModelSetup current={view ?? undefined} />
-    </div>
-  )
-}
-
-function ProjectsPage({ onClose }: { onClose: () => void }) {
-  const wb = useWb()
-  const [adding, setAdding] = useState(false)
-  const [error, setError] = useState('')
-  const projects = (wb.data?.projects ?? []).filter((p) => !p.archived_at && p.id !== 'misc')
-  async function add() {
-    if (!canPickProject()) return setAdding(true)
-    setError('')
-    try {
-      const r = await pickProject()
-      if (r) { await loadOverview(); showProject(r.projectId); onClose() }
-    } catch {
-      setError('没能添加这个文件夹，请再试一次。')
-    }
-  }
-  return (
-    <div className="grid gap-3 max-w-[560px]">
-      <div className="flex items-center gap-2">
-        <p className="m-0 text-sm text-muted flex-1">Sous 的助手只会在安全环境里使用你添加的文件夹的副本。</p>
-        <button type="button" className="btn small" onClick={() => void add()}><Icon name="plus" size={15} />添加项目</button>
-      </div>
-      {error && <p className="m-0 text-sm text-danger" role="alert">{error}</p>}
-      {projects.length === 0 ? <p className="m-0 text-sm text-muted">还没有项目。</p> : (
-        <ul className="m-0 p-0 list-none grid gap-1.5" aria-label="项目列表">
-          {projects.map((p) => (
-            <li key={p.id} className="card flex items-center gap-2 px-3.5 py-2.5 min-w-0">
-              <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium">{p.name}</span>
-              <button type="button" className="btn small ghost" onClick={() => { showProject(p.id); onClose() }}>打开</button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {adding && <SheetPageContext.Provider value={false}><ProjectEditor onClose={() => setAdding(false)} /></SheetPageContext.Provider>}
     </div>
   )
 }
@@ -268,10 +231,29 @@ function Appearance() {
   )
 }
 
+function PoolLimitForm({ pool }: { pool: BotQuotaPool }) {
+  const [limit, setLimit] = useState(String(pool.configured_limit))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  return <form className="bc-form-grid" onSubmit={async (e) => {
+    e.preventDefault()
+    if (busy) return
+    setBusy(true); setError('')
+    try { await botApi.updateQuotaPool(pool.id, { config_version: pool.config_version, configured_limit: Number(limit) }) }
+    catch (e) { setError((e as Error).message) }
+    finally { await botSession.quota(true); setBusy(false) }
+  }}>
+    <label>{pool.label}<input className="bc-field" type="number" step={1} required value={limit} onChange={(e) => setLimit(e.target.value)} /></label>
+    <button type="submit" className="bc-btn bc-primary self-start" disabled={busy || limit === '' || Number(limit) === pool.configured_limit}>保存</button>
+    {error && <p className="bc-fine" role="alert">{error}</p>}
+  </form>
+}
+
 export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
   const uiState = useUi()
   const workspace = useDirectWorkspace()
-  const tabs = allTabs
+  const pools = useBotSession().quotaPools
+  const tabs = pools.length || uiState.settings === 'quota' ? [...allTabs, { key: 'quota', text: '额度', icon: 'quota' }] : allTabs
   const phone = usePhone()
   const close = () => {
     ui.state.settings = ''
@@ -302,7 +284,7 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
     const adv = sub === 'advanced' ? (advanced.find((a) => a.key === path.adv) ?? advanced[0]).key : ''
     const body =
       key === 'model' ? (sub === 'usage' ? <Usage onClose={close} /> : sub === 'helpers' ? (workspace?.local_auto_work ? <Helpers /> : <p className="m-0 text-sm text-muted">本机助手只在 Apple Silicon Mac 的桌面版里提供。</p>) : <ModelPage />)
-      : key === 'projects' ? <ProjectsPage onClose={close} />
+      : key === 'quota' ? <div className="bc-form-grid">{pools.map((pool) => <PoolLimitForm key={`${pool.id}:${pool.config_version}`} pool={pool} />)}</div>
       : key === 'account' ? <AccountPage onLogout={onLogout} />
       : sub === 'memories' ? <Memories onClose={close} />
       : sub === 'schedules' ? <Schedules onClose={close} />
@@ -341,7 +323,7 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
       ui.emit()
     }
     return (
-      // Settings are the third tab on a phone: a grouped list that pushes each page in from the right.
+      // Settings are the fourth tab on a phone: a grouped list that pushes each page in from the right.
       // The tab bar stays on top (Shell), so there is no close button. That is why this one is not
       // modal and stays in place rather than in <body>: on a phone #root is fixed (a stacking context
       // of its own), and anything drawn in <body> would cover the tab bar.
@@ -357,7 +339,7 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
       >
         <DialogTitle className="sr-only">设置</DialogTitle>
         <div className="absolute inset-0 overflow-y-auto" aria-hidden={open ? true : undefined}>
-          <PhoneHeader title="设置" />
+          <PhoneHeader title="我" />
           <div className="grid gap-6 px-4 pb-[var(--tabbar-space)]">
             <div className="ios-group flex items-center gap-3.5 p-4">
               <img src="/icon.svg" alt="" width={56} height={56} className="rounded-[16px]" />
@@ -398,11 +380,11 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
     <Dialog open onOpenChange={(open) => { if (!open) close() }}>
       {/* Clicking outside does not close settings: only the close button and Escape do. */}
       <DialogContent
-        overlay="backdrop"
+        overlay="backdrop bc-scrim"
         dismissOnOverlay={false}
         onEscapeKeyDown={onEscape}
         onInteractOutside={(e) => e.preventDefault()}
-        className="fixed z-[31] inset-0 m-auto w-[min(980px,calc(100vw-48px))] h-[min(700px,calc(100dvh-64px))] bg-page rounded-[16px] shadow-pop overflow-hidden grid grid-cols-[208px_1fr] settings-page rise max-[760px]:m-0 max-[760px]:w-full max-[760px]:h-full max-[760px]:rounded-none max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_1fr]"
+        className="fixed z-[31] inset-0 m-auto w-[min(880px,calc(100vw-32px))] h-[min(640px,80dvh)] bg-page rounded-[14px] shadow-pop overflow-hidden grid grid-cols-[208px_1fr] settings-page rise max-[760px]:m-0 max-[760px]:w-full max-[760px]:h-full max-[760px]:rounded-none max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_1fr]"
         aria-label="设置"
       >
         <nav
@@ -432,7 +414,7 @@ export default function SettingsModal({ onLogout }: { onLogout: () => void }) {
           })}
         </nav>
         <div className="min-h-0 grid grid-rows-[auto_1fr]">
-          <header className="flex items-center gap-2.5 h-[52px] px-6 shadow-[inset_0_-1px_0_var(--line)] max-[760px]:px-4">
+          <header className="flex items-center gap-2.5 h-[var(--bar-h)] px-6 shadow-[inset_0_-1px_0_var(--line)] max-[760px]:px-4">
             <Icon name={current.icon} size={18} className="text-accent" />
             <h2 className="m-0 text-[15px] font-semibold flex-1">{current.text}</h2>
             <button className="icon-btn max-[760px]:hidden" aria-label="关闭设置" data-tip="关闭（Esc）" data-tip-pos="bottom" onClick={close}><Icon name="x" size={17} /></button>

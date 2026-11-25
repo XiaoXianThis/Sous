@@ -13,13 +13,13 @@ import { desktopPage, unlockDesktop } from './desktop-workspace'
 const decoder = new TextDecoder()
 
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, message: string) {
+  constructor(public status: number, public code: string, message: string, public details?: { candidates?: unknown }) {
     super(message)
   }
 }
 
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  let res = await workspaceJSON<{ error?: { code?: string; message?: string } }>(method, path, body)
+  let res = await workspaceJSON<{ error?: { code?: string; message?: string; candidates?: unknown } }>(method, path, body)
   if (res.status === 401 && res.json?.error?.code === 'reauth') {
     if (desktopPage()) await unlockDesktop()
     else await workspacePasskey()
@@ -27,7 +27,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   }
   if (res.status >= 300) {
     const e = res.json?.error
-    throw new ApiError(res.status, e?.code ?? 'http', e?.message ?? `HTTP ${res.status}`)
+    throw new ApiError(res.status, e?.code ?? 'http', e?.message ?? `HTTP ${res.status}`, e)
   }
   return res.json as T
 }

@@ -10,7 +10,9 @@ import { EventStream, type StreamStatus } from './stream'
 import type { HubEvent, Inbox, Mention, MessageContext, Overview, Run, Thread } from './types'
 import { notify } from './desktop-bridge'
 import { firstText } from './chat-view'
+import { conversationMuted } from './prefs'
 import { resetHelpers } from './helper-tasks'
+import { botSession } from './bot-session'
 
 /** A mutable state object plus a version subscribers watch. */
 export class Store<T extends object> {
@@ -247,27 +249,40 @@ export function onHubEvent(fn: (ev: HubEvent) => void): () => void {
 export async function startSession(onLoggedOut: () => void) {
   stream?.stop()
   stream = null
-  const [{ threads }] = await Promise.all([api.threads()])
-  chat.state.threads = sortThreads(threads)
-  if (!ui.state.current || !threads.some((t) => t.id === ui.state.current)) {
-    ui.state.current = threads[0]?.id ?? ''
+  const bot = await botSession.start()
+  if (bot) {
+    Object.assign(chat.state, emptyState(), { lastSeq: botSession.seq })
+    ui.state.current = ''
+  } else {
+    const { threads } = await api.threads()
+    chat.state.threads = sortThreads(threads)
+    if (!ui.state.current || !threads.some((t) => t.id === ui.state.current)) ui.state.current = threads[0]?.id ?? ''
+    // Establish the history cursor before opening the live stream.
+    if (ui.state.current) await openThread(ui.state.current)
   }
   chat.emit()
   ui.emit()
-  // Establish the history cursor before opening the live stream. Opening
-  // since=0 replays every stored event over the socket.
-  if (ui.state.current) await openThread(ui.state.current)
   const feed = liveFeed()
+  let wasOffline = false
   stream = new EventStream(
-    () => chat.state.lastSeq,
+    () => bot ? botSession.seq : chat.state.lastSeq,
     (ev) => {
+      if (bot) {
+        botSession.event(ev)
+        if (ev.type.startsWith('bot.')) {
+          for (const fn of hubListeners) fn(ev)
+          return
+        }
+      }
       feed(ev)
       for (const fn of hubListeners) fn(ev)
-      if (applyEvent(chat.state, ev)) maybeNotify(ev)
+      if (applyEvent(chat.state, ev) && !bot) maybeNotify(ev)
       chat.emit()
       wb.emit()
     },
     (s) => {
+      if (bot && s === 'offline') { wasOffline = true; botSession.disconnected() }
+      if (bot && s === 'online' && wasOffline) { wasOffline = false; botSession.reconnected() }
       ui.state.status = s
       ui.emit()
     },
@@ -297,6 +312,7 @@ function liveFeed() {
 export function stopSession() {
   stream?.stop()
   stream = null
+  botSession.reset()
   Object.assign(chat.state, emptyState())
   ui.state.loaded = {}
   ui.state.current = ''
@@ -316,6 +332,7 @@ export function stopSession() {
 
 /** Shows a thread: a general one in the chat column, a project chat in its project's dialog. */
 export async function openThread(id: string) {
+  if (botSession.state.enabled) return
   let t = chat.state.threads.find((x) => x.id === id)
   if (!t) {
     try {
@@ -345,6 +362,7 @@ function addThread(t: Thread) {
 const loadingThreads = new Map<string, Promise<void>>()
 
 export function loadThread(id: string): Promise<void> {
+  if (botSession.state.enabled) return Promise.resolve()
   const pending = loadingThreads.get(id)
   if (pending) return pending
   const loading = loadThreadHistory(id).finally(() => loadingThreads.delete(id))
@@ -414,6 +432,7 @@ export async function send(content: string, attachments?: string[], mentions?: M
 
 /** Shows a topic in the chat column: its thread, expanded. */
 export async function openTopic(id: string) {
+  if (botSession.state.enabled) return
   let thread = ''
   for (const [tid, msgs] of Object.entries(chat.state.messages)) {
     if (msgs.some((m) => m.topic_id === id)) thread = tid
@@ -477,6 +496,7 @@ export async function newProjectThread(projectId: string, title: string) {
 
 /** Sends in a project's chat, creating it on the first message. */
 export async function sendToProject(projectId: string, title: string, content: string, context?: MessageContext, attachments?: string[], mentions?: Mention[], topicId = '', noteIds?: string[]): Promise<string> {
+  if (!ui.state.projectThread[projectId]) await loadProjectThreads(projectId)
   let id = ui.state.projectThread[projectId]
   if (!id) id = (await newProjectThread(projectId, title)).id
   const ctx = withMentions(context, mentions)
@@ -486,6 +506,9 @@ export async function sendToProject(projectId: string, title: string, content: s
 
 /** A system notification for a notice or a question (design §2.7); plain replies only count as unread. */
 function maybeNotify(ev: HubEvent) {
+  const project = chat.state.threads.find((t) => t.id === ev.thread_id)?.project_id
+    ?? wb.state.data?.tasks.find((t) => t.id === ev.task_id)?.project_id
+  if (conversationMuted(project === 'misc' ? '' : project)) return
   if (ev.type === 'approval.requested' && ev.payload?.review !== 'ai') {
     notify('ask', 'Sous 需要你审批', ev.payload?.title ?? '', ev.id)
     return
@@ -495,10 +518,7 @@ function maybeNotify(ev: HubEvent) {
   if (kind !== 'notice' && kind !== 'ask') return
   const body = firstText(ev.payload.content ?? '') || (kind === 'ask' ? '有件事需要你决定' : '有新消息')
   notify(kind, kind === 'ask' ? 'Sous 想问你' : 'Sous', body, ev.id, () => {
-    if (ev.thread_id) void openThread(ev.thread_id)
-    ui.state.chatOpen = true
-    ui.state.tab = 'chat'
-    ui.emit()
+    if (ev.thread_id) void followHash(`#thread=${encodeURIComponent(ev.thread_id)}`).catch(() => {})
   })
 }
 /** Answers an ask card: a user message with that text, pointing at the question. */
@@ -535,6 +555,11 @@ export async function followHash(hash: string) {
   ui.state.newTask = ''
   ui.emit()
   const r = parseRoute(hash)
+  if (botSession.state.enabled && (r.topic || r.thread)) {
+    go(home)
+    return
+  }
+  if (r.view === 'conversation' && !botSession.state.enabled) { go(home); return }
   if (r.topic) {
     await openTopic(r.topic)
     ui.state.chatOpen = true
@@ -545,18 +570,14 @@ export async function followHash(hash: string) {
   }
   if (r.thread) {
     await openThread(r.thread)
-    if (!chat.state.threads.find((t) => t.id === r.thread)?.project_id) {
-      ui.state.chatOpen = true
-      ui.state.tab = 'chat'
-    }
+    const thread = chat.state.threads.find((t) => t.id === r.thread)
+    if (thread && !thread.project_id) ui.state.route = { view: 'supervisor', id: '' }
     ui.emit()
     history.replaceState(null, '', routeHash(ui.state.route))
     return
   }
   const wasSheet = ui.state.route.view === 'task' || ui.state.route.view === 'project'
   ui.state.route = { view: r.view, id: r.id }
-  if (r.view === 'system' && typeof matchMedia !== 'undefined' && matchMedia('(max-width: 760px)').matches) ui.state.settings = 'system'
-  // The workbench is always the page; inbox is just its attention filter.
   ui.state.tab = 'work'
   ui.emit()
   if (wasSheet && r.view !== 'task' && r.view !== 'project') restoreSheetFocus()
