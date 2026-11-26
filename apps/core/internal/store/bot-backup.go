@@ -18,6 +18,8 @@ const (
 	botMessagingSchemaVersion     = 33
 	botMergeApprovalSchemaVersion = 34
 	botBlockedWorkSchemaVersion   = 35
+	botAgentProgressSchemaVersion = 36
+	botReviewInputSchemaVersion   = 37
 )
 
 // backupBeforeBotMigration uses the first gate crossed, so a workspace
@@ -25,10 +27,10 @@ const (
 // It runs outside the migration transaction under the Hub's workspace lock.
 func (s *Store) backupBeforeBotMigration(ctx context.Context, path string) error {
 	v, err := backupVersion(ctx, s.db)
-	if err != nil || v <= 0 || v >= botBlockedWorkSchemaVersion {
+	if err != nil || v <= 0 || v >= botReviewInputSchemaVersion {
 		return err
 	}
-	gate := botBlockedWorkSchemaVersion
+	gate := botReviewInputSchemaVersion
 	if v < botSchemaVersion {
 		gate = botSchemaVersion
 	} else if v < botAgentsSchemaVersion {
@@ -39,6 +41,10 @@ func (s *Store) backupBeforeBotMigration(ctx context.Context, path string) error
 		gate = botMessagingSchemaVersion
 	} else if v < botMergeApprovalSchemaVersion {
 		gate = botMergeApprovalSchemaVersion
+	} else if v < botBlockedWorkSchemaVersion {
+		gate = botBlockedWorkSchemaVersion
+	} else if v < botAgentProgressSchemaVersion {
+		gate = botAgentProgressSchemaVersion
 	}
 	if err := s.backupBotSchema(ctx, path, v, gate); err != nil {
 		return fmt.Errorf("pre-v%d backup: %w", gate, err)

@@ -169,6 +169,20 @@ describe('Bot chat composer and message location', () => {
     content: () => null,
   }
 
+  it('prefills a resend draft once and waits for explicit submission', async () => {
+    const consume = vi.fn()
+    const resendDraft = { text: '尚未确认送达的正文', consume }
+    await render(undefined, { ...botView, resendDraft })
+    expect(box().value).toBe(resendDraft.text)
+    expect(consume).toHaveBeenCalledTimes(1)
+    expect(sent).toHaveLength(0)
+    await render(undefined, { ...botView, resendDraft })
+    expect(box().value).toBe(resendDraft.text)
+    expect(consume).toHaveBeenCalledTimes(1)
+    await key('Enter')
+    expect(sent).toEqual([{ text: resendDraft.text, mentions: [] }])
+  })
+
   it('uses Bot candidates instead of legacy projects for a typed recipient', async () => {
     setProjects([project('legacy', '旧项目')])
     await render(undefined, { ...botView, recipients: { open: false, ambiguous: false, setOpen: vi.fn(), rows: [], mentions: [

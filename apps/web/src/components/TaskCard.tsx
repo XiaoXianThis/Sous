@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 // One helper task in the chat (design §6.1): a card updated in place, with
 // details, the changes and the actions its state allows.
 import { useEffect, useState } from 'react'
@@ -13,9 +14,10 @@ import Icon from './Icon'
 import Markdown from './Markdown'
 import { Clamp } from './Message'
 
-const confirmFirst: Partial<Record<HelperAction, string>> = {
-  discard: '丢弃后这次成果就没有了，确定吗？',
-  undo: '撤销后项目里的文件会恢复成合并前的样子，确定吗？',
+const confirmFirst: Partial<Record<HelperAction, [string, string, string]>> = {
+  discard: ['丢弃这次成果？', '丢弃后这次成果就没有了。', '丢弃'],
+  undo: ['撤销合并？', '撤销后项目里的文件会恢复成合并前的样子。', '撤销合并'],
+  cancel: ['叫停这个任务？', 'Sous 会停下并清理安全环境。', '叫停'],
 }
 
 /** Ticks once a minute so the elapsed time keeps up while a task runs. */
@@ -46,7 +48,12 @@ export default function TaskCard({ id, report }: { id: string; report?: Message 
 
   async function act(a: HelperAction) {
     const ask = confirmFirst[a]
-    if (ask && typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(ask)) return
+    if (ask) {
+      confirmAction(...ask, async () => {
+        try { await actOnHelper(id, a) } catch (e) { throw new Error(actionError(e, a)) }
+      })
+      return
+    }
     setBusy(a)
     setError('')
     try {

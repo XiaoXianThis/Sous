@@ -420,15 +420,24 @@ func (r *Router) appendAgentReport(ctx context.Context, w *store.Writer, db Agen
 			return "", ErrDenied
 		}
 	}
-	var body strings.Builder
-	body.WriteString(args.Summary)
+	summary, diagnostics := SplitHelperOutput(args.Summary)
+	body := []string{summary}
+	logs := []string{diagnostics}
 	for _, part := range []struct{ label, text string }{{"改动（自述）", args.Changed}, {"验证（自述）", args.Verified}, {"下一步（自述）", args.Next}} {
-		if part.text != "" {
-			body.WriteString("\n\n" + part.label + "：\n" + part.text)
+		text, log := SplitHelperOutput(part.text)
+		if text != "" {
+			body = append(body, part.label+"：\n"+text)
+		}
+		if log != "" {
+			logs = append(logs, log)
 		}
 	}
-	out, err := appendMessage(ctx, w, now, c, agent, event.MessagePayload{Content: body.String()}, event.BotMessageRoutedPayload{
+	if err := appendAgentRunLog(ctx, w, a, now, strings.TrimSpace(strings.Join(logs, "\n"))); err != nil {
+		return "", err
+	}
+	out, err := appendMessage(ctx, w, now, c, agent, event.MessagePayload{Content: strings.TrimSpace(strings.Join(body, "\n\n"))}, event.BotMessageRoutedPayload{
 		MessageID: ids.New(), Kind: string(KindReport), Routes: routes, Refs: args.Refs, ReplyToID: args.ReplyToID,
+		Flags: encodeFlags(MessageFlags{Summary: MessageSummary(summary)}),
 	})
 	if err != nil || args.ReplyToID == "" {
 		return out.MessageID, err

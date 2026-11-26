@@ -26,7 +26,7 @@ const freshState = () => ({
 })
 
 const distinct = <T extends { id: string }>(items: T[]) => [...new Map(items.map((item) => [item.id, item])).values()]
-const receiptStates = ['sending', 'delivered', 'read', 'replied']
+const receiptStates = ['sending', 'undelivered', 'delivered', 'read', 'replied']
 
 function withReceipt(message: BotMessage, receipt: BotReceipt): BotMessage {
   const previous = message.receipts.find((r) => r.recipient === receipt.recipient)

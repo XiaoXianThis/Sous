@@ -55,7 +55,7 @@ func TestBotBlockedWorkV35PreservesTodosAndSchemaObjects(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := t.Context()
-	if v, err := backupVersion(ctx, st.db); err != nil || v != botBlockedWorkSchemaVersion || st.BotAgentsEnabled() {
+	if v, err := backupVersion(ctx, st.db); err != nil || v != int64(len(migrations)) || st.BotAgentsEnabled() {
 		t.Fatalf("upgrade version or opt-in: %d %v", v, err)
 	}
 	paths := v35TodoBackups(t, path)

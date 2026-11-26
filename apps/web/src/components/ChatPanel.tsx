@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../lib/api'
 import { chat, loadThread, markSeen, sendToProject, useChat, useUi, useWb, withMentions } from '../lib/app'
@@ -5,7 +6,8 @@ import { inThread, isSupervisor, useConversationSeen, type Conversation, type To
 import { botApi, type BotAgent, type BotCandidate, type BotDelivery, type BotMessage as RemoteMessage } from '../lib/bot-api'
 import { defaultDelivery, deliveryModes, runningRecipient, workStatus, writableAgent } from '../lib/bot-work-view'
 import { TaskPhase, WorkWarning } from './BotWorkParts'
-import { botResultTaskId } from '../lib/bot-result'
+import { botResultTaskId, latestTaskReport, taskAnchors, taskFollowUp, taskOf, withoutShownHandoffNotes, withoutShownReviewReports } from '../lib/bot-result'
+import Fold from './Fold'
 import { botSession, useBotSession } from '../lib/bot-session'
 import { BotTimelineMessage, isBotTimelineRow, toTimelineMessage } from './BotTimelineMessage'
 import { firstText, latestReport } from '../lib/chat-view'
@@ -21,7 +23,7 @@ import ApprovalCard from './ApprovalCard'
 import AutoProjectStatus from './AutoProjectStatus'
 import { helperLabel, type TeamTask } from '../lib/bot-scene'
 import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, ResultFileCount, Ring } from './BotParts'
-import ChatView from './ChatView'
+import ChatView, { type RecipientRow } from './ChatView'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import MeetingView from './MeetingView'
@@ -33,6 +35,8 @@ interface Props {
   tasks: TeamTask[]
   onJump?: (conversation: string, message: string) => void
   onAccess?: (id: string) => void
+  onResend?: (id: string, text: string) => void
+  resendDraft?: { text: string; consume: () => void }
   limit?: number
   running?: number
   teamOpen: boolean
@@ -79,8 +83,9 @@ export default function ChatPanel(props: Props) {
   const remoteId = remote?.id ?? ''
   const page = bots.messages[remoteId]
   const live = bots.live[remoteId]
-  const stored = page?.messages ?? []
   const todoByMessage = new Map(todos.flatMap(({ remote: todo }) => todo?.message_id ? [[todo.message_id, todo] as const] : []))
+  const stored = withoutShownReviewReports(withoutShownHandoffNotes(page?.messages ?? []), [...todoByMessage.values()])
+  const notes = new Map((page?.messages ?? []).map((m) => [m.id, m.body]))
   const resultsBot = remote && stored.some((m) => botResultTaskId(m, todoByMessage.get(m.id))) ? remote.bot_id : undefined
   const resultItems = resultsBot ? bots.teamsWithResults[resultsBot]?.items ?? [] : []
   const timelineItems = stored.map(toTimelineMessage)
@@ -93,6 +98,8 @@ export default function ChatPanel(props: Props) {
   const [recipient, setRecipient] = useState<BotCandidate>()
   const [agentTarget, setAgentTarget] = useState<{ id: string; name: string }>()
   const [recipientOpen, setRecipientOpen] = useState(false)
+  const [resendToCurrent, setResendToCurrent] = useState(!!props.resendDraft)
+  useEffect(() => { if (props.resendDraft) setResendToCurrent(true) }, [props.resendDraft])
   const agentThread = remote?.kind === 'agent'
   const threadAgent = agentThread ? detail?.agent ?? detail?.conversation.agent : undefined
   const agentOf = (task: TeamTask): BotAgent | undefined => task.agentId && task.conversationId ? {
@@ -172,7 +179,7 @@ export default function ChatPanel(props: Props) {
     const picked = mentions.find((m) => text === `@${m.name}` || (text.startsWith(`@${m.name}`) && /\s/u.test(text[`@${m.name}`.length] ?? '')))
     const selected = picked && bots.conversations.find((row) => row.project_id === picked.project_id)
     const to = agent ? `agent:${agent.id}` : replyTo ? `bot:${remote!.bot_id}` : recipient ? `bot:${recipient.bot_id}` :
-      canRoute && text.startsWith('@') ? (selected ? `bot:${selected.bot_id}` : undefined) : `bot:${remote!.bot_id}`
+      canRoute && !resendToCurrent && text.startsWith('@') ? (selected ? `bot:${selected.bot_id}` : undefined) : `bot:${remote!.bot_id}`
     const signature = JSON.stringify([text, attachments, to, replyTo?.id, delivery])
     const key = retry.current.get(signature) ?? crypto.randomUUID()
     retry.current.set(signature, key)
@@ -181,7 +188,7 @@ export default function ChatPanel(props: Props) {
       await botSession.send(remoteId, { client_message_id: key, body: text, to, attachment_ids: agent ? undefined : attachments,
         attachmentViews: agent ? undefined : files, reply_to_id: replyTo?.id, delivery })
       retry.current.delete(signature)
-      if (!replyTo) { setRecipient(undefined); setCandidates([]); setRecipientOpen(false) }
+      if (!replyTo) { setResendToCurrent(false); setRecipient(undefined); setCandidates([]); setRecipientOpen(false) }
     } catch (e) {
       if (agent && e instanceof ApiError && (e.status === 404 || e.status === 409 || e.code === 'unsupported_delivery')) {
         if (agentThread) void botSession.detail(remoteId, true).catch(() => {})
@@ -219,6 +226,23 @@ export default function ChatPanel(props: Props) {
     catch (e) { setError((e as Error).message) }
   }
 
+  const [stopping, setStopping] = useState(false)
+  // The server rechecks ownership and the blocked gate; this only records the stop.
+  async function stopAgent() {
+    const id = threadAgent?.delegation_id
+    if (!threadAgent?.can_stop || !id || stopping) return
+    confirmAction('叫停这个任务？', '助手会停下这一轮，已有的改动保留在副本里，不会合并。', '叫停', async () => {
+      const signature = JSON.stringify(['stop', id])
+      const key = retry.current.get(signature) ?? crypto.randomUUID()
+      retry.current.set(signature, key)
+      setError(''); setStopping(true)
+      try {
+        await botSession.send(remoteId, { client_message_id: key, body: '叫停', to: `agent:${threadAgent.id}`, kind: 'stop', delegation_id: id })
+        retry.current.delete(signature)
+      } finally { setStopping(false); void botSession.detail(remoteId, true).catch(() => {}) }
+    })
+  }
+
   const results = remote ? (search ? searchResults.map(toTimelineMessage) : []) : (search ? messages.filter((m) => m.content.toLocaleLowerCase().includes(search.toLocaleLowerCase()) && m.kind !== 'silent' && m.kind !== 'step') : [])
   const count = remote ? !supervisor && limit !== undefined && limit > 0 ? `◐ ${running ?? c.running}/${limit}` : ''
     : limit === undefined ? c.running || '' : `${c.running}/${limit}`
@@ -234,7 +258,8 @@ export default function ChatPanel(props: Props) {
         <span className="bc-pill"><TaskPhase task={threadStatus} deadline={askDeadline} /></span>}
     </div>
     <div className="bc-chat-actions"><IconButton icon="panel" label="团队栏" className="bc-phone-only" onClick={onTeam} />
-      {resultId && <IconButton icon="file" label="文件" onClick={() => onResult(resultId)} />}</div>
+      {resultId && <IconButton icon="file" label="文件" onClick={() => onResult(resultId)} />}
+      {threadAgent?.can_stop && threadAgent.delegation_id && <IconButton icon="stop" label="叫停" onClick={() => void stopAgent()} disabled={stopping} />}</div>
   </header> : <header className="bc-bar bc-chat-header">
     <IconButton icon="previous" label={backLabel} className="bc-phone-only" data-back onClick={onBack} />
     <button type="button" className="bc-chat-title bc-grow" onClick={onProfile} aria-label={`${c.name}资料`}>
@@ -291,6 +316,22 @@ export default function ChatPanel(props: Props) {
     const name = helperLabel(task)
     return { id: `agent:${agent.id}`, name, helper: task.helper, choose: () => { setAgentTarget({ id: agent.id, name }); setRecipient(undefined) } }
   })
+  function resendRows(message: RemoteMessage): RecipientRow[] {
+    const resend = props.onResend
+    if (!resend) return []
+    const botsToPick = bots.conversations.flatMap(row => {
+      if (row.kind !== 'main' || row.archived || row.read_only || message.to.includes(`bot:${row.bot_id}`)) return []
+      const bot = bots.bots[row.bot_id]
+      if (bot?.archived_at) return []
+      return [{ ...recipientDetails({ project_id: row.project_id ?? '', bot_id: row.bot_id, conversation_id: row.id, name: bot?.name ?? row.title }),
+        supervisor: bot?.kind === 'supervisor', choose: () => resend(row.id, message.body) }]
+    })
+    return [...botsToPick, ...tasks.flatMap(task => {
+      const agent = agentOf(task), id = task.conversationId
+      if (!id || !agent || !writableAgent(agent) || message.to.includes(`agent:${agent.id}`)) return []
+      return [{ id: `agent:${agent.id}`, name: helperLabel(task), helper: task.helper, choose: () => resend(id, message.body) }]
+    })]
+  }
   const recipientName = agentThread ? teamItem ? helperLabel(teamItem) : c.name : agentTarget?.name ?? recipient?.name ?? c.name
   const recipientTrigger = { 'data-recipient-trigger': '', 'aria-haspopup': 'dialog' as const, 'aria-expanded': recipientOpen,
     onClick: () => setRecipientOpen((open) => !open) }
@@ -303,6 +344,7 @@ export default function ChatPanel(props: Props) {
   </>
   if (!remote && ui.meeting) return <div className="bc-chat"><MeetingView /></div>
   const source = new Map(stored.map((m) => [m.id, m]))
+  const anchors = taskAnchors(stored)
   const partMarkers = new Map<number, string[]>()
   for (const part of page?.parts ?? []) {
     const seq = part.kind === 'compacted' ? part.covers_up_to : part.first_seq
@@ -327,7 +369,7 @@ export default function ChatPanel(props: Props) {
     bot={{ header: heading, recipient: remote ? agentThread ? <span className="bc-pill">对 {recipientName}</span>
       : <button type="button" className="bc-pill bc-ell" {...recipientTrigger}>对 {recipientName}</button> : targets(),
       mention: remote ? ((canRoute || agentRows.length > 0) && <button type="button" className="bc-icon-btn" aria-label="选择收件人" {...recipientTrigger}>@</button>) : targets(true),
-      messages, threadIds: c.threads.map((t) => t.id), locate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
+      resendDraft: props.resendDraft, messages, threadIds: c.threads.map((t) => t.id), locate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
       recipients: remote && !agentThread ? { open: recipientOpen, setOpen: setRecipientOpen, ambiguous: candidates.length > 0,
         mentions: [...available.map(recipientDetails), ...agentRows],
         rows: [ ...(candidates.length ? [] : [{ id: remote.bot_id, name: c.name, avatar: c.bot?.avatar, supervisor, choose: () => { setRecipient(undefined); setAgentTarget(undefined) } }, ...agentRows]),
@@ -346,7 +388,7 @@ export default function ChatPanel(props: Props) {
         {(readOnly || agentThread) && error && <p className="bc-fine" role="alert">{error}</p>}
         {!page?.around && remote.kind === 'main' && warnings.filter((warning) => !warning.anchor_message_id).map((warning) =>
           <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}
-        {!page?.around && remote.kind === 'main' && tasks.filter((task) => !stored.some((m) => m.kind === 'report' && m.about.some((a) => a.type === 'task' && a.id === task.id))).map((task) =>
+        {!page?.around && remote.kind === 'main' && tasks.filter((task) => !anchors.has(task.id)).map((task) =>
           <HelperStrip key={task.id} task={task} onTask={onTask} disabled={!task.conversationId} remote
             deadline={todos.find((t) => t.remote?.kind === 'ask' && t.remote.conversation_id === task.conversationId)?.remote?.deadline} />)}
       </> : extras,
@@ -355,9 +397,16 @@ export default function ChatPanel(props: Props) {
           const m = source.get(item.message.id)
           const prior = previous?.kind === 'message' ? source.get(previous.message.id) : undefined
           const todo = m && todoByMessage.get(m.id)
-          const taskId = botResultTaskId(m, todo)
+          const followUp = taskFollowUp(m, anchors)
+          const anchoredTask = m?.kind === 'delegate' && !followUp ? taskOf(m) : undefined
+          const followUpTaskId = followUp ? taskOf(m) : undefined
+          const taskId = botResultTaskId(m, todo) ?? anchoredTask ?? followUpTaskId
+          const followUpTodo = followUpTaskId ? todos.find(({ remote: t }) =>
+            (t?.kind === 'blocked_work' && t.source_id === followUpTaskId) ||
+            (t?.kind === 'blocked_change' && t.action?.type === 'review_change' && t.action.object_id === followUpTaskId),
+          )?.remote : undefined
           const grouped = !!prior && prior.from === (m?.from ?? live?.from) && prior.legacy === (m?.legacy ?? false) &&
-            isBotTimelineRow(prior, todoByMessage.get(prior.id)) && (!m || (isBotTimelineRow(m, todo) && !partMarkers.has(m.seq) && !m.handoff?.by))
+            isBotTimelineRow(prior, todoByMessage.get(prior.id), taskFollowUp(prior, anchors)) && (!m || (isBotTimelineRow(m, todo, followUp) && !partMarkers.has(m.seq) && !m.handoff?.by))
           return <>
             {m && partMarkers.get(m.seq)?.map((label) => <EventLine key={label}>{label}</EventLine>)}
             <BotTimelineMessage key={item.message.id} message={item.message} remote={m} sender={bots.bots[m?.from.slice(4) ?? live?.from.slice(4) ?? ''] ?? c.bot}
@@ -365,7 +414,14 @@ export default function ChatPanel(props: Props) {
               answer={m && stored.find((r) => r.from === 'user' && r.reply_to_id === m.id)?.body}
               readOnly={readOnly || (agentThread && !writableAgent(threadAgent))} todo={todo} stopped={m && bots.stoppedAsks[remoteId]?.has(m.id)}
               result={taskId ? resultItems.find((item) => item.task_id === taskId) : undefined}
+              task={anchoredTask ? tasks.find((t) => t.id === anchoredTask) : undefined}
+              report={anchoredTask ? latestTaskReport(stored, anchoredTask) : undefined}
+              followUp={followUp} onLocate={onLocate}
+              followUpTask={followUpTaskId ? tasks.find((t) => t.id === followUpTaskId) : undefined}
+              followUpTodo={followUpTodo}
+              note={m?.note_id ? notes.get(m.note_id) : undefined}
               warnings={warnings} onReply={m ? (text) => sendRemote(text, [], [], undefined, m) : undefined} onPlan={onPlan} onApprove={approve}
+              resendRows={m?.receipts.some(r => r.state === 'undelivered' && r.reason === 'stopped') ? resendRows(m) : undefined}
               onJump={onJump} supervisorMain={supervisorMain} onResult={onResult} onAccess={onAccess} />
             {m && warnings.filter((warning) => warning.anchor_message_id === m.id).map((warning) => <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}
           </>
@@ -381,7 +437,7 @@ export default function ChatPanel(props: Props) {
             {finished && <BotMessageRow name={c.name} supervisor={supervisor}><article className="bc-card bc-message-card">
               <strong className="bc-inline"><Icon name="report-solid" size={16} />{t.title}</strong>
               {t.changes !== undefined && <ResultFileCount count={t.changes} />}
-              {t.summary && <div className="line-clamp-2"><Markdown text={t.summary} /></div>}
+              {t.summary && <Fold text={t.summary} />}
               <div className="bc-actions"><span className="bc-grow">{t.state === 'merged' && <span className="bc-pill">已合并</span>}</span><button type="button" className="bc-btn" onClick={() => onResult(t.id)}>详情</button></div>
             </article></BotMessageRow>}
           </div>

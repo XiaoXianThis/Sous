@@ -101,7 +101,12 @@ func agentEnv(a guestwork.Agent, r *guestwork.AgentRun, relayURL, relayToken str
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
+		catalog := filepath.Join(dir, "models.json")
+		if err := writeCodexCatalog(catalog, model); err != nil {
+			return nil, err
+		}
 		cfg := `model = "` + model + `"
+model_catalog_json = ` + fmt.Sprintf("%q", catalog) + `
 model_provider = "sous"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
@@ -147,10 +152,32 @@ inherit = "core"
 	return env, nil
 }
 
-func agentPrompt(goal, cwd string) string {
-	return goal + `
+// writeCodexCatalog declares the relay's actual model slug instead of relying
+// on Codex's unknown-model fallback. Match the pinned Codex ModelsResponse
+// schema and keep its generic tool capabilities for the custom provider.
+func writeCodexCatalog(path, model string) error {
+	catalog := map[string]any{"models": []map[string]any{{
+		"slug": model, "display_name": model, "visibility": "list", "supported_in_api": true, "priority": 99,
+		"supported_reasoning_levels": []string{}, "shell_type": "unified_exec",
+		"default_reasoning_summary": "auto", "support_verbosity": false, "include_apps_usage_instructions": false,
+		"context_window": 272000, "max_context_window": 272000,
+		"truncation_policy": map[string]any{"mode": "bytes", "limit": 10000}, "experimental_supported_tools": []string{},
+		"base_instructions": "You are a coding agent working with the user in a shared workspace. Follow the task instructions, verify your work, and report the result accurately.",
+	}}}
+	raw, err := json.Marshal(catalog)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0o600)
+}
 
-How to work:
+func agentPrompt(goal, cwd string) string {
+	return goal + "\n\n" + workInstructions(cwd)
+}
+
+// workInstructions is shared by run mode and the session launch turn.
+func workInstructions(cwd string) string {
+	return `How to work:
 - The project is in ` + cwd + `. You have internet access for installing dependencies and reading documentation. You have no root access; install tools in the project or your home directory.
 - Make the change, install what you need, and run the project's tests or the stated acceptance checks yourself.
 - Do not push, publish or deploy anything. Sous collects the changed files when you finish.

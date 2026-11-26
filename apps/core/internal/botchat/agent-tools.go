@@ -3,6 +3,7 @@ package botchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -86,6 +87,7 @@ func p3ToolSpecs(role Role, mode TurnMode, enabled bool, profile AgentToolProfil
 		case "stop":
 			spec.Description = "叫停自己委派的子 agent，不撤回已产生的成果。"
 		}
+		spec.Description += " task_id（团队摘要中的任务 ID）或 delegation_id 二选一。"
 		specs = append(specs, spec)
 	}
 	return specs
@@ -117,17 +119,34 @@ func (r *Router) RouteAgentControlTool(ctx context.Context, w *store.Writer, tur
 	// gate before parsing the full tool schema. No argument supplies a profile.
 	var target struct {
 		DelegationID string `json:"delegation_id"`
+		TaskID       string `json:"task_id"`
 	}
-	if len(raw) > maxToolBytes || json.Unmarshal(raw, &target) != nil || !validID(target.DelegationID) {
+	if len(raw) > maxToolBytes || json.Unmarshal(raw, &target) != nil ||
+		(target.DelegationID == "" && target.TaskID == "") || target.DelegationID != "" && target.TaskID != "" ||
+		target.DelegationID != "" && !validID(target.DelegationID) || target.TaskID != "" && !validID(target.TaskID) {
 		return out, ErrInvalid
 	}
 	db, err := r.agentLedger(w)
 	if err != nil {
 		return out, err
 	}
+	if target.TaskID != "" {
+		a, err := db.AgentForTask(target.TaskID)
+		if errors.Is(err, store.ErrNotFound) {
+			return out, RefuseTool(RefusalControlTargetNotFound, ErrDenied)
+		}
+		if err != nil {
+			return out, err
+		}
+		target.DelegationID = a.DelegationID
+	}
 	a, err := db.AgentForDelegation(target.DelegationID)
-	if err != nil || a.BotID != turn.BotID || a.ProjectID != turn.ProjectID || a.DelegationID != target.DelegationID {
-		return out, ErrDenied
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return out, err
+	}
+	if err != nil || a.BotID != turn.BotID || a.ProjectID != turn.ProjectID || a.DelegationID != target.DelegationID ||
+		target.TaskID != "" && a.TaskID != target.TaskID {
+		return out, RefuseTool(RefusalControlTargetNotFound, ErrDenied)
 	}
 	profile := AgentToolProfile{HelperID: a.HelperID, Version: a.AdapterVersion}
 	switch a.Pool.Source {

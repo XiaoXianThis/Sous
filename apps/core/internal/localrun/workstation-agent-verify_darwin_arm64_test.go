@@ -103,6 +103,15 @@ func TestLiveProspectiveTreeVerification(t *testing.T) {
 		t.Fatalf("failed command did not produce a bound failure: %+v, %v", r, err)
 	}
 
+	// The image ships Go, so a Go acceptance command runs offline in the Guest.
+	spec.Agent = "verifygo"
+	policy.Command = `set -eu; export GOTOOLCHAIN=local GOFLAGS=-mod=mod GOCACHE="$(mktemp -d)"; m="$(mktemp -d)"; cd "$m"; go version | grep -q 'go1.27.4 linux/arm64'; printf 'module probe\n\ngo 1.27\n' >go.mod; printf 'package probe\n\nimport "testing"\n\nfunc TestProbe(t *testing.T) {}\n' >probe_test.go; go test ./...`
+	policy.Timeout = time.Minute
+	r, err = w.VerifyAgentTree(ctx, spec, tree, policy)
+	if err != nil || r.Binding != policy.Binding(tree) || r.ExitCode != 0 {
+		t.Fatalf("go test did not run in the Guest: %+v, %v", r, err)
+	}
+
 	// Leave a live verification scope as if the host lost its runner before
 	// drain. Startup must connect to the original Guest and reap that scope.
 	spec.Agent, spec.Mode = "verifyinterrupted", agentCopyVerify

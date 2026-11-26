@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { runStatusText as runStatus } from '../lib/status'
@@ -142,9 +143,11 @@ export default function TaskDetail({ id, onClose, onOpenTask, onOpenThread, proj
     })
   }
 
-  async function cancel() {
-    if (!confirm('取消这个任务？正在执行的 Run 会被停止，未完成的子任务也会一起取消。')) return
-    await act(() => api.cancelTask(id))
+  function cancel() {
+    confirmAction('取消这个任务？', '正在执行的 Run 会被停止，未完成的子任务也会一起取消。', '叫停', async () => {
+      await api.cancelTask(id)
+      await load()
+    })
   }
 
   const nodeName = (nid: string) => nodes.find((n) => n.id === nid)?.name ?? '未知机器'

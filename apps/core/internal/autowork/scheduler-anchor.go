@@ -14,6 +14,7 @@ import (
 type startupInterruption struct {
 	TaskID, AgentID string
 	Seq             int64 // first durable unresolved interruption, zero if missing
+	Idle            bool  // fenced between turns; see StartupInterruption.Idle
 }
 
 type agentAnchorHooks struct {
@@ -168,7 +169,11 @@ func (s *Service) reconcileStartupAnchors(ctx context.Context) error {
 					return err
 				}
 			}
-			if err := s.persistBlockedAgentWork(ctx, w, j, "recovery_evidence_incomplete"); err != nil {
+			reason := "recovery_evidence_incomplete"
+			if i.Idle && i.Seq == 0 {
+				reason = store.BlockedWorkSessionEndedIdle
+			}
+			if err := s.persistBlockedAgentWork(ctx, w, j, reason); err != nil {
 				return err
 			}
 		}

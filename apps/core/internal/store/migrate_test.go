@@ -43,6 +43,34 @@ func TestUpgradeFromSchema1(t *testing.T) {
 	}
 }
 
+func TestTopicProjectBackfill(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`INSERT INTO threads(id,title,kind,project_id,created_at,updated_at) VALUES
+	 ('lead','Lead','project','',1,1),('bound','Bound','project','bound-project',1,1),('misc-thread','Misc','main','',1,1);
+	 INSERT INTO bots(id,kind,project_id,name,perms,created_at,updated_at) VALUES ('lead-bot','lead','lead-project','Lead','{}',1,1);
+	 INSERT INTO conversations(id,kind,bot_id,thread_id,created_at,updated_at) VALUES ('conv','main','lead-bot','lead',1,1);
+	 INSERT INTO topics(id,thread_id,project_id,title,status,first_seq,created_at,updated_at) VALUES
+	 ('lead-topic','lead','','Lead topic','open',1,1,1), ('bound-topic','bound','','Bound topic','open',2,1,1),
+	 ('existing','lead','existing-project','Existing topic','open',3,1,1), ('unknown','misc-thread','','Unknown','open',4,1,1);`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := s.db.Exec(migrations[37]); err != nil {
+			t.Fatal(err)
+		}
+		for id, want := range map[string]string{"lead-topic": "lead-project", "bound-topic": "bound-project", "existing": "existing-project", "unknown": ""} {
+			var got string
+			if err := s.db.QueryRow(`SELECT project_id FROM topics WHERE id=?`, id).Scan(&got); err != nil || got != want {
+				t.Fatalf("%s project_id = %q, want %q (%v)", id, got, want, err)
+			}
+		}
+	}
+}
+
 func TestUpgradeFailureRollsBackTheWholeCandidateSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.db")
 	db, err := sql.Open("sqlite", path)

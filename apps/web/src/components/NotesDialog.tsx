@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { openTopic, ui, useChat, useWb } from '../lib/app'
@@ -261,7 +262,7 @@ export default function NotesDialog({ onMessage }: { onMessage: (conversation: s
                       aria-label="删除"
                       data-tip="删除"
                       onClick={() => {
-                        if (window.confirm('删除这条笔记？删除后不能恢复。')) void api.deleteNote(n.id)
+                        confirmAction('删除这条笔记？', '删除后不能恢复。', '删除', () => api.deleteNote(n.id))
                       }}
                     >
                       <Icon name="trash" size={16} />

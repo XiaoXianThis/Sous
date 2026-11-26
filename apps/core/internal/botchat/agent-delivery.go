@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -80,6 +81,60 @@ func clipAgentExcerpt(body string) string {
 	return body[:n] + "…"
 }
 
+// MessageSummary is the single-line label for a timeline event.
+func MessageSummary(body string) string { return oneLine(body, 60) }
+
+var (
+	summaryPrefix   = regexp.MustCompile(`^(?:>\s*|#{1,6}\s+|[-+*]\s+|[0-9]+[.)]\s+|\[[xX ]\]\s+)+`)
+	summaryRule     = regexp.MustCompile(`^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$`)
+	summaryLink     = regexp.MustCompile(`!?\[([^\]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])`)
+	summaryEmphasis = regexp.MustCompile(`(^|[^\p{L}\p{N}_])_{1,2}([^_]+)_{1,2}($|[^\p{L}\p{N}_])`)
+	summaryMarks    = strings.NewReplacer("#", "", "*", "", "`", "", "~~", "")
+)
+
+func oneLine(body string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	var fence byte
+	var width int
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(line, "    ") || strings.HasPrefix(strings.TrimLeft(line, " "), "\t") {
+			continue // indented Markdown code block
+		}
+		line = strings.TrimSpace(line)
+		if summaryRule.MatchString(line) {
+			continue
+		}
+		line = summaryPrefix.ReplaceAllString(line, "")
+		if line != "" && (line[0] == '`' || line[0] == '~') {
+			ch := line[0]
+			n := len(line) - len(strings.TrimLeft(line, string(ch)))
+			if n >= 3 && fence == 0 && (ch != '`' || !strings.ContainsRune(line[n:], '`')) {
+				fence, width = ch, n
+				continue
+			}
+			if ch == fence && n >= width && strings.TrimSpace(line[n:]) == "" {
+				fence = 0
+				continue
+			}
+		}
+		if fence != 0 {
+			continue
+		}
+		line = summaryLink.ReplaceAllString(line, "$1")
+		line = summaryEmphasis.ReplaceAllString(line, "${1}${2}${3}")
+		line = strings.Join(strings.Fields(summaryMarks.Replace(line)), " ")
+		if line != "" {
+			if runes := []rune(line); len(runes) > max {
+				return string(runes[:max]) + "…"
+			}
+			return line
+		}
+	}
+	return ""
+}
+
 func deliveryIDs(v []AgentDelivery) []string {
 	ids := make([]string, 0, len(v))
 	for _, d := range v {
@@ -136,6 +191,20 @@ func RenderAgentPrompt(items []DeliveryItem) (string, error) {
 	return agentMessageIntro + string(raw), nil
 }
 
+// launchPromptText is the sealed launch text: the brief, then the message
+// envelope only when there are messages. The Guest inserts its work
+// instructions right after the brief (PromptInput.BriefBytes).
+func launchPromptText(brief string, items []DeliveryItem) (string, error) {
+	if len(items) == 0 {
+		return brief, nil
+	}
+	text, err := RenderAgentPrompt(items)
+	if err != nil {
+		return "", err
+	}
+	return brief + "\n\n" + text, nil
+}
+
 // PrepareAgentPrompt gives the resource-owning actor one send only if fresh
 // is true. Retrying the same key does not authorize a second send.
 func (r *Router) PrepareAgentPrompt(ctx context.Context, b AgentBinding, key string) (PreparedAgentPrompt, bool, error) {
@@ -150,7 +219,7 @@ func (r *Router) PrepareAgentPrompt(ctx context.Context, b AgentBinding, key str
 // It can launch without pending messages. Only fresh permits sending Text;
 // recovery has its own persisted intent and does not call this method.
 func (r *Router) PrepareAgentLaunchPrompt(ctx context.Context, b AgentBinding, brief string) (PreparedAgentPrompt, bool, error) {
-	if len(brief)+len(agentMessageIntro)+4 > maxAgentPromptBytes || !utf8.ValidString(brief) || strings.TrimSpace(brief) == "" {
+	if len(brief) > maxAgentPromptBytes || !utf8.ValidString(brief) || strings.TrimSpace(brief) == "" {
 		return PreparedAgentPrompt{}, false, ErrInvalid
 	}
 	return r.prepareAgentPrompt(ctx, b, agentLaunchPrompt, agentLaunchPrompt, brief)
@@ -207,7 +276,8 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 			if started {
 				return ErrStaleVersion
 			}
-			budget = min(budget, maxAgentPromptBytes-len(brief)-2-len(agentMessageIntro))
+			// Messages add "\n\n" + intro + the JSON array after the brief.
+			budget = max(0, min(budget, maxAgentPromptBytes-len(brief)-2-len(agentMessageIntro)))
 			p.Items = []DeliveryItem{}
 		}
 		// No active prompt: all three modes are eligible, including fallback
@@ -247,11 +317,9 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		intent := store.PromptIntent{AgentID: a.ID, RuntimeEpoch: a.RuntimeEpoch, SessionIncarnation: a.SessionIncarnation,
 			Key: key, Kind: kind, State: "intended", InputIDs: ids}
 		if launch {
-			text, err := RenderAgentPrompt(p.Items)
-			if err != nil {
+			if p.Text, err = launchPromptText(brief, p.Items); err != nil {
 				return err
 			}
-			p.Text = brief + "\n\n" + text
 			intent.IntentHash = hashAgentJSON(p.Text)
 		} else {
 			intent.IntentHash = hashAgentJSON(intent.InputIDs)
@@ -275,11 +343,11 @@ func checkLaunchReplay(ctx context.Context, w *store.Writer, a store.AgentRef, p
 	if err != nil {
 		return err
 	}
-	text, err := RenderAgentPrompt(items)
+	text, err := launchPromptText(brief, items)
 	if err != nil {
 		return err
 	}
-	if prior.IntentHash != hashAgentJSON(brief+"\n\n"+text) {
+	if prior.IntentHash != hashAgentJSON(text) {
 		return ErrIdempotencyConflict
 	}
 	return nil
@@ -392,11 +460,12 @@ type AgentTurnObservation struct {
 	Accepted   bool
 	Processed  bool
 	End        string
+	RunLog     string // diagnostics split from a correlated ACP response, never transport stderr
 }
 
 func (r *Router) ObserveAgentTurn(ctx context.Context, b AgentBinding, turnNo int64, o AgentTurnObservation) error {
 	if !slices.Contains([]string{"", "done", "cancelled", "paused", "unsent", "uncertain"}, o.End) || !validID(o.EvidenceID) ||
-		o.Processed && o.End != "done" || o.End == "unsent" && o.Accepted {
+		o.Processed && o.End != "done" || o.End == "unsent" && o.Accepted || o.RunLog != "" && (!o.Accepted || o.End != "done") {
 		return ErrInvalid
 	}
 	_, err := r.Log.Write(ctx, func(w *store.Writer) error {
@@ -422,7 +491,8 @@ func (r *Router) ObserveAgentTurn(ctx context.Context, b AgentBinding, turnNo in
 		if o.End == "unsent" && slices.ContainsFunc(entries, func(e AgentDelivery) bool { return e.Accepted }) {
 			return ErrStaleVersion // cannot release claims contradicted by existing acceptance evidence
 		}
-		at := r.now().UnixMilli()
+		now := r.now()
+		at := now.UnixMilli()
 		for i, e := range entries {
 			if !e.Accepted && e.RequestID == "" && (o.Accepted || o.Processed) {
 				if err := db.RecordAgentDelivery(agentEvidence(turn, e, "prompt_accepted", o.EvidenceID, at)); err != nil {
@@ -446,7 +516,7 @@ func (r *Router) ObserveAgentTurn(ctx context.Context, b AgentBinding, turnNo in
 				}
 			}
 		}
-		return nil
+		return appendAgentRunLog(ctx, w, a, now, o.RunLog)
 	})
 	return err
 }

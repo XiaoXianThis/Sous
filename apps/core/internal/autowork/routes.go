@@ -58,13 +58,27 @@ func respond(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// executionStageSQL exposes telemetry separately from task and approval state.
+const executionStageSQL = `CASE WHEN a.execution_protocol<>'p3' THEN '' WHEN a.state='blocked' THEN 'blocked'
+ WHEN p.stage IS NOT NULL AND (p.stage='agent_terminal' OR a.state='running') THEN p.stage WHEN a.state='running' AND EXISTS (SELECT 1 FROM bot_agent_copies c WHERE c.task_id=a.id AND json_extract(c.record,'$.State') IN ('ready','active')) THEN 'copy_ready' ELSE '' END`
+
+func ReadExecutionObservation(ctx context.Context, tx *sql.Tx, taskID string) (stage string, lastActivityAt int64, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT `+executionStageSQL+`,COALESCE(p.last_activity_at,0) FROM auto_work a LEFT JOIN bot_agent_progress p ON p.task_id=a.id WHERE a.id=?`, taskID).Scan(&stage, &lastActivityAt)
+	return
+}
+
+// LastActivityAt is host Unix time in milliseconds; zero means no observation.
+// terminal_wait_timeout is passive (10 minutes of inactivity), not a cancel.
 type resultView struct {
-	State        string            `json:"state"`
-	Reason       string            `json:"reason"`
-	Summary      string            `json:"summary,omitempty"`
-	BaselineExit *int              `json:"baseline_exit,omitempty"`
-	VerifyExit   *int              `json:"verify_exit,omitempty"`
-	Changes      []localrun.Change `json:"changes,omitempty"`
+	ExecutionStage  string            `json:"execution_stage,omitempty"`
+	LastActivityAt  int64             `json:"last_activity_at,omitempty"`
+	FailureCategory string            `json:"failure_category,omitempty"`
+	State           string            `json:"state"`
+	Reason          string            `json:"reason"`
+	Summary         string            `json:"summary,omitempty"`
+	BaselineExit    *int              `json:"baseline_exit,omitempty"`
+	VerifyExit      *int              `json:"verify_exit,omitempty"`
+	Changes         []localrun.Change `json:"changes,omitempty"`
 }
 
 func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestwork.Result, err error) {
@@ -72,18 +86,26 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 		return v, r, sql.ErrNoRows
 	}
 	var raw, candidate []byte
-	var protocol, project string
+	var protocol, project, verify string
 	db := s.log.Store.DB()
 	if s.log.Store.BotAgentsEnabled() {
-		err = db.QueryRowContext(ctx, `SELECT a.state,a.reason,a.result,a.execution_protocol,a.project_id,
+		err = db.QueryRowContext(ctx, `SELECT a.state,a.reason,a.result,a.execution_protocol,a.project_id,a.verify,`+executionStageSQL+`,COALESCE(p.last_activity_at,0),
 			CASE WHEN a.execution_protocol=? AND a.state IN ('done','merged') THEN
 				(SELECT c.record FROM bot_merge_entries c WHERE c.task_id=a.id AND c.project_id=a.project_id ORDER BY c.candidate_rev DESC LIMIT 1)
-			END FROM auto_work a WHERE a.id=?`, store.BotAgentWorkProtocol, id).Scan(&v.State, &v.Reason, &raw, &protocol, &project, &candidate)
+			END FROM auto_work a LEFT JOIN bot_agent_progress p ON p.task_id=a.id WHERE a.id=?`, store.BotAgentWorkProtocol, id).Scan(&v.State, &v.Reason, &raw, &protocol, &project, &verify, &v.ExecutionStage, &v.LastActivityAt, &candidate)
 	} else {
-		err = db.QueryRowContext(ctx, `SELECT state,reason,result FROM auto_work WHERE id=?`, id).Scan(&v.State, &v.Reason, &raw)
+		err = db.QueryRowContext(ctx, `SELECT state,reason,result,verify FROM auto_work WHERE id=?`, id).Scan(&v.State, &v.Reason, &raw, &verify)
 	}
 	if err == nil && protocol == store.BotAgentWorkProtocol && v.State == StateBlocked {
+		if guestwork.IsFailureCode(v.Reason) {
+			v.FailureCategory = v.Reason
+		}
 		v.Reason = store.BlockedWorkText(v.Reason)
+		var blocked guestwork.Result
+		if len(raw) != 0 && json.Unmarshal(raw, &blocked) == nil && blocked.Directory == "" && blocked.Changes == 0 {
+			v.Summary = blocked.Summary
+		}
+		return
 	}
 	if err != nil || len(raw) == 0 {
 		return
@@ -105,7 +127,10 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 	} else if !validResult(&r) {
 		return v, r, errUnavailableResult
 	}
-	v.Summary, v.BaselineExit, v.VerifyExit = r.Summary, &r.BaselineExit, &r.VerifyExit
+	v.Summary = r.Summary
+	if verify != "" {
+		v.BaselineExit, v.VerifyExit = &r.BaselineExit, &r.VerifyExit
+	}
 	return
 }
 

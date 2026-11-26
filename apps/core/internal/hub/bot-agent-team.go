@@ -195,6 +195,17 @@ func (v agentTeamViews) AgentConversation(ctx context.Context, tx *sql.Tx, c sto
 		out.DefaultDelivery = botchat.DefaultAgentDelivery(out.DeliveryModes)
 		out.DelegationID = a.DelegationID
 		out.CanStop = len(out.DeliveryModes) > 0 && lease != "draining"
+	} else if activeBot && c.ArchivedAt == 0 && work == autowork.StateBlocked && a.RuntimeEpoch > 0 && a.CopyID != "" &&
+		!slices.Contains([]string{"stopped", "ended", "closed"}, a.State) {
+		// Mirrors AuthorizeBlockedAgentStop so the owner can close blocked work;
+		// the stop itself rechecks that gate. No delivery modes are published.
+		var live bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_work_leases WHERE task_id=? AND state<>'released')`, a.TaskID).Scan(&live); err != nil {
+			return nil, err
+		}
+		if !live {
+			out.DelegationID, out.CanStop = a.DelegationID, true
+		}
 	}
 	return out, nil
 }

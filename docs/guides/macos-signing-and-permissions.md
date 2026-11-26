@@ -96,6 +96,10 @@ codesign -d -r- build/core/sous
 
 普通本机工作区不需要完全磁盘访问权限，也不扫描项目目录。使用[本机沙盒](local-sandbox.md)时，通过桌面原生目录选择器授予具体项目目录的访问权限；代码签名不会替代执行或写回确认。
 
+### 验收时的桌面 UI 自动化
+
+通过 BaoCode 启动 shell 或 Node 再调用 System Events 时，macOS TCC 记录的负责进程是 BaoCode（`dev.baocode.desktop`），不是终端、Node 或 Sous。用 `osascript -e 'tell application "System Events" to get name of first process'` 验证基本 Automation，再单独测试目标窗口的具体控件。`-25208` 在 `AXError.h` 中是 `kAXErrorNotImplemented`，不是权限拒绝；窗口可访问而某条 AX 调用返回该值时，不能据此要求增加权限。可在已解锁的原生窗口使用可见控件；浏览器配对或隔离 E2E 授权不能替代正式工作区的原生解锁。
+
 ## 6. 发布产物签名
 
 打 `v*` tag 后，`.github/workflows/release.yml` 在 macOS runner 上运行，用同一张「Sous Dev Signing」给 darwin 的 `sous` 签名，再打包、算 `checksums.txt`、发布：

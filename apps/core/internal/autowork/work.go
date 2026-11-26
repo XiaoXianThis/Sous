@@ -219,10 +219,11 @@ type Request struct {
 	Acceptance string
 	// Verify is an optional acceptance command run in the Guest after the
 	// helper finishes; empty leaves verification to the helper.
-	Verify    string
-	Kind      string // dev / review / research / repro / proto
-	PlanID    string
-	DependsOn []string
+	Verify       string
+	Kind         string // dev / review / research / repro / proto
+	PlanID       string
+	DependsOn    []string
+	ReviewTaskID string
 	// External marks work whose origin includes outside text: it waits for
 	// the user's confirmation before it starts.
 	External bool
@@ -231,23 +232,26 @@ type Request struct {
 
 // TaskView is what the lead and the workbench see of a task.
 type TaskView struct {
-	ID         string   `json:"id"`
-	ProjectID  string   `json:"project_id"`
-	ThreadID   string   `json:"thread_id"`
-	TopicID    string   `json:"topic_id"`
-	PlanID     string   `json:"plan_id,omitempty"`
-	Kind       string   `json:"kind"`
-	Title      string   `json:"title"`
-	State      string   `json:"state"`
-	Phase      string   `json:"phase,omitempty"`
-	Summary    string   `json:"summary,omitempty"`
-	Branch     string   `json:"branch,omitempty"`
-	Changes    int      `json:"changes"`
-	VerifyExit int      `json:"verify_exit"`
-	Helper     string   `json:"helper"`
-	DependsOn  []string `json:"depends_on,omitempty"`
-	CreatedAt  int64    `json:"created_at"`
-	UpdatedAt  int64    `json:"updated_at"`
+	ExecutionStage        string   `json:"execution_stage,omitempty"`
+	LastActivityAt        int64    `json:"last_activity_at,omitempty"`
+	ID                    string   `json:"id"`
+	ProjectID             string   `json:"project_id"`
+	ThreadID              string   `json:"thread_id"`
+	TopicID               string   `json:"topic_id"`
+	PlanID                string   `json:"plan_id,omitempty"`
+	Kind                  string   `json:"kind"`
+	Title                 string   `json:"title"`
+	State                 string   `json:"state"`
+	Phase                 string   `json:"phase,omitempty"`
+	Summary               string   `json:"summary,omitempty"`
+	Branch                string   `json:"branch,omitempty"`
+	Changes               int      `json:"changes"`
+	VerifyExit            int      `json:"verify_exit"`
+	VerificationPerformed bool     `json:"verification_performed"`
+	Helper                string   `json:"helper"`
+	DependsOn             []string `json:"depends_on,omitempty"`
+	CreatedAt             int64    `json:"created_at"`
+	UpdatedAt             int64    `json:"updated_at"`
 }
 
 var kinds = map[string]bool{"dev": true, "review": true, "research": true, "repro": true, "proto": true}
@@ -294,6 +298,8 @@ func normalizeRequest(r *Request) error {
 		return errors.New("任务需要标题和目标（目标最多 10000 字）")
 	case r.Verify != "" && !guestwork.Command(r.Verify):
 		return errors.New("验收命令无效")
+	case r.ReviewTaskID != "" && r.Kind != "review":
+		return errors.New("只有复审任务可绑定待审成果")
 	case !kinds[r.Kind]:
 		return errors.New("未知的任务类型")
 	case !guestwork.Helper(r.Helper):
@@ -357,8 +363,8 @@ func (s *Service) register(ctx context.Context, w *store.Writer, r Request, id *
 		external = 1
 	}
 	now := time.Now().UnixMilli()
-	_, err = tx.ExecContext(ctx, `INSERT INTO auto_work(id,project_id,thread_id,topic_id,first_seq,idx,title,goal,acceptance,verify,kind,plan_id,depends_on,external,helper,epoch,model,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		*id, r.ProjectID, r.ThreadID, r.TopicID, r.SourceSeq, r.Index, r.Title, r.Goal, r.Acceptance, r.Verify, r.Kind, r.PlanID, string(deps), external, r.Helper, epoch, s.Identity(), state, now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO auto_work(id,project_id,thread_id,topic_id,first_seq,idx,title,goal,acceptance,verify,kind,plan_id,depends_on,external,helper,epoch,model,state,created_at,updated_at,review_task_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		*id, r.ProjectID, r.ThreadID, r.TopicID, r.SourceSeq, r.Index, r.Title, r.Goal, r.Acceptance, r.Verify, r.Kind, r.PlanID, string(deps), external, r.Helper, epoch, s.Identity(), state, now, now, r.ReviewTaskID)
 	if err != nil {
 		return err
 	}
@@ -854,7 +860,7 @@ func (s *Service) List(ctx context.Context, projectID string, active bool) ([]Ta
 }
 
 func (s *Service) query(ctx context.Context, where string, args ...any) ([]TaskView, error) {
-	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT a.id,a.project_id,a.thread_id,a.topic_id,a.plan_id,a.kind,a.title,a.state,a.reason,a.result,a.branch,a.helper,a.depends_on,a.created_at,a.updated_at FROM auto_work a `+where, args...)
+	rows, err := s.log.Store.DB().QueryContext(ctx, `SELECT a.id,a.project_id,a.thread_id,a.topic_id,a.plan_id,a.kind,a.title,a.state,a.reason,a.result,a.branch,a.helper,a.depends_on,a.created_at,a.updated_at,`+executionStageSQL+`,COALESCE(p.last_activity_at,0),a.execution_protocol,a.verify FROM auto_work a LEFT JOIN bot_agent_progress p ON p.task_id=a.id `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -862,23 +868,28 @@ func (s *Service) query(ctx context.Context, where string, args ...any) ([]TaskV
 	var out []TaskView
 	for rows.Next() {
 		var v TaskView
-		var reason, deps string
+		var reason, deps, protocol, verify string
 		var raw []byte
-		if err := rows.Scan(&v.ID, &v.ProjectID, &v.ThreadID, &v.TopicID, &v.PlanID, &v.Kind, &v.Title, &v.State, &reason, &raw, &v.Branch, &v.Helper, &deps, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.ProjectID, &v.ThreadID, &v.TopicID, &v.PlanID, &v.Kind, &v.Title, &v.State, &reason, &raw, &v.Branch, &v.Helper, &deps, &v.CreatedAt, &v.UpdatedAt, &v.ExecutionStage, &v.LastActivityAt, &protocol, &verify); err != nil {
 			return nil, err
 		}
-		v.Phase = reason
+		if protocol == store.BotAgentWorkProtocol && v.State == StateBlocked {
+			reason = store.BlockedWorkText(reason)
+		}
+		v.Phase = RunningPhase(protocol, v.State, reason, v.ExecutionStage)
 		if v.State == StateRunning {
 			v.Summary = ""
 		} else {
-			v.Summary = reason
+			v.Summary, _ = botchat.SplitHelperOutput(reason)
 		}
 		var r guestwork.Result
 		if len(raw) > 0 && json.Unmarshal(raw, &r) == nil {
-			v.Changes, v.VerifyExit = r.Changes, r.VerifyExit
-			if r.Summary != "" {
-				v.Summary = r.Summary
+			v.Changes = r.Changes
+			if verify != "" {
+				v.VerifyExit, v.VerificationPerformed = r.VerifyExit, true
 			}
+			v.Summary, _ = botchat.SplitHelperOutput(r.Summary)
+			v.Summary = botchat.MessageSummary(v.Summary)
 		}
 		_ = json.Unmarshal([]byte(deps), &v.DependsOn)
 		out = append(out, v)
@@ -956,7 +967,7 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 	}()
 	result, err := s.runner(run, j, g, m)
 	if err != nil && run.Err() == nil {
-		slog.Warn("auto-work: isolated run failed", "task", j.ID, "err", err)
+		slog.Warn("auto-work: isolated run failed", "category", guestwork.FailureCode(err))
 	}
 	timedOut := errors.Is(run.Err(), context.DeadlineExceeded)
 	stopped := run.Err() != nil
@@ -973,9 +984,12 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 	case stopped || ctx.Err() != nil:
 		return s.transition(settle, j, StateInterrupted, "这次运行被中断；不会自动重复执行。", nil)
 	case err != nil:
-		return s.transition(settle, j, StateFailed, "助手没能完成："+friendly(err), nil)
+		return s.transition(settle, j, StateFailed, friendly(err), nil)
 	case result.VerifyExit != 0:
 		return s.transition(settle, j, StateFailed, "验收没有通过，成果已保留；原项目没有改动。", result)
+	}
+	if j.Kind == "review" {
+		return s.transition(settle, j, StateBlocked, "复审已结束，但没有可确认的验收结论，需要你决定。", result)
 	}
 	reason := "已完成。"
 	mergeable := false
@@ -987,7 +1001,10 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 	} else if branch != "" {
 		reason, mergeable = "已完成，改动在分支 "+branch+"，当前工作区没有动。", true
 	} else if result.Changes == 0 {
-		reason = "已完成，没有文件改动。"
+		reason = "执行结束，未改动文件。"
+		if j.Verify != "" {
+			reason = "验收命令通过，未改动文件。"
+		}
 	} else {
 		reason, mergeable = "已完成，改动保存在隔离区，可以一键应用到项目。", true
 	}
@@ -1032,33 +1049,7 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 }
 
 func friendly(err error) string {
-	msg := err.Error()
-	// Reasons already written for the user (the runner's own messages)
-	// pass through; only English protocol errors get a plain label.
-	for _, r := range msg {
-		if r >= 0x4e00 && r <= 0x9fff {
-			if len(msg) > 300 {
-				msg = strings.ToValidUTF8(msg[:300], "")
-			}
-			return msg
-		}
-	}
-	for _, k := range []struct{ in, out string }{
-		{"execution model unavailable", "模型暂时无法调用"},
-		{"model relay", "助手连不上模型"},
-		{"budget exhausted", "模型调用次数用完了"},
-		{"Guest", "安全环境出错"},
-		{"worker", "安全环境出错"},
-		{"grant revoked", "项目授权被撤销"},
-	} {
-		if strings.Contains(msg, k.in) {
-			return k.out
-		}
-	}
-	if len(msg) > 300 {
-		msg = strings.ToValidUTF8(msg[:300], "")
-	}
-	return msg
+	return guestwork.FailureText(guestwork.FailureCode(err))
 }
 
 // transition records a state change, mirrors it onto the task, and on a
@@ -1145,7 +1136,7 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 		return err
 	}
 	if s.log.Store.BotChatEnabled() && j.Bot != "" {
-		if err := s.reportWork(ctx, w, j, state, displayReason, result); err != nil {
+		if err := s.reportWork(w, j, state, displayReason, result, needsReview); err != nil {
 			return err
 		}
 		if j.Delegation != "" {
@@ -1220,6 +1211,23 @@ func phaseLabel(phase string) string {
 		return "验收没过，助手正在返工"
 	}
 	return ""
+}
+
+// RunningPhase is the phase text a task view shows. Agent work sets its
+// reason once, at start; its live progress is the execution stage.
+func RunningPhase(protocol, state, reason, stage string) string {
+	if protocol != store.BotAgentWorkProtocol || state != StateRunning {
+		return reason
+	}
+	switch stage {
+	case store.AgentProgressStarted, store.AgentProgressWorking:
+		return phaseLabel("execute")
+	case store.AgentProgressStalled:
+		return "助手暂时没有新进展"
+	case store.AgentProgressTerminal:
+		return phaseLabel("verify")
+	}
+	return reason
 }
 
 func (s *Service) progress(ctx context.Context, j job, phase string) error {

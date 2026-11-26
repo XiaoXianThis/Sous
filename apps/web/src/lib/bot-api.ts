@@ -37,7 +37,8 @@ export interface BotConversation {
 export interface BotReceipt {
   recipient: string
   authority: 'instruction' | 'data'
-  state: 'sending' | 'delivered' | 'read' | 'replied'
+  state: 'sending' | 'delivered' | 'read' | 'replied' | 'undelivered'
+  reason?: 'stopped' | 'expired' | 'session_lost'
   delivered_at?: number
   read_at?: number
   replied_at?: number
@@ -67,7 +68,12 @@ export interface BotMessage {
   expired_outcome?: BotExpiredOutcome
   closed_reason?: 'stopped'
   options?: string[]
-  presentation: 'bubble' | 'event' | 'todo'
+  presentation: 'bubble' | 'event' | 'todo' | 'run_log'
+  run_log?: string
+  /** One-line summary written by Core; older messages don't have it. */
+  summary?: string
+  /** On a moved message: the supervisor's separate note, already shown as its summary. */
+  note_id?: string
   legacy: boolean
   receipts: BotReceipt[]
   created_at: number

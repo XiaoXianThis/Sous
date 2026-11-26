@@ -708,6 +708,8 @@ var (
 	errBotDrift     = errors.New("bot tool call changed during replay")
 	errBotUncertain = errors.New("bot tool outcome is uncertain")
 	errBotBudget    = errors.New("bot model call budget exhausted")
+	// errBotSilent ends a turn that chose stay_silent; it is not a failure.
+	errBotSilent = errors.New("bot turn stayed silent")
 )
 
 // liveBotTurn and the effect check run under the same writer lock as control
@@ -786,7 +788,15 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err() // resume the same turn after shutdown
 	}
+	silent := errors.Is(err, errBotSilent)
+	if silent {
+		err = nil
+	}
 	state, reason := botEndState(err)
+	if !silent && state == "done" && strings.TrimSpace(text) == "" && b.hasUserInput() {
+		// Tool-only turns (steer, delegate) still acknowledge each human input.
+		text = botReceiptText
+	}
 	if err = s.endBotTurn(ctx, b, state, reason, text, ordinal); err != nil {
 		state, reason = botEndState(err)
 		if reason != "execution_failed" && reason != "" {
@@ -903,7 +913,7 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 			asked = asked || call.Name == "ask" && !result.IsError
 			reported += result.NewMessages
 			if silent && !result.IsError {
-				return "", ordinal, nil
+				return "", ordinal, errBotSilent
 			}
 			origin := "tool"
 			role, mode := botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode)
@@ -1141,20 +1151,7 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 				if runes := []rune(text); len(runes) > 20000 {
 					text = string(runes[:19999]) + "…"
 				}
-				reply := BotReply{Turn: b.context(), MessageID: b.snapshot.DraftID, Text: text, To: "user", At: at}
-				for j := len(b.messages) - 1; j >= 0; j-- {
-					m := b.messages[j]
-					i := slices.IndexFunc(b.inputs, func(i botInput) bool { return i.ID == m.ID })
-					if i >= 0 && !b.inputs[i].Copy && (m.Origin == "user" || m.Origin == "bot" && m.BotKind == "ask") {
-						reply.To, reply.ReplyToID, reply.ReplyToSeq = m.From, m.ID, m.Seq
-						break
-					}
-				}
-				if s.opt.Bot.Replies != nil {
-					if err := s.opt.Bot.Replies.AppendBotTurnReply(ctx, w, reply); err != nil {
-						return err
-					}
-				} else if err := s.appendBotReply(ctx, w, reply); err != nil {
+				if err := s.appendBotTurnReplies(ctx, w, b, text, at); err != nil {
 					return err
 				}
 			}
@@ -1177,6 +1174,61 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 		return nil
 	})
 	return err
+}
+
+func (s *Supervisor) appendBotTurnReplies(ctx context.Context, w *store.Writer, b botWork, text string, at int64) error {
+	var inputs []store.ConversationMessage
+	for _, m := range b.messages {
+		i := slices.IndexFunc(b.inputs, func(i botInput) bool { return i.ID == m.ID })
+		if i >= 0 && !b.inputs[i].Copy && (m.Origin == "user" || m.Origin == "bot" && m.BotKind == "ask") {
+			inputs = append(inputs, m)
+		}
+	}
+	appendReply := s.appendBotReply
+	if s.opt.Bot.Replies != nil {
+		appendReply = s.opt.Bot.Replies.AppendBotTurnReply
+	}
+	reply := BotReply{Turn: b.context(), MessageID: b.snapshot.DraftID, Text: text, To: "user", At: at}
+	if len(inputs) == 0 {
+		return appendReply(ctx, w, reply)
+	}
+	for i, m := range inputs {
+		last := i == len(inputs)-1
+		if !last && m.Origin != "user" {
+			continue
+		}
+		replied, err := w.BotTurnRepliedTo(b.conv.ID, b.turn.TurnNo, m.ID)
+		if err != nil {
+			return err
+		}
+		if replied {
+			continue
+		}
+		r := reply
+		r.To, r.ReplyToID, r.ReplyToSeq = m.From, m.ID, m.Seq
+		if !last {
+			// Keep the model's text attached to its original anchor. Earlier
+			// inputs get a receipt, not a copy that may answer a different input.
+			r.MessageID, r.Text = newID(), botReceiptText
+		}
+		if err := appendReply(ctx, w, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const botReceiptText = "已收到这条消息。"
+
+// hasUserInput reports whether the turn consumes a message the user wrote.
+func (b botWork) hasUserInput() bool {
+	for _, m := range b.messages {
+		i := slices.IndexFunc(b.inputs, func(i botInput) bool { return i.ID == m.ID })
+		if i >= 0 && !b.inputs[i].Copy && m.Origin == "user" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Supervisor) appendBotReply(ctx context.Context, w *store.Writer, r BotReply) error {

@@ -44,7 +44,7 @@ export interface ChatContext {
   text: string
 }
 
-interface RecipientRow {
+export interface RecipientRow {
   id: string
   name: string
   avatar?: Bot['avatar']
@@ -55,7 +55,7 @@ interface RecipientRow {
   choose: () => void
 }
 
-function RecipientList({ id, active, rows, setActive, choose, takeFocus }: {
+export function RecipientList({ id, active, rows, setActive, choose, takeFocus }: {
   id: string; active: number; rows: RecipientRow[]; setActive: (index: number) => void; choose: (row: RecipientRow) => void; takeFocus: boolean
 }) {
   return <div id={id} role="listbox" aria-label="收件人" tabIndex={takeFocus ? 0 : undefined} aria-activedescendant={takeFocus ? `${id}-${active}` : undefined}>
@@ -129,12 +129,14 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     agent?: Pick<BotAgent, 'id' | 'state' | 'phase' | 'delivery_modes'>
     projectMentions?: boolean
     onDraftChange?: () => void
+    resendDraft?: { text: string; consume: () => void }
   }
 }) {
   const chatState = useChat()
   const uiState = useUi()
   const wbState = useWb()
   const [draft, setDraft] = useState('')
+  const consumedDraft = useRef<NonNullable<typeof bot>['resendDraft']>(undefined)
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState('')
   const [pending, setPending] = useState<Pending[]>([])
@@ -385,6 +387,15 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     setSeqFocus(0)
     requestAnimationFrame(() => setSeqFocus(Number(href.slice(5))))
   }
+
+  useEffect(() => {
+    const resend = bot?.resendDraft
+    if (!resend || disabled || consumedDraft.current === resend) return
+    consumedDraft.current = resend
+    setDraft(text => text ? `${text}\n\n${resend.text}` : resend.text)
+    input.current?.focus()
+    resend.consume()
+  }, [bot?.resendDraft, disabled])
 
   useLayoutEffect(() => {
     resize()
@@ -690,7 +701,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
           ref={composerBox}
           className={bot ? 'bc-composer' : phone
             ? 'composer-box glass relative grid gap-1 rounded-[26px] px-3.5 pt-2 pb-2 cursor-text'
-            : `relative grid grid-cols-[minmax(0,1fr)_auto] gap-1 bg-panel rounded-[16px] border border-line-strong px-3 pt-2.5 pb-2 shadow-[0_1px_2px_rgb(0_0_0/.04)] focus-within:border-[color-mix(in_srgb,var(--text)_28%,transparent)] transition-colors cursor-text`}
+            : `relative grid grid-cols-[minmax(0,1fr)_auto] gap-1 bg-panel rounded-[16px] border border-line-strong px-3 pt-2.5 pb-2 shadow-[var(--shadow-sm)] focus-within:border-[color-mix(in_srgb,var(--text)_28%,transparent)] transition-colors cursor-text`}
           onClick={(e) => { if (!(e.target as HTMLElement).closest('button')) input.current?.focus() }}
           onPointerDown={(e) => {
             // Keep taps on composer controls from moving with the tab bar on input blur.

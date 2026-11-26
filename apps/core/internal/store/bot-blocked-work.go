@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 )
 
@@ -60,6 +61,12 @@ const blockedWorkTodoKind = "blocked_work"
 const (
 	BlockedWorkModelProtocolMismatch = "model_protocol_mismatch"
 	BlockedWorkVerificationFailed    = "agent_verification_failed"
+	BlockedWorkVerificationMissing   = "agent_verification_command_missing"
+	// The client restarted while the assistant sat idle after a finished
+	// turn: nothing was interrupted, so recovery must not prompt it again.
+	BlockedWorkSessionEndedIdle = "agent_session_ended_idle"
+	BlockedWorkReviewDecision   = "review_needs_decision"
+	BlockedWorkReviewInput      = "review_input_unavailable"
 )
 
 // BlockedWorkText is the task-facing explanation of a machine block reason.
@@ -73,10 +80,20 @@ func BlockedWorkText(reason string) string {
 
 func blockedWorkText(reason string) string {
 	switch reason {
+	case guestwork.FailureVMStart, guestwork.FailureImage, guestwork.FailureCopy, guestwork.FailureNetwork, guestwork.FailureAgentInstall, guestwork.FailureRuntime:
+		return guestwork.FailureText(reason)
+	case BlockedWorkReviewInput:
+		return "待复审成果已失效，或无法应用到当前目标提交；没有启动复审，请检查候选。"
+	case BlockedWorkReviewDecision:
+		return "复审已结束，但没有可确认的验收结论，需要你决定。"
 	case BlockedWorkModelProtocolMismatch:
 		return "仅支持 Chat Completions 时，请将子 agent 的模型 API 类型改为 OpenAI Chat。"
 	case BlockedWorkVerificationFailed:
 		return "隔离环境中的验收命令未通过；已保留现场。请检查命令是否可运行，自然语言验收条件请填在验收说明中，再重试。"
+	case BlockedWorkVerificationMissing:
+		return "隔离环境里找不到验收命令（退出码 127）：隔离环境只带基础系统，没有 Go、Node 等工具链；已保留现场。请改用环境中能运行的命令，或把验收条件写进验收说明，再重试。"
+	case BlockedWorkSessionEndedIdle:
+		return "客户端重启时助手正处于空闲（上一轮已完成），会话已结束；没有中断的工作需要恢复，也不会自动重新开始。需要继续时请重新派发。"
 	case "detached_head":
 		return "项目当前没有检出分支，请切到一个分支后重试。"
 	case "binding_changed":

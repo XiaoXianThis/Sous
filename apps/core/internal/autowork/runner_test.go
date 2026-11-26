@@ -8,8 +8,7 @@ import (
 	"testing"
 )
 
-// A runner that stops before returning a result must surface its own reason,
-// not the generic "worker did not return a verified result".
+// A failed runner can report an allowlisted category, not raw stderr.
 func TestRunnerReasonReachesTheUser(t *testing.T) {
 	home := t.TempDir()
 	rt := filepath.Join(home, "auto-runtime")
@@ -22,7 +21,7 @@ func TestRunnerReasonReachesTheUser(t *testing.T) {
 		}
 	}
 	runner := filepath.Join(home, "runner")
-	script := "#!/bin/sh\nread line\necho '安全环境没准备好：镜像校验失败' >&2\necho 'second line' >&2\nexit 1\n"
+	script := "#!/bin/sh\nread line\necho 'sous-diag image' >&2\necho 'private test marker' >&2\nexit 1\n"
 	if err := os.WriteFile(runner, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +30,7 @@ func TestRunnerReasonReachesTheUser(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if got := friendly(err); got != "安全环境没准备好：镜像校验失败；second line" {
+	if got := friendly(err); got != "工作机镜像无法读取或导入，请检查随包镜像。" {
 		t.Fatalf("friendly(err) = %q", got)
 	}
 }
@@ -47,8 +46,8 @@ func TestTailBufferKeepsTheEndAndValidText(t *testing.T) {
 	if s := b.String(); !strings.HasSuffix(s, "错") || strings.ContainsRune(s, '\uFFFD') {
 		t.Fatalf("got %q", s)
 	}
-	if got := friendly(errStr(strings.Repeat("错", 200))); !strings.HasPrefix(got, "错") || strings.ContainsRune(got, '\uFFFD') || len(got) > 300 {
-		t.Fatalf("friendly truncation produced %q", got)
+	if got := friendly(errStr(strings.Repeat("错", 200))); got != "隔离执行未能完成，请检查本机诊断。" {
+		t.Fatalf("friendly fallback produced %q", got)
 	}
 }
 

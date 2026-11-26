@@ -33,6 +33,10 @@ type AgentMessaging struct {
 	Ledger    func(*store.Writer) AgentLedger
 	Authorize func(context.Context, *store.Writer, store.AgentRef, AgentAction) (time.Time, error)
 	Modes     func(store.AgentRef, store.DeliveryMode) bool
+	// StopBlocked admits only a user's stop of blocked P3 work with no live
+	// lease. It bypasses expiry and the session gate because stopping only
+	// revokes; the scheduler must still fence the copy before settling.
+	StopBlocked func(context.Context, *store.Writer, store.AgentRef) error
 
 	// ToolProfiles is for trusted test fixtures only. Production leaves it nil
 	// and uses guestwork.SessionProfile for both publication and dispatch.

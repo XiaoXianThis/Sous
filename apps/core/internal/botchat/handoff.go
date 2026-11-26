@@ -74,6 +74,10 @@ func (r *Router) AppendHandoff(ctx context.Context, w *store.Writer, sourceConve
 	f := MessageFlags{MarkerID: ids.New(), Handoff: &HandoffLink{By: SupervisorID, OriginalMessageID: root.ID}}
 	if args.Note != "" {
 		f.NoteID = ids.New()
+		f.Summary = MessageSummary(args.Note)
+	}
+	if f.Summary == "" {
+		f.Summary = MessageSummary(root.Content)
 	}
 	user := Actor{Kind: ActorUser, ID: "user"}
 	lead := Actor{Kind: ActorBot, ID: to.BotID}
@@ -87,7 +91,7 @@ func (r *Router) AppendHandoff(ctx context.Context, w *store.Writer, sourceConve
 	if err != nil {
 		return PostedMessage{}, err
 	}
-	if err := appendJump(ctx, w, now, from, to, result.MarkerID, result.MessageID, root.ID, true); err != nil {
+	if err := appendJump(ctx, w, now, from, to, result.MarkerID, result.MessageID, root.ID, f.Summary, true); err != nil {
 		return PostedMessage{}, err
 	}
 	if f.NoteID != "" {
@@ -102,7 +106,7 @@ func (r *Router) AppendHandoff(ctx context.Context, w *store.Writer, sourceConve
 	return result, nil
 }
 
-func appendJump(ctx context.Context, w *store.Writer, now time.Time, from, to store.Conversation, markerID, targetID, rootID string, transfer bool) error {
+func appendJump(ctx context.Context, w *store.Writer, now time.Time, from, to store.Conversation, markerID, targetID, rootID, summary string, transfer bool) error {
 	var name string
 	if err := w.Tx().QueryRowContext(ctx, `SELECT p.name FROM bots b JOIN projects p ON p.id=b.project_id WHERE b.id=?`, to.BotID).Scan(&name); err != nil {
 		return notFound(err)
@@ -116,7 +120,7 @@ func appendJump(ctx context.Context, w *store.Writer, now time.Time, from, to st
 		link.By = SupervisorID
 	}
 	_, err := appendMessage(ctx, w, now, from, Actor{Kind: ActorSystem, ID: "system"}, event.MessagePayload{Content: prefix + name},
-		event.BotMessageRoutedPayload{MessageID: markerID, Kind: string(KindInfo), Flags: encodeFlags(MessageFlags{Presentation: "event", Handoff: &link})})
+		event.BotMessageRoutedPayload{MessageID: markerID, Kind: string(KindInfo), Flags: encodeFlags(MessageFlags{Presentation: "event", Handoff: &link, Summary: summary})})
 	return err
 }
 

@@ -19,8 +19,9 @@ type agentAuthority struct {
 
 func (a agentAuthority) messaging() *botchat.AgentMessaging {
 	return &botchat.AgentMessaging{
-		Ledger:    botchat.NewAgentLedger,
-		Authorize: a.authorize,
+		Ledger:      botchat.NewAgentLedger,
+		Authorize:   a.authorize,
+		StopBlocked: a.bridge.AuthorizeBlockedAgentStop,
 		Modes: func(ref store.AgentRef, mode store.DeliveryMode) bool {
 			if ref.Pool.Source != store.PoolProvider {
 				return false

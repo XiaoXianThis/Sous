@@ -519,24 +519,31 @@ func (w *Writer) checkAgentReceipt(ev event.Event, v BotInboxEntry, r event.BotR
 		return nil
 	}
 	slot, err := w.agentDeliverySlot(v.MessageID, r.Recipient)
-	if err != nil {
-		return errOrConflictUnlessDB(err)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
 	}
 	if loss {
-		if receiptRank(v.Receipt.State) < receiptRank("read") || r.State != v.Receipt.State || slot.Incarnation > a.SessionIncarnation ||
+		if err != nil || receiptRank(v.Receipt.State) < receiptRank("read") || r.State != v.Receipt.State || slot.Incarnation > a.SessionIncarnation ||
 			slot.Incarnation == a.SessionIncarnation && !w.hasAgentSessionLoss(ev.TS, a, slot.Incarnation) {
 			return ErrBotConflict
 		}
-	} else if slot.Incarnation != a.SessionIncarnation || slot.RuntimeEpoch != a.RuntimeEpoch || slot.DeliveredSeq == 0 ||
+	} else if err != nil || slot.Incarnation != a.SessionIncarnation || slot.RuntimeEpoch != a.RuntimeEpoch || slot.DeliveredSeq == 0 ||
 		r.State == "read" && slot.ProcessedSeq == 0 {
+		// On settlement a historical session can supply proof no longer
+		// reflected in its current claim slot. Never substitute a claim.
 		if r.State == "delivered" {
-			// A verified historical MCP return can prove delivery but not
-			// acceptance or processing of whatever claim now owns the slot.
 			if returned, err := w.hasAgentMCPReturn(a.ID, v.MessageID, r.DeliveredAt); err != nil || returned {
 				return err
 			}
 		}
-		return ErrBotConflict
+		delivered, read, err := w.agentReceiptProof(a.ID, v.MessageID)
+		if err != nil {
+			return err
+		}
+		if delivered == 0 || v.Receipt.DeliveredAt == 0 && r.DeliveredAt != delivered ||
+			r.State == "read" && (read == 0 || r.ReadAt != max(read, r.DeliveredAt)) {
+			return ErrBotConflict
+		}
 	}
 	return nil
 }

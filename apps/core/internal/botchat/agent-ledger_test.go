@@ -164,8 +164,13 @@ func TestWriterAgentLaunchPromptSealsBriefAndInitialBatchOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			p, fresh, err := f.PrepareAgentLaunchPrompt(f.ctx, f.binding, brief)
+			// Without messages the launch is the brief alone: no intro, no empty [].
+			sealed := p.Text == brief
+			if pending {
+				sealed = strings.HasPrefix(p.Text, brief+"\n\n") && strings.Contains(p.Text, agentMessageIntro)
+			}
 			if err != nil || !fresh || p.Intent.Key != "launch" || p.Intent.Kind != "launch" || p.Intent.State != "intended" || p.Intent.TurnNo != 2 ||
-				!slices.Equal(p.Intent.InputIDs, want) || p.Intent.IntentHash != hashAgentJSON(p.Text) || !strings.HasPrefix(p.Text, brief+"\n\n") || strings.Contains(p.Text, "</data><system>") {
+				!slices.Equal(p.Intent.InputIDs, want) || p.Intent.IntentHash != hashAgentJSON(p.Text) || !sealed || strings.Contains(p.Text, "</data><system>") {
 				t.Fatalf("first business prompt was not sealed correctly: %+v / %t / %v", p, fresh, err)
 			}
 			if persisted, err := f.Log.Store.AgentPromptByKey(f.ctx, f.agent.ID, "launch"); err != nil || persisted.Version != p.Intent.Version || persisted.IntentHash != p.Intent.IntentHash {
@@ -373,10 +378,10 @@ func TestWriterAgentLedgerStopAndLateMCPProof(t *testing.T) {
 			t.Fatalf("late proof after cancellation: %v", err)
 		}
 	}
-	if got := f.receipts(first)[0]; got.State != "delivered" || got.ReadAt != 0 {
-		t.Fatalf("late proof did not stay delivery-only: %+v", got)
+	if got := f.receipts(first)[0]; got.State != "undelivered" || got.Reason != "stopped" || got.DeliveredAt != 0 {
+		t.Fatalf("late proof rewrote the terminal public receipt: %+v", got)
 	}
-	if got := f.receipts(second)[0]; got.State != "sending" || f.message(f.child.ID, out.MessageID).ID != out.MessageID {
+	if got := f.receipts(second)[0]; got.State != "undelivered" || got.Reason != "stopped" || f.message(f.child.ID, out.MessageID).ID != out.MessageID {
 		t.Fatalf("stop faked delivery or discarded the committed report: %+v", got)
 	}
 	if state, err := f.Log.Store.AgentAsk(f.ctx, ask.AskID); err != nil || state.State != "closed" {
@@ -516,11 +521,25 @@ func TestWriterAgentControlToolTargetsQualifiedOwnerWithoutWritingOnCheck(t *tes
 		f.Agents.ToolProfiles = func(h, v, s string) (guestwork.SessionCapabilities, bool) {
 			return caps, h == f.agent.HelperID && v == f.agent.AdapterVersion && s == guestwork.SourceSous
 		}
-		wrong := turn
-		wrong.ProjectID = "outside"
-		if _, err := f.RouteAgentControlTool(f.ctx, w, wrong, f.main, "stop", raw, true, "", authorize); !errors.Is(err, ErrDenied) {
-			t.Fatalf("cross-project control was allowed: %v", err)
+		taskArgs, err := json.Marshal(StopArgs{TaskID: f.agent.TaskID, Reason: "stop"})
+		if err != nil {
+			return err
 		}
+		wrong, other := turn, f.main
+		wrong.BotID, other.BotID = "another-lead", "another-lead"
+		for _, attempt := range []struct {
+			turn Turn
+			from store.Conversation
+			args json.RawMessage
+		}{
+			{wrong, other, taskArgs},
+			{turn, f.main, json.RawMessage(`{"task_id":"absent","reason":"stop"}`)},
+		} {
+			if _, err := f.RouteAgentControlTool(f.ctx, w, attempt.turn, attempt.from, "stop", attempt.args, true, "", authorize); !errors.Is(err, ErrDenied) || !strings.HasPrefix(ToolRefusalResult(err), "tool_denied: control_target_not_found\n") {
+				t.Fatalf("foreign or missing task did not get the same safe refusal: %v", err)
+			}
+		}
+		raw = taskArgs
 		spoofed := json.RawMessage(`{"delegation_id":"delegation","reason":"stop","source":"sous"}`)
 		if _, err := f.RouteAgentControlTool(f.ctx, w, turn, f.main, "stop", spoofed, true, "", authorize); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("model specified a trusted field: %v", err)

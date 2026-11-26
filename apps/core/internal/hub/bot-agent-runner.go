@@ -90,6 +90,9 @@ func (r agentRunner) copyArgs(ctx context.Context, command string, spec localrun
 	args := []string{command, "--project", spec.Project, "--agent", spec.Agent,
 		"--copy-mode", string(spec.Mode), "--physical-key", spec.PhysicalKey,
 		"--target-ref", spec.TargetRef, "--base-oid", spec.BaseOID, "--base-manifest", digest}
+	if command == "agent-session" && spec.ReviewTargetOID != "" {
+		args = append(args, "--review-target-oid", spec.ReviewTargetOID)
+	}
 	if command != "agent-fence" {
 		args = append(args, "--source", spec.Source, "--source-identity", spec.SourceIdentity)
 	}
@@ -162,6 +165,12 @@ func agentRunnerError(err error, stderr *agentRunnerOutput) error {
 			return errors.Join(localrun.ErrAgentCopyPinDrift, err)
 		case strings.HasPrefix(text, "agent_fence_unproven:"):
 			return errors.Join(localrun.ErrAgentFenceUnproven, err)
+		default:
+			for _, line := range strings.Split(text, "\n") {
+				if code, ok := strings.CutPrefix(line, "sous-diag "); ok && guestwork.IsFailureCode(code) {
+					return errors.Join(guestwork.ExecutionFailure(code), err)
+				}
+			}
 		}
 	}
 	return err // Do not put private runner stderr in Hub errors.
@@ -297,7 +306,7 @@ func writeAgentDiagnostics(out, text string) {
 		return
 	}
 	defer root.Close()
-	f, err := root.OpenFile("diagnostics.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := root.OpenFile("diagnostics.log", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err == nil {
 		_, _ = f.WriteString(text)
 		_ = f.Close()

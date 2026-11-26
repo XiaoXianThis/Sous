@@ -137,7 +137,7 @@ func runAuto(ctx context.Context, args []string) error {
 	}
 	res, err := w.RunTask(ctx, t)
 	if err != nil {
-		return err
+		return errors.New("sous-diag " + guestwork.FailureCode(err))
 	}
 	return guestwork.Encode(os.Stdout, guestwork.Frame{Kind: "result", Result: res})
 }

@@ -47,7 +47,10 @@ func (r *Router) applyAgentControl(ctx context.Context, w *store.Writer, db Agen
 		return out, store.ErrNotFound
 	}
 	now := r.now()
-	if d.State != string(DelegationActive) || d.ExpiresAt <= now.UnixMilli() || req.ExpectedRevision != 0 && req.ExpectedRevision != d.Revision {
+	// Expiry still never counts as a stop; this only lets the user record one.
+	closing := req.Kind == KindStop && req.Actor.Kind == ActorUser && r.Agents != nil && r.Agents.StopBlocked != nil &&
+		r.Agents.StopBlocked(ctx, w, a) == nil
+	if d.State != string(DelegationActive) || !closing && d.ExpiresAt <= now.UnixMilli() || req.ExpectedRevision != 0 && req.ExpectedRevision != d.Revision {
 		return out, ErrStaleVersion
 	}
 	action := AgentSteer
@@ -59,9 +62,11 @@ func (r *Router) applyAgentControl(ctx context.Context, w *store.Writer, db Agen
 	} else if req.Kind != KindSteer {
 		return out, ErrInvalid
 	}
-	deadline, err := r.authorizeAgent(ctx, w, a, action, now)
-	if err != nil {
-		return out, err
+	var deadline time.Time
+	if !closing {
+		if deadline, err = r.authorizeAgent(ctx, w, a, action, now); err != nil {
+			return out, err
+		}
 	}
 	if req.ExpectedGeneration != 0 && a.RuntimeEpoch != req.ExpectedGeneration {
 		return out, ErrStaleVersion

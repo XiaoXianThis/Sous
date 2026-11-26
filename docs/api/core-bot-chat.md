@@ -17,7 +17,7 @@ Bot 聊天由独立本机 Hub 的桌面原生认证装配提供，默认开启�
 | `Permissions` | `{version,requested:PermissionValues,effective:PermissionValues,unsupported:[field]}`，`PermissionValues={project_ids:[],max_parallel,helpers:[],pool_ids:[],tools:[],network:off\|configured,auto_merge,budget?:{limit,unit,window}}`。公开项目读范围及工具、助手的策略上限。接入桌面 AutoWork 的 P2 负责人按项目最多运行一个助手；P3 负责人最多同时运行 10 个子 agent，实际并发还受机器槽位和额度池限制。未接入执行能力时 `max_parallel=0`。可见工具或助手不代表已安装或已授权；执行仍需有效的项目目录授权、实际用户指令或已批准的方案，以及工作站规则。不可编辑字段列于 `unsupported`。|
 | `Conversation` | `{id,kind:main\|topic\|agent,bot_id,project_id?,parent_id?,subject_id?,title,archived,read_only,created_at,updated_at,archived_at?,last_message_seq,unread_count,needs_user_count,running_count,last_message?:{id,seq,kind,body_excerpt,at}}`。URL 使用会话 ID，不使用底层线程 ID、项目名或任务 ID。|
 | `Message` | `{id,seq,conversation_id,from,to:[],copies:[],kind:chat\|info\|ask\|delegate\|report\|steer\|stop,authority:instruction\|data,body,attachments:[],refs:[],reply_to_id?,quote?:{message_id,body,attachments:[]},about:[{type,id}],urgent,wait,deadline?,on_expire?,delivery?,handoff?:{by?,original_message_id?,target_conversation_id?,target_message_id?},options?:[],presentation:bubble\|event\|todo,legacy,receipts:[Receipt],created_at,delegation_id?,client_message_id?}`。`Attachment={id,name,mime,size}`，不含磁盘位置。主要收件人的权威置于顶层；每个实际收件人的权威各看其回执。历史消息为 `data` 且无回执。引用不等于回复。|
-| `Receipt` | `{recipient,authority,state:sending\|delivered\|read\|replied,delivered_at?,read_at?,replied_at?,reply_message_id?,session_lost?}`。参与者为 `user`、`bot:<id>`、`agent:<agent_id>`，系统生成的消息可有 `from:system`。`agent_id` 是 Sous 的稳定参与者 ID，不是私有的 ACP session ID；抄送不产生回执。|
+| `Receipt` | `{recipient,authority,state:sending\|delivered\|read\|replied\|undelivered,reason?:stopped\|expired\|session_lost,delivered_at?,read_at?,replied_at?,reply_message_id?,session_lost?}`。参与者为 `user`、`bot:<id>`、`agent:<agent_id>`，系统生成的消息可有 `from:system`。`agent_id` 是 Sous 的稳定参与者 ID，不是私有的 ACP session ID；抄送不产生回执。|
 | `Part` | `{id,kind:legacy\|meeting\|compacted,first_seq?,covers_up_to,created_at,read_only,summary?}`。时间线标记；旧段与旧会议只读，不计入新收件箱。|
 | `TeamItem` | `{id,task_id,helper_id,conversation_id?,title,state,phase?,reason_code?,updated_at,file_count?}`。`id=task_id`，状态取真实 AutoWork：`awaiting_confirm`、`waiting_deps`、`queued`、`running`、`done`、`failed`、`blocked`、`interrupted`、`cancelled`、`merged`、`discarded`。没有确证时不填 session 或排队原因。有已记录的成果文件数时返回 `file_count`，包括 0；不存在成果记录时省略。|
 | `Todo` | `{id,kind:plan\|ask\|blocked_change\|access,source_id,bot_id,conversation_id,message_id,title,created_at,deadline?,action:{type,object_id}}`。动作类型 `review_plan\|reply\|review_change\|open_access`，不含任意 URL。|
@@ -87,6 +87,12 @@ Bot 聊天由独立本机 Hub 的桌面原生认证装配提供，默认开启�
 | `POST /auto-tasks/{id}/merge` | P3 任务只允许近期完成身份验证的工作区所有者原样提交 `merge.approval`，即 `MergeSelection={candidate_rev,candidate_oid?,candidate_tree_oid?,target_oid?,manifest_digest?}`。Git 必须提交候选提交、合并结果树和目标提交三个 OID；非 Git 只提交 `candidate_rev` 和 `manifest_digest`，出现 `target_oid`（即使为空或 null）返回 `422 unsupported_phase`。服务端在同一事务重读候选和当前权限及策略：无可审批的预检返回 `409 needs_review`，提交的 pin 已过时返回 `409 stale_version`。`202 {approval_id,seq}` 只表示审批和排队已按顺序提交，不表示合并或写回成功；最终写回还须重验目标和结果并一次性消费该审批。旧任务沿用原接口。 |
 | `GET /todos` | agent 的公开问题复用 `kind=ask` 和真实子会话、消息锚点，带 `deadline`、`action:{type:reply,object_id:<ask message id>}`；排队、等额度不产生待办。默认只列未结项；明确 `include_expired=1` 时才可列已过期 ask，带 `expired_outcome:reminded\|closed` 且不带可回复 action，计数仍只统计未结项。原问题消息也只在有已落盘处置时出现 `expired_outcome`。阻塞工作另用 `kind=blocked_work`，支持 `?kind=blocked_work`，`source_id` 为 task ID，并带系统锚点、`revision`、固定 `reason_code`（例如 `detached_head`、`binding_changed`、`unreported_changes`）和 `action:{type:open_task,object_id:<task id>}`；`counts.blocked` 单独统计未结项，不计为改动评审、权限或提问。 |
 
+`GET /bots/{id}/team?include_finished=1` 同时返回已离队的终态任务。跟进行按 `task_id` 回读该投影；只读活跃团队无法区分已完成与未知状态。合并阶段仍须和任务 `state` 一起读（`done` 不等于已合并）。
+
+`undelivered` 是终态，且带 `reason`。叫停、过期或会话丢失时，服务端按已持久化的接收和处理证据结算，不降级既有 `delivered`、`read` 或 `replied` 回执；启动时修复历史上符合这些条件的残留 `sending`。REST 的 `receipts[]` 与 `bot.message.receipt.payload.receipt` 使用同一枚举。`reason:stopped` 的界面提示是「叫停时未确认送达」，不保证消息从未被执行。已叫停的会话不接受消息，不自动转发；「发给…」只把原正文带入新收件人的草稿，明确发送时使用新的 `client_message_id`。用原 ID 重试同一请求仍幂等。
+
+子线程的消息页可附加 `kind:info`、`presentation:run_log`、`body:""`、`run_log` 为限长脱敏文本的合成行；只来源于助手回复或汇报中分离出的诊断，不路由、不抄送、不作为摘要。Guest ACP 传输 stderr 不进入浏览器 API（也不进入 WebSocket 或收件箱）；下面的旧成果日志接口只提供验收命令输出，两者不是同一种日志。
+
 ### `merge.state` 枚举
 
 | 值 | 含义 |
@@ -109,6 +115,6 @@ Bot 聊天由独立本机 Hub 的桌面原生认证装配提供，默认开启�
 | `bot.team.changed` | `{bot_id,task_id?,conversation_id?,reason:queued\|running\|state\|permissions\|session\|wait\|merge\|artifact_ready}`；`artifact_ready` 表示该任务的成果已提交，可按任务读取；不表示已合并。以 HTTP 投影为准。 |
 | `bot.quota.changed` | `{pool_id,reason:limit\|cooldown\|leases\|available}`；只给该池可见的浏览器，事件可合并，不按帧计租约。 |
 | `bot.work.warning.changed` | `{bot_id,project_id,warning_id,revision,action:upsert\|resolve}`；路径和正文仅走受控 GET。 |
-| `bot.conversation.changed`、`bot.message.created`、`bot.message.receipt`、`bot.todo.changed` | 复用 P2；可以引用可见的子会话。回执的 `session_lost` 不重置原有已读 / 已回复状态；重发不发第二个创建事件。停止关闭问题时待办失效帧可带 `reason_code:stopped`。`kind=blocked_work` 的新增或更新帧带 `revision` 和 `reason_code`；移除帧在通用字段之外只带 `revision`。 |
+| `bot.conversation.changed`、`bot.message.created`、`bot.message.receipt`、`bot.todo.changed` | 复用 P2；可以引用可见的子会话。回执的 `session_lost` 不重置原有已读 / 已回复状态；同一 `client_message_id` 幂等重试不发第二个创建事件，用户明确发给新收件人时则创建新消息。停止关闭问题时待办失效帧可带 `reason_code:stopped`。`kind=blocked_work` 的新增或更新帧带 `revision` 和 `reason_code`；移除帧在通用字段之外只带 `revision`。 |
 
 实时与回放都按对象检查可见性。持久帧按 `seq` 递增，重连从已处理的 `seq` 续拉并去重。内部 session/load、投递意图和内部 ACK、额度原始证据、恢复简报、审查凭据、挂载身份均不公开；设备流和旧 thread、`/dm` 入口不能绕过此边界。旧成果日志接口 `GET /tasks/{id}/auto-work/log` 可返回不超过 128 KiB 的验收命令输出，其中 stdout 和 stderr 混合；不返回 ACP 会话记录、工具环境、ACP 传输 ID 或未经校验的工具记录。

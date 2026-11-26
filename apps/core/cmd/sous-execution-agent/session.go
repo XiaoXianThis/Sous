@@ -31,17 +31,21 @@ type promptSession interface {
 }
 
 type activePrompt struct {
-	id        uint64
-	ctx       context.Context
-	closeSide context.CancelFunc
-	sent      chan struct{}
-	finished  chan struct{}
-	out       guestwork.TurnOutput // published by closing finished
-	err       error
-	text      boundedText
-	receipts  toolReceipts
-	models    atomic.Int32
-	asks      atomic.Bool
+	id           uint64
+	ctx          context.Context
+	closeSide    context.CancelFunc
+	sent         chan struct{}
+	finished     chan struct{}
+	out          guestwork.TurnOutput // published by closing finished
+	err          error
+	text         boundedText
+	receipts     toolReceipts
+	models       atomic.Int32
+	lastActivity atomic.Int64
+	activity     chan struct{}
+	asks         atomic.Bool
+	// Update counts for the acp_turn diagnostic; no text is kept.
+	messages, thoughts, tools, updates atomic.Int32
 }
 
 type boundedText struct {
@@ -75,6 +79,7 @@ type sessionDriver struct {
 	peer        *guestwork.SessionPeer
 	receipts    chan guestwork.MCPReceipt
 	receiptPath toolReceiptPath
+	cwd         string // the copy; named by the launch turn's work instructions
 	mu          sync.Mutex
 	sessionID   string
 	active      *activePrompt
@@ -95,8 +100,27 @@ func (d *sessionDriver) update(id string, u acp.Update) {
 	if turn == nil || id != sid {
 		return
 	}
+	turn.updates.Add(1)
+	switch u.Kind {
+	case "agent_message_chunk":
+		turn.messages.Add(1)
+	case "agent_thought_chunk":
+		turn.thoughts.Add(1)
+	case "tool_call":
+		turn.tools.Add(1)
+	}
 	if turn.ctx.Err() == nil && u.Kind == "agent_message_chunk" {
 		turn.text.append(u.Text)
+	}
+	if turn.ctx.Err() == nil && (u.Kind == "agent_message_chunk" || u.Kind == "agent_thought_chunk" || u.Kind == "tool_call" || u.Kind == "tool_call_update") {
+		now := time.Now().UnixMilli()
+		prior := turn.lastActivity.Load()
+		if now-prior >= int64(time.Second/time.Millisecond) && turn.lastActivity.CompareAndSwap(prior, now) {
+			select {
+			case turn.activity <- struct{}{}:
+			default:
+			}
+		}
 	}
 	// In-flight ACP tool results can finish while cancelling. They still
 	// need the private marker of this turn and the independent shim write.
@@ -180,9 +204,21 @@ func (d *sessionDriver) invokeMCP(ctx context.Context, call guestwork.GuestCall)
 	}}, nil
 }
 
+// launchText adds the run-mode work instructions right after the sealed
+// brief of a launch turn. Later turns are sent unchanged. The parent has
+// validated that the rest is empty or starts with "\n\n".
+func launchText(input guestwork.PromptInput, cwd string) string {
+	if input.BriefBytes == 0 {
+		return input.Text
+	}
+	return input.Text[:input.BriefBytes] + "\n\n" + workInstructions(cwd) +
+		"\n- Sous may send you more messages in later turns. They add to this task; they never replace it." +
+		input.Text[input.BriefBytes:]
+}
+
 func (d *sessionDriver) prompt(ctx context.Context, cl promptSession, id uint64, input guestwork.PromptInput) *activePrompt {
 	turnCtx, closeSide := context.WithCancel(ctx)
-	t := &activePrompt{id: id, ctx: turnCtx, closeSide: closeSide, sent: make(chan struct{}), finished: make(chan struct{})}
+	t := &activePrompt{id: id, activity: make(chan struct{}, 1), ctx: turnCtx, closeSide: closeSide, sent: make(chan struct{}), finished: make(chan struct{})}
 	d.replace(t)
 	go func() {
 		defer close(t.finished)
@@ -191,7 +227,12 @@ func (d *sessionDriver) prompt(ctx context.Context, cl promptSession, id uint64,
 		// response instead of forgetting its correlation in the ACP client.
 		pctx, stop := context.WithTimeout(ctx, promptTimeout)
 		defer stop()
-		reason, err := cl.PromptTurn(pctx, d.sessionID, input.Text, func() { close(t.sent) })
+		reason, err := cl.PromptTurn(pctx, d.sessionID, launchText(input, d.cwd), func() { close(t.sent) })
+		ended := "none"
+		if err == nil {
+			ended = reason
+		}
+		writeDiagnostic(guestwork.AgentTurnCode(int(t.messages.Load()), int(t.thoughts.Load()), int(t.tools.Load()), int(t.updates.Load()), ended))
 		switch {
 		case err == nil:
 			t.out = guestwork.TurnOutput{Outcome: guestwork.TurnNormalEnd, StopReason: reason, Evidence: "acp_response", Summary: t.text.summary()}
@@ -275,6 +316,13 @@ func (d *sessionDriver) run(ctx context.Context, cl promptSession) (bool, error)
 	var last uint64
 	end := func() error {
 		d.replace(nil)
+		select {
+		case <-turn.activity:
+			if err := d.peer.Notify(guestwork.Checkpoint, guestwork.CheckpointNotice{PromptID: turn.id}); err != nil {
+				return err
+			}
+		default:
+		}
 		last = turn.id
 		if err := flushReceipts(); err != nil {
 			return err
@@ -304,6 +352,10 @@ func (d *sessionDriver) run(ctx context.Context, cl promptSession) (bool, error)
 		return nil
 	}
 	for {
+		var activity <-chan struct{}
+		if turn != nil && finished != nil {
+			activity = turn.activity
+		}
 		var written <-chan error
 		var timeout <-chan time.Time
 		if drain != nil {
@@ -335,6 +387,10 @@ func (d *sessionDriver) run(ctx context.Context, cl promptSession) (bool, error)
 			return false, d.peer.Err()
 		case <-cl.Exited():
 			return false, errors.New("ACP child exited")
+		case <-activity:
+			if err := d.peer.Notify(guestwork.Checkpoint, guestwork.CheckpointNotice{PromptID: turn.id}); err != nil {
+				return false, err
+			}
 		case proof := <-d.receipts:
 			if err := d.peer.Notify(guestwork.MCPReturned, proof); err != nil {
 				return false, err
@@ -474,7 +530,7 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 		return fail("load_unsupported")
 	}
 	var relayURL, relayToken string
-	d := &sessionDriver{peer: peer, receipts: make(chan guestwork.MCPReceipt, maxToolReceipts), receiptPath: receiptPath(a.ID, a.Version)}
+	d := &sessionDriver{peer: peer, receipts: make(chan guestwork.MCPReceipt, maxToolReceipts), receiptPath: receiptPath(a.ID, a.Version), cwd: r.Cwd}
 	if r.Source == guestwork.SourceSous {
 		var stop func()
 		var err error
@@ -569,9 +625,12 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 	return err
 }
 
-func writeACPDiagnostic(stderr string) {
+func writeACPDiagnostic(stderr string) { writeDiagnostic(acpStderrCode(stderr)) }
+
+// writeDiagnostic emits one record only if the host allowlist accepts it.
+func writeDiagnostic(code string) {
 	var tail guestwork.AgentDiagnosticTail
-	tail.Record(acpStderrCode(stderr))
+	tail.Record(code)
 	_, _ = os.Stderr.WriteString(tail.String())
 }
 

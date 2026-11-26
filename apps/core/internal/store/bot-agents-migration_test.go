@@ -46,7 +46,7 @@ func TestBotAgentsV31BacksUpWALAndReopensDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if v, err := backupVersion(ctx, st.db); err != nil || v != botBlockedWorkSchemaVersion || st.BotAgentsEnabled() {
+	if v, err := backupVersion(ctx, st.db); err != nil || v != int64(len(migrations)) || st.BotAgentsEnabled() {
 		t.Fatalf("unexpected schema or opt-in: %d %v", v, err)
 	}
 	paths := v31AgentBackups(t, path)
@@ -107,7 +107,7 @@ func TestBotDeliveryV32BacksUpV31(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if version, err := backupVersion(ctx, st.db); err != nil || version != botBlockedWorkSchemaVersion {
+	if version, err := backupVersion(ctx, st.db); err != nil || version != int64(len(migrations)) {
 		t.Fatalf("v32 upgrade: %d %v", version, err)
 	}
 	paths, err := filepath.Glob(filepath.Join(filepath.Dir(path), "hub-pre-v32-*", "hub.db"))
@@ -131,7 +131,7 @@ func TestBotMessagingV33BacksUpV32(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if version, err := backupVersion(ctx, st.db); err != nil || version != botBlockedWorkSchemaVersion {
+	if version, err := backupVersion(ctx, st.db); err != nil || version != int64(len(migrations)) {
 		t.Fatalf("v33 upgrade: %d %v", version, err)
 	}
 	paths, err := filepath.Glob(filepath.Join(filepath.Dir(path), "hub-pre-v33-*", "hub.db"))
@@ -160,7 +160,7 @@ func TestBotMergeApprovalV34BacksUpV33(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if version, err := backupVersion(ctx, st.db); err != nil || version != botBlockedWorkSchemaVersion {
+	if version, err := backupVersion(ctx, st.db); err != nil || version != int64(len(migrations)) {
 		t.Fatalf("v34 upgrade: %d %v", version, err)
 	}
 	paths, err := filepath.Glob(filepath.Join(filepath.Dir(path), "hub-pre-v34-*", "hub.db"))

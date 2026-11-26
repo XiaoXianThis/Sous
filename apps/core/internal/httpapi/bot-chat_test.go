@@ -215,6 +215,70 @@ func TestBotChatSendVisibilityPaginationAndRead(t *testing.T) {
 	}
 }
 
+func TestBotChatMessageSummaryIsTopLevelAndOptional(t *testing.T) {
+	e := botEnv(t, true)
+	e.login(t)
+	sup := mainBotConversation(t, e, "")
+	lead := mainBotConversation(t, e, "p-one")
+	path := "/api/v1/conversations/" + sup.ID + "/messages"
+	var original botchat.PostedMessage
+	if code := e.do(t, "POST", path, botchat.UserMessage{ClientMessageID: "summary-root", Body: "原话"}, &original); code != 202 {
+		t.Fatalf("post original: %d", code)
+	}
+	ctx := context.Background()
+	router := botchat.Router{Log: e.log}
+	var posted botchat.PostedMessage
+	if _, err := e.log.Write(ctx, func(w *store.Writer) error {
+		var err error
+		posted, err = router.AppendHandoff(ctx, w, sup.ID, botchat.Actor{Kind: botchat.ActorBot, ID: sup.BotID}, botchat.HandoffArgs{
+			MessageID: original.MessageID, To: "bot:" + lead.BotID, Note: "**重点**\n不放进摘要",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var page struct{ Messages []map[string]any }
+	if code := e.do(t, "GET", path, nil, &page); code != 200 {
+		t.Fatalf("read messages: %d", code)
+	}
+	messages := make(map[string]map[string]any)
+	for _, row := range page.Messages {
+		if id, ok := row["id"].(string); ok {
+			messages[id] = row
+		}
+	}
+	marker, root := messages[posted.MarkerID], messages[original.MessageID]
+	if marker["summary"] != "重点" || marker["presentation"] != "event" || marker["handoff"] == nil {
+		t.Fatalf("marker fields not at the message top level: %#v", marker)
+	}
+	if _, ok := marker["flags"]; ok {
+		t.Fatalf("private flags exposed: %#v", marker)
+	}
+	if _, ok := root["summary"]; root["body"] != "原话" || ok {
+		t.Fatalf("missing original message or empty summary was serialized: %#v", root)
+	}
+	if _, ok := root["note_id"]; ok {
+		t.Fatalf("note id on a message that was not moved: %#v", root)
+	}
+	var leadPage struct{ Messages []map[string]any }
+	if code := e.do(t, "GET", "/api/v1/conversations/"+lead.ID+"/messages", nil, &leadPage); code != 200 {
+		t.Fatalf("read lead messages: %d", code)
+	}
+	var moved, note map[string]any
+	for _, row := range leadPage.Messages {
+		switch row["id"] {
+		case posted.MessageID:
+			moved = row
+		case posted.NoteID:
+			note = row
+		}
+	}
+	// The lead still gets the note as data; the moved row names it so the timeline shows it once.
+	if posted.NoteID == "" || moved["note_id"] != posted.NoteID || note == nil || note["body"] != "**重点**\n不放进摘要" {
+		t.Fatalf("handoff note link: moved=%#v note=%#v", moved, note)
+	}
+}
+
 func TestBotChatTodosUseDomainActionsAndPaging(t *testing.T) {
 	e := botEnv(t, true)
 	e.login(t)

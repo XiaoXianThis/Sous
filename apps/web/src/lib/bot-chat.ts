@@ -74,6 +74,10 @@ const blockedWorkReasons = new Map(Object.entries({
   recovery_uncertain: '重启后接不上，不确定做到哪了',
   recovery_evidence_incomplete: '重启后证据不全，分支已保留',
   evidence_incomplete: '收尾证据不全，没有合并',
+  agent_verification_failed: '验收命令没通过，现场已保留',
+  agent_verification_command_missing: '隔离环境里没有验收命令，现场已保留',
+  agent_session_ended_idle: '重启时助手已空闲，会话结束，需要时重新派发',
+  model_protocol_mismatch: '子 agent 的模型接口类型不匹配',
 }))
 
 export function botTodos(todos: BotTodo[], all: Conversation[]): Todo[] {

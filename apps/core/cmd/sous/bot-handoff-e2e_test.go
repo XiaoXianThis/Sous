@@ -14,7 +14,10 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 )
 
-const handoffRequest = "请用委派工具给 project-one 的负责人发一条消息，请负责人回复确认 hello.txt 已合并。不需要修改文件。"
+const (
+	handoffRequest       = "请用委派工具给 project-one 的负责人发一条消息，请负责人回复确认 hello.txt 已合并。不需要修改文件。"
+	handoffQueuedReceipt = "移交的消息已加入投递队列。"
+)
 
 type botHandoffScript struct{}
 
@@ -58,6 +61,9 @@ func (botHandoffScript) Stream(_ context.Context, req provider.Request, _ func(p
 				return provider.Response{}, fmt.Errorf("tool %s: %s", r.CallID, r.Content)
 			}
 			if r.CallID == "handoff" {
+				if !strings.HasPrefix(r.Content, botchat.RenderData("tool:handoff", handoffQueuedReceipt)) {
+					return provider.Response{}, fmt.Errorf("unexpected handoff receipt: %s", r.Content)
+				}
 				return respond("已移交原话。")
 			}
 			_, data, _ := strings.Cut(r.Content, ">")
@@ -106,6 +112,36 @@ func TestDesktopSupervisorHandoffE2E(t *testing.T) {
 		if err != nil || alias.OriginalMessageID != posted.MessageID || alias.HandoffBy != event.BotSupervisorID ||
 			alias.From != "user" || alias.Content != handoffRequest || p.Receipt.Authority != "instruction" {
 			t.Fatalf("invalid handoff alias: %+v (%v)", alias, err)
+		}
+		turn, err := f.Store.LatestBotTurn(f.ctx, sup.BotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, err := f.Store.BotTurnStep(f.ctx, sup.ID, turn.TurnNo, 1) // after project_list
+		if err != nil || step.Tool != "handoff" || step.State != "committed" || step.EffectRef != alias.ID ||
+			!strings.Contains(step.Result, `"content":"`+handoffQueuedReceipt+`"`) {
+			t.Fatalf("handoff ledger did not retain the alias effect: %+v (%v)", step, err)
+		}
+		var marker botchat.MessageFlags
+		if err := json.Unmarshal(alias.Flags, &marker); err != nil || marker.MarkerID == "" {
+			t.Fatalf("missing handoff marker: %+v (%v)", marker, err)
+		}
+		wantSummary := string([]rune(handoffRequest)[:60]) + "…"
+		for _, tc := range []struct{ conversation, id string }{{sup.ID, marker.MarkerID}, {f.lead.ID, alias.ID}} {
+			var page struct {
+				Messages []struct {
+					ID      string `json:"id"`
+					Summary string `json:"summary"`
+				}
+			}
+			f.call("GET", "/api/v1/conversations/"+tc.conversation+"/messages", "", 200, &page)
+			found := false
+			for _, m := range page.Messages {
+				found = found || m.ID == tc.id && m.Summary == wantSummary
+			}
+			if !found {
+				t.Fatalf("HTTP message %s lacks the handoff summary: %+v", tc.id, page)
+			}
 		}
 		reply, err := f.Store.ResolveMessage(f.ctx, f.lead.ID, p.Receipt.ReplyMessageID)
 		if err != nil || reply.ReplyToID != alias.ID || reply.From != "bot:"+f.lead.BotID {

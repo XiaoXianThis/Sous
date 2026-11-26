@@ -67,6 +67,9 @@ type AgentClaim struct {
 type StartupInterruption struct {
 	TaskID, AgentID string
 	Seq             int64 // first durable unresolved interruption, zero if missing
+	// Idle: no anchor because the latest turn had already finished done when
+	// the runtime was fenced. Nothing was interrupted; park it truthfully.
+	Idle bool
 }
 
 type AgentAnchorHooks struct {
@@ -132,7 +135,7 @@ func (s *Service) InstallAgentRuntime(r AgentRuntime) error {
 				rows, err := r.Anchors.StartupInterrupted(ctx, w)
 				out := make([]startupInterruption, 0, len(rows))
 				for _, row := range rows {
-					out = append(out, startupInterruption{TaskID: row.TaskID, AgentID: row.AgentID, Seq: row.Seq})
+					out = append(out, startupInterruption{TaskID: row.TaskID, AgentID: row.AgentID, Seq: row.Seq, Idle: row.Idle})
 				}
 				return out, err
 			},

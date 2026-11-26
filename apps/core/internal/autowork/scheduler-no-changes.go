@@ -81,8 +81,21 @@ func (s *Service) FinishAgentWorkNoChanges(ctx context.Context, w *store.Writer,
 	if unchanged {
 		r := *result
 		r.Directory = ""
-		if err := s.persistWorkState(ctx, w, j, StateDone, "任务已验证完成，没有改动。", &r, false); err != nil {
-			return err
+		if j.Kind == "review" {
+			if err := s.persistWorkState(ctx, w, j, StateBlocked, store.BlockedWorkReviewDecision, &r, false); err != nil {
+				return err
+			}
+			if _, err := w.PutBlockedWorkTodo(j.ID, store.BlockedWorkReviewDecision); err != nil {
+				return err
+			}
+		} else {
+			reason := "执行结束，未改动文件。"
+			if j.Verify != "" {
+				reason = "验收命令通过，未改动文件。"
+			}
+			if err := s.persistWorkState(ctx, w, j, StateDone, reason, &r, false); err != nil {
+				return err
+			}
 		}
 	} else if err := s.blockAgentWork(ctx, w, j, "unreported_changes"); err != nil {
 		return err

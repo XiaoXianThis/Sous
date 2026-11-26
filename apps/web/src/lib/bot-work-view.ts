@@ -53,10 +53,24 @@ const phaseStatus = new Map([
 ] as const)
 
 export function workStatus(task: Pick<BotAgent, 'state' | 'phase'>) {
-  if (task.state === 'merged') return 'merged'
+  if (task.state === 'stopped' || task.state === 'cancelled') return 'stopped'
+  if (task.state === 'merged' || task.state === 'discarded') return task.state
   if (nonempty(task.phase)) return phaseStatus.get(task.phase as Parameters<typeof phaseStatus.get>[0]) ?? 'unknown'
+  if (task.state === 'done') return 'done'
   if (task.state === 'failed' || task.state === 'blocked' || task.state === 'parked' || task.state === 'running') return task.state
   return nonempty(task.state) ? 'unknown' : undefined
+}
+
+export function statusCategory(state: string, phase?: string, hasTodo = false) {
+  const status = workStatus({ state, phase })
+  if (status === 'stopped' || status === 'discarded' || status === 'merged') return '完成'
+  if (hasTodo) return '等你处理'
+  switch (status) {
+    case 'done': return '完成'
+    case 'failed': return '失败'
+    case 'answer': case 'conflict': case 'blocked': case 'parked': case 'unknown': case undefined: return '等你处理'
+    default: return '进行中'
+  }
 }
 
 export function workStatusOrder(task: Pick<BotAgent, 'state' | 'phase'>, needsUser: boolean) {

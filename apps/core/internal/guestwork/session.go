@@ -83,6 +83,9 @@ type ReadySession struct {
 
 type PromptInput struct {
 	Text string `json:"text"` // authoritative input assembled and validated by parent
+	// BriefBytes is set only on the launch turn: Text[:BriefBytes] is the
+	// sealed brief, after which the Guest adds its own work instructions.
+	BriefBytes int `json:"brief_bytes,omitempty"`
 }
 
 type ControlInput struct {
@@ -144,7 +147,7 @@ type MCPReceipt struct {
 }
 
 type CheckpointNotice struct {
-	PromptID uint64 `json:"prompt_id"` // safe sampling trigger, NOT a manifest
+	PromptID uint64 `json:"prompt_id"` // active-turn activity or terminal sampling trigger, NOT a manifest
 }
 
 type ExitNotice struct {
@@ -328,7 +331,11 @@ func validSessionFrame(f SessionFrame, sender SessionSide) error {
 			valid = ValidACPSessionID(v.SessionID)
 		}
 	case *PromptInput:
-		valid = strings.TrimSpace(v.Text) != "" && len(v.Text) <= 256<<10
+		valid = strings.TrimSpace(v.Text) != "" && len(v.Text) <= 256<<10 && v.BriefBytes >= 0 && v.BriefBytes <= len(v.Text)
+		if valid && v.BriefBytes > 0 {
+			brief, rest := v.Text[:v.BriefBytes], v.Text[v.BriefBytes:]
+			valid = utf8.ValidString(brief) && strings.TrimSpace(brief) != "" && (rest == "" || strings.HasPrefix(rest, "\n\n"))
+		}
 	case *ControlInput:
 		valid = v.Action == "stop" || (v.Action == "cancel" && v.PromptID != 0)
 	case *ControlOutput:

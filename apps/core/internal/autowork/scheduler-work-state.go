@@ -162,12 +162,13 @@ func (s *Service) BlockUnlaunchedAgentWork(ctx context.Context, w *store.Writer,
 }
 
 func prelaunchBlockReason(reason string) bool {
-	return reason == "detached_head" || reason == "binding_changed"
+	return reason == "detached_head" || reason == "binding_changed" || reason == store.BlockedWorkReviewInput
 }
 
 func (s *Service) blockAgentWork(ctx context.Context, w *store.Writer, j job, reason string) error {
 	switch reason {
-	case store.BlockedWorkModelProtocolMismatch, store.BlockedWorkVerificationFailed, "detached_head", "binding_changed", "recovery_uncertain", "recovery_evidence_incomplete", "evidence_incomplete", "unreported_changes":
+	case guestwork.FailureVMStart, guestwork.FailureImage, guestwork.FailureCopy, guestwork.FailureNetwork, guestwork.FailureAgentInstall, guestwork.FailureRuntime,
+		store.BlockedWorkReviewInput, store.BlockedWorkReviewDecision, store.BlockedWorkModelProtocolMismatch, store.BlockedWorkVerificationFailed, store.BlockedWorkVerificationMissing, store.BlockedWorkSessionEndedIdle, "detached_head", "binding_changed", "recovery_uncertain", "recovery_evidence_incomplete", "evidence_incomplete", "unreported_changes":
 	default:
 		return store.ErrBotConflict
 	}

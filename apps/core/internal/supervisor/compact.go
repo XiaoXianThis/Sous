@@ -496,6 +496,9 @@ func (s *Supervisor) compactBot(ctx context.Context, b botWork, reason, edited s
 				break
 			}
 			plain := m.Message
+			if notice := m.TaskReportNotice(); notice != "" {
+				plain.Content = notice
+			}
 			plain.Tools = nil
 			eligible = append(eligible, plain)
 		}

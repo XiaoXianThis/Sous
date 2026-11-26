@@ -252,6 +252,12 @@ func TestDesktopBotChatCoreE2E(t *testing.T) {
 	if accepted.ConversationID != lead.ID || accepted.ReceiptState != "sending" {
 		t.Fatalf("unexpected acceptance: %+v", accepted)
 	}
+	topics, err := h.Store.ProjectTopics(ctx, "project-one")
+	if err != nil || !slices.ContainsFunc(topics, func(topic store.ProjectTopic) bool {
+		return topic.ID == accepted.MessageID
+	}) {
+		t.Fatalf("auto-created lead topic missing from project: %+v (%v)", topics, err)
+	}
 	var replyID, receiptReplyID string
 	var delivered, doneTurn bool
 	for replyID == "" || receiptReplyID == "" || !delivered || !doneTurn {

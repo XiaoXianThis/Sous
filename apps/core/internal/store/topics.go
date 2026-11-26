@@ -94,9 +94,15 @@ func topicOfMessage(w *Writer, ev event.Event, msgID, role, kind, topicID, title
 		if !startsTopic(role, kind) {
 			return "", nil
 		}
+		var projectID string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(th.project_id,''),COALESCE(b.project_id,''))
+			FROM threads th LEFT JOIN conversations c ON c.thread_id=th.id LEFT JOIN bots b ON b.id=c.bot_id
+			WHERE th.id=? LIMIT 1`, ev.ThreadID).Scan(&projectID); err != nil {
+			return "", err
+		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO topics(id, thread_id, title, status, first_seq, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
-			msgID, ev.ThreadID, TopicTitle(title, content), event.TopicOpen, ev.Seq, ev.TS, ev.TS)
+			`INSERT INTO topics(id, thread_id, project_id, title, status, first_seq, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)`,
+			msgID, ev.ThreadID, projectID, TopicTitle(title, content), event.TopicOpen, ev.Seq, ev.TS, ev.TS)
 		return msgID, err
 	}
 	reopen := 0

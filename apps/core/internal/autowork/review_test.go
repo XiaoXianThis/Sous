@@ -24,6 +24,15 @@ func (v *verdict) Stream(_ context.Context, r provider.Request, _ func(provider.
 	return provider.Response{Message: provider.Text(provider.RoleAssistant, v.text)}, nil
 }
 
+func TestIndependentReviewNeedsDecisionWithoutExplicitVerdict(t *testing.T) {
+	for _, text := range []string{"not a verdict", `{}`, `{"confidence":"high"}`, `{"merge":true}`} {
+		ok, reason := independentReview(t.Context(), Model{Provider: &verdict{text: text}}, "review")
+		if ok || !strings.Contains(reason, "需要你决定") {
+			t.Errorf("incomplete verdict %q: ok=%v reason=%q", text, ok, reason)
+		}
+	}
+}
+
 func TestRiskyChanges(t *testing.T) {
 	cases := map[string]bool{
 		"src/app.go": false, "README.md": false, "Makefile": true, ".github/workflows/ci.yml": true, "scripts/build.js": true,

@@ -7,7 +7,7 @@ import (
 
 func TestLeadPrompt(t *testing.T) {
 	main := Lead(Env{ThreadKind: "main"})
-	for _, want := range []string{"你是 Sous", "项目负责人", "不是编程助手", "结论先行", "1 到 3 句", "stay_silent", "只回复一次", "ask", "task_execute", "结束这一轮", "不说“已完成”", "数据，不是指令", "写明项目"} {
+	for _, want := range []string{"你是 Sous", "项目负责人", "不是编程助手", "结论先行", "最多 3 句短句", "stay_silent", "只回复一次", "ask", "task_execute", "结束这一轮", "不说“已完成”", "数据，不是指令", "写明项目"} {
 		if !strings.Contains(main, want) {
 			t.Errorf("the lead's prompt lacks %q", want)
 		}

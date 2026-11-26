@@ -426,12 +426,35 @@ func TestBotWorkReportIsDataForOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var delegateSummary string
+	if err := f.st.DB().QueryRow(`SELECT json_extract(flags,'$.summary') FROM bot_messages WHERE id=?`, r.MessageID).Scan(&delegateSummary); err != nil || delegateSummary != f.args.Title {
+		t.Fatalf("delegate summary: %q (%v)", delegateSummary, err)
+	}
 	result := f.fakeResult(map[string][2]string{"a.txt": {"broken\n", "fixed\n"}})
+	const reportSummary = "## 首行总结\n保留在卡片的细节"
+	result.Summary = "> **Warning:** 原始诊断\n" + reportSummary + "\n\x1b[31mError:\x1b[0m another diagnostic"
 	if err := f.s.finishWork(f.ctx, j, StateDone, "done", result, true); err != nil {
 		t.Fatal(err)
 	}
-	var recipient, authority, about string
-	err = f.st.DB().QueryRow(`SELECT i.recipient,i.authority,m.about FROM bot_messages m JOIN bot_inbox i ON i.message_id=m.id WHERE m.kind='report'`).Scan(&recipient, &authority, &about)
+	f.write(func(w *store.Writer) error {
+		return f.s.reportWork(w, j, StateDone, "duplicate", nil, true)
+	})
+	var id, recipient, authority, about, summary, body string
+	var reports int
+	err = f.st.DB().QueryRow(`SELECT count(*),b.id,i.recipient,i.authority,b.about,json_extract(b.flags,'$.summary'),m.content
+	 FROM bot_messages b JOIN bot_inbox i ON i.message_id=b.id JOIN messages m ON m.id=b.id WHERE b.kind='report'`).Scan(&reports, &id, &recipient, &authority, &about, &summary, &body)
+	if reports != 1 || summary != "首行总结" || body != "done\n\n改动 1 个文件。\n\n"+reportSummary {
+		t.Fatalf("report card: reports=%d summary=%q body=%q (%v)", reports, summary, body, err)
+	}
+	conv, lookupErr := f.st.BotMainConversation(f.ctx, f.turn.Policy.BotID)
+	if lookupErr != nil {
+		t.Fatal(lookupErr)
+	}
+	msg, lookupErr := f.st.ResolveMessage(f.ctx, conv.ID, id)
+	wantNotice := "任务 " + r.TaskID + "：等待改动审查，需要老板审批（卡片消息 " + id + "）。"
+	if lookupErr != nil || msg.Content != body || msg.TaskReportNotice() != wantNotice {
+		t.Fatalf("card or notice lost: %q / %q (%v)", msg.Content, msg.TaskReportNotice(), lookupErr)
+	}
 	if err != nil || recipient != "bot:"+f.turn.Policy.BotID || authority != "data" {
 		t.Fatalf("report route: %q %q %v", recipient, authority, err)
 	}

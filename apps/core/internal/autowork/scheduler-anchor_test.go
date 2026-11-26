@@ -116,3 +116,43 @@ func TestAgentStartupNeedsDurableInterruptionAnchor(t *testing.T) {
 		})
 	}
 }
+
+// An owner fenced between turns has no anchor because nothing was interrupted.
+// It parks with the idle reason rather than missing evidence, and recovery must
+// not dispatch it: that would prompt the model and restart paused work.
+func TestAgentStartupIdleOwnerParksAsSessionEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		idle   bool
+		reason string
+	}{
+		{"idle after a finished turn", true, store.BlockedWorkSessionEndedIdle},
+		{"not idle", false, "recovery_evidence_incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgentStopFixture(t, true)
+			f.wire(&fakeStopRuntime{})
+			f.s.agents.anchors.startupInterrupted = func(context.Context, *store.Writer) ([]startupInterruption, error) {
+				return []startupInterruption{{TaskID: f.ref.TaskID, AgentID: f.ref.ID, Idle: tc.idle}}, nil
+			}
+			if err := f.s.reconcileStartupAnchors(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if a, err := f.st.Agent(f.ctx, f.ref.ID); err != nil || a.State != "blocked" {
+				t.Fatalf("unanchored owner was not parked: %+v %v", a, err)
+			}
+			if j, err := f.s.job(f.ctx, f.ref.TaskID); err != nil || j.State != StateBlocked || j.Reason != tc.reason {
+				t.Fatalf("startup parked with the wrong reason: %+v %v", j, err)
+			}
+			if task, err := f.st.Task(f.ctx, f.ref.TaskID); err != nil || task.Status != event.TaskBlocked || task.StatusReason != store.BlockedWorkText(tc.reason) {
+				t.Fatalf("startup did not persist a truthful status reason: %+v (%v)", task, err)
+			}
+			if j, err := f.s.claimWork(f.ctx, func() {}, 1); !errors.Is(err, sql.ErrNoRows) || j.agent.lease.ID != "" {
+				t.Fatalf("parked owner could dispatch: %+v %v", j, err)
+			}
+			if in, err := f.st.AgentResume(f.ctx, f.ref.ID, f.anchor); err != nil || in.Version != f.resume.Version || in.State != f.resume.State {
+				t.Fatalf("startup scan consumed an existing recovery attempt: %+v %v", in, err)
+			}
+		})
+	}
+}

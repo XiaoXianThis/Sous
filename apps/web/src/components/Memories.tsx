@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { useChat } from '../lib/app'
@@ -68,14 +69,11 @@ export default function Memories({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function remove(m: Memory) {
-    if (!confirm(`删除这条记忆？\n\n${m.content}`)) return
-    try {
+  function remove(m: Memory) {
+    confirmAction('删除这条记忆？', `${m.content}`, '删除', async () => {
       await api.deleteMemory(m.id)
       await load()
-    } catch (e) {
-      setError((e as Error).message)
-    }
+    })
   }
 
   const editor = (

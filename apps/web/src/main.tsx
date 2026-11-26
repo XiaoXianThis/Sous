@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import App from './App'
 import './app.css'
 import { TipLayer } from './components/ui/tooltip'
+import ConfirmAction from './components/ConfirmAction'
 import { installTouch } from './lib/ios'
 import { applyTheme } from './lib/theme'
 import { desktopPage } from './lib/desktop-workspace'
@@ -16,6 +17,7 @@ installTouch()
 createRoot(document.getElementById('root')!).render(
   <MotionConfig reducedMotion="user">
     <App />
+    <ConfirmAction />
     <TipLayer />
   </MotionConfig>,
 )

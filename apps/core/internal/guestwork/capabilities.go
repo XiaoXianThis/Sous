@@ -56,6 +56,7 @@ type adapterProfile struct{ helper, version, source string }
 // cannot qualify either gate.
 var verifiedSessionProfiles = map[adapterProfile]SessionCapabilities{
 	// Qualified on 2026-11-26 with image sha256:e087699924ffcd897298842d7be672e4c3ce76a93488bdce6d06f80549c13256.
+	// The image later gained only Go 1.27.4 (sha256:3a45cd13…3b32); not re-qualified on it.
 	{helper: "codex", version: "2.10.0", source: "sous"}: {MCP: true, MCPReceipt: true, MultiTurn: true, Cancel: true, Load: true, AcceptResponse: true, FreshRecovery: false},
 }
 

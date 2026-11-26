@@ -41,6 +41,11 @@ func excerpt(body string) string {
 	return string(r)
 }
 
+func reportExcerpt(body string) string {
+	clean, _ := botchat.SplitHelperOutput(body)
+	return botchat.MessageSummary(clean)
+}
+
 func (s *Server) conversationView(ctx context.Context, c store.Conversation, b store.Bot) (conversationView, error) {
 	st := s.log.Store
 	v := conversationView{Conversation: c, ProjectID: b.ProjectID, Title: b.Name, Archived: c.ArchivedAt != 0 || b.ArchivedAt != 0}
@@ -73,7 +78,18 @@ func (s *Server) conversationView(ctx context.Context, c store.Conversation, b s
 	}
 	if len(msgs) > 0 {
 		m := msgs[0]
-		v.Last = &messageExcerpt{ID: m.ID, Seq: m.Seq, Kind: m.BotKind, Body: excerpt(m.Content), At: m.CreatedAt}
+		body := m.Content
+		if m.BotKind == string(botchat.KindReport) {
+			if m.TaskReportNotice() != "" {
+				var flags botchat.MessageFlags
+				if err := decodeFlags(m.Flags, &flags); err != nil {
+					return v, err
+				}
+				body = flags.Summary
+			}
+			body = reportExcerpt(body)
+		}
+		v.Last = &messageExcerpt{ID: m.ID, Seq: m.Seq, Kind: m.BotKind, Body: excerpt(body), At: m.CreatedAt}
 		if v.LastSeq == 0 {
 			v.LastSeq, v.UpdatedAt = m.Seq, m.CreatedAt
 		}
@@ -118,7 +134,8 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.kind,c.bot_id,c.created_at,c.updated_at,MAX(c.archived_at,b.archived_at),
 		COALESCE(b.project_id,''),b.name,COALESCE(p.name,''),COALESCE(m.id,''),COALESCE(m.event_seq,0),
-		COALESCE(bm.kind,'chat'),COALESCE(root.content,m.content,''),COALESCE(m.created_at,0),
+		COALESCE(bm.kind,'chat'),CASE WHEN bm.kind='report' AND bm.origin='system' AND json_extract(bm.flags,'$.report_notice') IS NOT NULL
+		 THEN COALESCE(json_extract(bm.flags,'$.summary'),'') ELSE COALESCE(root.content,m.content,'') END,COALESCE(m.created_at,0),
 		(SELECT count(*) FROM bot_inbox i JOIN bot_messages x ON x.id=i.message_id
 		 WHERE x.conversation_id=c.id AND i.recipient='user' AND i.copy=0 AND i.state IN ('sending','delivered')),
 		(SELECT count(*) FROM bot_todos t WHERE t.conversation_id=c.id AND t.closed_at=0),
@@ -155,7 +172,11 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Archived, v.ReadOnly = v.ArchivedAt != 0, v.ArchivedAt != 0
 		if last.ID != "" {
-			last.Body = excerpt(last.Body)
+			if last.Kind == string(botchat.KindReport) {
+				last.Body = reportExcerpt(last.Body)
+			} else {
+				last.Body = excerpt(last.Body)
+			}
 			v.Last, v.LastSeq, v.UpdatedAt = &last, last.Seq, last.At
 		}
 		if cursor.ID == "" || cursor.before(cursorOf(v)) {
@@ -263,6 +284,9 @@ type botMessageView struct {
 	ClosedReason   string               `json:"closed_reason,omitempty"`
 	Delivery       string               `json:"delivery,omitempty"`
 	Handoff        *botchat.HandoffLink `json:"handoff,omitempty"`
+	Summary        string               `json:"summary,omitempty"`
+	RunLog         string               `json:"run_log,omitempty"`
+	NoteID         string               `json:"note_id,omitempty"`
 	Options        []string             `json:"options,omitempty"`
 	Presentation   string               `json:"presentation"`
 	Legacy         bool                 `json:"legacy"`
@@ -285,10 +309,21 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 	if err := decodeFlags(m.Flags, &flags); err != nil {
 		return v, err
 	}
+	if c.Kind == "agent" && flags.Presentation == botchat.RunLogPresentation && m.Origin == "system" && m.From == "system" && s.browserBotAgents(ctx) {
+		v.Presentation, v.RunLog = botchat.RunLogPresentation, flags.RunLog
+		return v, nil
+	}
 	if flags.Presentation == "event" || flags.Presentation == "todo" {
 		v.Presentation = flags.Presentation
 	}
-	v.Handoff = flags.Handoff
+	v.Handoff, v.Summary = flags.Handoff, flags.Summary
+	if v.Kind == string(botchat.KindReport) {
+		v.Summary, _ = botchat.SplitHelperOutput(v.Summary)
+		v.Body, _ = botchat.SplitHelperOutput(v.Body)
+	}
+	if flags.Handoff != nil {
+		v.NoteID = flags.NoteID // The handoff row shows this note's summary.
+	}
 	if c.Kind == "agent" && s.browserBotAgents(ctx) && flags.Control != nil && (v.Kind == "steer" || v.Kind == "stop") {
 		v.DelegationID = flags.Control.DelegationID
 	}

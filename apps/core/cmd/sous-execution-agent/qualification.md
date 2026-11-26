@@ -113,4 +113,6 @@ P3 工作机执行 Linux arm64 ELF，不使用这份 Darwin 解包产物，也�
 
 2026-11-26，Codex ACP **2.10.0 / `sous`** 在 Linux arm64 Guest 通过真实资格测试，使用预装的 `codex-cli 0.171.0`（ELF64 little-endian AArch64）及镜像 `sha256:e087699924ffcd897298842d7be672e4c3ce76a93488bdce6d06f80549c13256`。确认三项 MCP 回执和原会话 load；未实测 fresh recovery。经审查后已登记，开放「排队 / 捎带 / 打断」。其他版本、来源和适配器仍未登记。
 
+同日镜像加装 Go 1.27.4，变为 `sha256:3a45cd13016deba083208f93c981d101ac1e57ad409b3d407ff8c19244183b32`，未改 Codex 及其依赖。该登记未在新镜像上重跑资格测试；下次换镜像时一并重跑。
+
 上表的源码判断不能单独代替 Guest 实测。基础门要求 MCP、多轮、取消、接受响应和 load 或 fresh recovery；捎带还须单独验证 MCP 回执，不能由源码字段或推断开启。

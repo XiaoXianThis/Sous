@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { chat, go, openThread, ui, useChat, useWb } from '../lib/app'
@@ -128,7 +129,7 @@ export default function TaskView({ id }: { id: string }) {
                   </a>
                 )}
                 {isOpenTask && (
-                  <button className="icon-btn hover:!text-danger" aria-label="取消任务" data-tip="取消任务" data-tip-pos="bottom" onClick={() => { if (confirm(auto.work ? '取消这个本机任务？Sous 会停下并清理安全环境。' : '取消这个任务？正在执行的 Run 会被停止，未完成的子任务也会一起取消。')) void act(() => api.cancelTask(task.id)) }}>
+                  <button className="icon-btn hover:!text-danger" aria-label="取消任务" data-tip="取消任务" data-tip-pos="bottom" onClick={() => confirmAction(auto.work ? '取消这个本机任务？' : '取消这个任务？', auto.work ? 'Sous 会停下并清理安全环境。' : '正在执行的 Run 会被停止，未完成的子任务也会一起取消。', '叫停', async () => { await api.cancelTask(task.id); await load() })}>
                     <Icon name="x" size={16} />
                   </button>
                 )}

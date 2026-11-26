@@ -16,15 +16,11 @@ func TestRevocationAndCancellationFenceCompletion(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "revoked", true: "cancelled"}[cancelled], func(t *testing.T) {
 			ctx := context.Background()
-			st, err := store.Open(":memory:")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer st.Close()
+			st := openFixtureStore(t)
 			log := eventlog.New(st, event.NewBus())
 			s := New(log, Config{})
 			s.Identity = func() string { return "model" }
-			_, err = log.Write(ctx, func(w *store.Writer) error {
+			_, err := log.Write(ctx, func(w *store.Writer) error {
 				for _, stmt := range []string{`INSERT INTO projects(id,name,created_at,updated_at) VALUES('proj','Fixture',1,1)`, `INSERT INTO threads(id,title,kind,created_at,updated_at,project_id) VALUES('thread','fixture','project',1,1,'proj')`, `INSERT INTO tasks(id,title,detail,project_id,status,kind,created_at,updated_at) VALUES('t','title','detail','proj','running','code',1,1)`, `INSERT INTO auto_work(id,project_id,thread_id,topic_id,first_seq,goal,verify,epoch,model,state,created_at) VALUES('t','proj','thread','',1,'goal','test','epoch','model','running',1)`} {
 					if _, err := w.Tx().Exec(stmt); err != nil {
 						return err

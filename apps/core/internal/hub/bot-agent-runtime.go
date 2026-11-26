@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,6 +77,7 @@ func (r *desktopAgentRuntime) register(ctx context.Context, proc *agentRunnerPro
 	}
 	w := &agentWorker{proc: proc, actor: actor, done: make(chan struct{}), claim: claim, work: work}
 	r.workers[actor.ref.ID] = w
+	actor.diagnosticsDir = proc.out
 	// A quota-paused runner survives the end of its dispatch. The owning
 	// dispatch closes ordinary runners; Hub shutdown closes parked ones.
 	wireCtx := ctx
@@ -102,31 +104,37 @@ func (r *desktopAgentRuntime) unregister(w *agentWorker) {
 	}
 }
 
-func (w *agentWorker) prompt(ctx context.Context, intent store.PromptIntent, fresh bool, text string) (agentWireOutcome, error) {
-	a, err := w.actor.beginPrompt(ctx, intent, fresh, text)
+func (w *agentWorker) prompt(ctx context.Context, intent store.PromptIntent, fresh bool, text string, briefBytes int) (agentWireOutcome, error) {
+	a, err := w.actor.beginPrompt(ctx, intent, fresh, text, briefBytes)
 	if err != nil {
 		return agentWireOutcome{}, err
 	}
 	if a == nil {
 		return agentWireOutcome{}, store.ErrBotConflict // Existing intent is not a new send.
 	}
-	select {
-	case out := <-a.done:
-		return out, nil
-	case <-w.done:
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
 		select {
+		case <-tick.C:
+			w.actor.observeStall(ctx, a)
 		case out := <-a.done:
-			return out, nil // The ordered observer can commit just before EOF.
-		default:
-			// ACP prompt errors can close the wire without a turn_end. Keep
-			// only the classified observation from this exact prompt.
-			w.actor.mu.Lock()
-			mismatch := w.actor.active == a && a.protocolMismatch && a.upstream == nil
-			w.actor.mu.Unlock()
-			return agentWireOutcome{protocolMismatch: mismatch}, errors.Join(errAgentWireLost, w.err)
+			return out, nil
+		case <-w.done:
+			select {
+			case out := <-a.done:
+				return out, nil // The ordered observer can commit just before EOF.
+			default:
+				// ACP prompt errors can close the wire without a turn_end. Keep
+				// only the classified observation from this exact prompt.
+				w.actor.mu.Lock()
+				mismatch := w.actor.active == a && a.protocolMismatch && a.upstream == nil
+				w.actor.mu.Unlock()
+				return agentWireOutcome{protocolMismatch: mismatch}, errors.Join(errAgentWireLost, w.err)
+			}
+		case <-ctx.Done():
+			return agentWireOutcome{}, ctx.Err()
 		}
-	case <-ctx.Done():
-		return agentWireOutcome{}, ctx.Err()
 	}
 }
 
@@ -160,9 +168,19 @@ func (r *desktopAgentRuntime) runInitial(ctx context.Context, claim autowork.Age
 		settle, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		proc.peer.Close()
-		_ = proc.wait(settle)
+		waitErr := proc.wait(settle)
 		target := autowork.AgentStopTarget{Agent: ref, Lease: claim.Lease}
 		proof, err := r.stops().DrainAgent(settle, target)
+		if p.plan.ReviewInput.TaskID != "" && (errors.Is(err, localrun.ErrAgentCopyPinDrift) || errors.Is(waitErr, localrun.ErrAgentCopyPinDrift)) {
+			return r.blockAgentTerminal(ctx, claim, ref, store.BlockedWorkReviewInput, proof)
+		}
+		var failure guestwork.ExecutionFailure
+		if errors.As(waitErr, &failure) {
+			if err != nil {
+				proof = autowork.AgentDrainEvidence{}
+			}
+			return r.blockAgentTerminal(ctx, claim, ref, guestwork.FailureCode(waitErr), proof)
+		}
 		if err != nil {
 			return r.blockUnprovenAgentFence(ctx, target, err)
 		}
@@ -171,6 +189,9 @@ func (r *desktopAgentRuntime) runInitial(ctx context.Context, claim autowork.Age
 	if err != nil {
 		if proc != nil && ctx.Err() == nil {
 			return errors.Join(err, settleLoss(claim.Launch.Ref))
+		}
+		if ctx.Err() == nil && errors.Is(err, autowork.ErrReviewInputUnavailable) {
+			return r.blockAgentTerminal(ctx, claim, claim.Launch.Ref, store.BlockedWorkReviewInput, autowork.AgentDrainEvidence{})
 		}
 		return err
 	}
@@ -250,7 +271,13 @@ func (r *desktopAgentRuntime) blockAgentTerminal(ctx context.Context, claim auto
 
 func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.AgentClaim, w *agentWorker, work agentQueuedWork,
 	intent store.PromptIntent, fresh bool, text string) error {
-	out, err := w.prompt(ctx, intent, fresh, text)
+	// Only the sealed launch starts with the brief; the Guest adds its work
+	// instructions after it. Recovery and quota texts carry no brief.
+	briefBytes := 0
+	if intent.Kind == "launch" && work.brief != "" && strings.HasPrefix(text, work.brief) {
+		briefBytes = len(work.brief)
+	}
+	out, err := w.prompt(ctx, intent, fresh, text, briefBytes)
 	if ctx.Err() == nil && out.protocolMismatch && out.upstream == nil && out.output.Outcome != guestwork.TurnCancelDrained {
 		return r.blockAgentModelProtocol(ctx, w, claim)
 	}
@@ -289,11 +316,20 @@ func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.Ag
 		return err
 	}
 	if final.result.VerifyExit != 0 {
-		return r.blockAgentTerminal(finalize, claim, ref, store.BlockedWorkVerificationFailed, final.drain)
+		// 127 is the shell's "command not found"; the guest ships only Node,
+		// Python and Go, so name that cause instead of a generic acceptance failure.
+		reason := store.BlockedWorkVerificationFailed
+		if final.result.VerifyExit == 127 {
+			reason = store.BlockedWorkVerificationMissing
+		}
+		return r.blockAgentTerminal(finalize, claim, ref, reason, final.drain)
 	}
 	final.result.Summary = out.output.Summary
 	if final.result.Changes == 0 {
 		return finishAgentWithoutChanges(finalize, r.queue.log, r.queue.service, claim, ref, final)
+	}
+	if work.kind == "review" {
+		return r.blockAgentTerminal(finalize, claim, ref, store.BlockedWorkReviewDecision, final.drain)
 	}
 	if r.finish == nil {
 		return errors.New("agent delivery host is not installed")

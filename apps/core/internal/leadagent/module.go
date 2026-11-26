@@ -64,7 +64,17 @@ func NewBot(d hub.AgentDeps, o Options, bot supervisor.BotOptions) (hub.AgentMod
 			}
 			var out []supervisor.BotTeamItem
 			for _, task := range tasks {
-				out = append(out, supervisor.BotTeamItem{ID: task.ID, Title: task.Title, Helper: task.Helper, State: stateText(task.State)})
+				state := stateText(task.State)
+				if task.State == autowork.StateDone {
+					pending, err := d.Log.Store.MergeReviewPending(ctx, task.ID)
+					if err != nil {
+						return nil, err
+					}
+					if pending {
+						state = "等待改动审查"
+					}
+				}
+				out = append(out, supervisor.BotTeamItem{ID: task.ID, Title: task.Title, Helper: task.Helper, State: state})
 				if len(out) == 10 {
 					break
 				}

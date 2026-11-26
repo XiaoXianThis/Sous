@@ -62,8 +62,11 @@ func projectBotDelegation(w *Writer, ev event.Event) error {
 			!sameTaskIndex(old.TaskIndex, p.TaskIndex) || old.State != "active" || p.ExpiresAt > old.ExpiresAt || p.State == "active" && p.ExpiresAt <= ev.TS {
 			return ErrBotConflict
 		}
-		return requireBotRow(w.tx.ExecContext(w.ctx, `UPDATE bot_delegations SET scope=?,expires_at=?,revision=?,state=?,closed_at=CASE WHEN ?='active' THEN 0 ELSE ? END WHERE id=?`,
-			botJSON(p.Scope, "{}"), p.ExpiresAt, p.Revision, p.State, p.State, ev.TS, p.DelegationID))
+		if err := requireBotRow(w.tx.ExecContext(w.ctx, `UPDATE bot_delegations SET scope=?,expires_at=?,revision=?,state=?,closed_at=CASE WHEN ?='active' THEN 0 ELSE ? END WHERE id=?`,
+			botJSON(p.Scope, "{}"), p.ExpiresAt, p.Revision, p.State, p.State, ev.TS, p.DelegationID)); err != nil {
+			return err
+		}
+		return w.settleDelegationReceipts(p, ev)
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return err
@@ -210,6 +213,15 @@ func (s *Store) BotTurnStep(ctx context.Context, conversationID string, turnNo i
 
 func (w *Writer) BotTurnStep(conversationID string, turnNo int64, ordinal int) (BotTurnStep, error) {
 	return botTurnStep(w.ctx, w.tx, conversationID, turnNo, ordinal)
+}
+
+// BotTurnRepliedTo checks the durable tool effect, including on replay.
+func (w *Writer) BotTurnRepliedTo(conversationID string, turnNo int64, messageID string) (bool, error) {
+	var replied bool
+	err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_turn_steps s JOIN messages m ON m.id=s.effect_ref
+	 WHERE s.conversation_id=? AND s.turn_no=? AND s.tool='reply' AND s.state='committed' AND m.bot_reply_id=?)`,
+		conversationID, turnNo, messageID).Scan(&replied)
+	return replied, err
 }
 
 func projectBotTurn(w *Writer, ev event.Event) error {

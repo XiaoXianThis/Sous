@@ -125,7 +125,7 @@ type botRouteWrite func() (botchat.PostedMessage, error)
 
 // Resolve preflights the business target without writing. D revalidates it
 // when executing, inside the same writer as the durable tool-step ledger.
-func botRoutingHandler[T any](resolve func(context.Context, *store.Writer, supervisor.BotTurnContext, *T, bool) (botRouteWrite, error)) leadagent.BotToolHandler {
+func botRoutingHandler[T any](receipt func(context.Context, *store.Writer, botchat.PostedMessage) (string, error), resolve func(context.Context, *store.Writer, supervisor.BotTurnContext, *T, bool) (botRouteWrite, error)) leadagent.BotToolHandler {
 	prepare := func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, v any, replay bool) (botRouteWrite, error) {
 		args, ok := v.(*T)
 		if !ok {
@@ -151,8 +151,15 @@ func botRoutingHandler[T any](resolve func(context.Context, *store.Writer, super
 			if err != nil {
 				return supervisor.BotToolOutcome{}, err
 			}
-			raw, err := json.Marshal(posted)
-			return supervisor.BotToolOutcome{Content: string(raw), EffectRef: posted.MessageID}, err
+			out := supervisor.BotToolOutcome{EffectRef: posted.MessageID}
+			if receipt != nil {
+				out.Content, err = receipt(ctx, w, posted)
+			} else {
+				var raw []byte
+				raw, err = json.Marshal(posted)
+				out.Content = string(raw)
+			}
+			return out, err
 		},
 	}
 }
@@ -186,7 +193,7 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 		return func() (botchat.PostedMessage, error) { return r.AppendControl(ctx, w, req) }, nil
 	}
 	return map[string]leadagent.BotToolHandler{
-		"send": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.SendArgs, _ bool) (botRouteWrite, error) {
+		"send": botRoutingHandler(r.SendReceipt, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.SendArgs, _ bool) (botRouteWrite, error) {
 			c, err := botOutputConversation(w, t.Conversation, a.To)
 			if errors.Is(err, botchat.ErrDenied) || errors.Is(err, botchat.ErrArchived) || errors.Is(err, store.ErrNotFound) {
 				return nil, botchat.RefuseTool(botchat.RefusalRecipientUnavailable, err)
@@ -223,14 +230,14 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 			return output(ctx, w, botchat.Output{ConversationID: c.ID, Actor: botActor(t), To: a.To, Kind: a.Kind, Body: a.Body,
 				Refs: a.Refs, About: about, Urgent: a.Urgent, Notify: a.To == "user"}), nil
 		}),
-		"ask": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.AskArgs, _ bool) (botRouteWrite, error) {
+		"ask": botRoutingHandler(nil, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.AskArgs, _ bool) (botRouteWrite, error) {
 			if err := checkBotToolRefs(w, t.Conversation.ID, a.Refs); err != nil {
 				return nil, err
 			}
 			return output(ctx, w, botchat.Output{ConversationID: t.Conversation.ID, Actor: botActor(t), To: a.To, Kind: botchat.KindAsk,
 				Body: a.Question, Options: a.Options, Refs: a.Refs, Urgent: a.Urgent, Wait: a.Wait, Deadline: a.Deadline, OnExpire: a.OnExpire, Notify: true}), nil
 		}),
-		"reply": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.ReplyArgs, replay bool) (botRouteWrite, error) {
+		"reply": botRoutingHandler(nil, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.ReplyArgs, replay bool) (botRouteWrite, error) {
 			m, err := w.ResolveMessage(t.Conversation.ID, a.Ref)
 			if err != nil {
 				return nil, err
@@ -248,7 +255,7 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 			}
 			return output(ctx, w, botchat.Output{ConversationID: c.ID, Actor: botActor(t), To: m.From, Kind: botchat.KindChat, Body: a.Body, ReplyToID: m.ID}), nil
 		}),
-		"handoff": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.HandoffArgs, _ bool) (botRouteWrite, error) {
+		"handoff": botRoutingHandler(r.HandoffReceipt, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.HandoffArgs, _ bool) (botRouteWrite, error) {
 			if t.Authorization.BotID != event.BotSupervisorID {
 				return nil, botchat.ErrDenied
 			}
@@ -278,7 +285,7 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 				return r.AppendHandoff(ctx, w, t.Conversation.ID, botActor(t), *a)
 			}, nil
 		}),
-		"steer": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.SteerArgs, replay bool) (botRouteWrite, error) {
+		"steer": botRoutingHandler(nil, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.SteerArgs, replay bool) (botRouteWrite, error) {
 			var deadline time.Time
 			if a.Deadline != nil {
 				deadline = time.UnixMilli(*a.Deadline)
@@ -286,7 +293,7 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 			return resolveControl(ctx, w, t, botchat.ControlRequest{Kind: botchat.KindSteer, DelegationID: a.DelegationID, Body: a.Body,
 				Refs: a.Refs, Scope: a.Scope, Deadline: deadline}, replay)
 		}),
-		"stop": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.StopArgs, replay bool) (botRouteWrite, error) {
+		"stop": botRoutingHandler(nil, func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.StopArgs, replay bool) (botRouteWrite, error) {
 			return resolveControl(ctx, w, t, botchat.ControlRequest{Kind: botchat.KindStop, DelegationID: a.DelegationID, Body: a.Reason}, replay)
 		}),
 	}

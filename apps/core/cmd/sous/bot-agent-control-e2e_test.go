@@ -53,9 +53,12 @@ func (s *leadAgentControlScript) Stream(ctx context.Context, req provider.Reques
 		if target == nil || !slices.ContainsFunc(req.Tools, func(spec provider.ToolSpec) bool { return spec.Name == name }) {
 			return provider.Response{}, fmt.Errorf("lead tool %s was not published for the fixture", name)
 		}
-		var args any = botchat.SteerArgs{DelegationID: *target, Body: marker}
+		if !slices.ContainsFunc(req.Messages, func(m provider.Message) bool { return strings.Contains(m.PlainText(), "团队 "+*target+" ·") }) {
+			return provider.Response{}, fmt.Errorf("task ID not visible in team summary: %s", *target)
+		}
+		var args any = botchat.SteerArgs{TaskID: *target, Body: marker}
 		if name == "stop" {
-			args = botchat.StopArgs{DelegationID: *target, Reason: marker}
+			args = botchat.StopArgs{TaskID: *target, Reason: marker}
 		}
 		raw, err := json.Marshal(args)
 		if err != nil {
@@ -133,7 +136,7 @@ func TestDesktopLeadControlsAgentE2E(t *testing.T) {
 		a = team.Items[0]
 		return true
 	})
-	script.target.Store(&a.DelegationID)
+	script.target.Store(&a.TaskID)
 	checkStep := func(tool string) bool {
 		var matches int
 		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_turn_steps s

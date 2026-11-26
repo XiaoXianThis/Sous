@@ -96,6 +96,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const [modal, setModal] = useState<Modal | null>(null)
   const [query, setQuery] = useState('')
   const [startTask, setStartTask] = useState(0)
+  const [resendDraft, setResendDraft] = useState<{ id: string; text: string; consume: () => void }>()
   const [locate, setLocate] = useState<{ id: string; nonce: number; highlightEvent?: boolean }>()
   const [taskClosed, setTaskClosed] = useState('')
   const [botError, setBotError] = useState('')
@@ -417,7 +418,8 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
               else showPage('chat')
             }}
             onProfile={profile} onTask={showHelper} onPlan={showPlan} onResult={showResult} onArchive={() => showPage('chat')}
-            onJump={showConversation} onAccess={showAccess}
+            onJump={showConversation} onAccess={showAccess} resendDraft={resendDraft?.id === c.id ? resendDraft : undefined}
+            onResend={(id, text) => { showConversation(id); setResendDraft({ id, text, consume: () => setResendDraft(undefined) }) }}
             onLocate={(id) => setLocate({ id, nonce: Date.now() })} plans={plans} todos={todos} locate={locate} focusInput={startTask}
             onApprove={async (plan, via) => {
               const result = await topicsApi.approve(plan.id, via)

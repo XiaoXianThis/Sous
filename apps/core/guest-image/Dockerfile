@@ -24,6 +24,20 @@ RUN set -eu; \
     rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt; \
     node --version
 
+# Go for acceptance commands like `go test ./...`; pinned to the go.dev SHA-256.
+ARG GO_VERSION=1.27.4
+RUN set -eu; \
+    case "${TARGETARCH:-arm64}" in \
+      arm64) sum=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92;; \
+      amd64) sum=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840;; \
+      *) echo "unsupported arch" >&2; exit 1;; esac; \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH:-arm64}.tar.gz" -o /tmp/go.tar.gz; \
+    echo "${sum}  /tmp/go.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/go.tar.gz -C /usr/local --no-same-owner; \
+    rm -f /tmp/go.tar.gz; \
+    ln -s /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/; \
+    go version
+
 # build.sh generates this recipe from the workstation's pinned installer.
 RUN --mount=type=bind,source=install-codex.sh,target=/tmp/install-codex.sh \
     sh /tmp/install-codex.sh

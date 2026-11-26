@@ -786,6 +786,50 @@ ALTER TABLE memories ADD COLUMN scope_explicit INTEGER NOT NULL DEFAULT 0 CHECK(
 	botMergeApprovalSchema,
 	// 35: blocked P3 work todos, with a stable ID and revisioned reason.
 	botBlockedWorkSchema,
+	// 36: non-authoritative progress observations.
+	agentProgressSchema,
+	// 37: explicit input binding for candidate re-review.
+	`ALTER TABLE auto_work ADD COLUMN review_task_id TEXT NOT NULL DEFAULT '';`,
+	// 38: recover project ownership for automatically created topics.
+	`UPDATE topics SET project_id=COALESCE(NULLIF(th.project_id,''),b.project_id)
+	 FROM threads th LEFT JOIN conversations c ON c.thread_id=th.id LEFT JOIN bots b ON b.id=c.bot_id
+	 WHERE topics.thread_id=th.id AND topics.project_id='' AND COALESCE(NULLIF(th.project_id,''),b.project_id,'')<>'';`,
+	// 39: terminal per-recipient receipts. Move the child delivery slots
+	// first to keep the composite foreign key intact across the rebuild.
+	`CREATE TABLE bot_inbox_next (
+  message_id TEXT NOT NULL REFERENCES bot_messages(id),
+  recipient TEXT NOT NULL, copy INTEGER NOT NULL DEFAULT 0 CHECK(copy IN (0,1)),
+  authority TEXT NOT NULL CHECK(authority IN ('instruction','data')),
+  message_seq INTEGER NOT NULL, ready_at INTEGER NOT NULL,
+  state TEXT CHECK(state IN ('sending','delivered','read','replied','undelivered')),
+  delivered_at INTEGER, read_at INTEGER, replied_at INTEGER,
+  reply_message_id TEXT REFERENCES messages(id), processed_at INTEGER,
+  session_lost INTEGER NOT NULL DEFAULT 0 CHECK(session_lost IN (0,1)),
+  reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(message_id,recipient),
+  CHECK((copy=1 AND authority='data' AND state IS NULL) OR (copy=0 AND state IS NOT NULL)),
+  CHECK(CASE WHEN state='undelivered' THEN reason IN ('stopped','expired','session_lost') ELSE reason='' END)
+);
+INSERT INTO bot_inbox_next SELECT *,'' FROM bot_inbox;
+CREATE TABLE bot_agent_deliveries_next (
+ message_id TEXT NOT NULL, recipient TEXT NOT NULL,
+ agent_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
+ request_id TEXT NOT NULL, runtime_epoch INTEGER NOT NULL, incarnation INTEGER NOT NULL,
+ delivered_seq INTEGER NOT NULL DEFAULT 0, processed_seq INTEGER NOT NULL DEFAULT 0,
+ claim_state TEXT NOT NULL DEFAULT 'claimed' CHECK(claim_state IN ('claimed','uncertain','released','replay')),
+ replayed INTEGER NOT NULL DEFAULT 0 CHECK(replayed IN (0,1)),
+ PRIMARY KEY(message_id,recipient),
+ FOREIGN KEY(message_id,recipient) REFERENCES bot_inbox_next(message_id,recipient),
+ FOREIGN KEY(agent_id,turn_no) REFERENCES bot_agent_turns(agent_id,turn_no)
+);
+INSERT INTO bot_agent_deliveries_next SELECT * FROM bot_agent_deliveries;
+DROP TABLE bot_agent_deliveries;
+DROP TABLE bot_inbox;
+ALTER TABLE bot_inbox_next RENAME TO bot_inbox;
+ALTER TABLE bot_agent_deliveries_next RENAME TO bot_agent_deliveries;
+CREATE INDEX bot_inbox_ready ON bot_inbox(recipient,ready_at,message_seq) WHERE processed_at IS NULL;
+CREATE INDEX bot_inbox_unread ON bot_inbox(recipient,message_seq) WHERE copy=0 AND state IN ('sending','delivered');
+CREATE INDEX bot_agent_delivery_turn ON bot_agent_deliveries(agent_id,turn_no);`,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never

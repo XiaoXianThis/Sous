@@ -63,3 +63,11 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 - 短期：在用户的代理里把 `registry.npmjs.org` 排除出 fake-IP，也就是 Clash 的 `fake-ip-filter`，或 Surge 的 `always-real-ip`。
 - 产品：安装前先检测宿主解析结果是否落在 `198.18.0.0/15`。如果是，生成受阻待办，用一句话告诉用户哪里要改，不要只报 `ENOTFOUND`。是否给 DNS 代理另配一个经批准的上游 resolver，以后再定。防重绑定、默认拒绝和现有的域名、端口规则都不放宽。
 - 安装失败时，ACP 握手探测会丢掉 stderr（`internal/guestwork/agent-install.py:98-101`），一起改掉。
+
+## Guest 工具链按项目按需提供（方案 B）
+
+2026-11-26 先按方案 A 在 helper 镜像里预装 Go 1.27.4（固定 SHA-256，镜像约 472 MB），让 `go test ./...` 这类验收命令能在 Guest 里跑。其他语言（Rust、Java、新版 Go 等）仍会以 exit 127 受阻。
+
+- 后续：按项目声明需要的工具链和版本，首次用到时在 Guest 内下载到共享缓存，并用固定校验和核对，不再一律打进镜像。
+- 要定的：声明放在哪里（项目配置还是负责人推断）、缓存位置和配额、`limited` 网络档的允许名单、离线时的受阻提示。
+- 不做的：挂载宿主工具链。宿主是 darwin 二进制，Guest 里跑不了。

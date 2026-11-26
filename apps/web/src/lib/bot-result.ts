@@ -5,6 +5,48 @@ export function botResultTaskId(message?: BotMessage, todo?: BotTodo): string | 
   if (message?.kind === 'report') return message.about.find((item) => item.type === 'task')?.id
 }
 
+export const taskOf = (message?: BotMessage) => message?.about.find((item) => item.type === 'task')?.id
+
+const isTaskCard = (message: BotMessage) => message.kind === 'delegate' || message.kind === 'report'
+
+/** Each task has one card, on the first loaded delegate or report about it. */
+export function taskAnchors(messages: BotMessage[]) {
+  const anchors = new Map<string, string>()
+  for (const m of messages) {
+    const id = isTaskCard(m) ? taskOf(m) : undefined
+    if (id && !anchors.has(id)) anchors.set(id, m.id)
+  }
+  return anchors
+}
+
+/** The anchor to locate when this message is a later card about an anchored task. */
+export function taskFollowUp(message: BotMessage | undefined, anchors: Map<string, string>) {
+  const id = message && isTaskCard(message) ? taskOf(message) : undefined
+  const anchor = id && anchors.get(id)
+  return anchor && anchor !== message!.id ? anchor : undefined
+}
+
+/** A handoff note reaches the lead as its own message; the handoff row already shows it. */
+export function withoutShownHandoffNotes(messages: BotMessage[]) {
+  const shown = new Set(messages.flatMap((m) => m.handoff && m.note_id ? [m.note_id] : []))
+  return shown.size ? messages.filter((m) => !shown.has(m.id)) : messages
+}
+
+/** Core also wakes the lead with a report carrying the review todo's text; the todo already shows it. */
+export function withoutShownReviewReports(messages: BotMessage[], todos: BotTodo[]) {
+  const pending = new Map(todos.flatMap((t) => t.kind === 'blocked_change' && t.action?.type === 'review_change' && t.message_id ? [[t.action.object_id, t.message_id] as const] : []))
+  if (!pending.size) return messages
+  const bodies = new Map(messages.map((m) => [m.id, m.body]))
+  return messages.filter((m) => {
+    const todo = m.kind === 'report' ? pending.get(taskOf(m) ?? '') : undefined
+    return !todo || todo === m.id || bodies.get(todo) !== m.body
+  })
+}
+
+export function latestTaskReport(messages: BotMessage[], id: string) {
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].kind === 'report' && taskOf(messages[i]) === id) return messages[i]
+}
+
 type Line = ['context' | 'removed' | 'added', string]
 
 /** Compare the bounded text previews, keeping unchanged boundaries cheap. */

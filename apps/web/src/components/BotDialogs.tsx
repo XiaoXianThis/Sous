@@ -1,5 +1,5 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { useAnimate, useReducedMotion } from 'motion/react'
 import { api, ApiError } from '../lib/api'
 import type { Bot, BotPermissions } from '../lib/bot-api'
 import { botSession, useBotSession } from '../lib/bot-session'
@@ -20,25 +20,25 @@ import Locations from './Locations'
 import PlanDoc from './PlanDoc'
 import { topicsApi, touchesTopics } from '../lib/topics-plans'
 import ProjectTopics from './ProjectTopics'
-import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
+import { Dialog, DialogContent, DialogTitle, useDialogDismiss } from './ui/dialog'
 import { SheetPageContext } from './Sheet'
 
 export function BotDialog({ icon, title, size, tabs, children, foot, onClose }: {
   icon: string; title: string; size?: 'detail' | 'profile'; tabs?: ReactNode; children: ReactNode; foot?: ReactNode; onClose: () => void
 }) {
-  const [scope, animate] = useAnimate<HTMLDivElement>()
-  const reduced = useReducedMotion()
-  useEffect(() => {
-    if (scope.current && !reduced) void animate(scope.current, { opacity: [0, 1], scale: [.98, 1] }, { duration: .14, ease: 'easeOut' })
-  }, [animate, reduced, scope])
   return <Dialog open onOpenChange={(o) => !o && onClose()}>
-    <DialogContent ref={scope} overlay="backdrop bc-scrim" className={`bc-dialog ${size ? `bc-${size}` : ''}`}>
+    <DialogContent animatePanel overlay="backdrop bc-scrim" className={`bc-dialog ${size ? `bc-${size}` : ''}`}>
       <header className="bc-bar"><Icon name={icon} size={16} /><DialogTitle className="bc-grow bc-ell">{title}</DialogTitle>{tabs}
-        <IconButton icon="x" label="关闭" data-back onClick={onClose} />
+        <BotDialogClose />
       </header>
       {children}{foot && <footer className="bc-foot">{foot}</footer>}
     </DialogContent>
   </Dialog>
+}
+
+function BotDialogClose() {
+  const dismiss = useDialogDismiss()
+  return <IconButton icon="x" label="关闭" data-back onClick={dismiss} />
 }
 
 const pages = [ ['bio', '资料', 'user'], ['perms', '权限', 'shield'], ['topics', '话题与方案', 'plan'], ['signals', '线索', 'inbox'], ['memory', '记忆', 'brain'] ] as const
@@ -346,9 +346,9 @@ export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId
         <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : '合并'}</button>
       </div>}
     </> : <><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
-      {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => void act('undo')}>撤销合并</button>}
+      {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('撤销合并？', '撤销后项目里的文件会恢复成合并前的样子。', '撤销合并', () => actOnHelper(task.id, 'undo'))}>撤销合并</button>}
       {botChat && actions.includes('confirm') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('confirm')}>确认开始</button>}
-      {actions.includes('discard') && <button className="bc-btn" disabled={busy} onClick={() => { if (confirm('丢弃这次成果？')) void act('discard') }}>丢弃</button>}
+      {actions.includes('discard') && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('丢弃这次成果？', '丢弃后这次成果就没有了。', '丢弃', () => actOnHelper(task.id, 'discard'))}>丢弃</button>}
       {actions.includes('merge') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('merge')}>合并到项目</button>}
     </div></>}>
     {tab === 'files' && files.length > 0 ? <div className="bc-body bc-result-body bc-split">

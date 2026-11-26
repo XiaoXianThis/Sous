@@ -15,6 +15,14 @@ func (s *Store) MergeCandidates(ctx context.Context, projectID string, limit int
  ORDER BY rank=0,rank,ready_seq=0,ready_seq,task_id LIMIT ?`, projectID, agentLimit(limit))
 }
 
+// MergeReviewPending reports whether the latest candidate awaits review.
+func (s *Store) MergeReviewPending(ctx context.Context, taskID string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT state='reviewing' OR (state='blocked' AND json_extract(record,'$.BlockedCode')=?)
+ FROM bot_merge_entries WHERE task_id=? ORDER BY candidate_rev DESC LIMIT 1),0)`, mergeReviewRequired, taskID).Scan(&pending)
+	return pending, err
+}
+
 func (w *Writer) MergeCandidate(taskID string, revision int64) (MergeCandidate, error) {
 	return agentRecord[MergeCandidate](w.ctx, w.tx, `SELECT record FROM bot_merge_entries WHERE task_id=? AND candidate_rev=?`, taskID, revision)
 }
@@ -98,7 +106,11 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		!validMergeTransition(old.State, c.State) || !validMergePinChange(old, c) {
 		return ErrBotConflict
 	}
-	if c.ReadySeq != 0 && old.ReadySeq == 0 {
+	// A new plain candidate is ready at its source checkpoint, whose copy,
+	// revision and epoch were verified above. Checkpoint events are copy-scoped
+	// and do not carry a task ID. Other readiness anchors remain task-scoped.
+	plainCheckpointReady := old.Version == 0 && c.State == "queued" && c.TargetRef == "" && c.RuntimeEpoch > 0 && c.ReadySeq == c.SourceCheckpointSeq
+	if c.ReadySeq != 0 && old.ReadySeq == 0 && !plainCheckpointReady {
 		var own bool
 		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE seq=? AND task_id=?)`, c.ReadySeq, c.TaskID).
 			Scan(&own); err != nil || !own {

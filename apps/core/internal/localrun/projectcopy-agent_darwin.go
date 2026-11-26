@@ -517,10 +517,21 @@ func ResolveAgentCopyPin(ctx context.Context, s AgentCopySpec) (AgentCopyBaselin
 			}
 			return AgentCopyBaseline{}, err
 		}
+		if s.ReviewTargetOID != "" {
+			if s.Mode != AgentCopyGitWrite || s.ReviewTargetOID != oid || !gitOIDPattern.MatchString(s.BaseOID) {
+				return AgentCopyBaseline{}, ErrAgentCopyPinDrift
+			}
+			parents, err := copyGitValue(ctx, s.Source, "rev-list", "--parents", "-n", "1", s.BaseOID)
+			p := strings.Fields(parents)
+			if err != nil || len(p) != 3 || p[0] != s.BaseOID || p[1] != oid {
+				return AgentCopyBaseline{}, ErrAgentCopyPinDrift
+			}
+			oid = s.BaseOID
+		}
 		if s.BaseOID != "" && s.BaseOID != oid {
 			return AgentCopyBaseline{}, fmt.Errorf("%w: target ref advanced before copy publication", ErrAgentCopyPinDrift)
 		}
-	} else if s.BaseOID != "" || s.TargetRef != "" {
+	} else if s.BaseOID != "" || s.TargetRef != "" || s.ReviewTargetOID != "" {
 		return AgentCopyBaseline{}, errors.New("plain folder does not have a target ref")
 	}
 	return AgentCopyBaseline{PhysicalKey: key, TargetRef: s.TargetRef, BaseOID: oid}, nil
@@ -645,7 +656,11 @@ func (a AgentCopy) checkSource(ctx context.Context) error {
 		if errors.Is(err, ErrAgentDetachedHead) {
 			return err
 		}
-		if err != nil || current != b.BaseOID {
+		target := b.BaseOID
+		if a.spec.ReviewTargetOID != "" {
+			target = a.spec.ReviewTargetOID
+		}
+		if err != nil || current != target {
 			return fmt.Errorf("%w: target advanced during copy publication", ErrAgentCopyPinDrift)
 		}
 	}

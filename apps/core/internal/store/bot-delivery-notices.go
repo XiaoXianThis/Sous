@@ -22,6 +22,9 @@ type MergeTodo struct {
 	Reason    string   `json:"reason,omitempty"`
 	Paths     []string `json:"paths,omitempty"`
 	PathCount int      `json:"path_count"`
+	// Approval marks a reviewed, pinned result that waits only for the user.
+	// It is derived from the candidate, never taken from the caller.
+	Approval bool `json:"approval,omitempty"`
 }
 
 func mergeStableKey(taskID string, revision int64, agentID string) string {
@@ -172,6 +175,9 @@ func mergeTodoText(t MergeTodo) string {
 	case "ref_moved":
 		return "目标分支已移动，候选改动已保留，请核对后再决定。"
 	case "needs_review":
+		if t.Approval {
+			return "改动已通过审查，等你确认合并；候选已保留。"
+		}
 		return "交付需要重新审查，候选已保留，请检查后再决定。"
 	case "verify_failed":
 		return "合并结果的检查未通过；候选已保留，请检查后再决定。"
@@ -241,6 +247,13 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 		if err != nil {
 			return err
 		}
+		c, err := w.MergeCandidate(t.TaskID, t.Revision)
+		if err != nil {
+			return err
+		}
+		// Only a reviewed result pinned for the user may read as an approval.
+		t.Approval = t.Code == mergeReviewRequired && t.Reason == "needs_review" && c.ReviewSeq > 0 && c.PolicyVersion > 0 &&
+			(c.TargetRef == "" || hasApprovalPins(c))
 		out = BotTodo{Kind: mergeTodoKind, SourceID: t.TaskID, BotID: conv.BotID, MergeTodo: &t}
 		var flags string
 		err = botNotFound(w.tx.QueryRowContext(w.ctx, `SELECT t.id,t.conversation_id,t.message_id,t.created_at,t.closed_at,COALESCE(b.flags,'{}')
@@ -254,7 +267,7 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 				return err
 			}
 			same = out.ConversationID == conv.ID && old != nil && old.Revision == t.Revision && old.TaskID == t.TaskID && old.Code == t.Code &&
-				old.Reason == t.Reason && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
+				old.Reason == t.Reason && old.Approval == t.Approval && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
 			if same && out.ClosedAt == 0 {
 				return nil
 			}
@@ -282,10 +295,15 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 			}
 		}
 		out.ClosedAt = 0
-		_, err = w.Append(event.New(event.BotTodoChanged, event.ActorSystem, "", event.BotTodoChangedPayload{
+		if _, err := w.Append(event.New(event.BotTodoChanged, event.ActorSystem, "", event.BotTodoChangedPayload{
 			TodoID: out.ID, Kind: out.Kind, SourceID: out.SourceID, ConversationID: out.ConversationID, MessageID: out.MessageID, Action: "upsert",
-		}))
-		return err
+		})); err != nil {
+			return err
+		}
+		if t.Approval {
+			return w.AppendTaskReport(conv, t.TaskID, TaskReportReviewRequired, mergeTodoText(t), "等待改动审查", TaskReportReviewNotice, false)
+		}
+		return nil
 	})
 	if err != nil {
 		return BotTodo{}, err
@@ -338,23 +356,11 @@ func (w *Writer) appendMergeCompletion(c MergeCandidate) error {
 	if err != nil {
 		return err
 	}
-	var title string
-	if err := w.tx.QueryRowContext(w.ctx, `SELECT title FROM auto_work WHERE id=?`, c.TaskID).Scan(&title); err != nil {
-		return err
-	}
 	outcome := "已写回项目"
 	if c.TargetRef != "" {
 		outcome = "已合并到项目"
 	}
-	id := ids.New()
-	text := fmt.Sprintf("助手任务「%s」的改动%s。", title, outcome)
-	base := event.New(event.MessageAssistant, event.ActorSystem, conv.ThreadID, event.MessagePayload{MessageID: id, Content: text})
-	_, _, err = w.AppendBotMessage(base, event.BotMessageRoutedPayload{
-		ConversationID: conv.ID, MessageID: id, From: "system", Origin: "system", Kind: "report",
-		Flags: json.RawMessage(`{"presentation":"event"}`), About: []event.BotObject{{Type: "task", ID: c.TaskID}},
-		Routes: []event.BotRoute{{Recipient: "user", Authority: "data"}, {Recipient: "bot:" + owner.BotID, Authority: "data"}},
-	})
-	return err
+	return w.AppendTaskReport(conv, c.TaskID, "merged", "改动"+outcome+"。", outcome, outcome+"，无需跟进", true)
 }
 
 func (w *Writer) closeMergeTodo(ev event.Event, taskID, botID string) error {

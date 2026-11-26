@@ -29,17 +29,18 @@ type agentSession struct {
 	receiveDone chan struct{}
 	receiveErr  error // published by closing receiveDone
 
-	mu         sync.Mutex
-	modelMu    sync.Mutex // do not begin more inference after observing a throttle
-	leaseID    string
-	turn       store.PromptIntent
-	wireID     uint64
-	pending    map[uint64]botwork.PendingAgentMCP
-	mcpHistory []uint64 // recent result IDs, including confirmed results
-	mcpNext    int
-	sent       map[string]int64 // request IDs with a possibly written result in this turn
-	control    map[uint64]agentControl
-	active     *agentWireTurn
+	mu             sync.Mutex
+	modelMu        sync.Mutex // do not begin more inference after observing a throttle
+	leaseID        string
+	turn           store.PromptIntent
+	wireID         uint64
+	pending        map[uint64]botwork.PendingAgentMCP
+	mcpHistory     []uint64 // recent result IDs, including confirmed results
+	mcpNext        int
+	sent           map[string]int64 // request IDs with a possibly written result in this turn
+	control        map[uint64]agentControl
+	active         *agentWireTurn
+	diagnosticsDir string
 }
 
 func newAgentSession(peer *guestwork.SessionPeer, router *botchat.Router, ref store.AgentRef, leaseID string) *agentSession {
@@ -66,7 +67,7 @@ func (s *agentSession) authorize(ctx context.Context, w *store.Writer, action bo
 	return err
 }
 
-func (s *agentSession) beginPrompt(ctx context.Context, intent store.PromptIntent, fresh bool, text string) (active *agentWireTurn, err error) {
+func (s *agentSession) beginPrompt(ctx context.Context, intent store.PromptIntent, fresh bool, text string, briefBytes int) (active *agentWireTurn, err error) {
 	if !fresh {
 		return nil, nil
 	}
@@ -77,7 +78,7 @@ func (s *agentSession) beginPrompt(ctx context.Context, intent store.PromptInten
 	}
 	err = autowork.WithAgentEffect(ctx, s.mcp.Router.Log, autowork.AgentPromptSend, s.ref, s.leaseID,
 		func(w *store.Writer) error { return s.authorize(ctx, w, botchat.AgentPrompt, intent) }, func() error {
-			_, err := s.peer.BeginBound(guestwork.Prompt, guestwork.PromptInput{Text: text}, func(id uint64) error {
+			_, err := s.peer.BeginBound(guestwork.Prompt, guestwork.PromptInput{Text: text, BriefBytes: briefBytes}, func(id uint64) error {
 				s.wireID, s.turn = id, intent
 				active = newAgentWireTurn(ctx)
 				s.active = active
@@ -193,9 +194,15 @@ func (s *agentSession) observeTurn(ctx context.Context, id uint64, out guestwork
 	if id == 0 || id != s.wireID {
 		return botchat.ErrStaleVersion
 	}
-	if err := s.mcp.ObserveTurn(ctx, s.turn.TurnNo, id, out); err != nil {
+	summary, err := s.mcp.ObserveTurn(ctx, s.turn.TurnNo, id, out)
+	if err != nil {
 		return err
 	}
+	out.Summary = summary
+	if out.Evidence == "acp_response" {
+		s.observeStartedLocked(ctx, s.active)
+	}
+	s.recordProgress(ctx, s.turn, store.AgentProgressTerminal, true)
 	s.active.cancel()
 	s.active.done <- agentWireOutcome{output: out, upstream: s.active.upstream, throttleID: s.active.throttleID, modelOK: s.active.modelOK, protocolMismatch: s.active.protocolMismatch}
 	s.wireID, s.turn, s.active = 0, store.PromptIntent{}, nil

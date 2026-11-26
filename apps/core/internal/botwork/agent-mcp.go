@@ -71,16 +71,20 @@ func (m AgentMCP) Confirm(ctx context.Context, p PendingAgentMCP, proof guestwor
 // ObserveTurn maps an already correlated turn_end. Only a normal, uncancelled
 // ACP end_turn processes deliveries. Transport loss is not a turn_end; use
 // the uncertain path in the Router instead.
-func (m AgentMCP) ObserveTurn(ctx context.Context, turnNo int64, promptID uint64, result guestwork.TurnOutput) error {
+func (m AgentMCP) ObserveTurn(ctx context.Context, turnNo int64, promptID uint64, result guestwork.TurnOutput) (string, error) {
 	if m.Router == nil || turnNo <= 0 || promptID == 0 {
-		return botchat.ErrUnsupportedPhase
+		return "", botchat.ErrUnsupportedPhase
 	}
 	o, err := turnObservation(result)
 	if err != nil {
-		return err
+		return "", err
+	}
+	summary := ""
+	if o.End == "done" {
+		summary, o.RunLog = botchat.SplitHelperOutput(result.Summary)
 	}
 	o.EvidenceID = fmt.Sprintf("acp:%d:%d:%d", m.Binding.RuntimeEpoch, turnNo, promptID)
-	return m.Router.ObserveAgentTurn(ctx, m.Binding, turnNo, o)
+	return summary, m.Router.ObserveAgentTurn(ctx, m.Binding, turnNo, o)
 }
 
 func turnObservation(result guestwork.TurnOutput) (o botchat.AgentTurnObservation, err error) {

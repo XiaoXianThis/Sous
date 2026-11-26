@@ -19,8 +19,8 @@ import (
 const desktopAgentBotLimit = 10
 
 type agentQueuedWork struct {
-	id, bot, project, delegation, helper, identity, title, verify, brief string
-	enqueueSeq                                                           int64
+	id, bot, project, delegation, helper, identity, title, verify, brief, reviewTask, kind string
+	enqueueSeq                                                                             int64
 }
 
 type agentPreparedLaunch struct {
@@ -62,9 +62,9 @@ func (q *agentLaunchQueue) markAgentWork(w *store.Writer, task, helper string) (
 
 func readAgentWorkBrief(ctx context.Context, tx *sql.Tx, taskID string) (j agentQueuedWork, err error) {
 	var goal, acceptance string
-	err = tx.QueryRowContext(ctx, `SELECT a.id,a.bot_id,a.project_id,a.delegation_id,a.helper,a.model,a.title,a.verify,a.goal,a.acceptance, a.first_seq
+	err = tx.QueryRowContext(ctx, `SELECT a.id,a.bot_id,a.project_id,a.delegation_id,a.helper,a.model,a.title,a.verify,a.goal,a.acceptance, a.first_seq,a.review_task_id,a.kind
 	 FROM auto_work a WHERE a.id=? AND a.execution_protocol=?`, taskID, store.BotAgentWorkProtocol).
-		Scan(&j.id, &j.bot, &j.project, &j.delegation, &j.helper, &j.identity, &j.title, &j.verify, &goal, &acceptance, &j.enqueueSeq)
+		Scan(&j.id, &j.bot, &j.project, &j.delegation, &j.helper, &j.identity, &j.title, &j.verify, &goal, &acceptance, &j.enqueueSeq, &j.reviewTask, &j.kind)
 	if err == nil {
 		j.brief = "任务：" + j.title + "\n\n" + goal
 		if acceptance != "" {
@@ -122,7 +122,23 @@ func (q *agentLaunchQueue) loadPrepared(ctx context.Context, taskID string) (out
 	if err != nil {
 		return out, err
 	}
-	out.plan = agentLaunchPlan{TaskID: j.id, BotID: j.bot, ProjectID: j.project, DelegationID: j.delegation,
+	var input autowork.ReviewInput
+	if j.reviewTask != "" {
+		input, err = autowork.ReadReviewInput(ctx, q.log.Store.DB(), j.project, j.reviewTask)
+		if err == nil && input.Epoch != dir.Epoch {
+			err = autowork.ErrReviewInputUnavailable
+		}
+		if err == nil {
+			pin, err = q.service.PrepareReviewInput(ctx, input, pin)
+		}
+		if errors.Is(err, autowork.ErrReviewInputUnavailable) {
+			return out, q.blockUnlaunched(ctx, j.id, store.BlockedWorkReviewInput)
+		}
+		if err != nil {
+			return out, err
+		}
+	}
+	out.plan = agentLaunchPlan{ReviewInput: input, TaskID: j.id, BotID: j.bot, ProjectID: j.project, DelegationID: j.delegation,
 		HelperID: j.helper, Version: a.Version, DirectoryEpoch: dir.Epoch, Pool: pool.Binding, Copy: pin}
 	return out, nil
 }
@@ -154,6 +170,11 @@ func (q *agentLaunchQueue) recheckPlan(ctx context.Context, w *store.Writer, v a
 	}
 	if j != v.work {
 		return store.ErrBotConflict
+	}
+	if p.ReviewInput.TaskID != "" {
+		if err := p.ReviewInput.Check(ctx, w); err != nil {
+			return err
+		}
 	}
 	dir, err := q.authority.bridge.AuthorizeAgentJob(ctx, w, p.TaskID, autowork.AgentJobLaunch)
 	if err != nil {
@@ -256,6 +277,12 @@ func (q *agentLaunchQueue) readyInitial(ctx context.Context, w *store.Writer, le
 	out := make([]autowork.AgentReady, 0, len(plans))
 	for _, p := range plans {
 		if err := q.recheckPlan(ctx, w, p); err != nil {
+			if errors.Is(err, autowork.ErrReviewInputUnavailable) {
+				if err := q.service.BlockUnlaunchedAgentWork(ctx, w, p.work.id, store.BlockedWorkReviewInput); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if errors.Is(err, botchat.ErrDenied) || errors.Is(err, store.ErrBotConflict) || errors.Is(err, store.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 				continue
 			}

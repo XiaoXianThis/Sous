@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { useChat } from '../lib/app'
@@ -61,14 +62,11 @@ export default function Schedules({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function remove(s: Schedule) {
-    if (!confirm(`删除定时任务“${s.title}”？`)) return
-    try {
+  function remove(s: Schedule) {
+    confirmAction(`删除定时任务“${s.title}”？`, '删除后不能恢复。', '删除', async () => {
       await api.deleteSchedule(s.id)
       await load()
-    } catch (e) {
-      setError((e as Error).message)
-    }
+    })
   }
 
   async function runNow(s: Schedule) {

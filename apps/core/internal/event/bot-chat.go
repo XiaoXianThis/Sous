@@ -111,6 +111,7 @@ type BotReceipt struct {
 	Recipient      string `json:"recipient"`
 	Authority      string `json:"authority"`
 	State          string `json:"state"`
+	Reason         string `json:"reason,omitempty"`
 	DeliveredAt    int64  `json:"delivered_at,omitempty"`
 	ReadAt         int64  `json:"read_at,omitempty"`
 	RepliedAt      int64  `json:"replied_at,omitempty"`

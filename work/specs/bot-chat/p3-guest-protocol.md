@@ -26,7 +26,7 @@
 
 - **B**：只让版本匹配的 `--session` 绑定单 agent UID、挂载副本、私有可写 0700 HOME（`/home/<uid-name>`）和只读根安装树。写副本用 `/sous/projects/.sous/<project>/<agent>`，只读用 `/var/lib/sous/readonly-agents/<uid-name>/project`；驱动核对 start 的 cwd/HOME 与 runner 实际 exec 的目录和环境一致。runner 需替换 start 绑定时，用 `guestwork.SessionScanner` 保持终止符及帧大小边界。宿主磁盘布局独立于此路径。源凭据由父端/适配档显式装配，不能共享可写 HOME。控制断线 / `drain_timeout` / `stale_prompt` 竞态由 B 通过 OS/VM fence，不能凭 `turn_end` 回收副本。等待额度期间不按 idle 超时杀进程；真正的过期 / 会话回收由 B/C/F 管。驱动限制 setup 90 秒、每个 ACP prompt 55 分钟、主动 drain 10 秒，relay 每次 2 分钟、每轮最多 600 次。应对父端阻塞写设置 worker deadline 并关闭 pipe。驱动不做宿主验证、采样、Git 基线或 Git 写回。
 - **E/F**：对已送达消息，只有送达所在轮的匹配 `turn_end` 同时满足 `outcome:"normal_end"`、`evidence:"acp_response"`、`stop_reason:"end_turn"` 且未取消，才能按轮标为 `read`；不要求非空 `summary` 或额外处理证据。另一条路径是 agent 用 `inbox.ack_ids` 显式确认已送达给它的消息；`mcp_returned` 本身只证明送达。`start` 携原 ACP ID 时，`loaded:true` 才确认加载；load 重放只发生在无活跃 prompt 时，不转发。`load_unsupported` 才允许走不支持分支，`load_uncertain` 不自动创建新 session。有效委派、可见 refs、reply_to/ack 收件归属、响应数据权威、真实截止时间/20 分钟上限及 request_id 幂等均在可信服务校验。Agent 发言一律 data；shim 根本没有 from/to/authority/project/cwd 参数。
-- **G**：通过 `guestwork.SessionProfile(helper, version, source)` 门控，匹配后 `DeliveryModes()` 决定真实档位；当前没有通过全链验收的档位，因此不要发布能力或开启 P3 路由。不要把 wire ID、ACP ID、stderr、MCP token、冷却原证据或路径作为浏览器 API 字段。
+- **G**：通过 `guestwork.SessionProfile(helper, version, source)` 门控，匹配后 `DeliveryModes()` 决定真实档位；当前没有通过全链验收的档位，因此不要发布能力或开启 P3 路由。不要把 wire ID、ACP ID、stderr、MCP token、冷却原证据或路径作为浏览器 API 字段。Guest 传输 stderr 保持进程私有；若从助手回复或汇报中拆出限长、脱敏的诊断行，只能作为子线程折叠运行日志，不能路由到浏览器收件箱、摘要或任务卡。
 
 ## A v1 持久化映射（可信父端）
 

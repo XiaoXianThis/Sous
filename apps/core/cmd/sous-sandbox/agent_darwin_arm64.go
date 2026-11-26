@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -44,6 +45,7 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 	flags.StringVar(&spec.Agent, "agent", "", "")
 	flags.StringVar(&spec.TargetRef, "target-ref", "", "")
 	flags.StringVar(&spec.BaseOID, "base-oid", "", "")
+	flags.StringVar(&spec.ReviewTargetOID, "review-target-oid", "", "")
 	flags.StringVar(&mode, "copy-mode", "", "")
 	flags.StringVar(&spec.PhysicalKey, "physical-key", "", "")
 	flags.StringVar(&baseline.ManifestDigest, "base-manifest", "", "")
@@ -119,6 +121,7 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 	}
 	x, err := w.OpenAgentWorkspace(ctx, spec, expected)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "sous-diag "+guestwork.FailureCode(err))
 		return err
 	}
 	defer x.Release()

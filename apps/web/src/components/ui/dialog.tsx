@@ -12,10 +12,21 @@
 // - the backdrop is a sibling right before the panel and closes it on click,
 //   which the phone's drag-to-close (lib/ios.ts) relies on.
 import * as DialogPrimitive from '@radix-ui/react-dialog'
-import { createContext, useContext, useState, type ComponentProps, type CSSProperties, type Ref } from 'react'
+import { createContext, useContext, useCallback, useId, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type CSSProperties, type Ref } from 'react'
+import { useAnimate, useReducedMotion } from 'motion/react'
 import { cn } from '../../lib/utils'
 
 const CloseContext = createContext<() => void>(() => {})
+const DismissContext = createContext<() => void>(() => {})
+export const useDialogDismiss = () => useContext(DismissContext)
+const layers: string[] = []
+const listeners = new Set<() => void>()
+const notify = () => { for (const listener of listeners) listener() }
+const subscribe = (listener: () => void) => {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+const top = () => layers.at(-1)
 
 export function Dialog({ onOpenChange, ...props }: ComponentProps<typeof DialogPrimitive.Root>) {
   return (
@@ -46,6 +57,10 @@ export function DialogContent({
   onOpenAutoFocus,
   onCloseAutoFocus,
   onPointerDownOutside,
+  onEscapeKeyDown,
+  animatePanel = false,
+  dismissible = true,
+  ref,
   ...props
 }: ComponentProps<typeof DialogPrimitive.Content> & {
   /** The backdrop's classes; false for none. */
@@ -56,19 +71,52 @@ export function DialogContent({
   dismissOnOverlay?: boolean
   /** Draw in <body> (the default). The phone's settings page stays in place, under the tab bar. */
   portal?: boolean
+  animatePanel?: boolean
+  dismissible?: boolean
 }) {
   const close = useContext(CloseContext)
   const opener = useOpener()
+  const id = useId()
+  const active = useSyncExternalStore(subscribe, top, () => undefined)
+  const covered = portal && active !== undefined && active !== id
+  useLayoutEffect(() => {
+    if (!portal) return
+    layers.push(id)
+    notify()
+    return () => { layers.splice(layers.indexOf(id), 1); notify() }
+  }, [id, portal])
+  const reduced = useReducedMotion()
+  const animated = animatePanel && !reduced
+  const [scope, animate] = useAnimate<HTMLDivElement>()
+  const [state, setState] = useState<'opening' | 'open' | 'closing'>(animated ? 'opening' : 'open')
+  useLayoutEffect(() => {
+    if (!animated || !scope.current) { setState('open'); return }
+    let live = true
+    const motion = animate(scope.current, { opacity: [0, 1], scale: [.98, 1] }, { duration: .14, ease: 'easeOut' })
+    void motion.then(() => { if (live) setState(s => s === 'opening' ? 'open' : s) })
+    return () => { live = false; motion.stop() }
+  }, [animate, animated, scope])
+  function dismiss() {
+    if (covered || !dismissible || state === 'closing') return
+    if (!animated || !scope.current) { close(); return }
+    setState('closing')
+    void animate(scope.current, { opacity: 0, scale: .98 }, { duration: .14, ease: 'easeIn' }).then(close)
+  }
+  const panelRef = useCallback((node: HTMLDivElement | null) => {
+    Object.assign(scope, { current: node })
+    if (typeof ref === 'function') return ref(node)
+    if (ref) ref.current = node
+  }, [ref, scope])
   // Two siblings, not a fragment: Radix's portal draws each child on its own.
   const body = [
-    overlay !== false && (
+    !covered && overlay !== false && (
       <DialogPrimitive.Overlay
         key="overlay"
         ref={overlayRef}
         className={overlay}
         style={overlayStyle}
         role="presentation"
-        onClick={dismissOnOverlay ? close : undefined}
+        onClick={dismissOnOverlay ? dismiss : undefined}
       />
     ),
     <DialogPrimitive.Content
@@ -95,9 +143,16 @@ export function DialogContent({
         onPointerDownOutside?.(e)
         e.preventDefault()
       }}
+      onEscapeKeyDown={(e) => {
+        onEscapeKeyDown?.(e)
+        if (!e.defaultPrevented) { e.preventDefault(); dismiss() }
+      }}
       {...props}
+      data-state={state}
+      data-dialog-covered={covered || undefined}
+      ref={panelRef}
     >
-      {children}
+      <DismissContext.Provider value={dismiss}>{children}</DismissContext.Provider>
     </DialogPrimitive.Content>,
   ]
   // An explicit container draws it in the same commit (Radix otherwise waits a render),

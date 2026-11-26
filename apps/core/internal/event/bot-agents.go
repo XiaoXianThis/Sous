@@ -15,6 +15,7 @@ const (
 	BotAgentSessionLost       Type = "bot.agent.session.lost"
 	BotAgentPromptBegun       Type = "bot.agent.prompt.begun"
 	BotAgentPromptState       Type = "bot.agent.prompt.state"
+	BotAgentProgress          Type = "bot.agent.progress"
 	BotAgentDeliveryClaimed   Type = "bot.agent.delivery.claimed"
 	BotAgentDeliverySeen      Type = "bot.agent.delivery.seen"
 	BotAgentReplyReferenced   Type = "bot.agent.reply.referenced"

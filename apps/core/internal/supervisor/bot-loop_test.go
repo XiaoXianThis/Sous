@@ -19,6 +19,26 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
+func TestBotTaskReportContextUsesOnlyTheWakeNotice(t *testing.T) {
+	m := store.ConversationMessage{Message: store.Message{ID: "report-id", Seq: 42, Role: "assistant", Content: "card details not for the implicit prompt"},
+		From: "system", Origin: "system", BotKind: "report", About: []event.BotObject{{Type: "task", ID: "task-id"}},
+		Flags: json.RawMessage(`{"summary":"also only for the card","report_notice":"等待改动审查，需要老板审批"}`)}
+	s := &Supervisor{}
+	msg := s.botMessage(m, "data")
+	want := botchat.RenderData("system", "任务 task-id：等待改动审查，需要老板审批（卡片消息 report-id）。")
+	if len(msg.Parts) != 2 || msg.Parts[0].Text != want || !strings.Contains(msg.Parts[1].Text, m.ID) {
+		t.Fatalf("model did not get the short notice and reference: %+v", msg)
+	}
+	m.Flags = nil
+	if got := s.botMessage(m, "data").PlainText(); strings.Contains(got, m.Content) || !strings.Contains(got, m.ID) {
+		t.Fatalf("historical report leaked the card or lost its reference: %q", got)
+	}
+	m.From, m.Origin = "bot:lead", "bot"
+	if got := s.botMessage(m, "data").PlainText(); !strings.Contains(got, m.Content) {
+		t.Fatalf("ordinary bot report was incorrectly replaced: %q", got)
+	}
+}
+
 type scriptedBot func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error)
 
 func (scriptedBot) Name() string { return "scripted" }
@@ -455,6 +475,54 @@ func TestBotAutomaticStreakSurvivesRebuildAndIncludesTriage(t *testing.T) {
 	f.msg(f.topic, "p-user", "actually addressed to p", "chat", "user", true, true, false)
 	if !f.next(opt, f.p.ID) || f.latest(f.p.ID).AutoStreak != 0 || !f.next(opt, f.p.ID) || f.latest(f.p.ID).AutoStreak != 1 {
 		t.Fatal("real topic input did not reset the bot-wide streak")
+	}
+}
+
+// A turn that only steers or delegates still answers every human input, while
+// stay_silent stays silent.
+func TestBotToolOnlyTurnAcknowledgesEachUserInput(t *testing.T) {
+	for _, silent := range []bool{false, true} {
+		t.Run(fmt.Sprint("silent=", silent), func(t *testing.T) {
+			f := newBotFixture(t)
+			for _, id := range []string{"u1", "u2", "u3"} {
+				f.msg(f.pm, id, "burst "+id, "chat", "user", false, true, false)
+			}
+			opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+				if r.Messages[len(r.Messages)-1].Role != provider.RoleTool {
+					return botCall("memory_search", `{"query":"x"}`), nil
+				}
+				if silent {
+					return botCall("stay_silent", `{}`), nil
+				}
+				return botText(""), nil
+			}), scriptedBotTools{})
+			if !f.next(opt, f.p.ID) {
+				t.Fatal("turn did not run")
+			}
+			if got := f.latest(f.p.ID); got.State != "done" {
+				t.Fatalf("turn %s: %s", got.State, got.Reason)
+			}
+			msgs, err := f.st.ConversationMessagesAfter(f.ctx, f.pm.ID, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replies := map[string]string{}
+			for _, m := range msgs[3:] {
+				replies[m.ReplyToID] = m.Content
+			}
+			for _, id := range []string{"u1", "u2", "u3"} {
+				r := f.receipt(id)
+				if silent && (r.Receipt.State != "read" || len(msgs) != 3) {
+					t.Fatalf("stay_silent replied to %s: %+v %d messages", id, r, len(msgs))
+				}
+				if !silent && (r.Receipt.State != "replied" || replies[id] != botReceiptText) {
+					t.Fatalf("%s not acknowledged: %+v %q", id, r, replies[id])
+				}
+			}
+			if !silent && len(msgs) != 6 {
+				t.Fatalf("want exactly one receipt per input, got %d messages", len(msgs))
+			}
+		})
 	}
 }
 

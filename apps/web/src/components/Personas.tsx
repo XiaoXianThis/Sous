@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { loadOverview, useChat } from '../lib/app'
@@ -60,14 +61,11 @@ export default function Personas({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function remove(p: Persona) {
-    if (!confirm(`删除预设“${p.name}”？`)) return
-    try {
+  function remove(p: Persona) {
+    confirmAction(`删除预设“${p.name}”？`, '删除后不能恢复。', '删除', async () => {
       await api.deletePersona(p.id)
       await Promise.all([load(), loadOverview()])
-    } catch (e) {
-      setError((e as Error).message)
-    }
+    })
   }
 
   /** The free-form model and effort when no machine reported the agent's

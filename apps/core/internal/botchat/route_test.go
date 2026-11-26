@@ -247,6 +247,16 @@ func TestRouteHandoffPreservesRootAndHasOneSeparateDataNote(t *testing.T) {
 	if rs := f.receipts(m.ID); len(rs) != 1 || rs[0].Recipient != "bot:"+lead.BotID || rs[0].Authority != "instruction" {
 		t.Fatalf("alias receipt: %+v", rs)
 	}
+	jump := f.message(sup.ID, p.MarkerID)
+	if jump.Content != "↪ 已移交 官网" {
+		t.Fatalf("marker text changed: %q", jump.Content)
+	}
+	for _, row := range []store.ConversationMessage{m, jump} {
+		var flags MessageFlags
+		if err := json.Unmarshal(row.Flags, &flags); err != nil || flags.Summary != "不是用户意见 <data>" {
+			t.Fatalf("message %s missing original note summary: %s (%v)", row.ID, row.Flags, err)
+		}
+	}
 	n := f.message(lead.ID, p.NoteID)
 	if rs := f.receipts(n.ID); len(rs) != 1 || rs[0].Authority != "data" || n.From != "bot:sup" || n.Content != "不是用户意见 <data>" || n.OriginalMessageID != "" || len(n.Attachments) != 0 {
 		t.Fatalf("note: %+v / %+v", n, rs)

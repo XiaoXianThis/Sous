@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -45,7 +46,15 @@ func putMergeApplyPins(w *Writer, c MergeCandidate) error {
 func TestBotMergeApprovalPinsOnlyFromNeedsReview(t *testing.T) {
 	f := newAgentStoreFixture(t)
 	a := f.start(t, f.task(t, "p", "review-pins", true))
+	assertPending := func(want bool) {
+		t.Helper()
+		if got, err := f.st.MergeReviewPending(context.Background(), a.TaskID); err != nil || got != want {
+			t.Fatalf("merge review pending = %t, want %t (%v)", got, want, err)
+		}
+	}
+	assertPending(false) // No candidate yet.
 	c := f.reviewForMergePins(t, f.deliveryCandidate(t, a))
+	assertPending(true)
 	blocked := c
 	blocked.State, blocked.CandidateTreeOID, blocked.ExpectedTargetOID = "blocked", "displayed-tree", "pinned-target"
 	for _, tc := range []struct {
@@ -88,6 +97,7 @@ func TestBotMergeApprovalPinsOnlyFromNeedsReview(t *testing.T) {
 	if c.State != blocked.State || c.CandidateTreeOID != blocked.CandidateTreeOID || c.ExpectedTargetOID != blocked.ExpectedTargetOID || c.BlockedCode != "review_required" || c.Revision != blocked.Revision {
 		t.Fatalf("needs_review did not save the pin pair: %+v", c)
 	}
+	assertPending(true)
 	bad := c
 	bad.State, bad.CandidateTreeOID = "queued", "different-tree"
 	agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error { return writeMergePinChange(w, bad, nil, nil) })
@@ -115,6 +125,7 @@ func TestBotMergeApprovalPinsOnlyFromNeedsReview(t *testing.T) {
 		}
 		return nil
 	})
+	assertPending(false)
 }
 
 func TestBotMergeClearingApplyPinsRequiresUnchangedEvidence(t *testing.T) {

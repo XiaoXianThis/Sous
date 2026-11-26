@@ -23,3 +23,47 @@ func TestSupervisorPromptHasNoPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestChatPromptsAvoidRepeatingVisibleContent(t *testing.T) {
+	env := Env{ThreadKind: "main"}
+	for _, tt := range []struct {
+		name, prompt, silence string
+	}{
+		{"lead", Lead(env), "没有就 stay_silent"},
+		{"supervisor", Supervisor(env), "没有就 stay_silent"},
+		{"lead bot", Bot(false, false, "", ""), "用 stay_silent 结束；如果工具不可用，不输出文字"},
+		{"supervisor bot", Bot(true, false, "", ""), "用 stay_silent 结束；如果工具不可用，不输出文字"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, want := range []string{
+				"长度跟用户的消息相当，最多 3 句短句",
+				"任务卡片上的标题、说明、状态和交接行上的摘要",
+				"不复述用户转达的话或别人发来的原话",
+				"不总结刚发出去的内容，不预告你要做什么，不用「好的，我来…」开头",
+				"不等结果、不轮询", tt.silence,
+			} {
+				if !strings.Contains(tt.prompt, want) {
+					t.Errorf("the prompt lacks %q", want)
+				}
+			}
+			for _, gone := range []string{"我安排一下", "哪台电脑、在哪儿做、从哪个分支开始"} {
+				if strings.Contains(tt.prompt, gone) {
+					t.Errorf("the prompt still says %q", gone)
+				}
+			}
+		})
+	}
+}
+
+func TestBotChatPromptUsesAvailableTools(t *testing.T) {
+	for _, supervisor := range []bool{false, true} {
+		p := Bot(supervisor, false, "", "本轮可用工具：stay_silent")
+		if !strings.Contains(p, "有授权且 delegate 可用时才派活") || strings.Contains(p, "task_execute") {
+			t.Errorf("supervisor=%t: prompt should use delegate only when available and authorized", supervisor)
+		}
+		p = Bot(supervisor, true, "", "")
+		if !strings.Contains(p, "只分拣本次领取的线索") || strings.Contains(p, replyStyle) {
+			t.Errorf("supervisor=%t: triage prompt should not carry the chat reply rules", supervisor)
+		}
+	}
+}

@@ -116,12 +116,14 @@ type DelegateArgs struct {
 	Kind            string   `json:"kind,omitempty"`
 	Verify          string   `json:"verify,omitempty"`
 	DependsOn       []string `json:"depends_on,omitempty"`
+	ReviewTaskID    string   `json:"review_task_id,omitempty"`
 	TopicID         string   `json:"topic_id,omitempty"`
 	PlanID          string   `json:"plan_id,omitempty"`
 }
 
 type SteerArgs struct {
-	DelegationID string   `json:"delegation_id"`
+	DelegationID string   `json:"delegation_id,omitempty"`
+	TaskID       string   `json:"task_id,omitempty"`
 	Body         string   `json:"body"`
 	Scope        *Scope   `json:"scope,omitempty"`
 	Deadline     *int64   `json:"deadline,omitempty"`
@@ -129,7 +131,8 @@ type SteerArgs struct {
 }
 
 type StopArgs struct {
-	DelegationID string `json:"delegation_id"`
+	DelegationID string `json:"delegation_id,omitempty"`
+	TaskID       string `json:"task_id,omitempty"`
 	Reason       string `json:"reason"`
 }
 
@@ -218,7 +221,7 @@ func destination(allowUser bool) *schema {
 type toolDefinition struct {
 	description string
 	schema      *schema
-	leadSchema  *schema // only delegate has distinct, mutually exclusive arms
+	leadSchema  *schema // optional schema for the lead role
 	newArgs     func() any
 }
 
@@ -264,14 +267,18 @@ func newToolDefinitions() map[string]toolDefinition {
 		}), object([]string{"helper", "authorization_id", "brief", "scope", "deadline", "title", "acceptance"}, map[string]*schema{
 			"helper": id, "authorization_id": id, "quote_id": id, "brief": text(10000), "scope": scope, "deadline": deadline,
 			"title": text(320), "acceptance": text(4000), "kind": enum("dev", "review", "research", "repro", "proto"),
-			"verify": text(4000), "depends_on": refs, "topic_id": id, "plan_id": id,
+			"verify": text(4000), "depends_on": refs, "review_task_id": id, "topic_id": id, "plan_id": id,
 		}), func() any { return new(DelegateArgs) }},
 		"steer": {"向既有负责人委派追加说明；仅能缩小范围或提前期限。", object([]string{"delegation_id", "body"}, map[string]*schema{
 			"delegation_id": id, "body": body, "scope": scope, "deadline": deadline, "refs": refs,
-		}), nil, func() any { return new(SteerArgs) }},
+		}), object([]string{"body"}, map[string]*schema{
+			"delegation_id": id, "task_id": id, "body": body, "scope": scope, "deadline": deadline, "refs": refs,
+		}), func() any { return new(SteerArgs) }},
 		"stop": {"撤销既有负责人委派，不撤回已产生的成果。", object([]string{"delegation_id", "reason"}, map[string]*schema{
 			"delegation_id": id, "reason": text(500),
-		}), nil, func() any { return new(StopArgs) }},
+		}), object([]string{"reason"}, map[string]*schema{
+			"delegation_id": id, "task_id": id, "reason": text(500),
+		}), func() any { return new(StopArgs) }},
 		"handoff": {"把认证用户的原消息逐字移交负责人；附言不属于用户原话。", object([]string{"message_id", "to"}, map[string]*schema{
 			"message_id": id, "to": destination(false), "note": body,
 		}), nil, func() any { return new(HandoffArgs) }},
@@ -306,7 +313,7 @@ func (d toolDefinition) spec(role Role, name string) ToolSpec {
 	}
 	description := d.description
 	if role == RoleLead && name == "delegate" {
-		description += " authorization_id 使用本轮列出的授权来源 ID；直接派给助手时省略 quote_id。helper 填工作机支持的助手 ID（如 codex，不是显示名称）；verify 只能填可在 Linux 隔离环境执行的 shell 命令；自然语言验收条件填 acceptance。不确定命令时省略 verify，lite 除外。scope.objects 须含当前项目（type 为 project，id 为项目 ID），scope.operations 填 [\"execute\"]，不要自行添加委派或合并权限。deadline 是未来的 Unix 毫秒时间戳。"
+		description += " authorization_id 使用本轮列出的授权来源 ID；直接派给助手时省略 quote_id。helper 填工作机支持的助手 ID（如 codex，不是显示名称）；verify 只能填可在 Linux 隔离环境执行的 shell 命令；自然语言验收条件填 acceptance。复审未合并成果时，kind 填 review，review_task_id 填原任务 ID；不要用普通 depends_on 代替待审成果绑定。不确定命令时省略 verify，lite 除外。scope.objects 须含当前项目（type 为 project，id 为项目 ID），scope.operations 填 [\"execute\"]，不要自行添加委派或合并权限。deadline 是未来的 Unix 毫秒时间戳。"
 	}
 	return ToolSpec{Name: name, Description: description, Schema: raw}
 }
@@ -350,15 +357,19 @@ func parseToolArgs(role Role, name string, raw json.RawMessage, now time.Time) (
 			return nil, ErrInvalid
 		}
 	case *DelegateArgs:
-		if !future(v.Deadline) || !scopeShape(v.Scope) || !unique(v.Refs) || !unique(v.DependsOn) {
+		if !future(v.Deadline) || !scopeShape(v.Scope) || !unique(v.Refs) || !unique(v.DependsOn) || (v.ReviewTaskID != "" && v.Kind != "review") {
 			return nil, ErrInvalid
 		}
 		// AutoWork checks UTF-8 bytes in addition to the schema's rune limits.
 		if v.Helper != "" && (len(v.Title) > 320 || len(v.Brief) > 10000 || len(v.Acceptance) > 4000) {
 			return nil, ErrInvalid
 		}
+	case *StopArgs:
+		if (v.TaskID == "") == (v.DelegationID == "") {
+			return nil, ErrInvalid
+		}
 	case *SteerArgs:
-		if v.Deadline != nil && !future(*v.Deadline) || v.Scope != nil && !scopeShape(*v.Scope) || !unique(v.Refs) {
+		if (v.TaskID == "") == (v.DelegationID == "") || v.Deadline != nil && !future(*v.Deadline) || v.Scope != nil && !scopeShape(*v.Scope) || !unique(v.Refs) {
 			return nil, ErrInvalid
 		}
 	case *ThreadReadArgs:

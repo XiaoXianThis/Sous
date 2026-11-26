@@ -221,6 +221,9 @@ func (b *BotBridge) AuthorizeDelegate(ctx context.Context, w *store.Writer, bt t
 	if !slices.Contains(args.Scope.Operations, botchat.OpExecute) {
 		return a, botchat.RefuseTool(botchat.RefusalExecuteScopeRequired, botchat.ErrDenied)
 	}
+	if args.ReviewTaskID != "" && !botchat.CanRead(a.Perms, botchat.ReadTarget{Kind: botchat.ReadTask, ProjectID: a.ProjectID, Visible: true}) {
+		return a, botchat.ErrDenied
+	}
 	for _, id := range args.DependsOn {
 		a.Targets = append(a.Targets, botchat.ObjectRef{Type: botchat.ObjectTask, ID: id})
 	}
@@ -356,7 +359,7 @@ func (b *BotBridge) CheckDelegate(ctx context.Context, w *store.Writer, bt tool.
 func delegateRequest(bt tool.BotTurn, args *botchat.DelegateArgs) Request {
 	return Request{ProjectID: bt.Policy.ProjectID, ThreadID: bt.ConversationID, SourceSeq: bt.Policy.Generation,
 		TopicID: args.TopicID, PlanID: args.PlanID, Title: args.Title, Goal: args.Brief, Acceptance: args.Acceptance,
-		Helper: args.Helper, Kind: args.Kind, Verify: args.Verify, DependsOn: args.DependsOn}
+		Helper: args.Helper, Kind: args.Kind, Verify: args.Verify, DependsOn: args.DependsOn, ReviewTaskID: args.ReviewTaskID}
 }
 
 type BotWorkReceipt struct {
@@ -438,8 +441,16 @@ func (b *BotBridge) createWork(ctx context.Context, w *store.Writer, c store.Con
 	if id != out.TaskID {
 		return out, botchat.ErrDenied
 	}
+	summary := botchat.MessageSummary(r.Title)
+	if summary == "" {
+		summary = botchat.MessageSummary(r.Goal)
+	}
+	flags, err := json.Marshal(botchat.MessageFlags{Summary: summary})
+	if err != nil {
+		return out, err
+	}
 	if _, _, err := w.AppendBotMessage(base, event.BotMessageRoutedPayload{MessageID: out.MessageID, ConversationID: c.ID, Kind: "delegate", Origin: "bot", From: issuer,
-		QuoteID: a.QuoteID, About: []event.BotObject{{Type: "task", ID: id}}}); err != nil {
+		QuoteID: a.QuoteID, Flags: flags, About: []event.BotObject{{Type: "task", ID: id}}}); err != nil {
 		return out, err
 	}
 	ev := event.New(event.BotDelegationPut, issuer, c.ThreadID, d)
@@ -457,6 +468,9 @@ func (b *BotBridge) createWork(ctx context.Context, w *store.Writer, c store.Con
 	if _, err := w.Append(ev); err != nil {
 		return out, err
 	}
+	if r.ReviewTaskID != "" && mark == nil {
+		return BotWorkReceipt{}, botchat.ErrDenied
+	}
 	if mark != nil {
 		marked, err := mark(w, id, r.Helper)
 		if err != nil {
@@ -465,6 +479,9 @@ func (b *BotBridge) createWork(ctx context.Context, w *store.Writer, c store.Con
 		var protocol string
 		if err := w.Tx().QueryRowContext(ctx, `SELECT execution_protocol FROM auto_work WHERE id=?`, id).Scan(&protocol); err != nil {
 			return BotWorkReceipt{}, err
+		}
+		if r.ReviewTaskID != "" && !marked {
+			return BotWorkReceipt{}, botchat.ErrDenied
 		}
 		if marked && protocol != store.BotAgentWorkProtocol || !marked && protocol != "" {
 			return BotWorkReceipt{}, store.ErrBotConflict
@@ -510,7 +527,7 @@ func (s *Service) syncWork(ctx context.Context, w *store.Writer, id string, revi
 	return router.SyncWorkTodos(ctx, w, id, review)
 }
 
-func (s *Service) reportWork(ctx context.Context, w *store.Writer, j job, state, text string, r *guestwork.Result) error {
+func (s *Service) reportWork(w *store.Writer, j job, state, text string, r *guestwork.Result, needsReview bool) error {
 	c, err := w.BotMainConversation(j.Bot)
 	if err != nil {
 		return err
@@ -533,20 +550,31 @@ func (s *Service) reportWork(ctx context.Context, w *store.Writer, j job, state,
 	if state == StateRunning {
 		return nil
 	}
-	body := fmt.Sprintf("助手任务「%s」：%s", j.Title, text)
+	cleanReason, _ := botchat.SplitHelperOutput(text)
+	body, summary := cleanReason, botchat.MessageSummary(cleanReason)
+	if body == "" {
+		body = stateLabel(state) + "。"
+	}
 	if r != nil {
 		body += fmt.Sprintf("\n\n改动 %d 个文件。", r.Changes)
-		if r.Summary != "" {
-			body += "\n\n" + clip(r.Summary, 1800)
+		clean, _ := botchat.SplitHelperOutput(r.Summary)
+		if clean != "" {
+			body += "\n\n" + clip(clean, 1800)
 		}
+		summary = botchat.MessageSummary(clean)
 	}
-	router := &botchat.Router{}
-	if s.bot != nil && s.bot.options.Router != nil {
-		router = s.bot.options.Router
+	notice := stateLabel(state) + "，无需跟进"
+	switch {
+	case state == StateDone && needsReview:
+		state, notice = store.TaskReportReviewRequired, store.TaskReportReviewNotice
+	case state == StateDone && why == "artifact_ready":
+		notice = "执行已验证，等待改动审查；暂不需要跟进"
+	case state == StateFailed || state == StateBlocked || state == StateInterrupted:
+		notice = stateLabel(state) + "，查看卡片判断是否需要处理或请老板决定"
+	case state == StateMerged:
+		notice = "已合并到项目，无需跟进"
 	}
-	_, err = router.AppendOutput(ctx, w, botchat.Output{ConversationID: c.ID, Actor: botchat.Actor{Kind: botchat.ActorSystem, ID: "system"}, To: "bot:" + j.Bot,
-		Kind: botchat.KindReport, Body: body, Presentation: "event", About: []event.BotObject{{Type: "task", ID: j.ID}}})
-	return err
+	return w.AppendTaskReport(c, j.ID, state, body, summary, notice, false)
 }
 
 // checkJob checks the job's immutable acceptance ceiling against current
@@ -686,6 +714,32 @@ func (b *BotBridge) AuthorizeAgentJob(ctx context.Context, w *store.Writer, task
 		return AgentJobAuthority{}, err
 	}
 	return out, nil
+}
+
+// AuthorizeBlockedAgentStop admits a user's stop for blocked P3 work whose
+// grant expired or whose session never bound. It holds no lease, so the stop
+// cannot reach a live writer; the scheduler still fences the copy pin.
+func (b *BotBridge) AuthorizeBlockedAgentStop(ctx context.Context, w *store.Writer, ref store.AgentRef) error {
+	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() {
+		return botchat.ErrDenied
+	}
+	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, ref.TaskID))
+	if err != nil || j.Protocol != store.BotAgentWorkProtocol || j.State != StateBlocked {
+		return botchat.ErrDenied
+	}
+	a, err := w.AgentForTask(j.ID)
+	if err != nil || a.ID != ref.ID || a.BotID != j.Bot || a.ProjectID != j.Project || a.DelegationID != j.Delegation ||
+		a.HelperID != j.Helper || a.RuntimeEpoch <= 0 || a.CopyID == "" || slices.Contains([]string{"stopped", "ended", "closed"}, a.State) {
+		return botchat.ErrDenied
+	}
+	var live bool
+	if err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_work_leases WHERE task_id=? AND state<>'released')`, j.ID).Scan(&live); err != nil {
+		return err
+	}
+	if live {
+		return botchat.ErrDenied
+	}
+	return nil
 }
 
 func agentJobState(w *store.Writer, j job, state, status string, action botchat.AgentAction) (store.AgentRef, error) {

@@ -28,13 +28,51 @@ type fixture struct {
 	dir  string
 }
 
-func newFixture(t *testing.T, gitRepo bool) *fixture {
-	t.Helper()
+var fixtureSchema struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+func snapshotFixtureSchema(path string) ([]byte, error) {
 	st, err := store.Open(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	if err := st.Backup(context.Background(), path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+func openFixtureStore(t *testing.T) *store.Store {
+	t.Helper()
+	dir := t.TempDir()
+	// Schema migrations are tested in store. Replaying them for every case is
+	// especially expensive under -race; each case still gets a private database.
+	fixtureSchema.once.Do(func() {
+		fixtureSchema.data, fixtureSchema.err = snapshotFixtureSchema(filepath.Join(dir, "schema.db"))
+	})
+	if fixtureSchema.err != nil {
+		t.Fatal(fixtureSchema.err)
+	}
+	path := filepath.Join(dir, "fixture.db")
+	if err := os.WriteFile(path, fixtureSchema.data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.DB().SetMaxOpenConns(1)
 	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func newFixture(t *testing.T, gitRepo bool) *fixture {
+	t.Helper()
+	st := openFixtureStore(t)
 	home := t.TempDir()
 	for _, n := range []string{"msb", "libkrunfw.dylib", "image.tar"} {
 		os.MkdirAll(filepath.Join(home, "auto-runtime"), 0o700)
@@ -54,7 +92,7 @@ func newFixture(t *testing.T, gitRepo bool) *fixture {
 	} else {
 		os.WriteFile(filepath.Join(dir, "a.txt"), []byte("broken\n"), 0o644)
 	}
-	_, err = log.Write(context.Background(), func(w *store.Writer) error {
+	_, err := log.Write(context.Background(), func(w *store.Writer) error {
 		for _, q := range []string{
 			`INSERT INTO projects(id,name,created_at,updated_at) VALUES('proj','Fixture',1,1)`,
 			`INSERT INTO projects(id,name,created_at,updated_at) VALUES('other','Other',1,1)`,

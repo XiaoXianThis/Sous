@@ -196,11 +196,101 @@ func TestDesktopBotDelegateRefusalE2E(t *testing.T) {
 			if err != nil || len(jobs) != want || want == 1 && jobs[0].ID != step.EffectRef {
 				t.Fatalf("expected %d matching jobs: %v (%v)", want, jobs, err)
 			}
+			if want == 1 && !strings.Contains(step.Result, `"content":"任务（编号 `+step.EffectRef+`）已排队，等待调度。"`) {
+				t.Fatalf("delegate did not acknowledge the persisted queued task: %s", step.Result)
+			}
 			var delegations int
 			if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_delegations`).Scan(&delegations); err != nil || delegations != want {
 				t.Fatalf("expected %d delegations, got %d (%v)", want, delegations, err)
 			}
 		})
+	}
+}
+
+func TestDesktopReplyToolDoesNotDuplicateTurnReply(t *testing.T) {
+	const body = "这是 reply 工具的回复。"
+	script := &botRefusalScript{tool: "reply", result: make(chan provider.ToolResult, 1), args: func(id string) any {
+		return botchat.ReplyArgs{Ref: id, Body: body}
+	}}
+	f := newBotE2EHub(t, script, nil, nil)
+	var posted botchat.PostedMessage
+	f.call("POST", "/api/v1/conversations/"+f.lead.ID+"/messages", `{"client_message_id":"reply-once","body":"`+refusalTestInput+`"}`, 202, &posted)
+	step := checkDesktopToolResult(t, f, script, f.lead, "")
+	for {
+		_, raw, err := f.ws.Read(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev event.Event
+		var state event.BotTurnStatePayload
+		if json.Unmarshal(raw, &ev) == nil && ev.Type == event.BotTurnState && ev.Decode(&state) == nil &&
+			state.ConversationID == f.lead.ID && state.State == "done" {
+			break
+		}
+	}
+	var n int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM messages WHERE bot_reply_id=?`, posted.MessageID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("expected exactly one persisted reply, got %d (%v)", n, err)
+	}
+	msg, err := f.Store.ResolveMessage(f.ctx, f.lead.ID, step.EffectRef)
+	if err != nil || msg.Content != body || msg.ReplyToID != posted.MessageID {
+		t.Fatalf("wrong reply persisted: %+v (%v)", msg, err)
+	}
+}
+
+func TestDesktopBatchReplyDeduplicatesByInput(t *testing.T) {
+	const hold, explicit, final = "hold the first turn", "explicit reply", "redundant final text"
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	script := deepScript(func(ctx context.Context, req provider.Request) (provider.Response, error) {
+		body, id, _ := deepInput(req)
+		if body == hold {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return deepText(hold)
+			case <-ctx.Done():
+				return provider.Response{}, ctx.Err()
+			}
+		}
+		if _, ok := deepResult(req, "reply"); ok {
+			return deepText(final)
+		}
+		return deepTool("reply", botchat.ReplyArgs{Ref: id, Body: explicit})
+	})
+	f := newBotE2EHub(t, script, nil, nil)
+	deepPost(t, f, f.lead, "hold", hold)
+	deepReceive(t, entered, "first provider request in flight")
+	var posts []botchat.PostedMessage
+	for i := 1; i <= 3; i++ {
+		key := fmt.Sprintf("mixed-reply-%d", i)
+		posts = append(posts, deepPost(t, f, f.lead, key, key))
+	}
+	close(release)
+	deepWait(t, "all batched inputs processed", func() bool {
+		var n int
+		return f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_inbox WHERE recipient=? AND processed_at>0 AND message_id IN (?,?,?)`,
+			"bot:"+f.lead.BotID, posts[0].MessageID, posts[1].MessageID, posts[2].MessageID).Scan(&n) == nil && n == 3
+	})
+	var turnNo int64
+	for i, p := range posts {
+		var turn int64
+		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT t.turn_no FROM bot_turns t,json_each(t.inputs) j
+		 WHERE t.conversation_id=? AND json_extract(j.value,'$.id')=?`, f.lead.ID, p.MessageID).Scan(&turn); err != nil || i > 0 && turn != turnNo {
+			t.Fatalf("input %d not in the same batch: turn=%d, first=%d (%v)", i, turn, turnNo, err)
+		}
+		turnNo = turn
+		var n int
+		var body string
+		want := "已收到这条消息。"
+		if i == len(posts)-1 {
+			want = explicit
+		}
+		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*),COALESCE(max(m.content),'') FROM messages m
+		 JOIN bot_messages b ON b.id=m.id WHERE b.conversation_id=? AND b.sender=? AND m.bot_reply_id=?`, f.lead.ID, "bot:"+f.lead.BotID, p.MessageID).
+			Scan(&n, &body); err != nil || n != 1 || body != want {
+			t.Fatalf("input %d: got %d replies with body %q, want one %q (%v)", i, n, body, want, err)
+		}
 	}
 }
 
@@ -231,6 +321,10 @@ func TestDesktopSupervisorSendDelegationE2E(t *testing.T) {
 			f.call("POST", "/api/v1/conversations/"+sup.ID+"/messages", `{"client_message_id":"send-refusal","body":"`+refusalTestInput+`"}`, 202, nil)
 			if active {
 				step := checkDesktopToolResult(t, f, script, sup, "")
+				if !strings.Contains(step.Result, `"content":"消息已排队，正在合批收集普通通知。"`) &&
+					!strings.Contains(step.Result, `"content":"消息已排队，对方当前回合结束后才可处理。"`) {
+					t.Fatalf("send did not acknowledge the queued delivery: %s", step.Result)
+				}
 				msg, err := f.Store.ResolveMessage(f.ctx, lead.ID, step.EffectRef)
 				if err != nil || msg.Content != body || msg.From != "bot:"+event.BotSupervisorID {
 					t.Fatalf("expected supervisor message in lead conversation: %+v (%v)", msg, err)

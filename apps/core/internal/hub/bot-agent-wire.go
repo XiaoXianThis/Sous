@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
@@ -25,20 +26,22 @@ type agentWireOutcome struct {
 }
 
 type agentWireTurn struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	done             chan agentWireOutcome
-	upstream         *provider.UpstreamError
-	throttleID       string
-	modelOK          bool
-	protocolMismatch bool
-	modelCalls       int
-	mcpCalls         int
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	done                      chan agentWireOutcome
+	upstream                  *provider.UpstreamError
+	throttleID                string
+	modelOK                   bool
+	protocolMismatch          bool
+	modelCalls                int
+	mcpCalls                  int
+	lastActivity              time.Time
+	started, working, stalled bool
 }
 
 func newAgentWireTurn(ctx context.Context) *agentWireTurn {
 	ctx, cancel := context.WithCancel(ctx)
-	return &agentWireTurn{ctx: ctx, cancel: cancel, done: make(chan agentWireOutcome, 1)}
+	return &agentWireTurn{ctx: ctx, cancel: cancel, done: make(chan agentWireOutcome, 1), lastActivity: time.Now()}
 }
 
 type agentControl struct {
@@ -166,6 +169,7 @@ func (s *agentSession) serve(ctx context.Context, model autowork.Model, throttle
 			callCtx := s.active.ctx
 			s.active.mcpCalls++
 			s.mu.Unlock()
+			s.observeActivity(ctx, in.PromptID)
 			fanout(func() {
 				if err := s.callMCP(callCtx, f); err != nil && callCtx.Err() == nil {
 					s.peer.Close()
@@ -183,6 +187,9 @@ func (s *agentSession) serve(ctx context.Context, model autowork.Model, throttle
 			}
 			a, turn := s.active, s.turn
 			a.modelCalls++
+			if in.Path != "/v1/models" {
+				s.observeStartedLocked(ctx, a)
+			}
 			s.mu.Unlock()
 			fanout(func() {
 				if err := s.relay(a.ctx, f.ID, in, model, a, turn, throttle); err != nil && a.ctx.Err() == nil {
@@ -190,8 +197,13 @@ func (s *agentSession) serve(ctx context.Context, model autowork.Model, throttle
 				}
 			})
 		case guestwork.Checkpoint:
-			// A Guest notice is not a host manifest. The runner samples the
-			// retained copy separately before using any checkpoint as evidence.
+			// A correlated notice during a prompt is activity only. The
+			// runner still samples host files independently for settlement.
+			var notice guestwork.CheckpointNotice
+			if err := f.Decode(&notice); err != nil {
+				return err
+			}
+			s.observeActivity(ctx, notice.PromptID)
 		case guestwork.ProcessExit:
 			// ACP child exit may end this transport; it never releases a lease.
 			return errors.New("agent Guest process exited")

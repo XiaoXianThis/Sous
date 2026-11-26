@@ -246,6 +246,24 @@ func projectBotMessage(w *Writer, ev event.Event) error {
 		if err := requireUserRoot(w, p.OriginalMessageID, "bot:"+event.BotSupervisorID); err != nil {
 			return err
 		}
+		// The alias is stored as an assistant event with no body, but is
+		// a verified user input in the destination conversation.
+		var original, topic string
+		var at int64
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT root.content,alias.topic_id,alias.created_at
+		 FROM messages root JOIN messages alias ON alias.id=? WHERE root.id=?`, p.MessageID, p.OriginalMessageID).Scan(&original, &topic, &at); err != nil {
+			return err
+		}
+		if topic == "" {
+			base := event.Event{Seq: seq, TS: at, ThreadID: c.ThreadID}
+			topic, err = topicOfMessage(w, base, p.MessageID, "user", p.Kind, "", "", original)
+			if err != nil {
+				return err
+			}
+			if _, err := w.tx.ExecContext(w.ctx, `UPDATE messages SET topic_id=? WHERE id=?`, topic, p.MessageID); err != nil {
+				return err
+			}
+		}
 	} else if p.HandoffBy != "" {
 		return ErrBotConflict
 	}
@@ -433,13 +451,13 @@ type BotInboxEntry struct {
 }
 
 const botInboxCols = `i.message_id,b.conversation_id,i.message_seq,i.ready_at,i.copy,COALESCE(i.processed_at,0),i.recipient,i.authority,
- COALESCE(i.state,''),COALESCE(i.delivered_at,0),COALESCE(i.read_at,0),COALESCE(i.replied_at,0),COALESCE(i.reply_message_id,''),i.session_lost`
+ COALESCE(i.state,''),COALESCE(i.delivered_at,0),COALESCE(i.read_at,0),COALESCE(i.replied_at,0),COALESCE(i.reply_message_id,''),i.session_lost,i.reason`
 
 func scanBotInbox(row botRow) (BotInboxEntry, error) {
 	var v BotInboxEntry
 	r := &v.Receipt
 	err := row.Scan(&v.MessageID, &v.ConversationID, &v.MessageSeq, &v.ReadyAt, &v.Copy, &v.ProcessedAt, &r.Recipient, &r.Authority, &r.State,
-		&r.DeliveredAt, &r.ReadAt, &r.RepliedAt, &r.ReplyMessageID, &r.SessionLost)
+		&r.DeliveredAt, &r.ReadAt, &r.RepliedAt, &r.ReplyMessageID, &r.SessionLost, &r.Reason)
 	return v, botNotFound(err)
 }
 
@@ -467,7 +485,7 @@ func (s *Store) BotMessageRoutes(ctx context.Context, messageID string) ([]BotIn
 // the delivery pump can recover them; only a delivered row may be consumed.
 func (s *Store) BotInbox(ctx context.Context, recipient string, through int64, limit int) ([]BotInboxEntry, error) {
 	return botInboxRows(ctx, s.db, `JOIN conversations c ON c.id=b.conversation_id WHERE i.recipient=? AND i.processed_at IS NULL AND c.archived_at=0
-	 AND (?=0 OR ready_at<=?) ORDER BY b.urgent DESC,i.ready_at,i.message_seq LIMIT ?`, recipient, through, through, limit)
+	 AND (i.state IS NULL OR i.state<>'undelivered') AND (?=0 OR ready_at<=?) ORDER BY b.urgent DESC,i.ready_at,i.message_seq LIMIT ?`, recipient, through, through, limit)
 }
 
 func (s *Store) BotReadCursor(ctx context.Context, conversationID, recipient string) (seq int64, unread int, err error) {
@@ -506,7 +524,7 @@ func (w *Writer) recordBotReceipt(messageID, recipient, state, replyID string, s
 	if v.Copy || receiptRank(state) == 0 || at <= 0 {
 		return ErrBotConflict
 	}
-	if receiptRank(state) <= receiptRank(r.State) && (!sessionLost || r.SessionLost) {
+	if r.State == "undelivered" || receiptRank(state) <= receiptRank(r.State) && (!sessionLost || r.SessionLost) {
 		return nil
 	}
 	if receiptRank(state) > receiptRank(r.State) {
@@ -542,15 +560,17 @@ func projectBotReceipt(w *Writer, ev event.Event) error {
 	}
 	rank := receiptRank(r.State)
 	old := v.Receipt
-	if v.Copy || v.ConversationID != p.ConversationID || v.MessageSeq != p.MessageSeq || r.Authority != old.Authority || rank < receiptRank(old.State) ||
+	if v.Copy || v.ConversationID != p.ConversationID || v.MessageSeq != p.MessageSeq || r.Authority != old.Authority || !validReceiptState(old, r) ||
 		old.DeliveredAt != 0 && r.DeliveredAt != old.DeliveredAt || old.ReadAt != 0 && r.ReadAt != old.ReadAt ||
 		old.RepliedAt != 0 && r.RepliedAt != old.RepliedAt || old.ReplyMessageID != "" && r.ReplyMessageID != old.ReplyMessageID || old.SessionLost && !r.SessionLost ||
 		(rank >= 2) != (r.DeliveredAt > 0) || (rank >= 3) != (r.ReadAt > 0) || (rank == 4) != (r.RepliedAt > 0 && r.ReplyMessageID != "") ||
 		r.ReadAt != 0 && r.ReadAt < r.DeliveredAt || r.RepliedAt != 0 && r.RepliedAt < r.ReadAt {
 		return ErrBotConflict
 	}
-	if err := w.checkAgentReceipt(ev, v, r); err != nil {
-		return err
+	if r.State != "undelivered" {
+		if err := w.checkAgentReceipt(ev, v, r); err != nil {
+			return err
+		}
 	}
 	if r.State == "replied" {
 		var ok bool
@@ -559,8 +579,8 @@ func projectBotReceipt(w *Writer, ev event.Event) error {
 			return errOrConflict(err)
 		}
 	}
-	return requireBotRow(w.tx.ExecContext(w.ctx, `UPDATE bot_inbox SET state=?,delivered_at=NULLIF(?,0),read_at=NULLIF(?,0),replied_at=NULLIF(?,0),reply_message_id=?,session_lost=? WHERE message_id=? AND recipient=?`,
-		r.State, r.DeliveredAt, r.ReadAt, r.RepliedAt, null(r.ReplyMessageID), r.SessionLost, p.MessageID, r.Recipient))
+	return requireBotRow(w.tx.ExecContext(w.ctx, `UPDATE bot_inbox SET state=?,delivered_at=NULLIF(?,0),read_at=NULLIF(?,0),replied_at=NULLIF(?,0),reply_message_id=?,session_lost=?,reason=? WHERE message_id=? AND recipient=?`,
+		r.State, r.DeliveredAt, r.ReadAt, r.RepliedAt, null(r.ReplyMessageID), r.SessionLost, r.Reason, p.MessageID, r.Recipient))
 }
 
 // MarkBotConversationRead advances the workspace owner's cursor and receipt

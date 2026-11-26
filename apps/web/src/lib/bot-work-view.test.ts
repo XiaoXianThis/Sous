@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BotQuotaPool } from './bot-api'
-import { deliveryModes, mergeReason, queuePosition, quotaPools, quotaValue, warningPaths, workStatus, workStatusOrder, writableAgent } from './bot-work-view'
+import { deliveryModes, mergeReason, queuePosition, quotaPools, quotaValue, statusCategory, warningPaths, workStatus, workStatusOrder, writableAgent } from './bot-work-view'
 
 const pool: BotQuotaPool = { id: 'shared', label: '共享池', source: 'provider', state: 'normal', config_version: 1,
   active_leases: 1, configured_limit: 2, effective_limit: 2, waiting_count: 0 }
@@ -22,6 +22,37 @@ describe('work projections', () => {
     expect(workStatusOrder({ state: 'running', phase: 'idle' }, false)).toBe(workStatusOrder({ state: 'running', phase: 'waiting_quota' }, false))
     expect(workStatus({ state: 'running', phase: 'adapter_resync' })).toBe('unknown')
     expect(workStatus({ state: '' })).toBeUndefined()
+  })
+
+  it.each([
+    ['running', 'prompting', false, '进行中'],
+    ['running', 'waiting_machine', false, '进行中'],
+    ['running', 'waiting_quota', false, '进行中'],
+    ['running', 'waiting_answer', false, '等你处理'],
+    ['done', 'merge_queued', false, '进行中'],
+    ['done', 'merging', false, '进行中'],
+    ['done', 'merge_conflict', false, '等你处理'],
+    ['blocked', undefined, false, '等你处理'],
+    ['failed', undefined, false, '失败'],
+    ['running', 'parked', false, '等你处理'],
+    ['merged', undefined, false, '完成'],
+    ['running', 'preparing', false, '进行中'],
+    ['running', 'verifying', false, '进行中'],
+    ['running', 'recovering', false, '进行中'],
+    ['running', 'draining', false, '进行中'],
+    ['running', 'idle', false, '进行中'],
+    ['unrecognized', undefined, false, '等你处理'],
+    ['running', 'unrecognized', false, '等你处理'],
+    ['', undefined, false, '等你处理'],
+    ['done', undefined, false, '完成'],
+    ['done', undefined, true, '等你处理'],
+    ['running', 'idle', true, '等你处理'],
+    ['merged', undefined, true, '完成'],
+    ['stopped', undefined, true, '完成'],
+    ['cancelled', 'draining', true, '完成'],
+    ['discarded', undefined, true, '完成'],
+  ] as const)('classifies %s / %s with an open todo=%s as %s', (state, phase, hasTodo, category) => {
+    expect(statusCategory(state, phase, hasTodo)).toBe(category)
   })
 
   it('accepts only positive integer queue positions', () => {

@@ -96,6 +96,8 @@ func (*AmbiguousMentionError) Unwrap() error { return ErrAmbiguousMention }
 // evidence of authorship, routing, or a grant.
 type MessageFlags struct {
 	Presentation   string       `json:"presentation,omitempty"`
+	Summary        string       `json:"summary,omitempty"`
+	RunLog         string       `json:"run_log,omitempty"`
 	Handoff        *HandoffLink `json:"handoff,omitempty"`
 	Control        *ControlLink `json:"control,omitempty"`
 	MarkerID       string       `json:"marker_id,omitempty"`
@@ -260,7 +262,7 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 			}
 		}
 		if marker != nil {
-			return appendJump(ctx, w, now, *marker, to, result.MarkerID, p.MessageID, "", route == RouteMention)
+			return appendJump(ctx, w, now, *marker, to, result.MarkerID, p.MessageID, "", MessageSummary(req.Body), route == RouteMention)
 		}
 		return nil
 	})

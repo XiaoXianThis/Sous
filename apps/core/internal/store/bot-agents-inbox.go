@@ -115,7 +115,7 @@ func (w *Writer) claimAgentDeliveries(ev event.Event, a AgentRef, t PromptIntent
 		if err != nil {
 			return err
 		}
-		if row.Copy || row.ConversationID != a.ConversationID || row.ReadyAt > ev.TS {
+		if row.Copy || row.ConversationID != a.ConversationID || row.ReadyAt > ev.TS || row.Receipt.State == "undelivered" {
 			return ErrBotConflict
 		}
 		reserved, err := w.agentAskReservation(a, id)

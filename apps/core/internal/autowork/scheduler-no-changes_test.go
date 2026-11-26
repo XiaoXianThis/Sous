@@ -11,12 +11,13 @@ import (
 
 func TestAgentNoChangesCompletionRequiresHostEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name, manifest, wantState string
-		mode                      store.CopyMode
+		name, manifest, wantState, reason, kind, verify string
+		mode                                            store.CopyMode
 	}{
-		{"unchanged writable", "base-manifest", StateDone, store.CopySerialRW},
-		{"mismatched writable", "other-manifest", StateBlocked, store.CopySerialRW},
-		{"verified read only", "", StateDone, store.CopySharedRO},
+		{"unchanged writable", "base-manifest", StateDone, "执行结束，未改动文件。", "dev", "", store.CopySerialRW},
+		{"mismatched writable", "other-manifest", StateBlocked, "unreported_changes", "dev", "", store.CopySerialRW},
+		{"verified read only", "", StateDone, "验收命令通过，未改动文件。", "dev", "true", store.CopySharedRO},
+		{"inconclusive review", "base-manifest", StateBlocked, store.BlockedWorkReviewDecision, "review", "", store.CopySerialRW},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAgentStopFixtureWithMode(t, false, tc.mode)
@@ -24,6 +25,9 @@ func TestAgentNoChangesCompletionRequiresHostEvidence(t *testing.T) {
 			result := &guestwork.Result{Summary: "No changes"}
 			drain := stopProof(AgentStopTarget{Agent: f.ref, Lease: l})
 			f.write(func(w *store.Writer) error {
+				if _, err := w.Tx().Exec(`UPDATE auto_work SET kind=?, verify=? WHERE id=?`, tc.kind, tc.verify, f.ref.TaskID); err != nil {
+					return err
+				}
 				j, err := p3WorkInWriter(f.ctx, w, f.ref.TaskID)
 				if err != nil {
 					return err
@@ -56,13 +60,13 @@ func TestAgentNoChangesCompletionRequiresHostEvidence(t *testing.T) {
 				return f.s.FinishAgentWorkNoChanges(f.ctx, w, l, result, AgentNoChangesEvidence{CheckpointSeq: seq, Drain: drain})
 			})
 			j, err := f.s.job(f.ctx, f.ref.TaskID)
-			if err != nil || j.State != tc.wantState || tc.wantState == StateBlocked && j.Reason != "unreported_changes" {
+			if err != nil || j.State != tc.wantState || j.Reason != tc.reason {
 				t.Fatalf("unexpected no-change conclusion: %+v %v", j, err)
 			}
 			if tc.wantState == StateBlocked {
 				todos, err := f.st.BotTodos(f.ctx, "blocked_work", j.Bot, 10)
-				if err != nil || len(todos) != 1 || todos[0].SourceID != j.ID || todos[0].ReasonCode != "unreported_changes" {
-					t.Fatalf("unreported changes did not create a todo: %+v %v", todos, err)
+				if err != nil || len(todos) != 1 || todos[0].SourceID != j.ID || todos[0].ReasonCode != tc.reason {
+					t.Fatalf("blocked work did not create a todo: %+v %v", todos, err)
 				}
 			}
 			if live, err := f.st.ActiveResourceLeases(f.ctx); err != nil || len(live) != 0 {

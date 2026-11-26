@@ -110,6 +110,8 @@ func projectBotAgents(w *Writer, ev event.Event) error {
 		return applyAgentFact(w, ev, projectAgentSessionLoss)
 	case event.BotAgentPromptBegun:
 		return applyAgentFact(w, ev, projectAgentPromptBegin)
+	case event.BotAgentProgress:
+		return applyAgentFact(w, ev, projectAgentProgress)
 	case event.BotAgentPromptState:
 		return applyAgentFact(w, ev, projectAgentPromptState)
 	case event.BotAgentDeliveryClaimed:

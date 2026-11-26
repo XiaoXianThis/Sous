@@ -298,6 +298,12 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 			}
 		}
 		if st.BotChatEnabled() {
+			if _, err := h.Log.Write(ctx, func(w *store.Writer) error {
+				return w.ReconcileBotReceipts(time.Now().UnixMilli())
+			}); err != nil {
+				st.Close()
+				return nil, fmt.Errorf("reconcile bot chat receipts: %w", err)
+			}
 			if err := h.botRouter.ReconcileTodos(ctx); err != nil {
 				st.Close()
 				return nil, fmt.Errorf("reconcile bot chat todos: %w", err)

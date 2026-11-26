@@ -248,7 +248,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	if !found {
 		privateCopies = true
 		if err := importHelperImage(ctx, w.Home, w.ImageArchive); err != nil {
-			return nil, err
+			return nil, guestwork.ExecutionFailure(guestwork.FailureImage)
 		}
 		cpus, mem := wsResources()
 		box, err := msb.CreateSandbox(ctx, wsName, msb.WithImage(helperImage), msb.WithPullPolicy(msb.PullPolicyNever), msb.WithRegistryAnonymous(),
@@ -259,7 +259,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 				guestReadOnlyRoot:     msb.Mount.Bind(readonly, msb.MountOptions{Readonly: true, Nosuid: true, Nodev: true, Owner: &msb.MountOwner{UID: 0, GID: 0}}),
 			}))
 		if err != nil {
-			return nil, fmt.Errorf("无法启动工作机：%w", err)
+			return nil, guestwork.ExecutionFailure(guestwork.FailureVMStart)
 		}
 		_ = box.Detach(ctx)
 		if h, err = msb.GetSandbox(ctx, wsName); err != nil {
@@ -268,7 +268,7 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	}
 	box, err := h.ConnectOrStart(ctx, msb.WithConnectOrStartDetached())
 	if err != nil {
-		return nil, fmt.Errorf("无法连接工作机：%w", err)
+		return nil, guestwork.ExecutionFailure(guestwork.FailureVMStart)
 	}
 	s := &Session{Box: box, use: use, privateCopies: privateCopies}
 	if err := s.setup(ctx, w.Driver); err != nil {
@@ -688,7 +688,7 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 	}
 	defer s.Close()
 	if err := s.checkAgentInstall(ctx, a.Helper); err != nil {
-		return nil, err
+		return nil, guestwork.ExecutionFailure(guestwork.FailureAgentInstall)
 	}
 	physicalKey, _, err := ProjectPhysicalKey(ctx, t.Source, t.SourceIdentity)
 	if err != nil {
@@ -711,7 +711,7 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 	}
 	defer lock.Close()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return nil, fmt.Errorf("无法独占项目副本：%w", err)
+		return nil, guestwork.ExecutionFailure(guestwork.FailureCopy)
 	}
 	home, err := s.ProjectHome(ctx, t.Project)
 	if err != nil {
@@ -724,7 +724,7 @@ func (w Workstation) RunTask(ctx context.Context, t TaskOptions) (_ *guestwork.R
 	pc := CopyFor(t.SousHome, t.Project, t.Source)
 	synced, err := pc.Sync(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("同步项目副本失败：%w", err)
+		return nil, guestwork.ExecutionFailure(guestwork.FailureCopy)
 	}
 	if err := s.Own(ctx, t.Project, synced.Paths); err != nil {
 		return nil, err
@@ -841,7 +841,7 @@ func (s *Session) drive(ctx context.Context, user, cwd string, run *guestwork.Ag
 	defer h.Close()
 	sink := h.TakeStdin()
 	if sink == nil {
-		return "", errors.New("Guest model channel unavailable")
+		return "", guestwork.ExecutionFailure(guestwork.FailureNetwork)
 	}
 	defer sink.Close()
 	w := guestSink{ctx, sink}
@@ -889,7 +889,7 @@ func (s *Session) drive(ctx context.Context, user, cwd string, run *guestwork.Ag
 					}
 					resp, e := a.HTTP(ctx, req.Path, req.Body)
 					if e != nil || resp == nil {
-						return "", errors.New("Guest model relay failed")
+						return "", guestwork.ExecutionFailure(guestwork.FailureNetwork)
 					}
 					if e = guestwork.Encode(w, guestwork.Reply{HTTP: resp}); e != nil {
 						return "", e

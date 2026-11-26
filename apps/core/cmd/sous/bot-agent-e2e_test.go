@@ -43,7 +43,8 @@ func TestDesktopAgentModelProtocolMismatchE2E(t *testing.T) {
 }
 
 func TestDesktopAgentVerificationFailureE2E(t *testing.T) {
-	runDesktopAgentAsk(t, "verify-fail")
+	t.Run("missing command names the toolchain", func(t *testing.T) { runDesktopAgentAsk(t, "verify-fail") })
+	t.Run("failing command stays generic", func(t *testing.T) { runDesktopAgentAsk(t, "verify-exit1") })
 }
 
 func TestDesktopAgentQuotaWithoutHostProofE2E(t *testing.T) {
@@ -101,6 +102,13 @@ func (s botAgentQuotaScript) Stream(context.Context, provider.Request, func(prov
 
 func botAgentGitFixture(t *testing.T) string {
 	t.Helper()
+	project := botAgentProjectDir(t)
+	initBotWorkGitFixture(t, project)
+	return project
+}
+
+func botAgentProjectDir(t *testing.T) string {
+	t.Helper()
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +128,6 @@ func botAgentGitFixture(t *testing.T) string {
 			t.Error(err)
 		}
 	})
-	initBotWorkGitFixture(t, project)
 	return project
 }
 
@@ -241,7 +248,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			}
 		}
 	}
-	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" {
+	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" || mode == "verify-exit1" {
 		var todos struct{ Todos []store.BotTodo }
 		wait("blocked work todo", func() bool {
 			f.call("GET", "/api/v1/todos?kind=blocked_work", "", 200, &todos)
@@ -265,9 +272,13 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			if err != nil || len(leases) != 0 {
 				t.Fatalf("proved host drain must release the lease: %+v (%v)", leases, err)
 			}
-		} else if mode == "verify-fail" {
+		} else if mode == "verify-fail" || mode == "verify-exit1" {
 			msg, err := f.Store.ResolveMessage(f.ctx, todo.ConversationID, todo.MessageID)
-			if todo.ReasonCode != store.BlockedWorkVerificationFailed || !strings.Contains(msg.Content, "自然语言验收条件") || err != nil || copies != 1 {
+			wantCode, wantText, diag := store.BlockedWorkVerificationMissing, "找不到验收命令", "sous-diag verification_command_not_found"
+			if mode == "verify-exit1" {
+				wantCode, wantText, diag = store.BlockedWorkVerificationFailed, "自然语言验收条件", "sous-diag verification_failed"
+			}
+			if todo.ReasonCode != wantCode || !strings.Contains(msg.Content, wantText) || err != nil || copies != 1 {
 				t.Fatalf("expected verification todo and retained copy: code=%q copies=%d err=%v", todo.ReasonCode, copies, err)
 			}
 			leases, err := f.Store.ActiveResourceLeases(f.ctx)
@@ -285,8 +296,22 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 				t.Fatalf("expected one local diagnostics log: %v (%v)", logs, err)
 			}
 			log, err := os.ReadFile(logs[0])
-			if err != nil || string(log) != "sous-diag verification_command_not_found\nsous-diag runner_exit_ok\n" {
-				t.Fatalf("expected only safe diagnostics: %v", err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]bool{}
+			for _, line := range strings.Split(strings.TrimSuffix(string(log), "\n"), "\n") {
+				switch line {
+				case "sous-diag agent_started", "sous-diag agent_working", "sous-diag agent_terminal", diag, "sous-diag runner_exit_ok":
+					seen[line] = true
+				default:
+					t.Fatal("unexpected diagnostic line")
+				}
+			}
+			for _, line := range []string{"sous-diag agent_started", "sous-diag agent_terminal", diag, "sous-diag runner_exit_ok"} {
+				if !seen[line] {
+					t.Errorf("missing diagnostic %s", line)
+				}
 			}
 		} else if mode == "detached" {
 			if todo.ReasonCode != "detached_head" || copies != 0 {
@@ -828,13 +853,15 @@ if [ -f quota-fixture ]; then
   exit 0
 fi
 case "$model" in *'"type":"model_reply"'*'"status":200'*) ;; *) exit 4 ;; esac
-if [ -f verify-fail-fixture ]; then
+if [ -f verify-fail-fixture ] || [ -f verify-exit1-fixture ]; then
+  code=127 diag=verification_command_not_found
+  if [ -f verify-exit1-fixture ]; then code=1 diag=verification_failed; fi
   printf '%s\n' '{"version":1,"type":"turn_end","id":2,"payload":{"outcome":"normal_end","stop_reason":"end_turn","evidence":"acp_response"}}'
   read -r stop
   case "$stop" in *'"type":"control"'*'"id":3'*'"action":"stop"'*) ;; *) exit 5 ;; esac
   printf '%s\n' '{"ManifestDigest":"fixture-clean","Paths":[]}' > "$out/copy-checkpoint.json"
-  printf '%s\n' '{"directory":"sous-result-abcdefghijkl","changes":0,"baseline_exit":127,"verify_exit":127}' > "$out/copy-result.json"
-  printf '%s\n' 'private /fixture/path secret-value' 'sous-diag verification_command_not_found' >&2
+  printf '{"directory":"sous-result-abcdefghijkl","changes":0,"baseline_exit":%s,"verify_exit":%s}\n' "$code" "$code" > "$out/copy-result.json"
+  printf '%s\n' 'private /fixture/path secret-value' "sous-diag $diag" >&2
   printf '%s\n' '{"version":1,"type":"control_result","id":3,"payload":{"drained":true}}'
   exit 0
 fi

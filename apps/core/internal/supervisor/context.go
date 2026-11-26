@@ -627,6 +627,9 @@ func (s *Supervisor) botMessage(m store.ConversationMessage, authority string) p
 		role = provider.RoleAssistant
 	}
 	text := m.Content
+	if notice := m.TaskReportNotice(); notice != "" {
+		text, authority = notice, "data"
+	}
 	if authority != "instruction" {
 		text = botchat.RenderData(m.From, text)
 	}

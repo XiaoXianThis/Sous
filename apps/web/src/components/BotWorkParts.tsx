@@ -50,6 +50,7 @@ const statuses = {
   failed: ['failure', '失败'], parked: ['stop', '已停放'], merged: ['report-solid', '已合并'],
   preparing: ['ring', '准备中'], verifying: ['ring', '检查中'], recovering: ['ring', '恢复中'], draining: ['ring', '正在停下'],
   idle: ['circle', '空闲'], unknown: ['circle', '需要处理'],
+  stopped: ['stop', '完成 · 已叫停'], discarded: ['stop', '完成 · 已丢弃'], done: ['report-solid', '完成'],
 } as const
 
 type PhaseTask = Pick<TeamTask, 'state' | 'phase' | 'startedAt' | 'retryAt' | 'idleSince' | 'machineQueuePos' | 'mergeQueuePos'>

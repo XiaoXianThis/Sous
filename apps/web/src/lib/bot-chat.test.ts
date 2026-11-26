@@ -36,6 +36,20 @@ describe('Bot blocked work todos', () => {
       { title: '需要处理', tip: '需要处理（constructor）' },
     ])
   })
+
+  it('names agent verification failures instead of showing the raw code', () => {
+    expect(botTodos([{ ...base, reason_code: 'agent_verification_command_missing' }, { ...base, reason_code: 'agent_verification_failed' }], [])).toMatchObject([
+      { title: '隔离环境里没有验收命令，现场已保留' },
+      { title: '验收命令没通过，现场已保留' },
+    ])
+  })
+
+  it('tells an idle restart apart from missing recovery evidence', () => {
+    expect(botTodos([{ ...base, reason_code: 'agent_session_ended_idle' }, { ...base, reason_code: 'recovery_evidence_incomplete' }], [])).toMatchObject([
+      { title: '重启时助手已空闲，会话结束，需要时重新派发', tip: '重启时助手已空闲，会话结束，需要时重新派发' },
+      { title: '重启后证据不全，分支已保留' },
+    ])
+  })
 })
 
 describe('bot conversation mapping', () => {

@@ -205,7 +205,7 @@ func (w Workstation) openAgentWorkspace(ctx context.Context, spec AgentCopySpec,
 		_ = base.Close()
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(guestwork.ExecutionFailure(guestwork.FailureCopy), err)
 	}
 	x.Copy = a
 	if expected != nil && !prior.matches(a) {

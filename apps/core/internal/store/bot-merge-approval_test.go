@@ -224,3 +224,45 @@ func TestBotManualMergeApprovalAndEnqueueShareTransaction(t *testing.T) {
 		t.Fatalf("private approval journal leaked into public replay: %+v %v", evs, err)
 	}
 }
+
+func TestBotMergeTodoApprovalWordingFollowsCandidatePins(t *testing.T) {
+	// A caller can't claim approval for a candidate without pins.
+	f := newAgentStoreFixture(t)
+	a := f.start(t, f.task(t, "p", "a", true))
+	c := f.deliveryCandidate(t, a)
+	c.State = "blocked"
+	botWrite(t, f.st, func(w *Writer) error { return w.PutMergeCandidate(c, c.Version) })
+	forged := MergeTodo{TaskID: a.TaskID, Revision: c.Revision, Code: "review_required", Reason: "needs_review", Approval: true}
+	if made := putMergeTodoFixture(t, f, forged); made.MergeTodo == nil || made.MergeTodo.Approval ||
+		mergeTodoText(*made.MergeTodo) != "交付需要重新审查，候选已保留，请检查后再决定。" {
+		t.Fatalf("unpinned candidate read as approval: %+v", made.MergeTodo)
+	}
+
+	// A reviewed, pinned result waits only for the user.
+	f = newAgentStoreFixture(t)
+	a = f.start(t, f.task(t, "p", "a", true))
+	c = f.deliveryCandidate(t, a)
+	botWrite(t, f.st, func(w *Writer) error {
+		review := event.New(event.TaskReviewed, event.ActorSupervisor, "", event.TaskReviewedPayload{Pass: true})
+		review.TaskID = c.TaskID
+		stored, err := w.Append(review)
+		if err != nil {
+			return err
+		}
+		c.State, c.ReviewSeq, c.PolicyVersion = "reviewing", stored.Seq, 1
+		if err := writeMergePinChange(w, c, nil, nil); err != nil {
+			return err
+		}
+		if c, err = w.MergeCandidate(c.TaskID, c.Revision); err != nil {
+			return err
+		}
+		c.State, c.CandidateTreeOID, c.ExpectedTargetOID = "blocked", "prepared-result-tree", "displayed-target"
+		todo := MergeTodo{TaskID: c.TaskID, Revision: c.Revision, Code: "review_required", Reason: "needs_review"}
+		return writeMergePinChange(w, c, nil, &todo)
+	})
+	rows, err := f.st.BotTodos(t.Context(), mergeTodoKind, a.BotID, 10)
+	if err != nil || len(rows) != 1 || rows[0].MergeTodo == nil || !rows[0].MergeTodo.Approval ||
+		mergeTodoText(*rows[0].MergeTodo) != "改动已通过审查，等你确认合并；候选已保留。" {
+		t.Fatalf("pinned candidate missing approval wording: %+v %v", rows, err)
+	}
+}

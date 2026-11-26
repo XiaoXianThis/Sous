@@ -665,6 +665,10 @@ func pathsOfDiff(diff []deliveryTreeChange) []string {
 // leaves even the source object store alone. Clean results may import
 // dangling Git objects; moving a ref is a separate reviewed operation.
 func PrepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry) (PreparedDelivery, error) {
+	return prepareGitDelivery(ctx, dir, e, true)
+}
+
+func prepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry, published bool) (PreparedDelivery, error) {
 	target, err := exactTarget(ctx, dir, e.TargetRef)
 	if err != nil {
 		return PreparedDelivery{}, err
@@ -672,8 +676,10 @@ func PrepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry) (Prepa
 	if !validCommit.MatchString(e.CandidateOID) || !validCommit.MatchString(e.SourceBaseOID) || !validCommit.MatchString(e.SourceTreeOID) || !validCandidateBranchRef(e.BranchRef) {
 		return PreparedDelivery{}, errors.New("invalid branch or candidate identity")
 	}
-	if err := checkCandidateBranch(ctx, dir, e); err != nil {
-		return PreparedDelivery{}, err
+	if published {
+		if err := checkCandidateBranch(ctx, dir, e); err != nil {
+			return PreparedDelivery{}, err
+		}
 	}
 	parents, err := deliveryValue(ctx, dir, "rev-list", "--parents", "-n", "1", e.CandidateOID)
 	if err != nil || parents != e.CandidateOID+" "+e.SourceBaseOID {

@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
@@ -130,7 +127,7 @@ func (s *Service) execute(ctx context.Context, j job, g grant, m Model) (answer 
 		key = s.agentKey(j.Helper)
 	}
 	if err := s.ensureInstalled(ctx, j.Helper); err != nil {
-		return nil, fmt.Errorf("助手没有装好：%w", err)
+		return nil, guestwork.ExecutionFailure(guestwork.FailureAgentInstall)
 	}
 	args, err := s.wsArgs(ctx)
 	if err != nil {
@@ -153,7 +150,7 @@ func (s *Service) execute(ctx context.Context, j job, g grant, m Model) (answer 
 		return nil, err
 	}
 	defer stdout.Close()
-	stderr := &tailBuffer{max: 4 << 10}
+	stderr := &guestwork.AgentDiagnosticTail{}
 	cmd.Stderr = stderr
 	// EOF requests cleanup. Escalate to kill only when the helper cannot finish.
 	cmd.Cancel = in.Close
@@ -169,11 +166,9 @@ func (s *Service) execute(ctx context.Context, j job, g grant, m Model) (answer 
 			err = waitErr
 			return
 		}
-		// The runner prints its own reason on stderr; keep it so the user
-		// sees why the run stopped instead of a generic protocol error.
-		if reason := stderr.lastLine(); reason != "" && answer == nil {
-			slog.Warn("auto-work: runner stderr", "task", j.ID, "stderr", stderr.String())
-			err = errors.New(reason)
+		// Keep only the fixed error label from the runner, never its stderr.
+		if reason := stderr.FailureCode(); reason != "" && answer == nil {
+			err = guestwork.ExecutionFailure(reason)
 			return
 		}
 		err = errors.Join(err, waitErr)
@@ -336,21 +331,4 @@ func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return strings.ToValidUTF8(string(t.b), "")
-}
-
-// lastLine is the runner's error output on one line, cut to a readable
-// size. errors.Join prints the main cause first, so it is kept.
-func (t *tailBuffer) lastLine() string {
-	var parts []string
-	for _, l := range strings.Split(t.String(), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			parts = append(parts, l)
-		}
-	}
-	line := strings.Join(parts, "；")
-	for utf8.RuneCountInString(line) > 200 {
-		_, n := utf8.DecodeLastRuneInString(line)
-		line = line[:len(line)-n]
-	}
-	return line
 }

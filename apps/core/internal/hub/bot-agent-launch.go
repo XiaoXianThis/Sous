@@ -20,6 +20,7 @@ type agentLaunchPlan struct {
 	HelperID, Version, DirectoryEpoch      string
 	Pool                                   store.PoolBinding
 	Copy                                   localrun.AgentCopySpec
+	ReviewInput                            autowork.ReviewInput
 }
 
 // Seal the initial identity after lease acquisition, before constructing any
@@ -100,6 +101,11 @@ func checkInitialAgentLaunch(ctx context.Context, w *store.Writer, bridge *autow
 	}
 	if pool.Binding != lease.Pool {
 		return copy, store.ErrBotConflict
+	}
+	if plan.ReviewInput.TaskID != "" {
+		if err := plan.ReviewInput.Check(ctx, w); err != nil {
+			return copy, err
+		}
 	}
 	a, err := bridge.AuthorizeAgentJob(ctx, w, lease.TaskID, autowork.AgentJobLaunch)
 	if err != nil {

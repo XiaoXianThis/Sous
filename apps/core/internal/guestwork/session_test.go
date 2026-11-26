@@ -632,3 +632,26 @@ func TestGuestToolIdentityAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptInputBriefBytes(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		`{"text":"简报"}`:                              true,
+		`{"text":"简报","brief_bytes":6}`:              true,
+		`{"text":"简报\n\n消息","brief_bytes":6}`:        true,
+		`{"text":"简报\n\n消息","brief_bytes":3}`:        false, // rest does not start with the separator
+		`{"text":"简报\n\n消息","brief_bytes":2}`:        false, // splits a rune
+		`{"text":"简报","brief_bytes":7}`:              false,
+		`{"text":"简报","brief_bytes":-1}`:             false,
+		`{"text":"  \n\n简报","brief_bytes":2}`:        false, // blank brief
+		`{"text":"简报","brief_bytes":6,"extra":true}`: false,
+	} {
+		f, err := makeSessionFrame(Prompt, 1, PromptInput{Text: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Payload = json.RawMessage(raw)
+		if err := validSessionFrame(f, ParentSide); (err == nil) != ok {
+			t.Errorf("prompt %s err = %v, want ok=%t", raw, err, ok)
+		}
+	}
+}

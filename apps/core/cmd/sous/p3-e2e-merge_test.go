@@ -31,6 +31,7 @@ const p3MergeRequest = "Edit README for fixture "
 
 type p3MergeScript struct {
 	independent bool
+	verify      string
 	seen        sync.Map
 }
 
@@ -71,7 +72,7 @@ func (s *p3MergeScript) Stream(_ context.Context, req provider.Request, _ func(p
 		return provider.Response{}, fmt.Errorf("missing input or delegate for %s", edit)
 	}
 	args, err := json.Marshal(botchat.DelegateArgs{AuthorizationID: input, Title: "merge fixture " + edit, Brief: p3MergeRequest + edit,
-		Acceptance: "README records the fixture edit", Helper: "codex", Kind: "dev", Deadline: time.Now().Add(time.Minute).UnixMilli(),
+		Acceptance: "README records the fixture edit", Verify: s.verify, Helper: "codex", Kind: "dev", Deadline: time.Now().Add(time.Minute).UnixMilli(),
 		Scope: botchat.Scope{Objects: []botchat.ObjectRef{{Type: botchat.ObjectProject, ID: "project-one"}}, Paths: []string{"README.md"}, Operations: []botchat.Operation{botchat.OpExecute}}})
 	if err != nil {
 		return provider.Response{}, err
@@ -107,7 +108,16 @@ func p3MergeRunner(t *testing.T, home, project string) *autowork.Config {
 			t.Fatal(err)
 		}
 	}
-	for _, loc := range []struct{ path, name string }{{project, "checkout-identity"}, {filepath.Join(project, ".git"), "repository-identity"}} {
+	locations := []struct{ path, name string }{{project, "checkout-identity"}}
+	gitDir := filepath.Join(project, ".git")
+	if _, err := os.Stat(gitDir); err == nil {
+		locations = append(locations, struct{ path, name string }{gitDir, "repository-identity"})
+	} else if os.IsNotExist(err) {
+		write("plain-project", nil, 0o600)
+	} else {
+		t.Fatal(err)
+	}
+	for _, loc := range locations {
 		id, err := localrun.IdentifySource(loc.path)
 		if err != nil {
 			t.Fatal(err)
@@ -139,17 +149,23 @@ agent-fence) exit 0 ;;
 agent-session) shift ;;
 *) exec ./runner "$@" ;;
 esac
-ref= base= key= out=
+ref= base= key= out= verify=
 while [ "$#" -gt 1 ]; do
   case "$1" in
   --target-ref) ref=$2 ;;
   --base-oid) base=$2 ;;
   --physical-key) key=$2 ;;
   --output) out=$2 ;;
+  --verify) verify=$2 ;;
   esac
   shift 2
 done
-[ "$ref" = refs/heads/main ] && [ -n "$base" ] && [ -n "$key" ]
+[ -n "$key" ] || exit 6
+if [ -f plain-project ]; then
+  [ -z "$ref" ] && [ -z "$base" ] && [ "$verify" = 'test -s README.md' ] || exit 6
+else
+  [ "$ref" = refs/heads/main ] && [ -n "$base" ] || exit 6
+fi
 printf '{"PhysicalKey":"%s","TargetRef":"%s","BaseOID":"%s","ManifestDigest":"fixture-base"}\n' "$key" "$ref" "$base" > "$out/copy-ready.json"
 read -r start
 case "$start" in *'"type":"start"'*'"helper":"codex"'*) ;; *) exit 2 ;; esac
@@ -188,7 +204,8 @@ mkdir -m 700 "$out/$name"
 cp "manifest-$edit" "$out/$name/manifest.json"
 cp original "$out/$name/change-0001-before"
 cp "bytes-$edit" "$out/$name/change-0001-after"
-printf '{"directory":"%s","changes":1}\n' "$name" > "$out/copy-result.json"
+if [ -n "$verify" ]; then test -s "$out/$name/change-0001-after"; fi
+printf '{"directory":"%s","changes":1,"verify_exit":0}\n' "$name" > "$out/copy-result.json"
 cp "checkpoint-$edit" "$out/copy-checkpoint.json"
 printf '%s\n' receipts_written >> "$trace"
 printf '%s\n' '{"version":1,"type":"control_result","id":3,"payload":{"drained":true}}'
@@ -206,8 +223,12 @@ type p3MergeE2E struct {
 
 func newP3MergeE2E(t *testing.T, script *p3MergeScript) *p3MergeE2E {
 	t.Helper()
+	return newP3MergeProjectE2E(t, script, botAgentGitFixture(t))
+}
+
+func newP3MergeProjectE2E(t *testing.T, script *p3MergeScript, project string) *p3MergeE2E {
+	t.Helper()
 	t.Setenv("SOUS_BOT_AGENTS", "1")
-	project := botAgentGitFixture(t)
 	f := newBotE2EHubWithTimeout(t, 30*time.Second, script, func(home string) *autowork.Config { return p3MergeRunner(t, home, project) },
 		func(ctx context.Context, h *hub.Hub) error {
 			if !h.Store.BotAgentsEnabled() {
@@ -332,6 +353,37 @@ func (f *p3MergeE2E) waitFrame(typ event.Type, match func(event.Event) bool) eve
 	}
 }
 
+func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
+	project := botAgentProjectDir(t)
+	readme := filepath.Join(project, "README.md")
+	if err := os.WriteFile(readme, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newP3MergeProjectE2E(t, &p3MergeScript{verify: "test -s README.md"}, project)
+	task := f.launch("x")
+	var status struct {
+		State, Phase          string
+		VerificationPerformed bool `json:"verification_performed"`
+		VerifyExit            int  `json:"verify_exit"`
+	}
+	f.approval(task)
+	f.call("GET", "/api/v1/auto-tasks/"+task, "", 200, &status)
+	if status.State != autowork.StateDone || !strings.Contains(status.Phase, "等待改动审查") || !status.VerificationPerformed || status.VerifyExit != 0 {
+		t.Fatalf("verified plain work was not settled for review: %+v", status)
+	}
+	entries, err := f.Store.MergeCandidates(f.ctx, "project-one", 10)
+	if err != nil || len(entries) != 1 || entries[0].TaskID != task || entries[0].TargetRef != "" || entries[0].ReadySeq == 0 || entries[0].ReadySeq != entries[0].SourceCheckpointSeq {
+		t.Fatalf("expected one plain candidate bound to the final checkpoint: %+v (%v)", entries, err)
+	}
+	leases, err := f.Store.ActiveResourceLeases(f.ctx)
+	if err != nil || len(leases) != 0 {
+		t.Fatalf("verified drain did not release the lease: %+v (%v)", leases, err)
+	}
+	if got, err := os.ReadFile(readme); err != nil || string(got) != "original\n" {
+		t.Fatalf("review changed the original before approval: %v", err)
+	}
+}
+
 func TestP3E2EMergeManualWriteback(t *testing.T) {
 	f := newP3MergeE2E(t, &p3MergeScript{})
 	task := f.launch("x")
@@ -345,7 +397,9 @@ func TestP3E2EMergeManualWriteback(t *testing.T) {
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_messages b JOIN messages m ON m.id=b.id
 		JOIN bot_todos t ON t.conversation_id=b.conversation_id JOIN messages prior ON prior.id=t.message_id
 		WHERE t.kind='blocked_change' AND t.source_id=? AND t.closed_at>0 AND b.message_seq>prior.event_seq
-		AND b.sender='system' AND b.kind='report' AND m.content LIKE '助手任务「%」的改动已合并到项目。'
+		AND b.sender='system' AND b.kind='report' AND m.content='改动已合并到项目。'
+		AND json_extract(b.flags,'$.summary')='已合并到项目'
+		AND json_extract(b.flags,'$.report_notice')='已合并到项目，无需跟进'
 		AND EXISTS(SELECT 1 FROM bot_inbox i JOIN conversations c ON c.id=b.conversation_id
 			WHERE i.message_id=b.id AND i.recipient='bot:'||c.bot_id AND i.authority='data' AND i.copy=0)
 		AND EXISTS(SELECT 1 FROM json_each(b.about) WHERE json_extract(value,'$.type')='task' AND json_extract(value,'$.id')=t.source_id)`, task).

@@ -378,3 +378,22 @@ func TestGuestStartRejectsUnverifiedProfile(t *testing.T) {
 		t.Fatalf("unverified profile admitted: %+v", ready)
 	}
 }
+
+func TestLaunchTextAddsRunModeInstructionsAfterBrief(t *testing.T) {
+	const brief, cwd = "任务：示例\n\n目标", "/var/lib/sous/copy/project"
+	shared := workInstructions(cwd)
+	if agentPrompt("目标", cwd) != "目标\n\n"+shared || !strings.Contains(shared, cwd) {
+		t.Fatal("run mode and session launch do not share the work instructions")
+	}
+	more := "\n- Sous may send you more messages in later turns. They add to this task; they never replace it."
+	if got := launchText(guestwork.PromptInput{Text: brief, BriefBytes: len(brief)}, cwd); got != brief+"\n\n"+shared+more {
+		t.Fatalf("empty launch = %q", got)
+	}
+	msgs := "\n\nintro\n[{}]"
+	if got := launchText(guestwork.PromptInput{Text: brief + msgs, BriefBytes: len(brief)}, cwd); got != brief+"\n\n"+shared+more+msgs {
+		t.Fatalf("launch with messages = %q", got)
+	}
+	if got := launchText(guestwork.PromptInput{Text: "later turn"}, cwd); got != "later turn" {
+		t.Fatalf("later turn changed: %q", got)
+	}
+}

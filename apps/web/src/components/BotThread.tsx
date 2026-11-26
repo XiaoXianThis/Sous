@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmAction'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { useChat } from '../lib/app'
@@ -36,7 +37,10 @@ export default function BotThread({ task, name, supervisor, onBack, onResult, on
   }, [task.id, task.updated_at, logOpen])
   const actions = actionsFor(task)
   async function act(action: 'confirm' | 'cancel') {
-    if (action === 'cancel' && !confirm(`叫停「${task.title}」？`)) return
+    if (action === 'cancel') {
+      confirmAction('叫停这个任务？', '助手会停下这一轮，已有的改动保留在副本里，不会合并。', '叫停', () => actOnHelper(task.id, action))
+      return
+    }
     setError(''); setBusy(true)
     try { await actOnHelper(task.id, action) }
     catch (e) { setError(actionError(e, action)) }

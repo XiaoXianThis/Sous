@@ -166,10 +166,29 @@ func startupAgentInterruptions(ctx context.Context, w *store.Writer) ([]autowork
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, autowork.StartupInterruption{TaskID: a.TaskID, AgentID: a.ID, Seq: seq})
+		idle := false
+		if seq == 0 {
+			if idle, err = agentIdleAtFence(ctx, w.Tx(), a); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, autowork.StartupInterruption{TaskID: a.TaskID, AgentID: a.ID, Seq: seq, Idle: idle})
 	}
 	return out, nil
 }
+
+// An owner fenced between turns has no interruption anchor: its latest turn
+// ended done and nothing is active. That is a finished idle session, not
+// missing evidence, and must not be replayed through a recovery prompt.
+func agentIdleAtFence(ctx context.Context, tx *sql.Tx, ref store.AgentRef) (bool, error) {
+	var idle bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_agent_turns t WHERE t.agent_id=?1 AND t.state='done'
+	 AND t.turn_no=(SELECT MAX(turn_no) FROM bot_agent_turns WHERE agent_id=?1))
+	 AND NOT EXISTS(SELECT 1 FROM bot_agent_turns WHERE agent_id=?1 AND `+activeAgentTurnSQL+`)`, ref.ID).Scan(&idle)
+	return idle, err
+}
+
+const activeAgentTurnSQL = `state IN ('intended','accepted','running','cancelling')`
 
 func (r *desktopAgentRuntime) readyRecovery(ctx context.Context, w *store.Writer, now time.Time) ([]autowork.AgentReady, error) {
 	owners, err := stopAgentSessions(ctx, w)

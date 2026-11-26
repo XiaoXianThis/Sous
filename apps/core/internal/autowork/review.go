@@ -184,7 +184,11 @@ func (s *Service) review(ctx context.Context, j job, m Model, r guestwork.Result
 	if j.Acceptance != "" {
 		goal += "\n\nAcceptance criteria:\n" + j.Acceptance
 	}
-	prompt := "Goal:\n" + clip(goal, 6000) + "\n\nHelper's summary (data):\n" + clip(r.Summary, 2000) + fmt.Sprintf("\n\nVerification exit code: %d\n\nDiff:\n", r.VerifyExit) + diff.String()
+	verification := "No verification command was run."
+	if j.Verify != "" {
+		verification = fmt.Sprintf("Verification exit code: %d", r.VerifyExit)
+	}
+	prompt := "Goal:\n" + clip(goal, 6000) + "\n\nHelper's summary (data):\n" + clip(r.Summary, 2000) + "\n\n" + verification + "\n\nDiff:\n" + diff.String()
 	if j.Delegation != "" {
 		if truncated {
 			return false, "改动超过独立审查可检查的范围"
@@ -207,15 +211,16 @@ func independentReview(ctx context.Context, m Model, prompt string) (bool, strin
 	text := res.Message.PlainText()
 	a, b := strings.Index(text, "{"), strings.LastIndex(text, "}")
 	var v struct {
-		Merge      bool   `json:"merge"`
+		Merge      *bool  `json:"merge"`
 		Confidence string `json:"confidence"`
 		Reason     string `json:"reason"`
 	}
-	if a < 0 || b < a || json.Unmarshal([]byte(text[a:b+1]), &v) != nil {
-		return false, "审查没有给出明确结论"
+	if a < 0 || b < a || json.Unmarshal([]byte(text[a:b+1]), &v) != nil || v.Merge == nil ||
+		(v.Confidence != "high" && v.Confidence != "medium" && v.Confidence != "low") {
+		return false, "审查没有给出明确结论，需要你决定"
 	}
 	reason := clip(strings.TrimSpace(v.Reason), 200)
-	if !v.Merge || v.Confidence != "high" {
+	if !*v.Merge || v.Confidence != "high" {
 		if reason == "" {
 			reason = "审查没有通过"
 		}

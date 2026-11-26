@@ -322,25 +322,33 @@ func (s *Server) getAgentTask(w http.ResponseWriter, r *http.Request) {
 	out, seq, err := botSnapshot(ctx, s.log.Store.DB(), func(tx *sql.Tx) (detail, error) {
 		var out detail
 		var raw []byte
-		var deps, reason string
+		var deps, reason, verify string
 		err := tx.QueryRowContext(ctx, `SELECT a.id,a.project_id,a.thread_id,a.topic_id,a.plan_id,a.kind,a.title,a.state,a.reason,
-			a.result,a.branch,a.helper,a.depends_on,a.created_at,a.updated_at FROM auto_work a
+			a.result,a.branch,a.helper,a.depends_on,a.created_at,a.updated_at,a.verify FROM auto_work a
 			JOIN bots b ON b.id=a.bot_id AND b.project_id=a.project_id WHERE a.id=? AND a.execution_protocol=?`, id, store.BotAgentWorkProtocol).
 			Scan(&out.ID, &out.ProjectID, &out.ThreadID, &out.TopicID, &out.PlanID, &out.Kind, &out.Title, &out.State, &reason,
-				&raw, &out.Branch, &out.Helper, &deps, &out.CreatedAt, &out.UpdatedAt)
+				&raw, &out.Branch, &out.Helper, &deps, &out.CreatedAt, &out.UpdatedAt, &verify)
 		if err != nil {
 			return out, err
 		}
-		out.Phase = reason
+		out.ExecutionStage, out.LastActivityAt, err = autowork.ReadExecutionObservation(ctx, tx, id)
+		if err != nil {
+			return out, err
+		}
+		if out.State == autowork.StateBlocked {
+			reason = store.BlockedWorkText(reason)
+		}
+		out.Phase = autowork.RunningPhase(store.BotAgentWorkProtocol, out.State, reason, out.ExecutionStage)
 		if out.State != autowork.StateRunning {
-			out.Summary = reason
+			out.Summary, _ = botchat.SplitHelperOutput(reason)
 		}
 		var result guestwork.Result
 		if len(raw) > 0 && json.Unmarshal(raw, &result) == nil {
-			out.Changes, out.VerifyExit = result.Changes, result.VerifyExit
-			if result.Summary != "" {
-				out.Summary = result.Summary
+			out.Changes = result.Changes
+			if verify != "" {
+				out.VerifyExit, out.VerificationPerformed = result.VerifyExit, true
 			}
+			out.Summary = reportExcerpt(result.Summary)
 		}
 		_ = json.Unmarshal([]byte(deps), &out.DependsOn)
 		if s.BotAgents.Merge != nil {
