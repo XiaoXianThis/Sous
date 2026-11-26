@@ -187,6 +187,11 @@ func (w *Writer) ApplyMergeQueueChange(projectID string, expectedVersion int64, 
 			if err := w.PutMergeCandidate(c, c.Version); err != nil {
 				return err
 			}
+			if c.State == "merged" {
+				if err := w.appendMergeCompletion(c); err != nil {
+					return err
+				}
+			}
 		}
 		if t := change.Todo; t != nil {
 			if t.TaskID != first.TaskID || t.Revision != first.Revision {

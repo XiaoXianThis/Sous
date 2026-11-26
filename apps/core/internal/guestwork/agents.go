@@ -18,8 +18,9 @@ type Agent struct {
 	Version string
 	// Install is the legacy non-npm installation command. InstallCommand
 	// generates the checked installation for a pinned npm helper.
-	Install     string
-	npmPackages []string
+	Install         string
+	npmPackages     []string
+	verifiedPackage string // exact manifest required for status and install reuse
 	// Uninstall runs as root in the workstation.
 	Uninstall string
 	// Check is the primary executable. For npm it must match the recorded size.
@@ -65,6 +66,7 @@ const (
 )
 
 const (
+	codexPackage     = "@agentclientprotocol/codex-acp"
 	codexVersion     = "2.10.0"
 	claudeVersion    = "0.110.1"
 	opencodeVersion  = "1.19.6"
@@ -78,8 +80,9 @@ var agentInstallScript string
 const installProbeTimeout = 30 * time.Second
 
 type agentInstallCheck struct {
-	ID, Dir, Check string
-	Managed        bool
+	ID, Dir, Check   string
+	Managed          bool
+	Package, Version string
 }
 
 type npmAgentInstall struct {
@@ -97,7 +100,10 @@ type InstallStatus struct {
 
 func (a Agent) installCheck(root string) agentInstallCheck {
 	dir := path.Join(AgentRoot, a.ID)
-	return agentInstallCheck{ID: a.ID, Dir: path.Join(root, a.ID), Check: strings.TrimPrefix(a.Check, dir+"/"), Managed: len(a.npmPackages) != 0}
+	return agentInstallCheck{
+		ID: a.ID, Dir: path.Join(root, a.ID), Check: strings.TrimPrefix(a.Check, dir+"/"),
+		Managed: len(a.npmPackages) != 0, Package: a.verifiedPackage, Version: a.Version,
+	}
 }
 
 func shellWord(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -146,7 +152,7 @@ func remove(id string) string {
 var Agents = []Agent{
 	{
 		ID: "codex", Name: "Codex", Version: codexVersion,
-		npmPackages: []string{"@agentclientprotocol/codex-acp@" + codexVersion}, Uninstall: remove("codex"),
+		npmPackages: []string{codexPackage + "@" + codexVersion}, verifiedPackage: codexPackage, Uninstall: remove("codex"),
 		Check: AgentRoot + "/codex/bin/codex-acp", ACP: []string{AgentRoot + "/codex/bin/codex-acp"},
 		Wire: "responses", KeyEnv: "OPENAI_API_KEY",
 		Login: []string{AgentRoot + "/codex/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/.bin/codex", "login", "--device-auth"},

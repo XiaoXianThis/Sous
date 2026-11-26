@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 
@@ -65,12 +66,18 @@ func BotTool(ctx context.Context, st *store.Store, w *store.Writer, name string)
 		getBot, getTurn = w.Bot, w.ActiveBotTurn
 	}
 	live, err := getBot(p.BotID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return BotTurn{}, err
+	}
 	if err != nil || live.ArchivedAt != 0 || live.ProjectID != p.ProjectID ||
 		(live.ID == botchat.SupervisorID && live.Kind != string(botchat.RoleSupervisor)) ||
 		(live.ID != botchat.SupervisorID && live.Kind != string(botchat.RoleLead)) {
 		return BotTurn{}, botchat.ErrDenied
 	}
 	active, err := getTurn(p.BotID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return BotTurn{}, err
+	}
 	if err != nil || live.PermVersion != p.PermVersion || active.BotID != p.BotID || active.PermVersion != p.PermVersion ||
 		active.TurnNo != b.TurnNo || active.ConversationID != b.ConversationID || active.Mode != string(p.Mode) || active.InputSeq != p.Generation {
 		return BotTurn{}, botchat.ErrStaleVersion
@@ -121,24 +128,39 @@ func BotTool(ctx context.Context, st *store.Store, w *store.Writer, name string)
 // HasBotInstruction verifies an actual claimed, non-copy instruction at
 // the writer; a historic or newly arrived ID cannot bless a current turn.
 func HasBotInstruction(ctx context.Context, w *store.Writer, b BotTurn) bool {
+	ok, _ := CheckBotInstruction(ctx, w, b)
+	return ok
+}
+
+// CheckBotInstruction distinguishes missing instructions from storage failures.
+func CheckBotInstruction(ctx context.Context, w *store.Writer, b BotTurn) (bool, error) {
 	for _, id := range b.Policy.InstructionIDs {
 		m, err := w.ResolveMessage(b.ConversationID, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, err
+		}
 		if err != nil || m.Legacy || strings.TrimSpace(m.Content) == "" || m.BotKind == string(botchat.KindSteer) || m.BotKind == string(botchat.KindStop) {
 			continue
 		}
-		if botInstruction(ctx, w, b, id) {
-			return true
+		ok, err := readBotInstruction(ctx, w, b, id)
+		if err != nil || ok {
+			return ok, err
 		}
 	}
-	return false
+	return false, nil
 }
 
 func botInstruction(ctx context.Context, w *store.Writer, b BotTurn, id string) bool {
+	ok, _ := readBotInstruction(ctx, w, b, id)
+	return ok
+}
+
+func readBotInstruction(ctx context.Context, w *store.Writer, b BotTurn, id string) (bool, error) {
 	var ok bool
 	err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_inbox i JOIN bot_messages m ON m.id=i.message_id
 	 WHERE m.id=? AND m.conversation_id=? AND i.recipient=? AND i.copy=0 AND i.authority='instruction'
 	 AND i.message_seq<=? AND i.processed_at IS NULL)`, id, b.ConversationID, "bot:"+b.Policy.BotID, b.Policy.Generation).Scan(&ok)
-	return err == nil && ok
+	return ok, err
 }
 
 // RenderBotResult changes only the result content. Its provider role, call ID

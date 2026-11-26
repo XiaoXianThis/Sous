@@ -1127,9 +1127,15 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 	case StateCancelled:
 		to = event.TaskCancelled
 	}
-	refreshBlockReason := j.Protocol == store.BotAgentWorkProtocol && state == StateBlocked && statusReason != reason
-	if from != event.TaskCancelled && (from != to || refreshBlockReason) {
-		ev := event.New(event.TaskStatus, event.ActorSupervisor, j.Thread, event.TaskStatusPayload{From: from, To: to, Reason: reason})
+	// Keep auto_work.reason as the scheduler's code; task status and
+	// reports describe the same observation in language meant for people.
+	agentBlocked := j.Protocol == store.BotAgentWorkProtocol && state == StateBlocked
+	displayReason := reason
+	if agentBlocked {
+		displayReason = store.BlockedWorkText(reason)
+	}
+	if from != event.TaskCancelled && (from != to || agentBlocked && statusReason != displayReason) {
+		ev := event.New(event.TaskStatus, event.ActorSupervisor, j.Thread, event.TaskStatusPayload{From: from, To: to, Reason: displayReason})
 		ev.TaskID = j.ID
 		if _, err := w.Append(ev); err != nil {
 			return err
@@ -1139,7 +1145,7 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 		return err
 	}
 	if s.log.Store.BotChatEnabled() && j.Bot != "" {
-		if err := s.reportWork(ctx, w, j, state, reason, result); err != nil {
+		if err := s.reportWork(ctx, w, j, state, displayReason, result); err != nil {
 			return err
 		}
 		if j.Delegation != "" {
@@ -1149,7 +1155,7 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 	if state == StateRunning {
 		return nil
 	}
-	text := reason
+	text := displayReason
 	if result != nil && result.Summary != "" {
 		text += "\n\n" + result.Summary
 	}
@@ -1163,7 +1169,7 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 	if title == "" {
 		title = "任务"
 	}
-	summary := fmt.Sprintf("助手任务「%s」（%s）结束：%s。%s", title, j.ID, stateLabel(state), reason)
+	summary := fmt.Sprintf("助手任务「%s」（%s）结束：%s。%s", title, j.ID, stateLabel(state), displayReason)
 	if result != nil {
 		summary += fmt.Sprintf(" 改动 %d 个文件。", result.Changes)
 		if result.Summary != "" {

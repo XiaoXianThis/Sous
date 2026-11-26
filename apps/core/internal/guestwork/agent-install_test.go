@@ -57,6 +57,8 @@ mkdir -p "$prefix/bin" "$prefix/lib"
 cp "$(dirname "$0")/helper-source" "$prefix/lib/helper"
 chmod 755 "$prefix/lib/helper"
 ln -s ../lib/helper "$prefix/bin/helper"
+mkdir -p "$prefix/lib/node_modules/fake"
+printf '%s\n' '{"name":"fake","version":"1.0.0"}' > "$prefix/lib/node_modules/fake/package.json"
 `
 	if err := os.WriteFile(filepath.Join(tools, "npm"), []byte(npm), 0o755); err != nil {
 		t.Fatal(err)
@@ -110,6 +112,56 @@ func TestNPMInstallProbesStagesPublishesAndChecksBinarySize(t *testing.T) {
 		t.Fatal(err)
 	}
 	status(nil, []string{a.ID})
+}
+
+func TestNPMInstallReusesOnlyMatchingPinnedCopy(t *testing.T) {
+	a, root, fixture, run := fakeNPMInstaller(t)
+	a.Version, a.verifiedPackage = "1.0.0", "fake"
+	final := filepath.Join(root, a.ID)
+	launcher := filepath.Join(final, "lib", "helper")
+	manifest := filepath.Join(final, "lib", "node_modules", "fake", "package.json")
+	install := func(t *testing.T) {
+		t.Helper()
+		if out, err := run(a.npmInstall(root, installProbeTimeout)); err != nil {
+			t.Fatalf("install: %v\n%s", err, out)
+		}
+	}
+	status := func(t *testing.T, installed, repair []string) {
+		t.Helper()
+		out, err := run(installStatusCommand(root, []Agent{a}))
+		var got InstallStatus
+		if err != nil || json.Unmarshal(out, &got) != nil || !slices.Equal(got.Installed, installed) || !slices.Equal(got.NeedsReinstall, repair) {
+			t.Fatalf("installation status: %s (%v)", out, err)
+		}
+	}
+	fixture(fakeInitializeOK)
+	install(t)
+	// An npm invocation would stage a helper whose probe fails.
+	fixture("exit 7\n")
+	install(t)
+	status(t, []string{a.ID}, nil)
+
+	for _, tc := range []struct {
+		name      string
+		breakCopy func() error
+	}{
+		{"version mismatch", func() error { return os.WriteFile(manifest, []byte(`{"name":"fake","version":"0.9.0"}`), 0o644) }},
+		{"missing size record", func() error { return os.Remove(filepath.Join(final, ".sous-binary-size")) }},
+		{"truncated executable", func() error { return os.Truncate(launcher, 6) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.breakCopy(); err != nil {
+				t.Fatal(err)
+			}
+			status(t, nil, []string{a.ID})
+			fixture(fakeInitializeOK + "# replacement\n")
+			install(t)
+			status(t, []string{a.ID}, nil)
+			if got, err := os.ReadFile(launcher); err != nil || string(got) != fakeInitializeHelper+fakeInitializeOK+"# replacement\n" {
+				t.Fatalf("expected staged replacement, got %q (%v)", got, err)
+			}
+		})
+	}
 }
 
 func TestNPMInstallRejectedProbeKeepsOriginal(t *testing.T) {

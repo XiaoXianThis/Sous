@@ -2,8 +2,10 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -15,21 +17,23 @@ import (
 )
 
 type agentWireOutcome struct {
-	output     guestwork.TurnOutput
-	upstream   *provider.UpstreamError
-	throttleID string
-	modelOK    bool
+	output           guestwork.TurnOutput
+	upstream         *provider.UpstreamError
+	throttleID       string
+	modelOK          bool
+	protocolMismatch bool
 }
 
 type agentWireTurn struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan agentWireOutcome
-	upstream   *provider.UpstreamError
-	throttleID string
-	modelOK    bool
-	modelCalls int
-	mcpCalls   int
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan agentWireOutcome
+	upstream         *provider.UpstreamError
+	throttleID       string
+	modelOK          bool
+	protocolMismatch bool
+	modelCalls       int
+	mcpCalls         int
 }
 
 func newAgentWireTurn(ctx context.Context) *agentWireTurn {
@@ -197,6 +201,38 @@ func (s *agentSession) serve(ctx context.Context, model autowork.Model, throttle
 	}
 }
 
+func responsesProtocolMismatch(path string, served provider.Served) bool {
+	if (path != "/v1/responses" && path != "/responses") || served.Status < 400 {
+		return false
+	}
+	var body struct {
+		Error struct{ Message string }
+	}
+	if json.Unmarshal(served.Body, &body) != nil {
+		return false
+	}
+	msg := strings.TrimPrefix(strings.ToLower(body.Error.Message), "model request failed: ")
+	if served.Upstream != nil {
+		switch served.Upstream.Status {
+		case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		case http.StatusNotFound:
+			// A missing model is not evidence that the endpoint is missing.
+			if strings.Contains(msg, "model") && (strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "model_not_found")) {
+				return false
+			}
+			return true
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		default:
+			return false
+		}
+	} else if served.Status != http.StatusBadGateway {
+		return false
+	}
+	return strings.Contains(msg, "only supports chat completions") || strings.Contains(msg, "only supports /v1/chat/completions") ||
+		strings.Contains(msg, "responses") && (strings.Contains(msg, "not support") || strings.Contains(msg, "unsupported"))
+}
+
 func (s *agentSession) relay(ctx context.Context, id uint64, in guestwork.ModelInput, model autowork.Model, active *agentWireTurn,
 	turn store.PromptIntent, throttle func(context.Context, string, *provider.UpstreamError) error) error {
 	s.modelMu.Lock()
@@ -244,6 +280,10 @@ func (s *agentSession) relay(ctx context.Context, id uint64, in guestwork.ModelI
 	}
 	if served.Status == 200 && in.Path != "/v1/models" && !strings.HasSuffix(in.Path, "/count_tokens") {
 		active.modelOK = true
+		active.protocolMismatch = false
+	} else if responsesProtocolMismatch(in.Path, served) {
+		active.protocolMismatch = true
+		served.Body = []byte(`{"error":{"code":"model_protocol_mismatch","message":"Upstream model API is incompatible"}}`)
 	}
 	if len(served.Body) >= guestwork.MaxSessionFrame/3 {
 		served = provider.Served{Status: 502, ContentType: "application/json", Body: []byte(`{"error":{"code":"response_too_large","message":"Model response exceeded the relay limit"}}`)}

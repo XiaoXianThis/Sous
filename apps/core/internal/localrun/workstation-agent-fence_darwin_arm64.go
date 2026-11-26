@@ -158,7 +158,7 @@ func (w Workstation) openFenceGuest(ctx context.Context) (*Session, error) {
 type agentFenceGuest interface {
 	privateAgentBootID(context.Context) (string, error)
 	stopProjectProcesses(context.Context, string) error
-	fenceAgentQuota(context.Context, string, AgentCopySpec, agentFenceRecord, string) error
+	fenceAgentQuota(context.Context, string, AgentCopy, agentFenceRecord, string) error
 	unmountPrivateAgent(context.Context, string) error
 }
 
@@ -221,7 +221,7 @@ func completeAgentFence(ctx context.Context, s agentFenceGuest, marker, user str
 			return agentFenceUnproven("active plain writer lost its ownership marker", nil)
 		}
 		if r.QuotaNonce != "" {
-			if err := s.fenceAgentQuota(ctx, user, a.spec, r, "seal"); err != nil {
+			if err := s.fenceAgentQuota(ctx, user, a, r, "seal"); err != nil {
 				return agentFenceUnproven("cannot seal original quota workload", err)
 			}
 		}
@@ -229,7 +229,7 @@ func completeAgentFence(ctx context.Context, s agentFenceGuest, marker, user str
 			return agentFenceUnproven("cannot prove whole-UID drain", err)
 		}
 		if r.QuotaNonce != "" {
-			if err := s.fenceAgentQuota(ctx, user, a.spec, r, "clean"); err != nil {
+			if err := s.fenceAgentQuota(ctx, user, a, r, "clean"); err != nil {
 				return agentFenceUnproven("cannot fence quota mount and process groups", err)
 			}
 		}

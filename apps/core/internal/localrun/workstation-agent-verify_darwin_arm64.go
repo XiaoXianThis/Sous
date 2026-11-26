@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"golang.org/x/sys/unix"
 )
 
@@ -137,7 +138,7 @@ func (x *AgentWorkspace) runVerificationCommand(ctx context.Context, kernel gues
 }
 
 func validVerificationCopy(spec AgentCopySpec) bool {
-	return copyIDPattern.MatchString(spec.Project) && copyIDPattern.MatchString(spec.Agent) && strings.HasPrefix(spec.Agent, "verify") &&
+	return guestwork.PrivateCopySegment(spec.Project) != "" && guestwork.PrivateCopySegment(spec.Agent) != "" && strings.HasPrefix(spec.Agent, "verify") &&
 		len(spec.PhysicalKey) == 64 && gitOIDPattern.MatchString(spec.PhysicalKey)
 }
 

@@ -5,7 +5,7 @@ package prompts
 func Bot(supervisor, triage bool, persona, permissions string) string {
 	role := "你是项目负责人。只处理本项目的对话、话题、方案和获授权的助手工作。需要用户决定时提问。"
 	if supervisor {
-		role = "你是主管。负责对话、协调、移交和向负责人委派。只读项目资料，不读取负责人或助手的私聊原文；不直接执行项目工作。"
+		role = "你是主管。负责对话、协调、移交和向负责人委派。只读项目资料，不读取负责人或助手的私聊原文；不直接执行项目工作。用户要把请求（包括请对方回复确认）交给负责人时，用 project_list 找 lead_to，再用 handoff 转交本轮用户原消息 ID；即使用户口头称为“委派”，也不必等 delegate 可用。只有工具可用且有授权时才用 delegate 派活；给负责人用 send 仍需要有效委派。"
 	}
 	if triage {
 		role += " 当前只分拣本次领取的线索；归属不明时请用户决定，不写其他项目。"

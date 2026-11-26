@@ -31,7 +31,18 @@ var version = "dev"
 // Release packaging can opt into the isolated debug workspace for alphas.
 var debugLoginBuild = "off"
 
+var desktopTestMain func() (bool, error)
+
 func main() {
+	if desktopTestMain != nil {
+		handled, err := desktopTestMain()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if handled {
+			return
+		}
+	}
 	debug := (version == "dev" || debugLoginBuild == "on") && slices.Contains(os.Args[1:], "--debug-login")
 	root := sousHome()
 	if debug {

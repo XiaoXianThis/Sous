@@ -276,7 +276,7 @@ awk '$2=="/proc" && $4 ~ /(^|,)hidepid=(2|invisible)(,|$)/ {ok=1} END {exit !ok}
 	if a.spec.Mode == AgentCopyReadOnly {
 		x.mount = "/var/lib/sous/readonly-agents/" + x.user + "/project"
 		x.cwd = x.mount
-		source := guestReadOnlyRoot + "/" + a.spec.Project + "/" + filepath.Base(a.readOnly)
+		source := guestReadOnlyRoot + "/" + a.projectPath + "/" + filepath.Base(a.readOnly)
 		const mount = `set -eu
 u=$1; src=$2; dst=$3
 awk '$2=="/sous/readonly" && $4 ~ /(^|,)ro(,|$)/ {ok=1} END {exit !ok}' /proc/mounts
@@ -291,7 +291,7 @@ mount -o remount,bind,ro,nosuid,nodev "$dst"
 findmnt -n -o OPTIONS --mountpoint "$dst" | grep -Eq '(^|,)ro(,|$)'`
 		code, err = x.s.Stream(ctx, "root", "/", nil, []string{"/bin/sh", "-c", mount, "sh", x.user, source, x.mount}, nil, &out, 30*time.Second)
 	} else {
-		x.cwd = guestwork.ProjectRoot + "/" + agentTree + "/" + a.spec.Project + "/" + a.spec.Agent
+		x.cwd = a.writableGuestPath()
 		const own = `set -eu
 u=$1; d=$2; f=$3
 [ -d "$d" ] && [ ! -L "$d" ]
@@ -362,6 +362,12 @@ const agentFrameWriteTimeout = 10 * time.Second
 // exec pipes after binding start. It owns both parent pipe ends and closes
 // them on return or cancellation; neither a frame nor EOF is drain evidence.
 func (x *AgentWorkspace) Drive(ctx context.Context, input io.ReadCloser, output agentSessionOutput) error {
+	return x.DriveWithDiagnostics(ctx, input, output, io.Discard)
+}
+
+func (x *AgentWorkspace) DriveWithDiagnostics(ctx context.Context, input io.ReadCloser, output agentSessionOutput, diagnostics io.Writer) error {
+	var tail guestwork.AgentDiagnosticTail
+	defer func() { _, _ = io.WriteString(diagnostics, tail.String()) }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer input.Close()
@@ -494,6 +500,8 @@ func (x *AgentWorkspace) Drive(ctx context.Context, input io.ReadCloser, output 
 			exit = ev.ExitCode
 		case msb.ExecEventFailed, msb.ExecEventStdinError:
 			return errors.New("private Guest exec failed")
+		case msb.ExecEventStderr:
+			_, _ = tail.Write(ev.Data)
 		case msb.ExecEventStdout:
 			for len(ev.Data) > 0 {
 				i := bytes.IndexByte(ev.Data, '\n')

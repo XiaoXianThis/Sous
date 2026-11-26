@@ -374,7 +374,7 @@ func (s *Scheduler) Followups(ctx context.Context) {
 		// does not make the same news again (review 4.27).
 		s.once(ctx, fmt.Sprintf("task:%s:%s:%x", t.ID, t.Status, sha256.Sum256([]byte(t.StatusReason)))[:80], t.OriginThreadID, "跟进任务",
 			fmt.Sprintf("【跟进】任务「%s」（id %s）已经%s %s，原因：%s。可以用 task_dispatch 重试或换 agent、换机器，也可以修改任务；需要用户拿主意时提醒用户。",
-				t.Title, t.ID, what, hours(t.UpdatedAt), t.StatusReason)+followupTail)
+				t.Title, t.ID, what, hours(t.UpdatedAt), t.DisplayStatusReason())+followupTail)
 	}
 
 	running, _ := st.Runs(ctx, store.RunFilter{Statuses: []string{event.RunStatusRunning}})

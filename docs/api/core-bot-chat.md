@@ -1,6 +1,6 @@
 # Core · Bot 聊天 HTTP / WebSocket
 
-Bot 聊天由独立桌面 Hub 提供；仅在 `SOUS_BOT_CHAT=1` 且启动绑定是 `lead` 或 `none` 时启用。其余装配（包括 hosted）保持[旧 Hub 契约](core-hub-http.md)，下文新端点返回 `404 not_found`。开关在启动时读取，不是浏览器设置。
+Bot 聊天由独立本机 Hub 的桌面原生认证装配提供，默认开启；仅在启动时读到 `SOUS_BOT_CHAT=0` 时关闭开关。启用仍要求启动绑定是 `lead` 或 `none`。未启用时（包括托管 Hub 和非原生装配）保持[旧 Hub 契约](core-hub-http.md)，下文新端点返回 `404 not_found`。开关在启动时读取，不是浏览器设置。
 
 ## 共用约定
 
@@ -69,7 +69,7 @@ Bot 聊天由独立桌面 Hub 提供；仅在 `SOUS_BOT_CHAT=1` 且启动绑定�
 
 ## P3 · 子 agent、额度与交付
 
-以下扩展只在启用 Bot 聊天、`SOUS_BOT_AGENTS=1` 且 Hub 装配相应能力时出现。不支持的字段省略，不用假值填充；新路径未启用时为 `404 not_found`。继承上述浏览器会话、CSRF、近期验证、对象可见性、错误信封和空数组约定。P3 新快照的 `last_seq` 和投影来自同一读事务。
+桌面原生认证装配的子 agent 开关默认开启，仅在启动时读到 `SOUS_BOT_AGENTS=0` 时关闭。以下扩展仍要求 Bot 聊天已启用、Apple Silicon 本机工作站、runner 协议匹配，以及通过验证的助手、精确版本和模型来源组合。不支持的字段省略，不用假值填充；新路径未启用时为 `404 not_found`。继承上述浏览器会话、CSRF、近期验证、对象可见性、错误信封和空数组约定。P3 新快照的 `last_seq` 和投影来自同一读事务。
 
 | 方法 / 路径 | P3 请求与响应 |
 |---|---|

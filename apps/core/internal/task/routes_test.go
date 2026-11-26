@@ -77,6 +77,27 @@ func (c *client) do(method, path string, body any, out any) int {
 	return resp.StatusCode
 }
 
+func TestTaskEndpointTranslatesLegacyAgentBlock(t *testing.T) {
+	c := setup(t)
+	var task store.Task
+	if code := c.do("POST", "/api/v1/tasks", map[string]any{"kind": "general", "title": "Legacy blocked task"}, &task); code != 201 {
+		t.Fatalf("create task: %d", code)
+	}
+	const reason = "recovery_evidence_incomplete"
+	ev := event.New(event.TaskStatus, event.ActorSupervisor, task.OriginThreadID, event.TaskStatusPayload{From: task.Status, To: event.TaskBlocked, Reason: reason})
+	ev.TaskID = task.ID
+	if _, err := c.log.Append(t.Context(), ev); err != nil {
+		t.Fatal(err)
+	}
+	var detail struct{ Task store.Task }
+	if code := c.do("GET", "/api/v1/tasks/"+task.ID, nil, &detail); code != 200 || detail.Task.StatusReason != store.BlockedWorkText(reason) {
+		t.Fatalf("legacy task response: %d, reason %q", code, detail.Task.StatusReason)
+	}
+	if raw, err := c.log.Store.Task(t.Context(), task.ID); err != nil || raw.StatusReason != reason {
+		t.Fatalf("presentation rewrote stored reason: %q (%v)", raw.StatusReason, err)
+	}
+}
+
 func TestProjectAndTaskEndpoints(t *testing.T) {
 	c := setup(t)
 	var p store.Project

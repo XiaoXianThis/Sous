@@ -38,6 +38,9 @@ type helperOptions struct {
 }
 
 func main() {
+	if err := checkPackagingBuild("."); err != nil {
+		log.Fatal(err)
+	}
 	goos := flag.String("goos", runtime.GOOS, "darwin or windows")
 	goarch := flag.String("goarch", runtime.GOARCH, "target architecture")
 	sous := flag.String("sous", "", "the sous binary for the same target")

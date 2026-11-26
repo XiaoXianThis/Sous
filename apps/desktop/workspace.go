@@ -473,7 +473,7 @@ func (d *desktopWorkspace) manageAutoProject(w *application.WebviewWindow, r des
 		return errors.New("未选择项目，自动工作未开启")
 	}
 	confirm := &sandboxHost{app: d.app}
-	if !confirm.confirm(ctx, w, "为此项目开启自动工作？", cleanSandboxText(name, 100)+"\n"+p+"\n\n"+grantNote, "开启自动工作") {
+	if (desktopTestProject == nil || desktopTestProject(d) == "") && !confirm.confirm(ctx, w, "为此项目开启自动工作？", cleanSandboxText(name, 100)+"\n"+p+"\n\n"+grantNote, "开启自动工作") {
 		return errors.New("已取消，未更改项目权限")
 	}
 	var ok bool
@@ -486,10 +486,19 @@ func (d *desktopWorkspace) manageAutoProject(w *application.WebviewWindow, r des
 
 const grantNote = "今后在这个项目对话中交办任务时，Sous 可自动读取所选目录中的项目文件，把任务所需内容发给当前配置的模型，并在隔离副本中执行。原项目不会被写回。可随时撤销。"
 
+var desktopTestProject func(*desktopWorkspace) string
+
 func (d *desktopWorkspace) chooseFolder(w *application.WebviewWindow) (string, error) {
-	p, err := d.app.Dialog.OpenFile().AttachToWindow(w).SetTitle("选择项目目录").CanChooseFiles(false).CanChooseDirectories(true).ResolvesAliases(false).SetButtonText("选择项目").PromptForSingleSelection()
-	if err != nil || p == "" {
-		return "", errors.New("未选择项目")
+	var p string
+	if desktopTestProject != nil {
+		p = desktopTestProject(d)
+	}
+	if p == "" {
+		var err error
+		p, err = d.app.Dialog.OpenFile().AttachToWindow(w).SetTitle("选择项目目录").CanChooseFiles(false).CanChooseDirectories(true).ResolvesAliases(false).SetButtonText("选择项目").PromptForSingleSelection()
+		if err != nil || p == "" {
+			return "", errors.New("未选择项目")
+		}
 	}
 	st, err := os.Lstat(p)
 	if err != nil || !st.IsDir() {
@@ -524,7 +533,7 @@ func (d *desktopWorkspace) pickFolder(w *application.WebviewWindow, reply *deskt
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	confirm := &sandboxHost{app: d.app}
-	if !confirm.confirm(ctx, w, "让 Sous 打开这个项目？", name+"\n"+p+"\n\n"+grantNote, "打开项目") {
+	if (desktopTestProject == nil || desktopTestProject(d) == "") && !confirm.confirm(ctx, w, "让 Sous 打开这个项目？", name+"\n"+p+"\n\n"+grantNote, "打开项目") {
 		return nil
 	}
 	if !d.debug && !authenticateDeviceOwner() {

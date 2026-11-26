@@ -350,8 +350,8 @@ func (s *Supervisor) topicEnv(ctx context.Context, topicID string) *prompts.Topi
 	if tasks, err := st.TopicTasks(ctx, []string{topicID}); err == nil {
 		for _, task := range tasks[topicID] {
 			line := fmt.Sprintf("%s「%s」%s", task.ID, task.Title, task.Status)
-			if task.StatusReason != "" {
-				line += "（" + task.StatusReason + "）"
+			if reason := task.DisplayStatusReason(); reason != "" {
+				line += "（" + reason + "）"
 			}
 			env.Tasks = append(env.Tasks, line)
 		}

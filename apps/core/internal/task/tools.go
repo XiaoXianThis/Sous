@@ -460,8 +460,8 @@ func (e *Engine) findNode(ctx context.Context, ref string) (string, error) {
 
 func describe(t store.Task) string {
 	s := fmt.Sprintf("任务 %s「%s」，%s", t.ID, t.Title, statusName[t.Status])
-	if t.StatusReason != "" {
-		s += "（" + t.StatusReason + "）"
+	if reason := t.DisplayStatusReason(); reason != "" {
+		s += "（" + reason + "）"
 	}
 	var attrs []string
 	if t.Place != "" {

@@ -57,8 +57,26 @@ func migrateBotBlockedWork(ctx context.Context, tx *sql.Tx) error {
 
 const blockedWorkTodoKind = "blocked_work"
 
+const (
+	BlockedWorkModelProtocolMismatch = "model_protocol_mismatch"
+	BlockedWorkVerificationFailed    = "agent_verification_failed"
+)
+
+// BlockedWorkText is the task-facing explanation of a machine block reason.
+// Unknown codes do not belong in task cards or prompts.
+func BlockedWorkText(reason string) string {
+	if text := blockedWorkText(reason); text != "" {
+		return text
+	}
+	return "助手工作已暂停，已保留现场，请人工检查。"
+}
+
 func blockedWorkText(reason string) string {
 	switch reason {
+	case BlockedWorkModelProtocolMismatch:
+		return "仅支持 Chat Completions 时，请将子 agent 的模型 API 类型改为 OpenAI Chat。"
+	case BlockedWorkVerificationFailed:
+		return "隔离环境中的验收命令未通过；已保留现场。请检查命令是否可运行，自然语言验收条件请填在验收说明中，再重试。"
 	case "detached_head":
 		return "项目当前没有检出分支，请切到一个分支后重试。"
 	case "binding_changed":

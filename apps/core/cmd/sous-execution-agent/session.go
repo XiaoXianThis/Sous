@@ -484,7 +484,15 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 		}
 		defer stop()
 	}
-	env, err := agentEnv(a, r, relayURL, relayToken)
+	// The Hub pins the real upstream model. Do not use its external name
+	// as a local Codex tool profile: catalog entries such as gpt-6.2-sol
+	// require a separate Code Mode host and expose no tools without it.
+	// The opaque relay alias uses Codex's direct-tool fallback instead.
+	localRun := *r
+	if a.ID == guestwork.HelperCodex && r.Source == guestwork.SourceSous {
+		localRun.Model = "sous"
+	}
+	env, err := agentEnv(a, &localRun, relayURL, relayToken)
 	if err != nil {
 		return fail("environment_failed")
 	}
@@ -505,11 +513,13 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 		},
 	})
 	if err != nil {
+		writeACPDiagnostic(err.Error())
 		return fail("adapter_start_failed")
 	}
 	closed := false
 	defer func() {
 		_ = cl.Close()
+		writeACPDiagnostic(cl.Stderr())
 		select {
 		case <-cl.Exited():
 			code := "lost"
@@ -559,13 +569,34 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 	return err
 }
 
+func writeACPDiagnostic(stderr string) {
+	var tail guestwork.AgentDiagnosticTail
+	tail.Record(acpStderrCode(stderr))
+	_, _ = os.Stderr.WriteString(tail.String())
+}
+
+func acpStderrCode(stderr string) string {
+	text := strings.ToLower(stderr)
+	switch {
+	case text == "":
+		return ""
+	case strings.Contains(text, "unauthorized"), strings.Contains(text, "authentication"), strings.Contains(text, "not logged in"):
+		return "acp_stderr_auth"
+	case strings.Contains(text, "connection refused"), strings.Contains(text, "connection reset"), strings.Contains(text, "timed out"):
+		return "acp_stderr_network"
+	case strings.Contains(text, "permission denied"), strings.Contains(text, "operation not permitted"):
+		return "acp_stderr_permission"
+	default:
+		return "acp_stderr_unclassified"
+	}
+}
+
 var (
-	agentHome    = regexp.MustCompile(`^/home/sousa[0-9a-f]{24}$`)
-	writableCopy = regexp.MustCompile(`^` + guestwork.ProjectRoot + `/\.sous/[a-z0-9]{1,40}/[a-z0-9]{1,40}$`)
+	agentHome = regexp.MustCompile(`^/home/sousa[0-9a-f]{24}$`)
 )
 
 func sessionCopyPath(cwd, home string) bool {
-	return agentHome.MatchString(home) && (writableCopy.MatchString(cwd) ||
+	return agentHome.MatchString(home) && (guestwork.IsWritablePrivateCopyPath(cwd) ||
 		cwd == filepath.Join("/var/lib/sous/readonly-agents", filepath.Base(home), "project"))
 }
 

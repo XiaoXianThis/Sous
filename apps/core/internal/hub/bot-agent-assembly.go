@@ -23,9 +23,9 @@ func (h *Hub) desktopAgentCandidate(catalog *LocalAgents) *desktopAgentRuntime {
 	probeTimeout := 3 * time.Second
 	if catalog.AgentProfiles != nil {
 		profile = catalog.AgentProfiles
-		if catalog.AgentProbeTimeout > 0 {
-			probeTimeout = catalog.AgentProbeTimeout
-		}
+	}
+	if catalog.AgentProbeTimeout > 0 {
+		probeTimeout = catalog.AgentProbeTimeout
 	}
 	if !hasAgentProfile(profile) {
 		return nil // Empty production qualification is a closed gate, including HTTP.

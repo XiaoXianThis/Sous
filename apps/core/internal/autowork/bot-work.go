@@ -91,11 +91,17 @@ func (b *BotBridge) effective(ctx context.Context, w *store.Writer, id string) (
 		return botchat.BotPerms{}, botchat.ErrDenied
 	}
 	row, err := w.Bot(id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return botchat.BotPerms{}, err
+	}
 	if err != nil || row.ArchivedAt != 0 || row.Kind != "lead" {
 		return botchat.BotPerms{}, botchat.ErrDenied
 	}
 	p, err := b.options.Permissions(ctx, row)
-	if err != nil || !p.Active || p.BotID != row.ID || p.ProjectID != row.ProjectID || p.Version != row.PermVersion {
+	if err != nil {
+		return botchat.BotPerms{}, err
+	}
+	if !p.Active || p.BotID != row.ID || p.ProjectID != row.ProjectID || p.Version != row.PermVersion {
 		return botchat.BotPerms{}, botchat.ErrDenied
 	}
 	return p, nil
@@ -121,6 +127,13 @@ func (b *BotBridge) rules(ctx context.Context, w *store.Writer, a *botchat.Autho
 func directoryGrant(ctx context.Context, w *store.Writer, project string) (g grant, err error) {
 	err = w.Tx().QueryRowContext(ctx, `SELECT g.directory,g.identity,g.model,g.epoch,g.since_seq FROM auto_work_grants g JOIN projects p ON p.id=g.project_id WHERE g.project_id=? AND p.archived_at=0`, project).Scan(&g.Directory, &g.Identity, &g.Model, &g.Epoch, &g.Since)
 	return
+}
+
+func directoryGrantRefusal(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return botchat.RefuseTool(botchat.RefusalProjectNotBound, botchat.ErrDenied)
+	}
+	return err
 }
 
 func resolveObjects(ctx context.Context, w *store.Writer, a *botchat.Authorization) error {
@@ -151,7 +164,10 @@ func resolveObjects(ctx context.Context, w *store.Writer, a *botchat.Authorizati
 			return botchat.ErrScopeConflict
 		}
 		var actual string
-		if err := w.Tx().QueryRowContext(ctx, q, ref.ID).Scan(&actual); err != nil || actual != a.ProjectID {
+		if err := w.Tx().QueryRowContext(ctx, q, ref.ID).Scan(&actual); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if actual != a.ProjectID {
 			return botchat.ErrScopeConflict
 		}
 		a.Objects[ref] = actual
@@ -162,16 +178,28 @@ func resolveObjects(ctx context.Context, w *store.Writer, a *botchat.Authorizati
 // AuthorizeDelegate is the C hook for a lead -> helper tool call.
 func (b *BotBridge) AuthorizeDelegate(ctx context.Context, w *store.Writer, bt tool.BotTurn, args *botchat.DelegateArgs) (botchat.Authorization, error) {
 	var a botchat.Authorization
-	if !b.enabled() || args == nil || args.Helper == "" || args.To != "" || b.options.ResolveDelegate == nil {
+	if !b.enabled() || b.options.ResolveDelegate == nil {
 		return a, botchat.ErrDenied
 	}
-	if len(bt.Policy.ApprovalSeqs) == 0 && !tool.HasBotInstruction(ctx, w, bt) {
-		return a, botchat.ErrDenied
+	if args == nil || args.Helper == "" || args.To != "" {
+		return a, botchat.ErrInvalid
+	}
+	if len(bt.Policy.ApprovalSeqs) == 0 {
+		ok, err := tool.CheckBotInstruction(ctx, w, bt)
+		if err != nil {
+			return a, err
+		}
+		if !ok {
+			return a, botchat.RefuseTool(botchat.RefusalInstructionRequired, botchat.ErrDenied)
+		}
 	}
 	var err error
 	a, err = b.options.ResolveDelegate(ctx, w, bt, args)
-	if err != nil || a.Grant.ID != args.AuthorizationID || a.ProjectID != bt.Policy.ProjectID {
-		return a, botchat.ErrDenied
+	if err != nil {
+		return a, err
+	}
+	if a.Grant.ID != args.AuthorizationID || a.ProjectID != bt.Policy.ProjectID {
+		return a, botchat.RefuseTool(botchat.RefusalInvalidAuthorization, botchat.ErrDenied)
 	}
 	a.Turn = bt.Policy
 	a.Perms, err = b.effective(ctx, w, bt.Policy.BotID)
@@ -185,13 +213,13 @@ func (b *BotBridge) AuthorizeDelegate(ctx context.Context, w *store.Writer, bt t
 	if a.Grant.Kind == botchat.GrantPlanApproved {
 		// Approved tasks are bound to the immutable plan body and ordinal;
 		// they are not arbitrary delegate arguments.
-		return a, botchat.ErrDenied
+		return a, botchat.RefuseTool(botchat.RefusalPlanTaskRequired, botchat.ErrDenied)
 	}
 	a.Now, a.Stage, a.Operation = time.Now(), botchat.StageTool, botchat.OpDelegate
 	a.Assignee = botchat.Assignee{HelperID: args.Helper}
 	a.NewScope, a.Deadline, a.QuoteID = &args.Scope, time.UnixMilli(args.Deadline), args.QuoteID
 	if !slices.Contains(args.Scope.Operations, botchat.OpExecute) {
-		return a, botchat.ErrDenied
+		return a, botchat.RefuseTool(botchat.RefusalExecuteScopeRequired, botchat.ErrDenied)
 	}
 	for _, id := range args.DependsOn {
 		a.Targets = append(a.Targets, botchat.ObjectRef{Type: botchat.ObjectTask, ID: id})
@@ -206,7 +234,7 @@ func (b *BotBridge) AuthorizeDelegate(ctx context.Context, w *store.Writer, bt t
 		return a, err
 	}
 	if !slices.Contains(a.Rules.Allowed, botchat.OpExecute) {
-		return a, botchat.ErrDenied
+		return a, botchat.RefuseTool(botchat.RefusalExecuteNotAllowed, botchat.ErrDenied)
 	}
 	return a, nil
 }
@@ -220,8 +248,14 @@ func (b *BotBridge) checkAuthorization(ctx context.Context, w *store.Writer, a *
 
 func (b *BotBridge) checkAuthorizationFacts(ctx context.Context, w *store.Writer, a *botchat.Authorization, verify string) error {
 	g, err := directoryGrant(ctx, w, a.ProjectID)
-	if err != nil || a.Grant.SourceSeq <= g.Since || a.Directory.Epoch != BotDirectoryEpoch(g.Epoch) {
-		return botchat.ErrDenied
+	if err != nil {
+		return directoryGrantRefusal(err)
+	}
+	if a.Grant.SourceSeq <= g.Since {
+		return botchat.RefuseTool(botchat.RefusalInstructionPredatesBinding, botchat.ErrDenied)
+	}
+	if a.Directory.Epoch != BotDirectoryEpoch(g.Epoch) {
+		return botchat.RefuseTool(botchat.RefusalStaleAuthorization, botchat.ErrDenied)
 	}
 	if err := resolveObjects(ctx, w, a); err != nil {
 		return err
@@ -243,7 +277,7 @@ func checkRoot(ctx context.Context, w *store.Writer, root botchat.Grant, since i
 	switch root.Kind {
 	case botchat.GrantUserMessage:
 		if root.User == nil {
-			return botchat.ErrDenied
+			return botchat.RefuseTool(botchat.RefusalInvalidAuthorization, botchat.ErrDenied)
 		}
 		err = w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages b JOIN messages m ON m.id=b.id
 		 JOIN bot_inbox i ON i.message_id=b.id JOIN messages r ON r.id=COALESCE(m.original_message_id,m.id)
@@ -252,7 +286,7 @@ func checkRoot(ctx context.Context, w *store.Writer, root botchat.Grant, since i
 			root.SourceSeq, root.User.DeliveryID, root.User.RootID, "bot:"+root.BotID, since).Scan(&ok)
 	case botchat.GrantPlanApproved:
 		if root.Plan == nil {
-			return botchat.ErrDenied
+			return botchat.RefuseTool(botchat.RefusalInvalidAuthorization, botchat.ErrDenied)
 		}
 		p := root.Plan.Task
 		err = w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plans p JOIN events e ON e.seq=p.approved_seq
@@ -260,14 +294,20 @@ func checkRoot(ctx context.Context, w *store.Writer, root botchat.Grant, since i
 		 AND json_extract(e.payload,'$.plan_id')=p.id AND p.status IN ('approved','executing','done') AND ?>=0 AND json_array_length(p.body,'$.tasks')>?)`,
 			p.PlanID, p.Version, root.Scope.ProjectID, root.SourceSeq, p.Ordinal, p.Ordinal).Scan(&ok)
 	}
-	if err != nil || !ok {
-		return botchat.ErrDenied
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return botchat.RefuseTool(botchat.RefusalInvalidAuthorization, botchat.ErrDenied)
 	}
 	return nil
 }
 
 func reloadDelegation(w *store.Writer, root botchat.Grant, d *botchat.Delegation) error {
 	old, err := w.BotDelegation(d.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return botchat.RefuseTool(botchat.RefusalInvalidDelegation, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -276,7 +316,7 @@ func reloadDelegation(w *store.Writer, root botchat.Grant, d *botchat.Delegation
 		kind = "delegate"
 	}
 	if old.SourceKind != kind || old.SourceSeq != root.SourceSeq || root.Kind == botchat.GrantPlanApproved && (root.Plan == nil || old.TaskIndex == nil || *old.TaskIndex != root.Plan.Task.Ordinal) {
-		return botchat.ErrDenied
+		return botchat.RefuseTool(botchat.RefusalInvalidDelegation, botchat.ErrDenied)
 	}
 	var scope botchat.Scope
 	if err := json.Unmarshal(old.Scope, &scope); err != nil {
@@ -288,7 +328,7 @@ func reloadDelegation(w *store.Writer, root botchat.Grant, d *botchat.Delegation
 	} else if strings.HasPrefix(old.Assignee, "helper:") {
 		assignee.HelperID = strings.TrimPrefix(old.Assignee, "helper:")
 	} else {
-		return botchat.ErrDenied
+		return botchat.RefuseTool(botchat.RefusalInvalidDelegation, botchat.ErrDenied)
 	}
 	*d = botchat.Delegation{ID: old.DelegationID, MessageID: old.MessageID, ParentID: old.ParentID, GrantID: root.ID,
 		IssuerBotID: strings.TrimPrefix(old.Issuer, "bot:"), Assignee: assignee, Scope: botchat.ProjectScope{ProjectID: old.ProjectID, Scope: scope},
@@ -305,10 +345,12 @@ func (b *BotBridge) CheckDelegate(ctx context.Context, w *store.Writer, bt tool.
 	}
 	r := delegateRequest(bt, args)
 	if err := normalizeRequest(&r); err != nil {
-		return err
+		return botchat.RefuseTool(botchat.RefusalInvalidArguments, err)
 	}
-	_, err = b.s.runtime()
-	return err
+	if _, err = b.s.runtime(); err != nil {
+		return botchat.RefuseTool(botchat.RefusalRuntimeUnavailable, err)
+	}
+	return nil
 }
 
 func delegateRequest(bt tool.BotTurn, args *botchat.DelegateArgs) Request {

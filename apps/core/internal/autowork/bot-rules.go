@@ -29,11 +29,16 @@ func NewWorkstationRules() BotRules {
 	return func(ctx context.Context, w *store.Writer, in BotRuleRequest) (botchat.ExecutionRules, error) {
 		var rules botchat.ExecutionRules
 		verify := strings.TrimSpace(in.Verify)
-		if !guestwork.Helper(in.HelperID) || verify != "" && !guestwork.Command(verify) || verify == "" && in.HelperID == guestwork.HelperLite {
-			return rules, botchat.ErrDenied
+		switch {
+		case !guestwork.Helper(in.HelperID):
+			return rules, botchat.RefuseTool(botchat.RefusalUnknownHelper, botchat.ErrDenied)
+		case verify != "" && !guestwork.Command(verify):
+			return rules, botchat.RefuseTool(botchat.RefusalInvalidVerification, botchat.ErrDenied)
+		case verify == "" && in.HelperID == guestwork.HelperLite:
+			return rules, botchat.RefuseTool(botchat.RefusalVerificationRequired, botchat.ErrDenied)
 		}
 		if _, err := directoryGrant(ctx, w, in.ProjectID); err != nil {
-			return rules, botchat.ErrDenied
+			return rules, directoryGrantRefusal(err)
 		}
 		switch in.Stage {
 		case botchat.StageTool, botchat.StageApproval:

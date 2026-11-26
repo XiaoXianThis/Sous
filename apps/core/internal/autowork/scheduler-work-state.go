@@ -167,7 +167,7 @@ func prelaunchBlockReason(reason string) bool {
 
 func (s *Service) blockAgentWork(ctx context.Context, w *store.Writer, j job, reason string) error {
 	switch reason {
-	case "detached_head", "binding_changed", "recovery_uncertain", "recovery_evidence_incomplete", "evidence_incomplete", "unreported_changes":
+	case store.BlockedWorkModelProtocolMismatch, store.BlockedWorkVerificationFailed, "detached_head", "binding_changed", "recovery_uncertain", "recovery_evidence_incomplete", "evidence_incomplete", "unreported_changes":
 	default:
 		return store.ErrBotConflict
 	}

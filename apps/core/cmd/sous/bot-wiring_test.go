@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,36 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
+
+func TestDesktopBotSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name, chat, agents   string
+		wantChat, wantAgents bool
+	}{
+		{name: "unset", wantChat: true, wantAgents: true},
+		{name: "explicitly enabled", chat: "1", agents: "1", wantChat: true, wantAgents: true},
+		{name: "explicitly disabled", chat: "0", agents: "0"},
+		{name: "only chat disabled", chat: "0", agents: "other", wantAgents: true},
+		{name: "only agents disabled", chat: "other", agents: "0", wantChat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range map[string]string{"SOUS_BOT_CHAT": tc.chat, "SOUS_BOT_AGENTS": tc.agents} {
+				t.Setenv(key, value)
+				if value == "" {
+					if err := os.Unsetenv(key); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if chat, agents := desktopBotChatEnabled(true), desktopBotAgentsEnabled(true); chat != tc.wantChat || agents != tc.wantAgents {
+				t.Errorf("native auth: chat = %t, agents = %t; want %t, %t", chat, agents, tc.wantChat, tc.wantAgents)
+			}
+			if chat, agents := desktopBotChatEnabled(false), desktopBotAgentsEnabled(false); chat || agents {
+				t.Errorf("without native auth: chat = %t, agents = %t; want both off", chat, agents)
+			}
+		})
+	}
+}
 
 const botE2EReply = "负责人已收到这条消息。"
 

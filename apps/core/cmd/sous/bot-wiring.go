@@ -20,11 +20,11 @@ import (
 )
 
 func desktopBotChatEnabled(nativeAuth bool) bool {
-	return nativeAuth && os.Getenv("SOUS_BOT_CHAT") == "1"
+	return nativeAuth && os.Getenv("SOUS_BOT_CHAT") != "0"
 }
 
 func desktopBotAgentsEnabled(nativeAuth bool) bool {
-	return nativeAuth && os.Getenv("SOUS_BOT_AGENTS") == "1"
+	return nativeAuth && os.Getenv("SOUS_BOT_AGENTS") != "0"
 }
 
 func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.PoolBinding) (hub.AgentModule, error) {
@@ -188,6 +188,9 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 	return map[string]leadagent.BotToolHandler{
 		"send": botRoutingHandler(func(ctx context.Context, w *store.Writer, t supervisor.BotTurnContext, a *botchat.SendArgs, _ bool) (botRouteWrite, error) {
 			c, err := botOutputConversation(w, t.Conversation, a.To)
+			if errors.Is(err, botchat.ErrDenied) || errors.Is(err, botchat.ErrArchived) || errors.Is(err, store.ErrNotFound) {
+				return nil, botchat.RefuseTool(botchat.RefusalRecipientUnavailable, err)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -199,12 +202,18 @@ func botRoutingTools(r *botchat.Router, permissions func(context.Context, store.
 				if t.Authorization.BotID == event.BotSupervisorID {
 					var allowed bool
 					if err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_delegations
-						WHERE bot_id=? AND issuer=? AND assignee=? AND state='active' AND expires_at>?)`, c.BotID, "bot:sup", a.To, r.Now().UnixMilli()).Scan(&allowed); err != nil || !allowed {
-						return nil, botchat.ErrDenied
+						WHERE bot_id=? AND issuer=? AND assignee=? AND state='active' AND expires_at>?)`, c.BotID, "bot:sup", a.To, r.Now().UnixMilli()).Scan(&allowed); err != nil {
+						return nil, err
+					}
+					if !allowed {
+						return nil, botchat.RefuseTool(botchat.RefusalNoActiveDelegation, botchat.ErrDenied)
 					}
 				}
 			}
 			if err := checkBotToolRefs(w, c.ID, a.Refs); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, botchat.RefuseTool(botchat.RefusalInvalidReference, err)
+				}
 				return nil, err
 			}
 			about := make([]event.BotObject, len(a.About))

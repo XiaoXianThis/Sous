@@ -341,6 +341,17 @@ func TestP3E2EMergeManualWriteback(t *testing.T) {
 	}
 	id := f.approve(task, approval)
 	f.merged(task, approval.CandidateTreeOID)
+	var completions int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_messages b JOIN messages m ON m.id=b.id
+		JOIN bot_todos t ON t.conversation_id=b.conversation_id JOIN messages prior ON prior.id=t.message_id
+		WHERE t.kind='blocked_change' AND t.source_id=? AND t.closed_at>0 AND b.message_seq>prior.event_seq
+		AND b.sender='system' AND b.kind='report' AND m.content LIKE '助手任务「%」的改动已合并到项目。'
+		AND EXISTS(SELECT 1 FROM bot_inbox i JOIN conversations c ON c.id=b.conversation_id
+			WHERE i.message_id=b.id AND i.recipient='bot:'||c.bot_id AND i.authority='data' AND i.copy=0)
+		AND EXISTS(SELECT 1 FROM json_each(b.about) WHERE json_extract(value,'$.type')='task' AND json_extract(value,'$.id')=t.source_id)`, task).
+		Scan(&completions); err != nil || completions != 1 {
+		t.Fatalf("expected one merge completion after the closed review notice: %d (%v)", completions, err)
+	}
 	var target, consumed string
 	var writes int
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(e.payload,'$.TargetOID'), a.consumed_by,

@@ -1,0 +1,6 @@
+{
+  "name": "sous-desktop-out-of-box-e2e",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "playwright-core": "1.56.1" }
+}

@@ -36,3 +36,28 @@ Commands run in `apps/desktop/`. Leave a command empty to use what `wok` detects
 - 标签发行的 macOS arm64 / Windows amd64 压缩包由 `.github/workflows/release.yml` 构建。Apple Silicon 包含沙盒运行器、Guest 代理、已核对的 Microsandbox 运行时，助手镜像为首次启动下载；DMG 另外上传（不在 `checksums.txt`）。默认用指定钥匙串和 `SOUS_SIGN=require`，不得降到 ad-hoc；配齐 Apple secrets 时改用 Developer ID 签名并公证。两份 ZIP 都纳入发行 `checksums.txt`。
 
 - 本机完整包：先 `wok build core web`、`wok run core build-sandbox`、`wok run core build-guest-agent` 和助手镜像（`sh apps/core/guest-image/build.sh build/core/guest-image`），再 `wok build desktop`。`SOUS_SANDBOX_MSB`、`SOUS_SANDBOX_FIRMWARE`、`SOUS_SANDBOX_IMAGE_ARCHIVE` 仍可指定本地夹具。项目授权走原生选择器和私有管道；成果默认交付为项目里的 `sous/*` 分支，不改动工作区，合并由用户显式触发（决策 0036）。
+
+## 本机 E2E 专用包（Apple Silicon）
+
+先按上面的「本机完整包」生成包含待测 Core、Web 和助手镜像的 `dev` 底包；以下从 `apps/desktop/` 执行，只复制底包到新目标，不覆盖普通产物。发布打包工具仍拒绝 `sous_e2e`，不要发行此专用包。
+
+```sh
+base=../../build/desktop/sous.app
+out=../../build/desktop-e2e/sous.app
+(
+  set -eu
+  test "$(uname -m)" = arm64
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$base/Contents/Info.plist")" = dev
+  test -f "$base/Contents/Resources/auto-runtime/image.tar"
+  test ! -e "$out"
+  mkdir -p "$(dirname "$out")"
+  ditto "$base" "$out"
+  CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=11.0 go build -tags sous_e2e -ldflags '-X main.version=dev' -o "$out/Contents/MacOS/sous-desktop" .
+  codesign --force --sign - --identifier cc.wxian.sous.desktop.e2e "$out"
+  codesign --verify --strict "$out"
+)
+```
+
+启动：`SOUS_HOME="$test_home" SOUS_E2E_PROJECT="$test_project" "$out/Contents/MacOS/sous-desktop" --e2e`。`test_home` 必须是空的绝对路径目录（权限 `0700`），同一测试的重启可复用已标记的目录；`test_project` 必须是与它互不包含的真实临时项目目录（绝对路径）。不要使用个人工作区或项目。此模式不打开原生窗口；随包 Hub 启动后依次写入 `e2e-bridge.json` 和 `e2e-login.json`（均为 `0600`，正常退出时清除）。
+
+先准备 Playwright 浏览器，等到 `e2e-login.json` 出现后立刻调用 `work/tests/e2e/desktop-out-of-box/desktop-bridge.mjs` 的 `installDesktopBridge(context, test_home)` 并访问返回的 `/desktop` URL；登录授权沿用原有短时有效期，桥接令牌只留在 Node 侧。现有 Web 代码完成原生授权的同源兑换和 `pickProject()`。重启使用新的浏览器上下文和授权；用 SIGTERM 结束桌面进程并等待它关闭 Hub 后再清理临时工作区。

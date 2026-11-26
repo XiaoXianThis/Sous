@@ -595,11 +595,26 @@ func TestSessionCapabilitiesFailClosed(t *testing.T) {
 	if c.Enabled() || len(c.DeliveryModes()) != 0 {
 		t.Fatal("missing base capability must close every mode")
 	}
-	for _, version := range []string{"", codexVersion, "other"} {
-		for _, source := range []string{SourceAccount, SourceSous, "fake"} {
-			if caps, ok := SessionProfile("codex", version, source); ok || len(caps.DeliveryModes()) != 0 {
-				t.Fatalf("unverified profile admitted: %+v", caps)
-			}
+}
+
+func TestSessionProfileOnlyEnablesQualifiedCodex(t *testing.T) {
+	want := SessionCapabilities{MCP: true, MCPReceipt: true, MultiTurn: true, Cancel: true, Load: true, AcceptResponse: true}
+	got, ok := SessionProfile("codex", "2.10.0", SourceSous)
+	if !ok || got != want || !slices.Equal(got.DeliveryModes(), []string{"queue", "piggyback", "interrupt"}) {
+		t.Fatalf("qualified profile: %+v, enabled=%t", got, ok)
+	}
+	if len(verifiedSessionProfiles) != 1 {
+		t.Fatal("unexpected qualified profiles; update the test with the qualification evidence")
+	}
+	for _, p := range []adapterProfile{
+		{"codex", "2.10.1", SourceSous},
+		{"codex", "", SourceSous},
+		{"codex", "2.10.0", SourceAccount},
+		{"codex", "2.10.0", "fake"},
+		{"claude", claudeVersion, SourceSous},
+	} {
+		if caps, ok := SessionProfile(p.helper, p.version, p.source); ok || len(caps.DeliveryModes()) != 0 {
+			t.Errorf("unverified profile %+v admitted: %+v", p, caps)
 		}
 	}
 }

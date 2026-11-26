@@ -304,7 +304,11 @@ func (d toolDefinition) spec(role Role, name string) ToolSpec {
 	if err != nil {
 		panic(err) // static schema, no custom JSON encoding
 	}
-	return ToolSpec{Name: name, Description: d.description, Schema: raw}
+	description := d.description
+	if role == RoleLead && name == "delegate" {
+		description += " authorization_id 使用本轮列出的授权来源 ID；直接派给助手时省略 quote_id。helper 填工作机支持的助手 ID（如 codex，不是显示名称）；verify 只能填可在 Linux 隔离环境执行的 shell 命令；自然语言验收条件填 acceptance。不确定命令时省略 verify，lite 除外。scope.objects 须含当前项目（type 为 project，id 为项目 ID），scope.operations 填 [\"execute\"]，不要自行添加委派或合并权限。deadline 是未来的 Unix 毫秒时间戳。"
+	}
+	return ToolSpec{Name: name, Description: description, Schema: raw}
 }
 
 // ParseTool returns a pointer to the corresponding Args type. This checks only

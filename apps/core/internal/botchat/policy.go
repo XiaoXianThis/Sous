@@ -310,10 +310,10 @@ func Authorize(a Authorization) error {
 		}
 		if g.Kind == GrantUserMessage {
 			if (p.BotID == SupervisorID || a.QuoteID != "") && a.QuoteID != g.User.RootID {
-				return ErrDenied
+				return RefuseTool(RefusalInvalidDelegateQuote, ErrDenied)
 			}
 		} else if a.QuoteID != "" { // a plan approval is not a user quote
-			return ErrDenied
+			return RefuseTool(RefusalInvalidDelegateQuote, ErrDenied)
 		}
 		recipient := p
 		switch {
@@ -331,13 +331,20 @@ func Authorize(a Authorization) error {
 		}
 		if a.NewScope == nil || !live(a.Now, a.Deadline) || a.Deadline.After(deadline) ||
 			!a.Directory.ExpiresAt.IsZero() && a.Deadline.After(a.Directory.ExpiresAt) ||
-			!validScope(ProjectScope{a.ProjectID, *a.NewScope}, a.ProjectID, a.Objects) ||
-			!scopeWithin(*a.NewScope, ceiling) || !scopeWithin(*a.NewScope, a.Directory.Scope.Scope) ||
-			!covers(a.NewScope.Objects, a.Targets) || !covers(recipient.Operations, a.NewScope.Operations) ||
-			(slices.Contains(a.NewScope.Operations, OpAutoMerge) && !recipient.AutoMerge) {
+			!validScope(ProjectScope{a.ProjectID, *a.NewScope}, a.ProjectID, a.Objects) || !covers(a.NewScope.Objects, a.Targets) {
 			return ErrScopeConflict
 		}
 		if a.Assignee.isHelper() && (slices.Contains(a.NewScope.Operations, OpDelegate) || slices.Contains(a.NewScope.Operations, OpTopicMerge)) {
+			return RefuseTool(RefusalHelperScopeTooBroad, ErrScopeConflict)
+		}
+		if !covers(ceiling.Operations, a.NewScope.Operations) || !covers(a.Directory.Scope.Operations, a.NewScope.Operations) ||
+			!covers(recipient.Operations, a.NewScope.Operations) || (slices.Contains(a.NewScope.Operations, OpAutoMerge) && !recipient.AutoMerge) {
+			if a.Assignee.isHelper() {
+				return RefuseTool(RefusalHelperScopeTooBroad, ErrScopeConflict)
+			}
+			return ErrScopeConflict
+		}
+		if !scopeWithin(*a.NewScope, ceiling) || !scopeWithin(*a.NewScope, a.Directory.Scope.Scope) {
 			return ErrScopeConflict
 		}
 	case OpExecute, OpAutoMerge:

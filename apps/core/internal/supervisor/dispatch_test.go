@@ -9,6 +9,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
 
@@ -34,6 +35,14 @@ func dispatchResponse(args string) provider.Response {
 	return provider.Response{Message: provider.Message{Role: provider.RoleAssistant, Parts: []provider.Part{{ToolCall: &provider.ToolCall{
 		ID: "create", Name: "task_create", Args: json.RawMessage(args),
 	}}}}}
+}
+
+func TestTaskActualTranslatesLegacyAgentBlock(t *testing.T) {
+	const reason = "recovery_evidence_incomplete"
+	got := taskActual(store.Task{Status: event.TaskBlocked, StatusReason: reason})
+	if strings.Contains(got, reason) || !strings.Contains(got, "无法核对助手的运行或恢复证据") {
+		t.Fatalf("claim verification leaked a machine reason: %q", got)
+	}
 }
 
 func TestDispatchClaimMustHaveReceipt(t *testing.T) {

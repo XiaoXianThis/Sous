@@ -149,6 +149,13 @@ func TestBotBlockedWorkV35FailureLeavesV34Intact(t *testing.T) {
 	}
 }
 
+func TestBlockedWorkTextUnknownCode(t *testing.T) {
+	const want = "助手工作已暂停，已保留现场，请人工检查。"
+	if got := BlockedWorkText("unrecognized_block_code"); got != want {
+		t.Fatalf("fallback = %q, want %q", got, want)
+	}
+}
+
 func TestBotBlockedWorkTodoRevisesAndCloses(t *testing.T) {
 	f := newAgentStoreFixture(t)
 	a := f.task(t, "p", "pending", true) // No agent session, copy or lease is needed.

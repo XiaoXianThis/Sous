@@ -66,10 +66,6 @@ func (s *leadAgentControlScript) Stream(ctx context.Context, req provider.Reques
 			ToolCall: &provider.ToolCall{ID: "fixture-" + name, Name: name, Args: raw},
 		}}}}, nil
 	}
-	// The common launch script asserts the normal, unqualified tool set.
-	req.Tools = slices.DeleteFunc(slices.Clone(req.Tools), func(spec provider.ToolSpec) bool {
-		return spec.Name == "steer" || spec.Name == "stop"
-	})
 	return s.botWorkScript.Stream(ctx, req, emit)
 }
 

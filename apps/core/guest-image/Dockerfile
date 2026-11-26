@@ -3,7 +3,6 @@
 FROM debian:bookworm-slim
 
 ARG NODE_VERSION=22.12.0
-ARG CODEX_VERSION=0.167.0
 ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
@@ -23,9 +22,11 @@ RUN set -eu; \
     (cd /tmp && grep " node-v${NODE_VERSION}-linux-${arch}.tar.xz\$" SHASUMS256.txt | sed "s#node-v${NODE_VERSION}-linux-${arch}.tar.xz#node.tar.xz#" | sha256sum -c -); \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner; \
     rm -f /tmp/node.tar.xz /tmp/SHASUMS256.txt; \
-    npm install -g "@openai/codex@${CODEX_VERSION}"; \
-    npm cache clean --force; \
-    node --version; codex --version
+    node --version
+
+# build.sh generates this recipe from the workstation's pinned installer.
+RUN --mount=type=bind,source=install-codex.sh,target=/tmp/install-codex.sh \
+    sh /tmp/install-codex.sh
 
 # The helper runs as an unprivileged user with a writable home.
 RUN useradd --create-home --uid 1000 --shell /bin/bash helper \

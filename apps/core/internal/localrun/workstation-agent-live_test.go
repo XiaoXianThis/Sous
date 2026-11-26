@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +26,7 @@ func TestLivePrivateAgentIsolation(t *testing.T) {
 		t.Skip("requires pinned Apple Silicon workstation fixtures")
 	}
 	spec := agentCopyTestRepo(t)
+	spec.Project, spec.Agent = ids.New(), ids.New()
 	runtimeHome, err := os.MkdirTemp("/private/tmp", "sous-p3-")
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +65,7 @@ func TestLivePrivateAgentIsolation(t *testing.T) {
 		}
 	}
 	a := open(spec)
-	spec.Agent = "two"
+	spec.Agent = ids.New()
 	b := open(spec) // must not wait on a's project write lease
 	guestCheck := func(x *AgentWorkspace, script string) {
 		t.Helper()

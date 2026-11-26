@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
 type guestQuotaKernel struct {
@@ -261,12 +259,12 @@ else:
     raise RuntimeError("unknown quota operation")
 `
 
-func (s *Session) fenceAgentQuota(ctx context.Context, user string, spec AgentCopySpec, r agentFenceRecord, action string) error {
+func (s *Session) fenceAgentQuota(ctx context.Context, user string, a AgentCopy, r agentFenceRecord, action string) error {
 	cwd := "/var/lib/sous/readonly-agents/" + user + "/project"
-	if spec.Mode != AgentCopyReadOnly {
-		cwd = guestwork.ProjectRoot + "/" + agentTree + "/" + spec.Project + "/" + spec.Agent
+	if a.spec.Mode != AgentCopyReadOnly {
+		cwd = a.writableGuestPath()
 	}
-	k := guestQuotaKernel{s: s, user: user, cwd: cwd, mode: spec.Mode, boot: r.BootID, nonce: r.QuotaNonce}
+	k := guestQuotaKernel{s: s, user: user, cwd: cwd, mode: a.spec.Mode, boot: r.BootID, nonce: r.QuotaNonce}
 	_, err := k.run(ctx, action, "")
 	return err
 }

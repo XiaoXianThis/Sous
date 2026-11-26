@@ -23,7 +23,11 @@ func orInput(req Request) []map[string]any {
 		case RoleTool:
 			for _, part := range m.Parts {
 				if r := part.ToolResult; r != nil {
-					items = append(items, map[string]any{"type": "function_call_output", "call_id": r.CallID, "output": r.Content})
+					kind := "function_call_output"
+					if r.responsesCustom {
+						kind = "custom_tool_call_output"
+					}
+					items = append(items, map[string]any{"type": kind, "call_id": r.CallID, "output": r.Content})
 				}
 			}
 		case RoleAssistant:
@@ -32,6 +36,12 @@ func orInput(req Request) []map[string]any {
 					"content": []map[string]any{{"type": "output_text", "text": t}}})
 			}
 			for _, c := range m.ToolCalls() {
+				if c.responsesCustom {
+					var a struct{ Input string }
+					_ = json.Unmarshal(c.Args, &a)
+					items = append(items, map[string]any{"type": "custom_tool_call", "call_id": c.ID, "name": c.Name, "input": a.Input})
+					continue
+				}
 				items = append(items, map[string]any{"type": "function_call", "call_id": c.ID, "name": c.Name,
 					"arguments": string(argsOrEmpty(c.Args))})
 			}
@@ -73,6 +83,14 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
 		for _, t := range req.Tools {
+			if custom, ok := req.responsesCustomTools[t.Name]; ok {
+				tool := map[string]any{"type": "custom", "name": t.Name, "description": custom.Description}
+				if len(custom.Format) != 0 {
+					tool["format"] = custom.Format
+				}
+				tools = append(tools, tool)
+				continue
+			}
 			tools = append(tools, map[string]any{"type": "function", "name": t.Name,
 				"description": t.Description, "parameters": emptySchema(t.Schema)})
 		}
@@ -97,6 +115,7 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 				CallID    string `json:"call_id"`
 				Name      string `json:"name"`
 				Arguments string `json:"arguments"`
+				Input     string `json:"input"`
 			} `json:"item"`
 			Response struct {
 				Usage struct {
@@ -126,8 +145,12 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 				onDelta(Delta{Thinking: e.Delta})
 			}
 		case "response.output_item.done":
-			if e.Item.Type == "function_call" {
+			switch e.Item.Type {
+			case "function_call":
 				calls = append(calls, ToolCall{ID: e.Item.CallID, Name: e.Item.Name, Args: argsOrEmpty(json.RawMessage(e.Item.Arguments))})
+			case "custom_tool_call":
+				args, _ := json.Marshal(map[string]string{"input": e.Item.Input})
+				calls = append(calls, ToolCall{ID: e.Item.CallID, Name: e.Item.Name, Args: args, responsesCustom: true})
 			}
 		case "response.completed", "response.incomplete":
 			u := e.Response.Usage

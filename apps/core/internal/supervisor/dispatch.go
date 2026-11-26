@@ -203,9 +203,9 @@ func taskActual(t store.Task) string {
 	if state == "" {
 		state = "状态未能确认"
 	}
-	if t.StatusReason != "" {
+	if reason := t.DisplayStatusReason(); reason != "" {
 		// Keep annotations one-line and delimiters unambiguous on repeat checks.
-		reason := strings.NewReplacer("）", ")", "。", ".", "！", "!", "？", "?", "\n", " ").Replace(t.StatusReason)
+		reason = strings.NewReplacer("）", ")", "。", ".", "！", "!", "？", "?", "\n", " ").Replace(reason)
 		state += "，" + reason
 	}
 	return state

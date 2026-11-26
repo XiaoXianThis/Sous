@@ -324,6 +324,39 @@ func projectMergeTodoUpsert(w *Writer, ev event.Event, p event.BotTodoChangedPay
 		p.TodoID, p.Kind, p.SourceID, p.ConversationID, p.MessageID, m.CreatedAt, conv.BotID, m.Seq))
 }
 
+// appendMergeCompletion leaves the historical todo intact and records the
+// verified outcome in the same transaction that closes it.
+func (w *Writer) appendMergeCompletion(c MergeCandidate) error {
+	owner, err := w.agentWorkOwner(c.TaskID)
+	if err != nil {
+		return err
+	}
+	conv, err := w.BotMainConversation(owner.BotID)
+	if errors.Is(err, ErrNotFound) || err == nil && conv.ArchivedAt != 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var title string
+	if err := w.tx.QueryRowContext(w.ctx, `SELECT title FROM auto_work WHERE id=?`, c.TaskID).Scan(&title); err != nil {
+		return err
+	}
+	outcome := "已写回项目"
+	if c.TargetRef != "" {
+		outcome = "已合并到项目"
+	}
+	id := ids.New()
+	text := fmt.Sprintf("助手任务「%s」的改动%s。", title, outcome)
+	base := event.New(event.MessageAssistant, event.ActorSystem, conv.ThreadID, event.MessagePayload{MessageID: id, Content: text})
+	_, _, err = w.AppendBotMessage(base, event.BotMessageRoutedPayload{
+		ConversationID: conv.ID, MessageID: id, From: "system", Origin: "system", Kind: "report",
+		Flags: json.RawMessage(`{"presentation":"event"}`), About: []event.BotObject{{Type: "task", ID: c.TaskID}},
+		Routes: []event.BotRoute{{Recipient: "user", Authority: "data"}, {Recipient: "bot:" + owner.BotID, Authority: "data"}},
+	})
+	return err
+}
+
 func (w *Writer) closeMergeTodo(ev event.Event, taskID, botID string) error {
 	p := event.BotTodoChangedPayload{Kind: "blocked_change", SourceID: taskID, Action: "remove"}
 	err := w.tx.QueryRowContext(w.ctx, `SELECT t.id,t.conversation_id,t.message_id FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id

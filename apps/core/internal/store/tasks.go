@@ -293,6 +293,23 @@ type Task struct {
 	TopicID string `json:"topic_id,omitempty"`
 }
 
+// DisplayStatusReason translates codes projected by older versions without
+// changing the raw reason used by internal readers or rewriting the event log.
+func (t Task) DisplayStatusReason() string {
+	if t.Status == event.TaskBlocked {
+		if text := blockedWorkText(t.StatusReason); text != "" {
+			return text
+		}
+	}
+	return t.StatusReason
+}
+
+func (t Task) MarshalJSON() ([]byte, error) {
+	type taskJSON Task
+	t.StatusReason = t.DisplayStatusReason()
+	return json.Marshal(taskJSON(t))
+}
+
 // optionsJSON stores a task's session settings; "" when there are none.
 func optionsJSON(m map[string]string) string {
 	if len(m) == 0 {

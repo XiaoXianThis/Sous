@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 )
 
 func agentCopyGit(t *testing.T, dir string, args ...string) string {
@@ -54,6 +57,32 @@ func agentCopyTestRepo(t *testing.T) AgentCopySpec {
 		t.Fatal(err)
 	}
 	return AgentCopySpec{Home: realTemp(t), Project: "proj", Agent: "one", Source: src, SourceIdentity: id, TargetRef: "refs/heads/main", BaseOID: agentCopyGit(t, src, "rev-parse", "HEAD"), Mode: AgentCopyGitWrite}
+}
+
+func TestPrivateCopyPublishesAndReopensProductionULIDs(t *testing.T) {
+	s := agentCopyTestRepo(t)
+	s.Project, s.Agent = ids.New(), ids.New()
+	a, err := PrepareAgentCopy(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, agent := "u-"+strings.ToLower(s.Project), "u-"+strings.ToLower(s.Agent)
+	want := guestwork.ProjectRoot + "/.sous/" + project + "/" + agent
+	if a.spec != s || a.writableGuestPath() != want || !guestwork.IsWritablePrivateCopyPath(want) ||
+		a.work != filepath.Join(s.Home, "projects", ".sous", project, agent) ||
+		a.receipt != filepath.Join(s.Home, "project-base", ".sous", project, "agents", agent+".json") {
+		t.Fatalf("unexpected private copy layout: %+v", a)
+	}
+	reopened, err := OpenAgentCopy(s, a.Baseline())
+	if err != nil || reopened.work != a.work || reopened.Baseline() != a.Baseline() {
+		t.Fatalf("could not reopen the exact copy: %v", err)
+	}
+	lower := s
+	lower.Project, lower.Agent = strings.ToLower(s.Project), strings.ToLower(s.Agent)
+	legacy, err := agentCopyLayout(lower)
+	if err != nil || strings.EqualFold(a.work, legacy.work) || strings.EqualFold(a.receipt, legacy.receipt) {
+		t.Fatalf("canonical IDs must not alias legacy lowercase paths: %v", err)
+	}
 }
 
 func TestAgentCopyPinRefusesDriftBeforePublication(t *testing.T) {

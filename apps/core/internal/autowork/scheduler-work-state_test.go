@@ -1,6 +1,7 @@
 package autowork
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -72,7 +73,7 @@ func assertAgentBlockRevision(t *testing.T, f *botWorkFixture, taskID, reason st
 		t.Fatalf("blocked work did not record the new reason: %+v %v", j, err)
 	}
 	task, err := f.st.Task(f.ctx, taskID)
-	if err != nil || task.Status != event.TaskBlocked || task.StatusReason != reason {
+	if err != nil || task.Status != event.TaskBlocked || task.StatusReason != store.BlockedWorkText(reason) || strings.Contains(task.StatusReason, "_") {
 		t.Fatalf("task projection did not record the new reason: %+v %v", task, err)
 	}
 	todos, err := f.st.BotTodos(f.ctx, "blocked_work", j.Bot, 10)
@@ -112,6 +113,19 @@ func TestLeasedAgentWorkUpdatesBlockReasonOnlyForItsOwner(t *testing.T) {
 	assertAgentBlockRevision(t, f.botWorkFixture, f.ref.TaskID, "unreported_changes", todos[0])
 	if live, err := f.st.ActiveResourceLeases(f.ctx); err != nil || len(live) != 1 || live[0] != f.lease {
 		t.Fatalf("blocked-work update altered the owner lease: %+v %v", live, err)
+	}
+	f.wire(&fakeStopRuntime{drain: func(_ context.Context, target AgentStopTarget) (AgentDrainEvidence, error) {
+		return stopProof(target), nil
+	}})
+	f.revoke(t)
+	if err := f.s.stopAgentRuntime(f.ctx, f.stopTarget(t)); err != nil {
+		t.Fatal(err)
+	}
+	if task, err := f.st.Task(f.ctx, f.ref.TaskID); err != nil || task.Status != event.TaskCancelled || task.StatusReason != "助手已叫停。" {
+		t.Fatalf("stop did not clear the block on the task: %+v (%v)", task, err)
+	}
+	if todos, err := f.st.BotTodos(f.ctx, "blocked_work", f.ref.BotID, 10); err != nil || len(todos) != 0 {
+		t.Fatalf("stop left the blocked-work todo open: %+v (%v)", todos, err)
 	}
 }
 

@@ -32,6 +32,32 @@ def binary_size(directory, entry):
     return info.st_size
 
 
+def check_install(directory, cfg):
+    size = binary_size(directory, cfg["Check"])
+    fd = os.open(directory / SIZE_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as saved:
+        if not stat.S_ISREG(os.fstat(saved.fileno()).st_mode) or saved.read(32) != f"{size}\n".encode():
+            raise ValueError("助手主二进制大小不符")
+    check_version(directory, cfg)
+
+
+def check_version(directory, cfg):
+    package = cfg["Package"]
+    if not package:
+        return
+    manifest = directory / "lib" / "node_modules" / package / "package.json"
+    fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as saved:
+        if not stat.S_ISREG(os.fstat(saved.fileno()).st_mode):
+            raise ValueError("助手安装清单无效")
+        contents = saved.read(1024 * 1024 + 1)
+    if len(contents) > 1024 * 1024:
+        raise ValueError("助手安装清单过大")
+    metadata = json.loads(contents)
+    if not isinstance(metadata, dict) or metadata.get("name") != package or metadata.get("version") != cfg["Version"]:
+        raise ValueError("助手安装版本不符")
+
+
 def install_status(checks):
     installed, repair = [], []
     for check in checks:
@@ -41,11 +67,7 @@ def install_status(checks):
                 installed.append(check["ID"])
         elif directory.exists() or directory.is_symlink():
             try:
-                size = binary_size(directory, check["Check"])
-                fd = os.open(directory / SIZE_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as saved:
-                    if not stat.S_ISREG(os.fstat(saved.fileno()).st_mode) or saved.read(32) != f"{size}\n".encode():
-                        raise ValueError("助手主二进制大小不符")
+                check_install(directory, check)
                 installed.append(check["ID"])
             except (OSError, ValueError, RuntimeError):
                 repair.append(check["ID"])
@@ -84,8 +106,8 @@ def probe(stage, scratch, cfg):
     home, tools = scratch / "probe-home", scratch / "probe-bin"
     home.mkdir(mode=0o700)
     tools.mkdir(mode=0o755)
-    # The image also has a base Codex CLI; do not let an incomplete staged
-    # helper resolve it from /usr/local/bin. Only expose the Node runtime.
+    # Only expose Node, so the probe must use the staged adapter and its
+    # own dependencies instead of any globally installed CLI.
     if node := shutil.which("node"):
         (tools / "node").symlink_to(os.path.realpath(node))
     identity = {}
@@ -157,6 +179,13 @@ def install(cfg):
     with (final.parent / ("." + final.name + ".install.lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         remove_stage(stage)
+        if cfg["Package"]:
+            try:
+                check_install(final, cfg)
+            except (OSError, ValueError, RuntimeError):
+                pass  # Missing or invalid: go through the normal staged install.
+            else:
+                return
         stage.mkdir(mode=0o755)
         try:
             with tempfile.TemporaryDirectory(prefix="sous-install-") as work:
@@ -170,6 +199,7 @@ def install(cfg):
                 probe(stage, scratch, cfg)
                 if binary_size(stage, cfg["Check"]) != size:
                     raise ValueError("ACP initialize 后主二进制大小变化")
+                check_version(stage, cfg)
                 with (stage / SIZE_RECORD).open("x") as receipt:
                     receipt.write(f"{size}\n")
                 (stage / SIZE_RECORD).chmod(0o644)

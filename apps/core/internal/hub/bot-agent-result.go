@@ -38,8 +38,7 @@ func readAgentFinalResult(ctx context.Context, fence agentStopRuntime, proc *age
 	if err = proc.receipt("copy-checkpoint.json", &out.point); err != nil {
 		return out, err
 	}
-	if !agentArtifactName.MatchString(out.result.Directory) || out.result.VerifyExit != 0 || out.result.Changes < 0 ||
-		out.result.Changes > 0 && out.result.Changes != len(out.point.Paths) || out.point.ManifestDigest == "" {
+	if !agentArtifactName.MatchString(out.result.Directory) || out.result.Changes != len(out.point.Paths) || out.point.ManifestDigest == "" {
 		return out, errors.New("inconsistent final copy receipts")
 	}
 	return out, nil

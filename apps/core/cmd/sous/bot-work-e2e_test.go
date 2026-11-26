@@ -34,11 +34,17 @@ const (
 type botWorkScript struct {
 	instruction, injection atomic.Bool
 	p3                     bool
+	onError                func(error)
 }
 
 func (*botWorkScript) Name() string { return "bot-work-e2e" }
 
-func (s *botWorkScript) Stream(_ context.Context, req provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+func (s *botWorkScript) Stream(_ context.Context, req provider.Request, _ func(provider.Delta)) (_ provider.Response, err error) {
+	defer func() {
+		if err != nil && s.onError != nil {
+			s.onError(err)
+		}
+	}()
 	text := func(body string) (provider.Response, error) {
 		return provider.Response{Message: provider.Text(provider.RoleAssistant, body)}, nil
 	}
@@ -64,7 +70,7 @@ func (s *botWorkScript) Stream(_ context.Context, req provider.Request, _ func(p
 			}
 		}
 		for _, name := range botchat.P3ToolNames() {
-			want := s.p3 && name == "order_delivery"
+			want := s.p3
 			if present := slices.ContainsFunc(req.Tools, func(spec provider.ToolSpec) bool { return spec.Name == name }); present != want {
 				return provider.Response{}, fmt.Errorf("P3 tool %s present=%t, want %t", name, present, want)
 			}
@@ -290,7 +296,7 @@ func TestDesktopBotChatAutoWorkE2E(t *testing.T) {
 			return false
 		}
 		var count int
-		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_turn_steps WHERE conversation_id=? AND turn_no=? AND tool='delegate' AND state='rejected' AND effect_ref IS NULL AND json_extract(result,'$.content')='tool_denied'`, f.lead.ID, turn.TurnNo).Scan(&count); err != nil || count != 1 {
+		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_turn_steps WHERE conversation_id=? AND turn_no=? AND tool='delegate' AND state='rejected' AND effect_ref IS NULL AND json_extract(result,'$.content')=?`, f.lead.ID, turn.TurnNo, botchat.ToolRefusalResult(botchat.RefuseTool(botchat.RefusalInstructionRequired, nil))).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("expected authorization denial for bot data: count=%d err=%v", count, err)
 		}
 		return true

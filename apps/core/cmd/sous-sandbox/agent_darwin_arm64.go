@@ -134,16 +134,21 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 	var logs []byte
 	if verify != "" {
 		baselineExit, logs, err = x.Verify(ctx, verify)
+		writePrivateAgentVerifyDiagnostic("baseline", baselineExit, err)
 		if err != nil {
 			return errors.Join(err, drain())
 		}
 	}
 	if err = drivePrivateAgent(ctx, x, in, wire, quotaFD, quota); err != nil {
+		var diagnostics guestwork.AgentDiagnosticTail
+		diagnostics.Record("agent_session_failed")
+		_, _ = os.Stderr.WriteString(diagnostics.String())
 		return errors.Join(err, drain())
 	}
 	if verify != "" {
 		var log []byte
 		verifyExit, log, err = x.Verify(ctx, verify)
+		writePrivateAgentVerifyDiagnostic("verification", verifyExit, err)
 		if err != nil {
 			return errors.Join(err, drain())
 		}
@@ -164,9 +169,20 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 	return writeAgentReceipt(out, "copy-result.json", guestwork.Result{Directory: where, Changes: len(checkpoint.Paths), BaselineExit: baselineExit, VerifyExit: verifyExit})
 }
 
+func writePrivateAgentVerifyDiagnostic(stage string, exit int, err error) {
+	var tail guestwork.AgentDiagnosticTail
+	switch {
+	case err == nil && exit == 127:
+		tail.Record(stage + "_command_not_found")
+	case err != nil || exit != 0:
+		tail.Record(stage + "_failed")
+	}
+	_, _ = os.Stderr.WriteString(tail.String())
+}
+
 func drivePrivateAgent(ctx context.Context, x *localrun.AgentWorkspace, in, wire *os.File, quotaFD int, b localrun.AgentQuotaBinding) error {
 	if quotaFD == 0 {
-		return x.Drive(ctx, in, wire)
+		return x.DriveWithDiagnostics(ctx, in, wire, os.Stderr)
 	}
 	file := os.NewFile(uintptr(quotaFD), "agent-quota-control")
 	if file == nil {
@@ -199,7 +215,7 @@ func drivePrivateAgent(ctx context.Context, x *localrun.AgentWorkspace, in, wire
 			cancel()
 		}
 	}()
-	err = x.Drive(ctx, in, wire)
+	err = x.DriveWithDiagnostics(ctx, in, wire, os.Stderr)
 	cancel()
 	return errors.Join(err, <-done)
 }

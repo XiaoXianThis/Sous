@@ -227,7 +227,7 @@ func NewBotTools(d hub.AgentDeps, opts BotToolOptions) supervisor.BotTools {
 		spec := t.Spec()
 		b.retained[spec.Name] = spec
 	}
-	b.retained[ToolProjectList] = provider.ToolSpec{Name: ToolProjectList, Description: "列出有权查看的项目和团队状态。", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+	b.retained[ToolProjectList] = provider.ToolSpec{Name: ToolProjectList, Description: "列出有权查看的项目和团队状态；主管可用 lead_to 作为 handoff 的 to。", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 	if d.Plans != nil {
 		for _, spec := range d.Plans.BotToolSpecs(opts.Plan) {
 			b.retained[spec.Name] = spec
@@ -299,6 +299,9 @@ func (b *botTools) CheckReplay(ctx context.Context, w *store.Writer, t superviso
 		return botchat.ErrDenied
 	}
 	step, err := w.BotTurnStep(key.ConversationID, key.TurnNo, key.Ordinal)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	if err != nil || step.State != "committed" || step.Tool != c.Name {
 		return botchat.ErrDenied
 	}
@@ -316,12 +319,15 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 		return res, botchat.ErrDenied
 	}
 	row, err := w.Bot(t.Authorization.BotID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return res, botchat.ErrDenied
+	}
+	if err != nil {
+		return res, err
 	}
 	p, err := b.opt.Permissions(ctx, row)
 	if err != nil {
-		return res, botchat.ErrDenied
+		return res, err
 	}
 	ctx = tool.WithBotTurn(ctx, tool.BotTurn{Policy: t.Authorization, Perms: p, ConversationID: t.Conversation.ID, TurnNo: t.TurnNo, SignalIDs: t.SignalIDs})
 	bt, err := tool.BotTool(ctx, b.deps.Log.Store, w, c.Name)
@@ -380,8 +386,14 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 			}
 		}
 	case "delegate":
-		if !tool.HasBotInstruction(ctx, w, bt) && len(bt.Policy.ApprovalSeqs) == 0 {
-			return res, botchat.ErrDenied
+		if len(bt.Policy.ApprovalSeqs) == 0 {
+			ok, err := tool.CheckBotInstruction(ctx, w, bt)
+			if err != nil {
+				return res, err
+			}
+			if !ok {
+				return res, botchat.RefuseTool(botchat.RefusalInstructionRequired, botchat.ErrDenied)
+			}
 		}
 		a := args.(*botchat.DelegateArgs)
 		az, err := b.opt.AuthorizeDelegate(ctx, w, bt, a)
@@ -389,7 +401,7 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 			return res, err
 		}
 		if az.Grant.ID != a.AuthorizationID {
-			return res, botchat.ErrDenied
+			return res, botchat.RefuseTool(botchat.RefusalInvalidAuthorization, botchat.ErrDenied)
 		}
 		az.Stage, az.Operation, az.Turn, az.Perms = botchat.StageTool, botchat.OpDelegate, bt.Policy, bt.Perms
 		az.Now, az.NewScope, az.Deadline, az.QuoteID = b.opt.Now(), &a.Scope, time.UnixMilli(a.Deadline), a.QuoteID
@@ -420,23 +432,27 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 
 func botProjectMetadata(ctx context.Context, w *store.Writer, p botchat.BotPerms) (string, error) {
 	type row struct {
-		ID   string         `json:"id"`
-		Name string         `json:"name"`
-		Team map[string]int `json:"team,omitempty"`
+		ID     string         `json:"id"`
+		Name   string         `json:"name"`
+		LeadTo string         `json:"lead_to,omitempty"`
+		Team   map[string]int `json:"team,omitempty"`
 	}
 	allowed, err := json.Marshal(p.Projects)
 	if err != nil {
 		return "", err
 	}
-	rows, err := w.Tx().QueryContext(ctx, `SELECT id,name FROM projects WHERE archived_at=0 AND id IN (SELECT value FROM json_each(?))
-	 AND (?='' OR id=?) ORDER BY name,id LIMIT 60`, string(allowed), p.ProjectID, p.ProjectID)
+	rows, err := w.Tx().QueryContext(ctx, `SELECT p.id,p.name,COALESCE('bot:'||c.bot_id,'') FROM projects p
+	 LEFT JOIN bots b ON ?='sup' AND b.project_id=p.id AND b.kind='lead' AND b.archived_at=0
+	 LEFT JOIN conversations c ON c.bot_id=b.id AND c.kind='main' AND c.archived_at=0
+	 WHERE p.archived_at=0 AND p.id IN (SELECT value FROM json_each(?))
+	 AND (?='' OR p.id=?) ORDER BY p.name,p.id LIMIT 60`, p.BotID, string(allowed), p.ProjectID, p.ProjectID)
 	if err != nil {
 		return "", err
 	}
 	out := []row{}
 	for rows.Next() {
 		var v row
-		if err := rows.Scan(&v.ID, &v.Name); err != nil {
+		if err := rows.Scan(&v.ID, &v.Name, &v.LeadTo); err != nil {
 			rows.Close()
 			return "", err
 		}

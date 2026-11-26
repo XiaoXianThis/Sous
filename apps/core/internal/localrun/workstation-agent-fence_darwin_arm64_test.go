@@ -33,7 +33,7 @@ func (f *agentFenceGuestFixture) stopProjectProcesses(_ context.Context, user st
 	return f.drain
 }
 
-func (f *agentFenceGuestFixture) fenceAgentQuota(context.Context, string, AgentCopySpec, agentFenceRecord, string) error {
+func (f *agentFenceGuestFixture) fenceAgentQuota(context.Context, string, AgentCopy, agentFenceRecord, string) error {
 	return errors.New("unexpected quota fence")
 }
 

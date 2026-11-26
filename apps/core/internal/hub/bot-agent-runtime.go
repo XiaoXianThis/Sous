@@ -118,7 +118,12 @@ func (w *agentWorker) prompt(ctx context.Context, intent store.PromptIntent, fre
 		case out := <-a.done:
 			return out, nil // The ordered observer can commit just before EOF.
 		default:
-			return agentWireOutcome{}, errors.Join(errAgentWireLost, w.err)
+			// ACP prompt errors can close the wire without a turn_end. Keep
+			// only the classified observation from this exact prompt.
+			w.actor.mu.Lock()
+			mismatch := w.actor.active == a && a.protocolMismatch && a.upstream == nil
+			w.actor.mu.Unlock()
+			return agentWireOutcome{protocolMismatch: mismatch}, errors.Join(errAgentWireLost, w.err)
 		}
 	case <-ctx.Done():
 		return agentWireOutcome{}, ctx.Err()
@@ -193,9 +198,62 @@ func (r *desktopAgentRuntime) runInitial(ctx context.Context, claim autowork.Age
 	return r.blockUnprovenAgentFence(ctx, autowork.AgentStopTarget{Agent: actor.ref, Lease: claim.Lease}, err)
 }
 
+func (r *desktopAgentRuntime) blockAgentModelProtocol(ctx context.Context, worker *agentWorker, claim autowork.AgentClaim) error {
+	ref := worker.actor.ref
+	settle, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	proof, drainErr := r.stops().DrainAgent(settle, autowork.AgentStopTarget{Agent: ref, Lease: claim.Lease})
+	if drainErr != nil {
+		proof = autowork.AgentDrainEvidence{}
+	}
+	return r.blockAgentTerminal(ctx, claim, ref, store.BlockedWorkModelProtocolMismatch, proof)
+}
+
+func (r *desktopAgentRuntime) blockAgentTerminal(ctx context.Context, claim autowork.AgentClaim, ref store.AgentRef, reason string, proof autowork.AgentDrainEvidence) error {
+	if proof.ID != "" && (proof.Source != "vm" || proof.TaskID != ref.TaskID || proof.AgentID != ref.ID || proof.LeaseID != claim.Lease.ID ||
+		proof.RuntimeEpoch != ref.RuntimeEpoch || proof.SessionIncarnation != ref.SessionIncarnation) {
+		return store.ErrBotConflict
+	}
+	commit, end := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer end()
+	_, err := r.queue.log.Write(commit, func(w *store.Writer) error {
+		live, err := w.Agent(ref.ID)
+		if err != nil || !sameAgentSession(live, ref) {
+			return errors.Join(store.ErrBotConflict, err)
+		}
+		if err := r.queue.service.BlockAgentWork(commit, w, claim.Lease, reason); err != nil {
+			return err
+		}
+		// Only the independent host fence permits release. A failed run
+		// can still surface a todo without freeing its execution slot.
+		if proof.ID != "" {
+			turn, err := w.ActiveAgentPrompt(ref.ID)
+			if err == nil {
+				if err := w.EndAgentDeliveries(turn, "uncertain"); err != nil {
+					return err
+				}
+				err = w.SetAgentPromptState(ref.ID, turn.TurnNo, ref.RuntimeEpoch, turn.Version, "blocked")
+			}
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err := w.ReleaseResourceLease(store.LeaseRelease{LeaseID: claim.Lease.ID, RuntimeEpoch: ref.RuntimeEpoch,
+				Kind: "exited", EvidenceID: proof.ID}); err != nil {
+				return err
+			}
+		}
+		live.State = "blocked"
+		return w.PutAgent(live, live.Version)
+	})
+	return err // A persisted block is settled even if the lease must remain held.
+}
+
 func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.AgentClaim, w *agentWorker, work agentQueuedWork,
 	intent store.PromptIntent, fresh bool, text string) error {
 	out, err := w.prompt(ctx, intent, fresh, text)
+	if ctx.Err() == nil && out.protocolMismatch && out.upstream == nil && out.output.Outcome != guestwork.TurnCancelDrained {
+		return r.blockAgentModelProtocol(ctx, w, claim)
+	}
 	if err != nil {
 		return err
 	}
@@ -229,6 +287,9 @@ func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.Ag
 	final, err := readAgentFinalResult(finalize, r.stops(), w.proc, autowork.AgentStopTarget{Agent: ref, Lease: claim.Lease})
 	if err != nil {
 		return err
+	}
+	if final.result.VerifyExit != 0 {
+		return r.blockAgentTerminal(finalize, claim, ref, store.BlockedWorkVerificationFailed, final.drain)
 	}
 	final.result.Summary = out.output.Summary
 	if final.result.Changes == 0 {

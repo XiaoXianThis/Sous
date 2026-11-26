@@ -82,6 +82,9 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 	} else {
 		err = db.QueryRowContext(ctx, `SELECT state,reason,result FROM auto_work WHERE id=?`, id).Scan(&v.State, &v.Reason, &raw)
 	}
+	if err == nil && protocol == store.BotAgentWorkProtocol && v.State == StateBlocked {
+		v.Reason = store.BlockedWorkText(v.Reason)
+	}
 	if err != nil || len(raw) == 0 {
 		return
 	}

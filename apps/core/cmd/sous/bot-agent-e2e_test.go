@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,14 @@ func TestDesktopAgentAskAndStopE2E(t *testing.T) {
 	t.Run("unproven fence retains the lease", func(t *testing.T) { runDesktopAgentAsk(t, "unproven-fence") })
 	t.Run("loss before ready has no durable baseline", func(t *testing.T) { runDesktopAgentAsk(t, "pre-ready-loss") })
 	t.Run("detached checkout blocks before launch", func(t *testing.T) { runDesktopAgentAsk(t, "detached") })
+}
+
+func TestDesktopAgentModelProtocolMismatchE2E(t *testing.T) {
+	runDesktopAgentAsk(t, "model-protocol")
+}
+
+func TestDesktopAgentVerificationFailureE2E(t *testing.T) {
+	runDesktopAgentAsk(t, "verify-fail")
 }
 
 func TestDesktopAgentQuotaWithoutHostProofE2E(t *testing.T) {
@@ -118,7 +127,31 @@ func botAgentGitFixture(t *testing.T) string {
 func runDesktopAgentAsk(t *testing.T, mode string) {
 	t.Helper()
 	t.Setenv("SOUS_BOT_AGENTS", "1")
-	script := &botWorkScript{p3: true}
+	leadError := make(chan error, 1)
+	script := &botWorkScript{p3: true, onError: func(err error) {
+		select {
+		case leadError <- err:
+		default:
+		}
+	}}
+	var protocolProvider provider.Provider
+	if mode == "model-protocol" {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" {
+				t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"/private/provider-path with upstream-id and example-secret does not support Responses API"}}`))
+		}))
+		t.Cleanup(upstream.Close)
+		var err error
+		protocolProvider, err = provider.New(provider.Config{Kind: "openai-responses", BaseURL: upstream.URL + "/v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var lead provider.Provider = script
 	if mode == "quota" {
 		lead = &botAgentTwoPoolLead{botWorkScript: script}
@@ -164,14 +197,29 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 				model = botAgentQuotaScript{retry: "60"}
 			} else if quotaControl {
 				model = botAgentQuotaScript{retry: "5"}
+			} else if protocolProvider != nil {
+				model = protocolProvider
 			}
 			return hub.DesktopAgentModel{SlotID: "scripted-slot", SlotRevision: 1,
 				Model: autowork.Model{ID: "scripted-helper", Identity: identity, Provider: model}}, identity != "" && id == guestwork.HelperCodex
 		}
 	})
 	f.call("POST", "/api/v1/conversations/"+f.lead.ID+"/messages", `{"client_message_id":"agent-launch","body":"`+botAgentCheck+`"}`, 202, nil)
+	checkFixture := func() {
+		t.Helper()
+		select {
+		case err := <-leadError:
+			t.Fatalf("lead fixture: %v", err)
+		default:
+		}
+		if b, err := os.ReadFile(filepath.Join(f.Cfg.DataDir, "agent-runner-error")); err == nil {
+			t.Fatalf("agent runner fixture: %s", b)
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
 	if quotaControl {
-		assertDesktopQuotaContinuation(t, f, mode == "quota-fail")
+		assertDesktopQuotaContinuation(t, f, mode == "quota-fail", checkFixture)
 		return
 	}
 	budget := 10 * time.Second
@@ -185,6 +233,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 	wait := func(what string, check func() bool) {
 		t.Helper()
 		for !check() {
+			checkFixture()
 			select {
 			case <-deadline.Done():
 				t.Fatalf("timed out waiting for %s", what)
@@ -192,7 +241,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			}
 		}
 	}
-	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" {
+	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" {
 		var todos struct{ Todos []store.BotTodo }
 		wait("blocked work todo", func() bool {
 			f.call("GET", "/api/v1/todos?kind=blocked_work", "", 200, &todos)
@@ -206,7 +255,40 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		if err != nil || protocol != store.BotAgentWorkProtocol || state != autowork.StateBlocked {
 			t.Fatalf("expected blocked P3 work: %+v, %q %q (%v)", todo, protocol, state, err)
 		}
-		if mode == "detached" {
+		if mode == "model-protocol" {
+			msg, err := f.Store.ResolveMessage(f.ctx, todo.ConversationID, todo.MessageID)
+			const want = "仅支持 Chat Completions 时，请将子 agent 的模型 API 类型改为 OpenAI Chat。"
+			if todo.ReasonCode != store.BlockedWorkModelProtocolMismatch || msg.Content != want || err != nil || copies != 1 {
+				t.Fatalf("expected safe protocol hint with retained copy: code=%q body=%q copies=%d err=%v", todo.ReasonCode, msg.Content, copies, err)
+			}
+			leases, err := f.Store.ActiveResourceLeases(f.ctx)
+			if err != nil || len(leases) != 0 {
+				t.Fatalf("proved host drain must release the lease: %+v (%v)", leases, err)
+			}
+		} else if mode == "verify-fail" {
+			msg, err := f.Store.ResolveMessage(f.ctx, todo.ConversationID, todo.MessageID)
+			if todo.ReasonCode != store.BlockedWorkVerificationFailed || !strings.Contains(msg.Content, "自然语言验收条件") || err != nil || copies != 1 {
+				t.Fatalf("expected verification todo and retained copy: code=%q copies=%d err=%v", todo.ReasonCode, copies, err)
+			}
+			leases, err := f.Store.ActiveResourceLeases(f.ctx)
+			if err != nil || len(leases) != 0 {
+				t.Fatalf("verified drain must release the lease: %+v (%v)", leases, err)
+			}
+			var entries, successes int
+			err = f.Store.DB().QueryRowContext(f.ctx, `SELECT (SELECT COUNT(*) FROM bot_merge_entries),
+			 (SELECT COUNT(*) FROM bot_work_throttle_observations WHERE json_extract(record,'$.Kind')='success')`).Scan(&entries, &successes)
+			if err != nil || entries != 0 || successes != 1 {
+				t.Fatalf("expected model success but no candidate: entries=%d success=%d err=%v", entries, successes, err)
+			}
+			logs, err := filepath.Glob(filepath.Join(f.Cfg.DataDir, "agent-runs", "*", "diagnostics.log"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("expected one local diagnostics log: %v (%v)", logs, err)
+			}
+			log, err := os.ReadFile(logs[0])
+			if err != nil || string(log) != "sous-diag verification_command_not_found\nsous-diag runner_exit_ok\n" {
+				t.Fatalf("expected only safe diagnostics: %v", err)
+			}
+		} else if mode == "detached" {
 			if todo.ReasonCode != "detached_head" || copies != 0 {
 				t.Fatalf("detached HEAD must block before reserving a copy: %+v, copies=%d", todo, copies)
 			}
@@ -421,13 +503,14 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 	}
 }
 
-func assertDesktopQuotaContinuation(t *testing.T, f botE2EHub, refusal bool) {
+func assertDesktopQuotaContinuation(t *testing.T, f botE2EHub, refusal bool, checkFixture func()) {
 	t.Helper()
 	wait := func(what string, check func() bool) {
 		t.Helper()
 		tick := time.NewTicker(50 * time.Millisecond)
 		defer tick.Stop()
 		for !check() {
+			checkFixture()
 			select {
 			case <-f.ctx.Done():
 				t.Fatalf("timed out waiting for %s", what)
@@ -631,6 +714,7 @@ agent-checkpoint) printf '%s\n' '{"ManifestDigest":"fixture-clean","Paths":[]}';
 agent-session) shift ;;
 *) exec ./runner "$@" ;;
 esac
+trap 'status=$?; if [ "$status" -gt 1 ]; then printf "exit=%s\n" "$status" > agent-runner-error; fi' EXIT
 ref= base= key= out= qfd= task= agent= lease= epoch= incarnation=
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -692,6 +776,14 @@ else
   fi
 fi
 if [ -f unproven-fence-fixture ]; then exit 0; fi
+if [ -f model-protocol-fixture ]; then
+  printf '%s\n' '{"version":1,"type":"model_request","id":1,"payload":{"prompt_id":2,"path":"/v1/responses","body":"{\"input\":\"Report fixture status\"}"}}'
+  read -r model
+  case "$model" in *'example-secret'*|*'upstream-id'*|*'/private/provider-path'*) exit 21 ;; esac
+  case "$model" in *'"type":"model_reply"'*'"status":502'*'model_protocol_mismatch'*) ;; *) exit 22 ;; esac
+  # ACP prompt failure closes the private wire without a turn_end.
+  exit 0
+fi
 printf '%s\n' '{"version":1,"type":"model_request","id":1,"payload":{"prompt_id":2,"path":"/v1/chat/completions","body":"{\"model\":\"scripted-helper\",\"messages\":[{\"role\":\"user\",\"content\":\"Report fixture status\"}]}"}}'
 read -r model
 if [ -f quota-continue-fixture ] || [ -f quota-fail-fixture ]; then
@@ -736,6 +828,16 @@ if [ -f quota-fixture ]; then
   exit 0
 fi
 case "$model" in *'"type":"model_reply"'*'"status":200'*) ;; *) exit 4 ;; esac
+if [ -f verify-fail-fixture ]; then
+  printf '%s\n' '{"version":1,"type":"turn_end","id":2,"payload":{"outcome":"normal_end","stop_reason":"end_turn","evidence":"acp_response"}}'
+  read -r stop
+  case "$stop" in *'"type":"control"'*'"id":3'*'"action":"stop"'*) ;; *) exit 5 ;; esac
+  printf '%s\n' '{"ManifestDigest":"fixture-clean","Paths":[]}' > "$out/copy-checkpoint.json"
+  printf '%s\n' '{"directory":"sous-result-abcdefghijkl","changes":0,"baseline_exit":127,"verify_exit":127}' > "$out/copy-result.json"
+  printf '%s\n' 'private /fixture/path secret-value' 'sous-diag verification_command_not_found' >&2
+  printf '%s\n' '{"version":1,"type":"control_result","id":3,"payload":{"drained":true}}'
+  exit 0
+fi
 deadline=$((($(date +%s) + 60) * 1000))
 printf '{"version":1,"type":"mcp_call","id":2,"payload":{"prompt_id":2,"call":{"name":"ask","arguments":{"request_id":"fixture-ask","question":"Continue?","wait":true,"deadline":%s,"on_expire":"close"}}}}\n' "$deadline"
 read -r answer

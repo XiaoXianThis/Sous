@@ -32,8 +32,13 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 
 - 封存 launch 前在 Hub 层复查 detached 状态，并测试 detached 启动不产生 copy/start intent。现在启动时已经有 `detached_head` 阻塞待办兜底。
 - P3.6：结果卡上精确的 +/- 行数。
-- P4（bot 之间的协作）的开发：调研报告先留着，等用户看过 P3 的效果再定。
+- P4（bot 之间的协作）的开发：调研报告在 [p4-research.md](bot-chat/p4-research.md)，等用户看过 P3 的效果再定。
 - P5.1 基准测试：需要用户授权模型、账号和费用上限。
+
+## 桌面开箱即用验收后续
+
+- 审批前重启后，负责人会话首次审查该候选却提示「交付需要重新审查」。应区分首次审查和重新审查；界面文案由协调者决定。
+- Codex ACP 2.10.0（`source=sous`）尚未验收 `FreshRecovery`。原 ACP 会话 load 和桌面审批／合并状态恢复通过，不能代替新建 ACP 会话续接的资格验收。
 
 ## 让主管和负责人学会协调子 agent
 

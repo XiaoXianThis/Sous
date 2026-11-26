@@ -350,6 +350,10 @@ func TestSessionCopyPathScope(t *testing.T) {
 		accepted   bool
 	}{
 		{"/sous/projects/.sous/project1/agent1", home, true},
+		{"/sous/projects/.sous/u-01m8anw59pe22q6v3hwtye8xab/u-01m8anwc8qj57qvsdcw21kkwm0", home, true},
+		{"/sous/projects/.sous/01M8ANW59PE22Q6V3HWTYE8XAB/agent1", home, false},
+		{"/sous/projects/.sous/u-short/agent1", home, false},
+		{"/sous/projects/.sous/project1/u-01m8anwc8qj57qvsdcw21kkwm0/extra", home, false},
 		{"/var/lib/sous/readonly-agents/sousa0123456789abcdef01234567/project", home, true},
 		{"/var/lib/sous/readonly-agents/sousa1123456789abcdef01234567/project", home, false},
 		{"/sous/projects/legacy", home, false},
@@ -369,7 +373,7 @@ func TestGuestStartRejectsUnverifiedProfile(t *testing.T) {
 	ended := make(chan error, 1)
 	go func() { ended <- serveSession(ctx, g) }()
 	var ready guestwork.ReadySession
-	wait(t, ctx, begin(t, p, guestwork.SessionStart, guestwork.StartSession{Helper: "codex", Version: "2.10.0", Run: guestwork.AgentRun{Source: "sous", Cwd: "/sous/projects/one", Home: "/home/one"}}), &ready)
+	wait(t, ctx, begin(t, p, guestwork.SessionStart, guestwork.StartSession{Helper: "codex", Version: "2.10.0-unverified", Run: guestwork.AgentRun{Source: "sous", Cwd: "/sous/projects/one", Home: "/home/one"}}), &ready)
 	if ready.Code != "unsupported_profile" || ready.SessionID != "" || await(t, ctx, ended) == nil {
 		t.Fatalf("unverified profile admitted: %+v", ready)
 	}

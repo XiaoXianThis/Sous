@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,7 +20,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
-const maxQualificationRequests = 40
+const maxQualificationRequests = 20
 
 type qualificationRelay func(context.Context, guestwork.ModelInput) guestwork.ModelOutput
 
@@ -54,11 +55,13 @@ func configuredQualificationRelay(t *testing.T, adapter string) (qualificationRe
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
+		DisableKeepAlives:   true, // prevent automatic retries on reused connections
 	}
 	t.Cleanup(transport.CloseIdleConnections)
 	client := &http.Client{Transport: transport, Timeout: 80 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	var requests atomic.Int32
+	var requests, forwarded atomic.Int32
+	t.Cleanup(func() { t.Logf("upstream HTTP requests written: %d", forwarded.Load()) })
 	relay := func(ctx context.Context, r guestwork.ModelInput) guestwork.ModelOutput {
 		if !relayPath(a.Wire, r.Path) {
 			return guestwork.ModelOutput{Status: 400, Type: "application/json", Body: `{"error":"invalid qualification route"}`}
@@ -74,6 +77,12 @@ func configuredQualificationRelay(t *testing.T, adapter string) (qualificationRe
 		if r.Path == "/v1/models" {
 			method = http.MethodGet
 		}
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				forwarded.Add(1)
+			}
+		}}
+		ctx = httptrace.WithClientTrace(ctx, trace)
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), strings.NewReader(r.Body))
 		if err != nil {
 			return failed

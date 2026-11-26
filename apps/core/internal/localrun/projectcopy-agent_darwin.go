@@ -17,17 +17,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"golang.org/x/sys/unix"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
-const agentTree = ".sous"
-
-var (
-	copyIDPattern = regexp.MustCompile(`^[a-z0-9]{1,40}$`)
-	gitOIDPattern = regexp.MustCompile(`^(?:[a-f0-9]{40}|[a-f0-9]{64})$`)
-)
+var gitOIDPattern = regexp.MustCompile(`^(?:[a-f0-9]{40}|[a-f0-9]{64})$`)
 
 type agentFile struct {
 	SHA        string `json:"sha256"`
@@ -44,7 +40,8 @@ type agentCopyManifest struct {
 }
 
 type AgentCopy struct {
-	spec AgentCopySpec
+	spec                   AgentCopySpec
+	projectPath, agentPath string
 	// The work directory is the only writable host material visible to this
 	// agent. The baseline and receipt directories are never mounted writable.
 	work, base, readOnly, receipt string
@@ -52,13 +49,18 @@ type AgentCopy struct {
 }
 
 func agentCopyLayout(s AgentCopySpec) (AgentCopy, error) {
-	if !filepath.IsAbs(s.Home) || filepath.Clean(s.Home) != s.Home || !copyIDPattern.MatchString(s.Project) || !copyIDPattern.MatchString(s.Agent) {
+	project, agent := guestwork.PrivateCopySegment(s.Project), guestwork.PrivateCopySegment(s.Agent)
+	if !filepath.IsAbs(s.Home) || filepath.Clean(s.Home) != s.Home || project == "" || agent == "" {
 		return AgentCopy{}, errors.New("invalid private copy identifiers")
 	}
-	p := AgentCopy{spec: s,
-		work:    filepath.Join(s.Home, "projects", agentTree, s.Project, s.Agent),
-		receipt: filepath.Join(s.Home, "project-base", agentTree, s.Project, "agents", s.Agent+".json")}
+	p := AgentCopy{spec: s, projectPath: project, agentPath: agent,
+		work:    filepath.Join(s.Home, "projects", guestwork.PrivateCopyTree, project, agent),
+		receipt: filepath.Join(s.Home, "project-base", guestwork.PrivateCopyTree, project, "agents", agent+".json")}
 	return p, nil
+}
+
+func (a AgentCopy) writableGuestPath() string {
+	return guestwork.ProjectRoot + "/" + guestwork.PrivateCopyTree + "/" + a.projectPath + "/" + a.agentPath
 }
 
 func (a AgentCopy) Baseline() AgentCopyBaseline { return a.manifest.Baseline }
@@ -416,11 +418,11 @@ func (a *AgentCopy) setBase() {
 	// Plain folders have no version identity; their snapshot is per agent.
 	name := p.BaseOID
 	if name == "" {
-		name = "plain-" + a.spec.Agent
+		name = "plain-" + a.agentPath
 	}
 	name = p.PhysicalKey + "-" + name
-	a.base = filepath.Join(a.spec.Home, "project-base", agentTree, a.spec.Project, "bases", name)
-	a.readOnly = filepath.Join(a.spec.Home, "project-readonly", a.spec.Project, name)
+	a.base = filepath.Join(a.spec.Home, "project-base", guestwork.PrivateCopyTree, a.projectPath, "bases", name)
+	a.readOnly = filepath.Join(a.spec.Home, "project-readonly", a.projectPath, name)
 }
 
 // ResolveInitialAgentCopyPin chooses the copy mode and pin from the host's

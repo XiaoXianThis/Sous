@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/redact"
 )
@@ -144,7 +146,46 @@ func installQualificationHelper(t *testing.T, ctx context.Context, s *localrun.S
 	}
 }
 
-// This test opens a fresh VM and calls the installer only. It never configures
+func checkPreinstalledCodex(t *testing.T, ctx context.Context, s *localrun.Session) {
+	t.Helper()
+	a, ok := guestwork.AgentByID("codex")
+	if !ok {
+		t.Fatal("missing Codex install recipe")
+	}
+	// Run the production recipe in a fresh VM, with an npm sentinel first on
+	// PATH. The subprocess running the recipe cannot fall back to a download.
+	const denyNPM = `set -eu
+bin=$(mktemp -d)
+trap 'rm -rf "$bin"' EXIT
+printf '%s\n' '#!/bin/sh' 'echo "preinstalled Codex required: npm fallback blocked" >&2' 'exit 97' > "$bin/npm"
+chmod 755 "$bin/npm"
+PATH="$bin:$PATH" /bin/bash -c "$1"
+"$2" --version
+python3 -I - "$2" <<'PY'
+from pathlib import Path
+import sys
+
+modules = Path(sys.argv[1]).parent.parent
+binaries = list((modules / '@openai' / 'codex-linux-arm64' / 'vendor').rglob('codex'))
+binaries = [p for p in binaries if p.is_file()]
+if len(binaries) != 1:
+    sys.exit('expected one native Codex binary')
+with binaries[0].open('rb') as binary:
+    header = binary.read(20)
+if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\xb7\x00':
+    sys.exit('expected ELF64 little-endian AArch64 Codex')
+print('Codex native executable: ELF64 little-endian AArch64')
+PY
+`
+	var tail qualificationInstallTail
+	code, err := s.Stream(ctx, "root", "/", nil, []string{"/bin/bash", "-c", denyNPM, "codex-preflight", a.InstallCommand(), a.Login[0]}, nil, &tail, time.Minute)
+	if err != nil || code != 0 {
+		t.Fatalf("preinstalled Codex check failed (exit=%d): %s\n%s", code, redact.Mask(fmt.Sprint(err)), tail.diagnostic())
+	}
+	t.Logf("preinstalled Codex ACP %s reused without npm\n%s", a.Version, tail.diagnostic())
+}
+
+// This test opens a fresh VM and checks preinstalled Codex. It never configures
 // a model relay or reads provider credentials.
 func TestLiveP3CodexInstallOnly(t *testing.T) {
 	if os.Getenv("SOUS_TEST_P3_CODEX_INSTALL_ONLY") != "1" {
@@ -162,8 +203,8 @@ func TestLiveP3CodexInstallOnly(t *testing.T) {
 	if code, err := s.Stream(ctx, "root", "/", nil, []string{"df", "-h", "/opt/sous/agents", "/tmp"}, nil, &disk, 10*time.Second); code == 0 && err == nil {
 		t.Logf("Guest install filesystem before install:\n%s", redact.Mask(strings.TrimSpace(disk.String())))
 	}
-	installQualificationHelper(t, ctx, s, "codex")
-	t.Log("pinned Codex installation passed; no model relay configured")
+	checkPreinstalledCodex(t, ctx, s)
+	t.Log("pinned Codex preflight passed; no model relay configured")
 }
 
 func TestQualificationInstallTailRedactsAndBounds(t *testing.T) {
@@ -199,10 +240,14 @@ func runLiveQualification(t *testing.T, c qualificationCase, paths []string, dri
 				t.Fatal(err)
 			}
 			defer s.Close()
-			installQualificationHelper(t, ctx, s, c.helper)
+			if c.helper == "codex" {
+				checkPreinstalledCodex(t, ctx, s)
+			} else {
+				installQualificationHelper(t, ctx, s, c.helper)
+			}
 		}()
 	}
-	copy := localrun.AgentCopySpec{Home: home, Project: "p3qualification", Agent: "qualifier", Source: source, SourceIdentity: identity, Mode: localrun.AgentCopyPlainWrite}
+	copy := localrun.AgentCopySpec{Home: home, Project: ids.New(), Agent: ids.New(), Source: source, SourceIdentity: identity, Mode: localrun.AgentCopyPlainWrite}
 	var baseline *localrun.AgentCopyBaseline
 	open := func(request guestwork.StartSession) (*qualificationGuest, guestwork.ReadySession) {
 		t.Helper()

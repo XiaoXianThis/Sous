@@ -46,7 +46,7 @@ func TestDesktopAgentStartupGate(t *testing.T) {
 	}{
 		{"off", true, false, true, guestwork.SessionVersion, false, false},
 		{"not native", false, true, true, guestwork.SessionVersion, false, false},
-		{"production unqualified", true, true, false, guestwork.SessionVersion, false, false},
+		{"production registered", true, true, false, guestwork.SessionVersion, true, true},
 		{"wrong protocol", true, true, true, guestwork.SessionVersion + 1, true, false},
 		{"first probe succeeds", true, true, true, guestwork.SessionVersion, true, true},
 	} {
@@ -72,9 +72,9 @@ func TestDesktopAgentStartupGate(t *testing.T) {
 					return DesktopAgentModel{SlotID: "fixture", SlotRevision: 1,
 						Model: autowork.Model{ID: "fixture", Identity: identity, Provider: mock}}, id == helper.ID
 				}}
+			catalog.AgentProbeTimeout = desktopAgentFixtureProbeTimeout
 			if tc.qualified {
 				catalog.AgentProfiles = qualify
-				catalog.AgentProbeTimeout = desktopAgentFixtureProbeTimeout
 			}
 			h, err := OpenLocalWithAgents(cfg, catalog)
 			if err != nil {
@@ -85,7 +85,9 @@ func TestDesktopAgentStartupGate(t *testing.T) {
 				if h.botRouter.Agents.ToolProfiles != nil {
 					t.Fatal("production assembly installed a fixture tool profile")
 				}
-				h.botRouter.Agents.ToolProfiles = qualify
+				if tc.qualified {
+					h.botRouter.Agents.ToolProfiles = qualify
+				}
 			}
 			_, err = os.Stat(filepath.Join(home, "probed"))
 			if tc.probed && err != nil || !tc.probed && !errors.Is(err, os.ErrNotExist) {
@@ -112,7 +114,9 @@ func TestDesktopAgentStartupGate(t *testing.T) {
 				t.Fatal("agent runtime is not using the shared Router and all six ports")
 			}
 			profiles := h.botRouter.Agents.ToolProfiles
-			if profiles == nil {
+			if !tc.qualified {
+				profiles = guestwork.SessionProfile
+			} else if profiles == nil {
 				t.Fatal("fixture did not share its trusted profile with tool routing")
 			}
 			if _, ok := profiles(helper.ID, helper.Version, guestwork.SourceSous); !ok {

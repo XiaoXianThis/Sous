@@ -41,12 +41,16 @@ type ToolCall struct {
 	ID   string          `json:"id"`
 	Name string          `json:"name"`
 	Args json.RawMessage `json:"args"`
+
+	responsesCustom bool
 }
 
 type ToolResult struct {
 	CallID  string `json:"call_id"`
 	Content string `json:"content"`
 	IsError bool   `json:"is_error,omitempty"`
+
+	responsesCustom bool
 }
 
 type Message struct {
@@ -114,6 +118,10 @@ type Request struct {
 	// prompt and tools are cached too when it is set. Providers that cache
 	// prefixes automatically ignore it.
 	CacheAt []int
+
+	// Keep native tool declarations for a Responses upstream; translated
+	// providers still see only the function schemas in Tools.
+	responsesCustomTools map[string]responsesCustomTool
 }
 
 // Efforts are the reasoning levels a role may set.

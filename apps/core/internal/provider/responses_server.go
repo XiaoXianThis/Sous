@@ -121,9 +121,15 @@ func textOf(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func parseRespTools(raw []json.RawMessage) ([]ToolSpec, map[string]toolKind) {
+type responsesCustomTool struct {
+	Description string
+	Format      json.RawMessage
+}
+
+func parseRespTools(raw []json.RawMessage) ([]ToolSpec, map[string]toolKind, map[string]responsesCustomTool) {
 	specs := []ToolSpec{}
 	kinds := map[string]toolKind{}
+	custom := map[string]responsesCustomTool{}
 	for _, r := range raw {
 		var t struct {
 			Type        string          `json:"type"`
@@ -155,6 +161,7 @@ func parseRespTools(raw []json.RawMessage) ([]ToolSpec, map[string]toolKind) {
 				desc += "\nPut the complete raw input in the `input` string. Expected input format: " + string(t.Format)
 			}
 			specs = append(specs, ToolSpec{Name: t.Name, Description: desc, Schema: json.RawMessage(`{"type":"object","properties":{"input":{"type":"string","description":"The raw tool input"}},"required":["input"]}`)})
+			custom[t.Name] = responsesCustomTool{Description: t.Description, Format: t.Format}
 			kinds[t.Name] = kindCustom
 		case "local_shell":
 			specs = append(specs, ToolSpec{Name: "local_shell", Description: "Run a command in the workspace shell. command is argv, e.g. [\"bash\",\"-lc\",\"ls\"].", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}`)})
@@ -163,7 +170,7 @@ func parseRespTools(raw []json.RawMessage) ([]ToolSpec, map[string]toolKind) {
 		// Hosted tools (web_search, file_search, …) are not available
 		// through a translated upstream; they are dropped.
 	}
-	return specs, kinds
+	return specs, kinds, custom
 }
 
 func parseRespInput(raw json.RawMessage) ([]Message, string, error) {
@@ -215,7 +222,7 @@ func parseRespInput(raw json.RawMessage) ([]Message, string, error) {
 			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: it.Name, Args: json.RawMessage(args)}})
 		case "custom_tool_call":
 			args, _ := json.Marshal(map[string]string{"input": it.Input})
-			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: it.Name, Args: args}})
+			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: it.Name, Args: args, responsesCustom: true}})
 		case "local_shell_call":
 			args := []byte("{}")
 			var a struct {
@@ -226,7 +233,7 @@ func parseRespInput(raw json.RawMessage) ([]Message, string, error) {
 			}
 			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: "local_shell", Args: args}})
 		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
-			push(RoleTool, Part{ToolResult: &ToolResult{CallID: it.CallID, Content: textOf(it.Output)}})
+			push(RoleTool, Part{ToolResult: &ToolResult{CallID: it.CallID, Content: textOf(it.Output), responsesCustom: it.Type == "custom_tool_call_output"}})
 		}
 		// reasoning items and others carry nothing a translated upstream can use.
 	}
@@ -252,13 +259,13 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	if len(msgs) == 0 {
 		return errorServed(400, "invalid_request_error", "empty input")
 	}
-	tools, kinds := parseRespTools(in.Tools)
+	tools, kinds, custom := parseRespTools(in.Tools)
 	system := strings.TrimSpace(strings.Join([]string{in.Instructions, sys}, "\n\n"))
 	max := lim.MaxTokens
 	if in.MaxOutput > 0 && in.MaxOutput < max {
 		max = in.MaxOutput
 	}
-	res, err := p.Stream(ctx, Request{Model: model, Effort: effort, System: system, Messages: msgs, Tools: tools, MaxTokens: max}, func(Delta) {})
+	res, err := p.Stream(ctx, Request{Model: model, Effort: effort, System: system, Messages: msgs, Tools: tools, MaxTokens: max, responsesCustomTools: custom}, func(Delta) {})
 	if err != nil {
 		return upstreamError(err)
 	}

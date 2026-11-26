@@ -3,6 +3,9 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -45,6 +48,49 @@ func TestResponsesRoundTripsToolCalls(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %s in %s", want, s)
 		}
+	}
+}
+
+func TestResponsesNativeCustomToolRoundTrip(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []struct {
+				Type, Name, Description string
+				Format                  struct{ Type, Definition string }
+			}
+			Input []struct {
+				Type, Input, Output string
+				CallID              string `json:"call_id"`
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		if len(body.Tools) != 1 || body.Tools[0].Type != "custom" || body.Tools[0].Name != "apply_patch" || body.Tools[0].Description != "Edit the copy" ||
+			body.Tools[0].Format.Type != "grammar" || body.Tools[0].Format.Definition != "patch grammar" {
+			t.Error("native patch declaration or grammar was lost")
+		}
+		if len(body.Input) != 3 || body.Input[1].Type != "custom_tool_call" || body.Input[1].Input != "old patch" || body.Input[1].CallID != "old" ||
+			body.Input[2].Type != "custom_tool_call_output" || body.Input[2].Output != "applied" || body.Input[2].CallID != "old" {
+			t.Error("native patch call or result was flattened in follow-up history")
+		}
+		fmt.Fprint(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\",\"call_id\":\"new\",\"input\":\"new patch\"}}\n\n")
+	}))
+	defer upstream.Close()
+	p, err := New(Config{Kind: "openai-responses", BaseURL: upstream.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"stream":true,"input":[{"role":"user","content":"edit"},
+	{"type":"custom_tool_call","call_id":"old","name":"apply_patch","input":"old patch"},
+	{"type":"custom_tool_call_output","call_id":"old","output":"applied"}],
+	"tools":[{"type":"custom","name":"apply_patch","description":"Edit the copy","format":{"type":"grammar","definition":"patch grammar"}}]}`
+	out := ServeHTTPBody(context.Background(), p, "fixture", "", "/v1/responses", []byte(body), ServeLimits{})
+	if out.Status != 200 || !strings.Contains(string(out.Body), `"type":"custom_tool_call"`) ||
+		!strings.Contains(string(out.Body), `"call_id":"new"`) || !strings.Contains(string(out.Body), `"input":"new patch"`) {
+		t.Fatalf("upstream patch call was lost: %d %s", out.Status, out.Body)
 	}
 }
 

@@ -9,7 +9,7 @@
 | `SOUS_TEST_HELPER_IMAGE` | Sous 的 Linux arm64 helper/workstation `image.tar`，含该环境所需的用户、Node/npm 和系统工具；不是任意 Linux 镜像 |
 | `SOUS_TEST_P3_PROFILES` | 逗号分隔的 `adapter/source`，例如 `synthetic/sous`；未选择的行会说明原因并跳过 |
 
-使用项目现有 Apple Silicon 运行时构建产物，或按[桌面运行环境指南](../../../../docs/guides/desktop-auto-work.md)准备固定版本。测试自动交叉编译 Linux arm64 **测试专用**驱动，创建一次性的工作机和每 agent 私有副本。验收真实适配器时，在 Guest 内从固定 npm pin 安装，需允许访问受限网络中的包仓库。不要求也不要挂载真实项目、常用工作机或宿主凭据目录。不要发布或部署测试驱动；正常生产驱动仍只允许已登记档位。
+使用项目现有 Apple Silicon 运行时构建产物，或按[桌面运行环境指南](../../../../docs/guides/desktop-auto-work.md)准备固定版本。测试自动交叉编译 Linux arm64 **测试专用**驱动，创建一次性的工作机和每 agent 私有副本。验收真实适配器时，Guest 优先复用镜像中版本和二进制大小记录匹配的预装 Codex；需要按固定 npm pin 安装时，才需要允许访问受限网络中的包仓库。不要求也不要挂载真实项目、常用工作机或宿主凭据目录。不要发布或部署测试驱动；正常生产驱动仍只允许已登记档位。
 
 ## 无账号、无付费调用
 
@@ -20,6 +20,14 @@ SOUS_TEST_P3_PROFILES=synthetic/sous go test -count=1 -v ./cmd/sous-execution-ag
 ```
 
 该用例在真实 Guest 中启动合成 ACP 子进程。它通过实际 MCP stdio、私有 IPC 和父端帧处理 `report`、`ask`、`inbox`，并在 Guest 模型 relay 走一条宿主内存脚本响应，不找真实模型。合成链路结束后，测试换回普通发布构建，在同一个真实 Runner 上确认普通产物对合成和未验收 Codex 两条 `start` 都回复 `unsupported_profile`。合成用例通过不会建议登记任何适配器。
+
+使用同一组三个路径，还可以对预装的 Codex ACP 2.10.0 / CLI 0.171.0 验收真实编辑能力，无需凭据或真实模型：
+
+```sh
+SOUS_TEST_P3_CODEX_WRITE_OFFLINE=1 go test -count=1 -v ./cmd/sous-execution-agent -run '^TestLiveP3CodexPrivateCopyWrite$'
+```
+
+正常发布版 Guest 驱动通过生产 Responses 转换链路连接宿主的本地脚本模型；脚本让 Codex 自带的 `exec_command` 写入，并检查命令回执。Guest 排空后，宿主独立采样，核对 Git 私有副本唯一改动为 `hello.txt`、内容字节一致，且原项目未改变。用例传入现场的 `gpt-6.2-sol` 标识，验证它只用于 Hub 上游路由：Codex 本地用 `sous` 选择直连工具，避免套用需要额外 Code Mode Host 的内置目录档位。审批和 VM 边界不变。Responses 自定义补丁的声明、回放和响应另由 `TestResponsesNativeCustomToolRoundTrip` 离线覆盖。
 
 无需 VM 的 `TestProductionGuestArtifactExcludesQualification` 也会随普通 Go 测试运行，交叉构建两种 Linux arm64 ELF，确认只有测试产物包含 qualification 入口和合成 ACP。
 
@@ -101,4 +109,8 @@ P3 工作机执行 Linux arm64 ELF，不使用这份 Darwin 解包产物，也�
 | CodeBuddy Code 2.185.0 | 未找到该精确 pin 的 ACP 完成事件投影源码或相关协议保证。 | 保持默认顶层路径；未知，需资格测试确认；当前 `account` 阻断。 |
 | Kiro CLI、Cursor CLI（未 pin） | 无固定版本可据此给出结论；不在资格矩阵。 | 未知；先 pin 再资格测试，不登记。 |
 
-以上是固定版本的源码判断，不是 Guest 实测结果。建议先验收 `codex/sous`、`claude/sous`、`opencode/sous` 的基础档；通过前不登记，生产矩阵保持为空。基础门要求 MCP、多轮、取消、接受响应和 load 或 fresh recovery；通过基础门后，`MCPReceipt` 才可能额外打开 `piggyback`。Codex 在取得捎带的真实证据前，即使基础档通过也只建议「排队 / 打断」。不能通过填 `MCPReceipt:true`、单个源码字段或推断回执来开启任何档位。
+## 生产登记状态
+
+2026-11-26，Codex ACP **2.10.0 / `sous`** 在 Linux arm64 Guest 通过真实资格测试，使用预装的 `codex-cli 0.171.0`（ELF64 little-endian AArch64）及镜像 `sha256:e087699924ffcd897298842d7be672e4c3ce76a93488bdce6d06f80549c13256`。确认三项 MCP 回执和原会话 load；未实测 fresh recovery。经审查后已登记，开放「排队 / 捎带 / 打断」。其他版本、来源和适配器仍未登记。
+
+上表的源码判断不能单独代替 Guest 实测。基础门要求 MCP、多轮、取消、接受响应和 load 或 fresh recovery；捎带还须单独验证 MCP 回执，不能由源码字段或推断开启。

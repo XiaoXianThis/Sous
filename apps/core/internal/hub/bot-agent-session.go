@@ -197,7 +197,7 @@ func (s *agentSession) observeTurn(ctx context.Context, id uint64, out guestwork
 		return err
 	}
 	s.active.cancel()
-	s.active.done <- agentWireOutcome{output: out, upstream: s.active.upstream, throttleID: s.active.throttleID, modelOK: s.active.modelOK}
+	s.active.done <- agentWireOutcome{output: out, upstream: s.active.upstream, throttleID: s.active.throttleID, modelOK: s.active.modelOK, protocolMismatch: s.active.protocolMismatch}
 	s.wireID, s.turn, s.active = 0, store.PromptIntent{}, nil
 	// A valid late receipt still uses its original durable turn. It may mark
 	// delivery observed, but must not rerun the ended turn or mark it read.

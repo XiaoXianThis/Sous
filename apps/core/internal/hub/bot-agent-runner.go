@@ -242,7 +242,8 @@ func (r agentRunner) start(ctx context.Context, spec localrun.AgentCopySpec, dig
 		_ = rx.Close()
 	}
 	stderr := &agentRunnerOutput{max: 4096}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	var diagnostics guestwork.AgentDiagnosticTail
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, io.MultiWriter(stderr, &diagnostics)
 	if err := ctx.Err(); err != nil {
 		closeTransport()
 		return nil, err
@@ -268,6 +269,17 @@ func (r agentRunner) start(ctx context.Context, spec localrun.AgentCopySpec, dig
 		if control != nil {
 			control.close()
 		}
+		switch {
+		case errors.Is(p.err, localrun.ErrAgentCopyPinDrift):
+			diagnostics.Record("agent_copy_pin_drift")
+		case errors.Is(p.err, localrun.ErrAgentFenceUnproven):
+			diagnostics.Record("agent_fence_unproven")
+		case p.err != nil:
+			diagnostics.Record("runner_exit_failed")
+		default:
+			diagnostics.Record("runner_exit_ok")
+		}
+		writeAgentDiagnostics(out, diagnostics.String())
 		close(p.done)
 	}()
 	if startErr != nil {
@@ -276,6 +288,20 @@ func (r agentRunner) start(ctx context.Context, spec localrun.AgentCopySpec, dig
 		p.peer.Close()
 	}
 	return p, startErr
+}
+
+// Diagnostics are best-effort and never participate in settlement.
+func writeAgentDiagnostics(out, text string) {
+	root, err := os.OpenRoot(out)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	f, err := root.OpenFile("diagnostics.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, _ = f.WriteString(text)
+		_ = f.Close()
+	}
 }
 
 // The actual final wire write may occur under the authorization writer. Never

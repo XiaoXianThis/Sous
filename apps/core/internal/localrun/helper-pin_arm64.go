@@ -3,4 +3,4 @@
 package localrun
 
 // Written by guest-image/build.sh: the helper image's manifest digest.
-const helperDigest = "sha256:11aafc6d696f8339f467331519e68d5a2a30cf57c6e5e57441ef1ca4430ad807"
+const helperDigest = "sha256:e087699924ffcd897298842d7be672e4c3ce76a93488bdce6d06f80549c13256"

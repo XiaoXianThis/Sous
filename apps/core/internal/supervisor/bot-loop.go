@@ -1051,8 +1051,11 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 			default:
 				denied = adapter.Check(ctx, w, tc, call)
 			}
+			if store.IsDatabaseError(denied) || errors.Is(denied, context.Canceled) || errors.Is(denied, context.DeadlineExceeded) {
+				return denied
+			}
 			if denied != nil {
-				refusal = "tool_denied"
+				refusal = botchat.ToolRefusalResult(denied)
 			}
 		}
 		at := s.opt.Now().UnixMilli()
