@@ -378,6 +378,10 @@ func nonNil(v []string) []string {
 	return v
 }
 
+// WakePreparedAgentWork requests a new dispatch scan after host preflight
+// becomes ready. Admission still rechecks the plan and resource limits.
+func (s *Service) WakePreparedAgentWork() { s.poke() }
+
 func (s *Service) poke() {
 	select {
 	case s.wake <- struct{}{}:

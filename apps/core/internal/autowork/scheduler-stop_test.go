@@ -358,6 +358,46 @@ func TestAgentStopWakesOnCommittedRevocation(t *testing.T) {
 	}
 }
 
+func TestPreparedAgentWorkWakesDispatchAfterEmptyScan(t *testing.T) {
+	f := newAgentStopFixture(t, false)
+	f.wire(&fakeStopRuntime{})
+	f.s.Slots = 2 // The fixture has one unrelated active lease.
+	f.s.agents.stop.sessions = func(context.Context, *store.Writer) ([]store.AgentRef, error) { return nil, nil }
+	firstScan, prepared, nextScan := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var first, next sync.Once
+	f.s.agents.ready = func(context.Context, *store.Writer, []legacyOccupant, time.Time) ([]agentReady, error) {
+		select {
+		case <-prepared:
+			next.Do(func() { close(nextScan) })
+		default:
+			first.Do(func() { close(firstScan) })
+		}
+		return nil, nil
+	}
+	// Consume the assignment wake before preflight finishes, as the first
+	// dispatch scan does when it finds no launch plan in the Hub cache.
+	select {
+	case <-f.s.wake:
+	default:
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	returned := make(chan struct{})
+	go func() { defer close(returned); f.s.Run(ctx) }()
+	defer func() { cancel(); <-returned }()
+	select {
+	case <-firstScan:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler did not scan before preflight")
+	}
+	close(prepared)
+	f.s.WakePreparedAgentWork()
+	select {
+	case <-nextScan:
+	case <-time.After(3 * time.Second): // Shorter than the fallback polling interval.
+		t.Fatal("publishing a launch plan did not wake dispatch")
+	}
+}
+
 func TestAgentStopAtStartupClosesParkedRecoveryWithoutClaim(t *testing.T) {
 	t.Run("same owner", func(t *testing.T) { testAgentStopAtStartup(t, false) })
 	t.Run("new owner", func(t *testing.T) { testAgentStopAtStartup(t, true) })

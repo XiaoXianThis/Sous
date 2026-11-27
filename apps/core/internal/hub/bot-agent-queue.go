@@ -274,9 +274,15 @@ func (q *agentLaunchQueue) prepareQueued(ctx context.Context) error {
 			q.prepared[id] = prepared
 			return nil
 		})
-		if err != nil && ctx.Err() != nil {
-			return ctx.Err()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
 		}
+		// The assignment event can wake dispatch before this plan exists.
+		// Caching it appends no event, so wake dispatch again after preflight.
+		q.service.WakePreparedAgentWork()
 	}
 	return nil
 }
