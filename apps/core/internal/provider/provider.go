@@ -43,6 +43,26 @@ type ToolCall struct {
 	Args json.RawMessage `json:"args"`
 
 	responsesCustom bool
+	argumentIssue   *ArgumentIssue
+}
+
+// ArgumentIssue is a value-free description of a pre-execution validation failure.
+// Pointer uses only declared schema fields and array positions.
+type ArgumentIssue struct {
+	Pointer     string `json:"pointer"`
+	Rule        string `json:"rule"`
+	Expectation string `json:"expectation"`
+}
+
+// InvalidArguments reports a provider-side validation failure. Only opt-in
+// tool loops receive these calls, and may use them only to return a tool error.
+func (c ToolCall) InvalidArguments() bool { return c.argumentIssue != nil }
+
+func (c ToolCall) ArgumentIssue() (ArgumentIssue, bool) {
+	if c.argumentIssue == nil {
+		return ArgumentIssue{}, false
+	}
+	return *c.argumentIssue, true
 }
 
 type ToolResult struct {
@@ -121,7 +141,25 @@ type Request struct {
 
 	// Keep native tool declarations for a Responses upstream; translated
 	// providers still see only the function schemas in Tools.
-	responsesCustomTools map[string]responsesCustomTool
+	responsesCustomTools   map[string]responsesCustomTool
+	responsesNonStrictTool string
+	toolArgumentErrors     bool
+}
+
+// WithToolArgumentErrors opts a trusted in-process tool loop into receiving
+// marked calls instead of a provider error. The loop must refuse those calls
+// and return matching error results; never enable this on a forwarding path.
+func (r Request) WithToolArgumentErrors() Request {
+	r.toolArgumentErrors = true
+	return r
+}
+
+// WithNonStrictResponsesTool preserves optional fields for the named function.
+// Responses may normalize omitted strict to strict mode, making declared
+// properties required. This does not disable local validation.
+func (r Request) WithNonStrictResponsesTool(name string) Request {
+	r.responsesNonStrictTool = name
+	return r
 }
 
 // Efforts are the reasoning levels a role may set.

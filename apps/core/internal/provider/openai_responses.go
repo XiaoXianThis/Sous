@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 // openaiResponses speaks the OpenAI Responses API. base_url includes the
@@ -80,6 +82,7 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 	if req.Effort != "" {
 		body["reasoning"] = map[string]any{"effort": openaiEffort(req.Effort)}
 	}
+	var originalSchemas map[string]*jsonschema.Resolved
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
 		for _, t := range req.Tools {
@@ -91,8 +94,22 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 				tools = append(tools, tool)
 				continue
 			}
-			tools = append(tools, map[string]any{"type": "function", "name": t.Name,
-				"description": t.Description, "parameters": emptySchema(t.Schema)})
+			schema, original, err := responsesFunctionSchema(t.Schema)
+			if err != nil {
+				return Response{}, err
+			}
+			if original != nil {
+				if originalSchemas == nil {
+					originalSchemas = make(map[string]*jsonschema.Resolved)
+				}
+				originalSchemas[t.Name] = original
+			}
+			tool := map[string]any{"type": "function", "name": t.Name,
+				"description": t.Description, "parameters": schema}
+			if t.Name != "" && t.Name == req.responsesNonStrictTool {
+				tool["strict"] = false
+			}
+			tools = append(tools, tool)
 		}
 		body["tools"] = tools
 	}
@@ -174,7 +191,21 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 		out.Message.Parts = append(out.Message.Parts, Part{Text: text})
 	}
 	for i := range calls {
-		out.Message.Parts = append(out.Message.Parts, Part{ToolCall: &calls[i]})
+		c := &calls[i]
+		if original := originalSchemas[c.Name]; original != nil {
+			if c.responsesCustom {
+				return Response{}, errResponsesToolArguments
+			}
+			if issue := validateResponsesToolArguments(original, c.Args); issue != nil {
+				// Relays and consumers without a tool-error loop must not
+				// forward a call whose schema was weakened on the wire.
+				if !req.toolArgumentErrors {
+					return Response{}, errResponsesToolArguments
+				}
+				c.argumentIssue = issue
+			}
+		}
+		out.Message.Parts = append(out.Message.Parts, Part{ToolCall: c})
 	}
 	return out, nil
 }
