@@ -26,6 +26,7 @@ func TestBotModelFailureRecordsCause(t *testing.T) {
 		status int
 	}{
 		{"bad gateway", &provider.APIError{Status: 502, Body: "<html>upstream https://api.example/v1 sk-secret</html>"}, provider.CauseUpstream, 502},
+		{"invalid request in gateway error", &provider.APIError{Status: 502, Body: `{"error":{"code":"invalid_request","message":"private provider diagnostic"}}`}, provider.CauseBadRequest, 502},
 		{"gateway timeout", &provider.APIError{Status: 504}, provider.CauseTimeout, 504},
 		{"rate limited", &provider.APIError{Status: 429}, provider.CauseRateLimited, 429},
 		{"quota", &provider.APIError{Status: 429, Body: `{"error":{"code":"insufficient_quota","message":"key sk-secret"}}`}, provider.CauseQuota, 429},

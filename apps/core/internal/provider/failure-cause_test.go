@@ -12,7 +12,9 @@ import (
 )
 
 func TestFailureCause(t *testing.T) {
-	api := func(status int, body string) error { return fmt.Errorf("stream: %w", &APIError{Status: status, Body: body}) }
+	api := func(status int, body string) error {
+		return fmt.Errorf("stream: %w", &APIError{Status: status, Body: body})
+	}
 	for _, tc := range []struct {
 		name   string
 		err    error
@@ -20,6 +22,11 @@ func TestFailureCause(t *testing.T) {
 		status int
 	}{
 		{"bad gateway", api(502, "<html>bad gateway</html>"), CauseUpstream, 502},
+		{"gateway wraps invalid code", api(502, `{"error":{"code":"invalid_request","message":"private schema"}}`), CauseBadRequest, 502},
+		{"gateway wraps invalid type", api(502, `{"error":{"code":"unexpected_code","type":"invalid_request_error"}}`), CauseBadRequest, 502},
+		{"gateway wraps invalid type with numeric code", api(502, `{"error":{"code":400,"type":"invalid_request_error"}}`), CauseBadRequest, 502},
+		{"gateway wraps invalid schema", api(502, `{"error":{"code":"invalid_function_parameters"}}`), CauseBadRequest, 502},
+		{"does not classify message text as a code", api(502, `{"error":{"message":"invalid_request"}}`), CauseUpstream, 502},
 		{"service unavailable", api(503, ""), CauseUpstream, 503},
 		{"gateway timeout", api(504, ""), CauseTimeout, 504},
 		{"request timeout", api(408, ""), CauseTimeout, 408},
