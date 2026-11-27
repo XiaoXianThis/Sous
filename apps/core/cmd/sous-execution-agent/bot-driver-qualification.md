@@ -28,6 +28,21 @@ SOUS_TEST_BOT_CODEX=offline go test -count=1 -p 1 -v ./internal/localrun -run '^
 
 桌面通过 `codex` 键注册，私有 `sous-sandbox bot-guest` 负责启动与销毁，每轮只接收 Hub checkpoint、当轮收件箱、环境及工具清单。Sideband 的模型与工具请求分别交给同轮租约的 `ProxyModel` 与 `Execute`；过期与迟到结果通过持久栅栏拒绝。合成测试并不替代完整资格：仍需在桌面隔离环境中验证真实效果及崩溃窗口去重、拒绝不重试、静默及尾文、在途取消和账本、硬隔离及额度。`GET /api/v1/bot-drivers` 只返回经审查后明确登记的精确组合，不列候选。
 
+## ADR 0039 §7 / research §4：离线证据与缺口
+
+| 资格项 | 已验证 | 尚未验证 |
+|---|---|---|
+| 读收件箱及权威 | 实机 `TestLiveBotCodexGuest` 两角色收到当轮 ID、CC 和历史夹带文本；合成 provider 核对 ID。`TestBotDriverCheckpointOrderingAndTrailingText` 验证 Hub 批次顺序、权威和话题隔离。 | 真实模型对多 ID、CC 和已关闭 ask 的判断。 |
+| 仅经 MCP 调 Sous 工具 | 实机固定版本经实际 shim 取得精确工具清单并返回匹配回执；`TestExternalDriverAcceptsOnlyMCPRequestsAndIgnoresTail` 验证目录外请求被拒；`TestCodexQualificationUsesLeasedFixture` 用合成 ACP peer 串到两角色的真实 Hub 租约。 | 完整生产角色工具矩阵与真实模型。 |
+| 遵守静默 | `TestBotDriverExecutorOwnsToolLimits` 验证 Hub 拒绝夹带正文的静默；`TestCodexTailProseDoesNotEnterConversation` 验证 Codex sideband 尾文不入会话。 | 真 Guest 上主动且正确选择 `stay_silent`。 |
+| 被拒不重复 | `TestCodexRefusedCallDoesNotReenterHub` 在合成 ACP peer 上发同义 JSON 重试：首个拒绝入真实执行账本，重试不进入 Hub、不占工具步，不执行副作用；改参仍由 Hub 裁决。 | 真实模型是否自行克制；新的 Guest 可重放旧拒绝回执，仍不能由重放变成已授权执行。 |
+| 取消及排空 | `TestExternalDriverCancellationDrainsInflightTool` 验证 sideband 排空，`TestBotDriverStopFencesLeasedProxyAndDiscardedResult` 和 Codex lease 回归验证生产栅栏拒绝迟到结果。 | 真实 Codex 在途取消时的进程排空矩阵。 |
+| 续接与隔离 | `TestCodexCommittedEffectSurvivesLostReceiptAndReopen` 关闭并重开磁盘 Hub，启用新 sideband，从同一 claim 续接；实机 canary 为每角色建新 VM，无项目、只读或账户挂载，运行时禁外网并确认销毁。 | 非正常进程死亡后的实机恢复、主动越界探测、历史重写矩阵。 |
+| 已处理 ID 不重做 | 上述 Codex 恢复用例在效果提交后、回执返回前中断；重进返回原回执，执行及持久 intent 各一次。`TestBotDriverCheckpointOrderingAndTrailingText` 覆盖完成后重交同一 ID。 | 其余中断窗口和跨驱动领取/结算的整合。 |
+| 额度用尽停机 | `TestBotProxyLimitIsDurableAndLeavesInputUnprocessed` 验证轮级持久计量、拒绝第 51 次、其他 bot 不受影响；`TestBotDriverModelAndToolBudgetsAreIndependent` 验证两种额度互不占用。 | 真实服务商 402/429、pool 作用域和账单。 |
+
+这里的实机、合成模型、持久 Hub 分层证据不能相互替代，不登记任何组合。
+
 ## 真实模型单次资格检查（有费用，需事先批准）
 
 沿用上述三个运行时路径，在受控宿主环境注入 `SOUS_TEST_BOT_MODEL_API_KEY`，并设置 `SOUS_TEST_BOT_MODEL_PROVIDER`（`openai-responses`、`openai-chat` 或 `anthropic-messages`）、`SOUS_TEST_BOT_MODEL_BASE_URL`（HTTPS API 根地址，例如带 `/v1`）和 `SOUS_TEST_BOT_MODEL`。不要把密钥写入命令行、文件或日志；测试在启动任何子进程前从环境清空该变量，仅宿主侧 Hub 代理持有其值。只发送合成的收件箱和工具数据；不挂载项目或账号。

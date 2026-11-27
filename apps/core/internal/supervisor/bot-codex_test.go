@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,130 @@ func TestCodexProxyDiscardsLateResultAtDurableFence(t *testing.T) {
 	if usage := proxyUsage(t, f); len(usage) != 1 || usage[0].OutputTokens != 7 || f.receipt("late").ProcessedAt != 0 {
 		t.Fatalf("late result must still be metered without processing the inbox: %+v", usage)
 	}
+}
+
+func TestCodexRefusedCallDoesNotReenterHub(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "refusal", "go", "chat", "user", false, true, false)
+	checks, effects := 0, 0
+	opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+		return botText("unused"), nil
+	}), scriptedBotTools{
+		check: func(_ context.Context, _ *store.Writer, _ BotTurnContext, call provider.ToolCall) error {
+			checks++
+			if botArgsHash(call.Args) == botArgsHash([]byte(`{"query":"denied"}`)) && checks == 1 {
+				return botchat.ErrDenied
+			}
+			// The underlying precondition could change. A retry must not get
+			// another chance just because the writer would now allow the call.
+			return nil
+		},
+		call: func(context.Context, *store.Writer, BotTurnContext, BotStepKey, provider.ToolCall) (BotToolOutcome, error) {
+			effects++
+			return BotToolOutcome{Content: "accepted", EffectRef: "different-call"}, nil
+		},
+	})
+	registerCodexProbe(t, f, &opt, codexProbe(func(ctx context.Context, c *acp.Conn, _ botdriver.Prompt) (any, error) {
+		for i, args := range []string{`{"query":"denied"}`, `{"query":"\u0064enied"}`, `{"query":"different"}`} {
+			got, err := callCodexMemoryTool(ctx, c, args)
+			if err != nil || got.IsError != (i < 2) || i == 1 && !strings.Contains(got.Content, "already refused") {
+				return nil, fmt.Errorf("tool attempt %d: %+v (%v)", i+1, got, err)
+			}
+		}
+		return botdriver.Result{StopReason: "end_turn"}, nil
+	}))
+	if !f.next(opt, f.p.ID) {
+		t.Fatal("Codex turn did not run")
+	}
+	turn := f.latest(f.p.ID)
+	first, e0 := f.st.BotTurnStep(f.ctx, f.pm.ID, turn.TurnNo, 0)
+	next, e1 := f.st.BotTurnStep(f.ctx, f.pm.ID, turn.TurnNo, 1)
+	_, e2 := f.st.BotTurnStep(f.ctx, f.pm.ID, turn.TurnNo, 2)
+	if turn.State != "done" || checks != 2 || effects != 1 || e0 != nil || first.State != "rejected" || first.EffectRef != "" || e1 != nil || next.State != "committed" || next.EffectRef != "different-call" || !errors.Is(e2, store.ErrNotFound) {
+		t.Fatalf("refusal fence: turn=%+v checks=%d effects=%d steps=%+v/%+v errors=%v/%v/%v", turn, checks, effects, first, next, e0, e1, e2)
+	}
+}
+
+func TestCodexCommittedEffectSurvivesLostReceiptAndReopen(t *testing.T) {
+	f := &botFixture{t: t, ctx: t.Context()}
+	f.clock.Store(time.Now().UnixMilli())
+	path := filepath.Join(t.TempDir(), "hub.sqlite")
+	f.open(path)
+	f.seed()
+	f.msg(f.pm, "resume-once", "go", "chat", "user", false, true, false)
+	const args = `{"query":"one-effect"}`
+	effects := 0
+	opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+		return botText("unused"), nil
+	}), scriptedBotTools{call: func(_ context.Context, w *store.Writer, _ BotTurnContext, _ BotStepKey, _ provider.ToolCall) (BotToolOutcome, error) {
+		effects++
+		return BotToolOutcome{Content: "persisted receipt", EffectRef: "once"}, w.Enqueue("fixture", "once", nil)
+	}})
+	attempt, interrupt := context.WithCancel(f.ctx)
+	defer interrupt()
+	guest := codexProbe(func(ctx context.Context, c *acp.Conn, _ botdriver.Prompt) (any, error) {
+		got, err := callCodexMemoryTool(ctx, c, args)
+		if err != nil || got.IsError || got.Content != "persisted receipt" {
+			return nil, errors.New("did not receive stored MCP result")
+		}
+		return botdriver.Result{StopReason: "end_turn"}, nil
+	})
+	registerCodexProbe(t, f, &opt, func(ctx context.Context, in TurnInput, catalog ToolCatalog, executor ToolExecutor) TurnResult {
+		return guest.RunTurn(ctx, in, catalog, loseCodexReceipt{executor, interrupt})
+	})
+	if err := durableBotRun(attempt, opt, f.p.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("did not interrupt after the tool commit: %v", err)
+	}
+	turn := f.latest(f.p.ID)
+	step, err := f.st.BotTurnStep(f.ctx, f.pm.ID, turn.TurnNo, 0)
+	if err != nil || step.State != "committed" || step.EffectRef != "once" || effects != 1 || f.receipt("resume-once").ProcessedAt != 0 {
+		t.Fatalf("interrupted window: effects=%d step=%+v (%v)", effects, step, err)
+	}
+	if err := f.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open(path)
+	if err := f.log.EnableBotChat(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.load()
+	opt.Log = f.log
+	opt.Bot.Drivers[botdriver.DriverCodex] = scriptedTurnDriver(func(ctx context.Context, in TurnInput, catalog ToolCatalog, executor ToolExecutor) TurnResult {
+		if !in.Checkpoint.Resumed || in.Checkpoint.TurnNo != turn.TurnNo || len(in.Inbox) != 1 || in.Inbox[0].ID != "resume-once" {
+			return TurnResult{Err: errors.New("recovery did not use the same Hub claim")}
+		}
+		return guest.RunTurn(ctx, in, catalog, executor)
+	})
+	if !f.next(opt, f.p.ID) || f.latest(f.p.ID).State != "done" || f.next(opt, f.p.ID) || effects != 1 || f.receipt("resume-once").ProcessedAt == 0 {
+		t.Fatalf("reopened Hub did not finish once: turn=%+v, effects=%d", f.latest(f.p.ID), effects)
+	}
+	after, err := f.st.BotTurnStep(f.ctx, f.pm.ID, turn.TurnNo, 0)
+	if err != nil || after.Result != step.Result || after.EffectRef != step.EffectRef {
+		t.Fatalf("recovery changed the ledger receipt: %+v (%v)", after, err)
+	}
+	var intents int
+	if err := f.st.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM effects WHERE kind='fixture' AND key='once'`).Scan(&intents); err != nil || intents != 1 {
+		t.Fatalf("durable effect intents = %d (%v)", intents, err)
+	}
+}
+
+type loseCodexReceipt struct {
+	ToolExecutor
+	interrupt context.CancelFunc
+}
+
+func (e loseCodexReceipt) Execute(ctx context.Context, batch TurnToolBatch) ([]TurnToolResult, error) {
+	if _, err := e.ToolExecutor.Execute(ctx, batch); err != nil {
+		return nil, err
+	}
+	e.interrupt() // the writer committed, but the Guest never gets the result
+	return nil, context.Canceled
+}
+
+func callCodexMemoryTool(ctx context.Context, c *acp.Conn, args string) (botdriver.ToolReply, error) {
+	var out botdriver.ToolReply
+	err := c.Call(ctx, botdriver.MethodTool, botdriver.ToolRequest{Name: "memory_search", Args: json.RawMessage(args)}, &out)
+	return out, err
 }
 
 func claimCodexFixture(t *testing.T, f *botFixture, opt Options) (*Supervisor, botWork) {
