@@ -117,7 +117,7 @@ func (s agentMergeSnapshot) selection() *httpapi.MergeSelection {
 		c.State != autowork.MergeBlocked || c.BlockedCode != "review_required" || s.reason != "needs_review" || s.warning != "" {
 		return nil
 	}
-	out := &httpapi.MergeSelection{CandidateRev: c.Revision}
+	out := &httpapi.MergeSelection{CandidateRev: c.Revision, ApprovalVersion: httpapi.MergeApprovalVersion(c, s.policy)}
 	if c.TargetRef == "" {
 		if c.ManifestDigest == "" {
 			return nil
