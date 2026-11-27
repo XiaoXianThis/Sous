@@ -66,6 +66,7 @@ type UserMessage struct {
 	OnExpire        string            `json:"on_expire,omitempty"`
 	Delivery        string            `json:"delivery,omitempty"`
 	DelegationID    string            `json:"delegation_id,omitempty"`
+	ExpectedTurnNo  int64             `json:"expected_turn_no,omitempty"`
 	NoteIDs         []string          `json:"note_ids,omitempty"`
 }
 
@@ -138,7 +139,10 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 	default:
 		return PostedMessage{}, ErrInvalid
 	}
-	if req.Kind != KindAsk && (req.Wait || req.OnExpire != "" || req.Deadline != 0) ||
+	directControl := req.ExpectedTurnNo > 0
+	if req.ExpectedTurnNo < 0 || directControl && (req.Kind != KindSteer && req.Kind != KindStop || req.DelegationID != "" || req.ReplyToID != "" ||
+		req.Delivery != "" || len(req.AttachmentIDs) != 0 || len(req.NoteIDs) != 0) ||
+		req.Kind != KindAsk && (req.Wait || req.OnExpire != "" || req.Deadline != 0) ||
 		req.Kind != KindSteer && req.Kind != KindStop && req.DelegationID != "" ||
 		req.Delivery != "" && req.Delivery != "queue" && req.Delivery != "piggyback" && req.Delivery != "interrupt" {
 		return PostedMessage{}, ErrInvalid
@@ -172,6 +176,9 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 			return err
 		}
 		if from.Kind == "agent" || strings.HasPrefix(req.To, "agent:") {
+			if directControl {
+				return ErrInvalid
+			}
 			result, err = r.postAgentUser(ctx, w, from, req, hash)
 			return err
 		}
@@ -216,6 +223,30 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 			if _, err := w.ResolveMessage(to.ID, req.ReplyToID); err != nil {
 				return err
 			}
+		}
+		if directControl {
+			if route != RouteDirect || to.ID != from.ID || (to.Kind != "main" && to.Kind != "topic") || !validText(req.Body, maxMessageRunes) {
+				return ErrInvalid
+			}
+			turn, err := w.ActiveBotTurn(to.BotID)
+			if errors.Is(err, store.ErrNotFound) || err == nil && (turn.ConversationID != to.ID || turn.TurnNo != req.ExpectedTurnNo) {
+				return ErrStaleVersion
+			}
+			if err != nil {
+				return err
+			}
+			p.Urgent = true
+			if req.Kind == KindStop {
+				// A stop is a Hub control receipt, not another model instruction.
+				p.Routes = nil
+			}
+			result, err = appendMessage(ctx, w, now, to, actor, event.MessagePayload{Content: req.Body}, p)
+			if err != nil {
+				return err
+			}
+			return appendAt(w, now, event.BotTurnFinished, event.ActorSystem, to.ThreadID, event.BotTurnStatePayload{
+				BotID: turn.BotID, ConversationID: turn.ConversationID, TurnNo: turn.TurnNo, State: "stopped", ReasonCode: "user_control",
+			})
 		}
 		var control *controlUpdate
 		if req.Kind == KindSteer || req.Kind == KindStop {

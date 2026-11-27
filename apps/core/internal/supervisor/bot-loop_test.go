@@ -1064,6 +1064,95 @@ func TestBotRevocationCommittedWhileModelThinkingFencesTool(t *testing.T) {
 	}
 }
 
+func TestBotControlCancelsActiveStream(t *testing.T) {
+	for _, role := range []string{"supervisor", "lead"} {
+		for _, kind := range []botchat.MessageKind{botchat.KindStop, botchat.KindSteer} {
+			t.Run(role+"/"+string(kind), func(t *testing.T) {
+				f := newBotFixture(t)
+				c := f.pm
+				if role == "supervisor" {
+					c = f.sm
+				}
+				f.msg(c, "first", "begin", "chat", "user", false, true, false)
+				entered, cancelled, next := make(chan struct{}), make(chan error, 1), make(chan string, 1)
+				var calls, effects atomic.Int64
+				s := New(f.options(scriptedBot(func(ctx context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+					switch calls.Add(1) {
+					case 1:
+						return botCall("memory_search", `{"query":"before stop"}`), nil
+					case 2:
+						close(entered)
+						<-ctx.Done()
+						emit(provider.Delta{Text: "stale output"})
+						cancelled <- context.Cause(ctx)
+						return botText("stale output"), nil // a late successful response still loses
+					default:
+						select {
+						case next <- requestText(req):
+						default:
+						}
+						return botCall("stay_silent", `{}`), nil
+					}
+				}), scriptedBotTools{call: func(ctx context.Context, w *store.Writer, turn BotTurnContext, key BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
+					effects.Add(1)
+					return BotToolOutcome{Content: "durable result", EffectRef: "effect-1"}, nil
+				}}))
+				events, unsubscribe := f.log.Bus.Subscribe(128)
+				defer unsubscribe()
+				ctx, cancel := context.WithCancel(f.ctx)
+				s.Start(ctx)
+				defer func() { cancel(); s.Wait() }()
+				recvBot(t, entered)
+				turn := f.latest(c.BotID)
+				router := &botchat.Router{Log: f.log, Now: f.now}
+				const instruction = "use the corrected instruction"
+				req := botchat.UserMessage{ClientMessageID: "control", Body: instruction, Kind: kind, ExpectedTurnNo: turn.TurnNo + 1}
+				if _, err := router.PostUser(f.ctx, c.ID, req); !errors.Is(err, botchat.ErrStaleVersion) {
+					t.Fatalf("wrong generation: %v", err)
+				}
+				req.ExpectedTurnNo = turn.TurnNo
+				posted, err := router.PostUser(f.ctx, c.ID, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replay, err := router.PostUser(f.ctx, c.ID, req); err != nil || !replay.Replayed || replay.MessageID != posted.MessageID {
+					t.Fatalf("control replay: %+v %v", replay, err)
+				}
+				if err := recvBot(t, cancelled); !errors.Is(err, errBotStopped) {
+					t.Fatalf("model cancel: %v", err)
+				}
+				if kind == botchat.KindSteer {
+					if r := recvBot(t, next); !strings.Contains(r, instruction) {
+						t.Fatalf("replacement command not in next turn: %s", r)
+					}
+				}
+				deadline := time.Now().Add(4 * time.Second)
+				for s.Active(c.BotID) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if s.Active(c.BotID) || effects.Load() != 1 || f.receipt("first").Receipt.State != "delivered" {
+					t.Fatalf("cancel did not drain, effect replayed or receipt advanced: busy=%v effects=%d", s.Active(c.BotID), effects.Load())
+				}
+				if kind == botchat.KindStop && (calls.Load() != 2 || f.latest(c.BotID).State != "stopped") {
+					t.Fatalf("stop started a replacement or failed to stop: calls=%d", calls.Load())
+				}
+				if kind == botchat.KindSteer && f.receipt(posted.MessageID).Receipt.State != "read" {
+					t.Fatal("replacement command was not processed")
+				}
+				msgs, err := f.st.ConversationMessagesAfter(f.ctx, c.ID, 0, 0)
+				if err != nil || len(msgs) != 2 {
+					t.Fatalf("cancelled model published a reply: %+v %v", msgs, err)
+				}
+				for len(events) > 0 {
+					if ev := <-events; ev.Type == event.BotMessageDelta {
+						t.Fatalf("cancelled model published a draft: %+v", ev)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestBotPauseIdleGatherAndResumeAfterNoModel(t *testing.T) {
 	f := newBotFixture(t)
 	f.msg(f.pm, "pending", "durable while detached", "info", "system", false, true, false)

@@ -322,6 +322,9 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 			}
 			intent.IntentHash = hashAgentJSON(p.Text)
 		} else {
+			if p.Text, err = RenderAgentPrompt(p.Items); err != nil {
+				return err
+			}
 			intent.IntentHash = hashAgentJSON(intent.InputIDs)
 		}
 		p.Intent, err = db.BeginAgentPrompt(intent)

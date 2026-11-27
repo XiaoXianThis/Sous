@@ -222,6 +222,12 @@ func (s *Supervisor) startBots(ctx context.Context) {
 		switch ev.Type {
 		case event.BotMessageCreated, event.BotChanged, event.BotDelegationPut, event.BotTurnRetryRequested, event.SignalReceived, event.SignalTriaged:
 			s.wakeBots()
+		case event.BotTurnFinished:
+			var p event.BotTurnStatePayload
+			if ev.Decode(&p) == nil && p.State == "stopped" {
+				s.cancelBotTurn(p.BotID, p.ConversationID, p.TurnNo)
+				s.wakeBots()
+			}
 		case event.BotMessageReceipt:
 			var p event.BotMessageReceiptPayload
 			if ev.Decode(&p) == nil && p.Receipt.State == "delivered" && strings.HasPrefix(p.Receipt.Recipient, "bot:") {
@@ -270,6 +276,16 @@ func (s *Supervisor) startBots(ctx context.Context) {
 		}
 	}()
 	s.wakeBots()
+}
+
+// Only the committed stop for this exact claim can cancel its model context.
+// A delayed event from a prior turn must not cancel a newly started turn.
+func (s *Supervisor) cancelBotTurn(botID, conversationID string, turnNo int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a := s.active[botID]; a != nil && a.BotConversation == conversationID && a.BotTurnNo == turnNo && a.BotCancel != nil {
+		a.BotCancel(errBotStopped)
+	}
 }
 
 func (s *Supervisor) wakeBots() {
@@ -730,6 +746,7 @@ func (s *Supervisor) checkBotStart(ctx context.Context, w *store.Writer, b botWo
 }
 
 var (
+	errBotStopped   = errors.New("bot turn stopped by committed control")
 	errBotStale     = errors.New("bot turn state or permission changed")
 	errBotDrift     = errors.New("bot tool call changed during replay")
 	errBotUncertain = errors.New("bot tool outcome is uncertain")
@@ -738,6 +755,10 @@ var (
 	// errBotSilent ends a turn that chose stay_silent; it is not a failure.
 	errBotSilent = errors.New("bot turn stayed silent")
 )
+
+func (b botWork) matchesTurn(t store.BotTurn) bool {
+	return t.ConversationID == b.conv.ID && t.TurnNo == b.turn.TurnNo && t.InputSeq == b.turn.InputSeq
+}
 
 // liveBotTurn and the effect check run under the same writer lock as control
 // events. A control committed before this effect prevents it; a control
@@ -756,7 +777,7 @@ func (s *Supervisor) liveBotTurn(ctx context.Context, w *store.Writer, b botWork
 	}
 	if b.turn.TurnNo != 0 {
 		t, err := w.ActiveBotTurn(b.bot.ID)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && (t.ConversationID != b.conv.ID || t.TurnNo != b.turn.TurnNo)) {
+		if errors.Is(err, store.ErrNotFound) || (err == nil && !b.matchesTurn(t)) {
 			return errBotStale
 		}
 		if err != nil {
@@ -807,11 +828,29 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 	ctx = tool.WithTurn(ctx, tool.Turn{ThreadID: b.conv.ThreadID, MainThreadID: mainID, ProjectID: b.bot.ProjectID,
 		TopicID: b.conv.SubjectID, FirstSeq: b.inputs[0].Seq, ReplyTo: b.turn.InputSeq})
 	ctx = sysmap.WithRefs(ctx, sysmap.Refs{ThreadID: b.conv.ThreadID})
+	turnCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	s.mu.Lock()
-	s.active[b.bot.ID] = &activity{ThreadID: b.conv.ThreadID, Topic: b.conv.SubjectID, Since: time.Now()}
+	s.active[b.bot.ID] = &activity{ThreadID: b.conv.ThreadID, Topic: b.conv.SubjectID, Since: time.Now(),
+		BotConversation: b.conv.ID, BotTurnNo: b.turn.TurnNo, BotCancel: cancel}
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.active, b.bot.ID); s.mu.Unlock() }()
-	text, ordinal, err := s.runBotModel(ctx, b)
+	// Close the race where the stop was committed and notified before the
+	// model context registered. After registration the listener owns cancel.
+	active, err := s.opt.Log.Store.ActiveBotTurn(turnCtx, b.bot.ID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && !b.matchesTurn(active) {
+		return true, 0, nil
+	}
+	if errors.Is(context.Cause(turnCtx), errBotStopped) {
+		return true, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	text, ordinal, err := s.runBotModel(turnCtx, b)
+	if errors.Is(context.Cause(turnCtx), errBotStopped) {
+		return true, 0, nil // control already persisted the terminal state; do not replay the claim
+	}
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err() // resume the same turn after shutdown
 	}
@@ -907,6 +946,9 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 		resp, err := s.opt.Provider.Stream(ctx, modelReq, func(d provider.Delta) {
 			streamed = streamed || d.Text != "" || d.Thinking != ""
 		})
+		if ctx.Err() != nil {
+			return "", ordinal, ctx.Err()
+		}
 		if err != nil {
 			if !streamed && !overflow && ordinal == 0 && isOverflow(err) {
 				overflow = true
@@ -929,9 +971,20 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 			// A stream can emit prose before asking for tools; only after
 			// completion do we know this is the final, user-facing answer.
 			text = boundBotReply(text)
-			if strings.TrimSpace(text) != "" && ctx.Err() == nil {
-				s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
-					BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, Text: text}))
+			if strings.TrimSpace(text) != "" {
+				// The commit listener can be delayed; serialize draft publication
+				// against the durable fence, just like tools and final replies.
+				_, _, err := st.Write(ctx, func(w *store.Writer) error {
+					if err := s.liveBotTurn(ctx, w, b); err != nil {
+						return err
+					}
+					s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
+						BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, Text: text}))
+					return nil
+				})
+				if err != nil {
+					return "", ordinal, err
+				}
 			}
 			return text, ordinal, nil
 		}
@@ -1226,7 +1279,7 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 	at := s.opt.Now().UnixMilli()
 	_, err := s.opt.Log.Write(ctx, func(w *store.Writer) error {
 		current, err := w.ActiveBotTurn(b.bot.ID)
-		if errors.Is(err, store.ErrNotFound) || err == nil && (current.ConversationID != b.conv.ID || current.TurnNo != b.turn.TurnNo) {
+		if errors.Is(err, store.ErrNotFound) || err == nil && !b.matchesTurn(current) {
 			return nil // a control transaction already stopped this generation
 		}
 		if err != nil {
