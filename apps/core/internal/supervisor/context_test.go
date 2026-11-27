@@ -73,11 +73,19 @@ func setupSup(t *testing.T, opt Options) (*eventlog.Log, string, *Supervisor) {
 func converse(t *testing.T, log *eventlog.Log, thread string, texts ...string) {
 	t.Helper()
 	for _, text := range texts {
-		before, _ := log.Store.MessagesAfter(context.Background(), thread, 0)
+		before, err := log.Store.MessagesAfter(t.Context(), thread, 0)
+		if err != nil {
+			t.Fatalf("baseline before %q: %v", text, err)
+		}
 		say(t, log, thread, text)
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			msgs, _ := log.Store.MessagesAfter(context.Background(), thread, 0)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			msgs, err := log.Store.MessagesAfter(ctx, thread, 0)
+			cancel()
+			if err != nil {
+				t.Fatalf("read while waiting for reply to %q: %v", text, err)
+			}
 			if len(msgs) >= len(before)+2 {
 				break
 			}
