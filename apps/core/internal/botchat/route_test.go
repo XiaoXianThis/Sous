@@ -30,8 +30,13 @@ type routeFixture struct {
 
 func newRouteFixture(t *testing.T, path string) *routeFixture {
 	t.Helper()
+	return newRouteFixtureAt(t, path, time.Now())
+}
+
+func newRouteFixtureAt(t *testing.T, path string, now time.Time) *routeFixture {
+	t.Helper()
 	f := &routeFixture{t: t, ctx: context.Background()}
-	f.clock.Store(time.Now().UnixMilli())
+	f.clock.Store(now.UnixMilli())
 	f.Router = &Router{Files: attach.Open(filepath.Join(t.TempDir(), "attachments")), Now: func() time.Time { return time.UnixMilli(f.clock.Load()) }}
 	f.open(path)
 	var err error
