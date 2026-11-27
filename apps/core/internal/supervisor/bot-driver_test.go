@@ -232,6 +232,52 @@ func TestBotDriverExecutorOwnsToolLimits(t *testing.T) {
 	}
 }
 
+func TestBotDriverModelAndToolBudgetsAreIndependent(t *testing.T) {
+	for _, modelFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("models-first=%v", modelFirst), func(t *testing.T) {
+			f := newBotFixture(t)
+			f.msg(f.pm, "first", "check separate budgets", "chat", "user", false, true, false)
+			var calls, effects int
+			opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+				calls++
+				return botText("model result"), nil
+			}), scriptedBotTools{call: func(context.Context, *store.Writer, BotTurnContext, BotStepKey, provider.ToolCall) (BotToolOutcome, error) {
+				effects++
+				return BotToolOutcome{Content: "tool result"}, nil
+			}})
+			useTestDriver(t, f, &opt, func(ctx context.Context, _ TurnInput, _ ToolCatalog, tools ToolExecutor) TurnResult {
+				model := func() {
+					for i := range MaxSteps {
+						out := tools.ProxyModel(ctx, "/v1/responses", []byte(`{"input":"model call"}`))
+						if out.Status != 200 {
+							t.Fatalf("model call %d after %d tools: %+v", i+1, effects, out)
+						}
+					}
+				}
+				tool := func() {
+					for i := range MaxSteps {
+						out, err := tools.Execute(ctx, TurnToolBatch{Calls: botCall("memory_search", fmt.Sprintf(`{"query":"call-%d"}`, i)).Message.ToolCalls()})
+						if err != nil || len(out) != 1 || out[0].IsError || out[0].Content != "tool result" {
+							t.Fatalf("tool call %d after %d models: %+v %v", i+1, calls, out, err)
+						}
+					}
+				}
+				if modelFirst {
+					model()
+					tool()
+				} else {
+					tool()
+					model()
+				}
+				return TurnResult{}
+			})
+			if !f.next(opt, f.p.ID) || calls != MaxSteps || effects != MaxSteps || f.receipt("first").ProcessedAt == 0 {
+				t.Fatalf("independent budgets: models=%d tools=%d turn=%+v", calls, effects, f.latest(f.p.ID))
+			}
+		})
+	}
+}
+
 func TestBotDriverUsesOnlyCheckpointedCollaborationSummary(t *testing.T) {
 	summary := store.InboxItem{ID: "anchor", Seq: 10, Ref: "anchor", CollaborationID: "room", Authority: "data", Actor: "system", Intent: "collaboration_queue", Priority: "interrupt", Body: "one coalesced summary", ExpiresAt: 20, Supersedes: "prior", MergeKey: "key"}
 	queue := &CollaborationQueueSnapshot{Total: 4, Pending: []store.InboxItem{{ID: "queued", Summary: "one pending"}}, Expired: []string{"expired"}, Superseded: []string{"old"}, Dropped: []string{"overflow"}}
