@@ -585,18 +585,18 @@ func TestBotNewInputAfterModelFailureIsIndependentOfPreviousBatch(t *testing.T) 
 		if calls == 1 {
 			f.msg(f.pm, "new-input", "new instruction after the wake", "chat", "user", true, true, false)
 		}
-		if calls <= 3 && strings.Contains(requestText(r), "new instruction after the wake") {
+		if calls <= 4 && strings.Contains(requestText(r), "new instruction after the wake") {
 			t.Fatal("automatic turn absorbed an input that arrived after its claim")
 		}
-		if calls > 3 && !strings.Contains(requestText(r), "new instruction after the wake") {
+		if calls > 4 && !strings.Contains(requestText(r), "new instruction after the wake") {
 			t.Fatal("new user turn missed its input")
 		}
 		return provider.Response{}, &provider.APIError{Status: 503, Body: "private upstream error"}
 	}), nil)
-	if !f.next(failed, f.p.ID) || !f.latest(f.p.ID).IsAuto || calls != 3 {
+	if !f.next(failed, f.p.ID) || !f.latest(f.p.ID).IsAuto || calls != 4 {
 		t.Fatalf("auto turn did not use its own retries: %d", calls)
 	}
-	if !f.next(failed, f.p.ID) || f.next(failed, f.p.ID) || calls != 6 {
+	if !f.next(failed, f.p.ID) || f.next(failed, f.p.ID) || calls != 8 {
 		t.Fatalf("user turn did not get its own retries or was reissued as another turn: %d", calls)
 	}
 	if got := f.latest(f.p.ID); got.State != "blocked" || got.Reason != "model_failed" || got.IsAuto {
@@ -1208,7 +1208,7 @@ func (botDelegateFixtureTools) Specs(context.Context, store.Bot, botchat.TurnMod
 func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 	f := newBotFixture(t)
 	f.msg(f.pm, "partial", "delegate two tasks", "chat", "user", false, true, false)
-	var effects int
+	var effects, calls int
 	tools := botDelegateFixtureTools{scriptedBotTools{call: func(_ context.Context, _ *store.Writer, _ BotTurnContext, _ BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
 		if call.Name != "delegate" {
 			t.Fatalf("unexpected tool: %s", call.Name)
@@ -1217,8 +1217,9 @@ func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 		return BotToolOutcome{Content: "first task registered", EffectRef: "first-task"}, nil
 	}}}
 	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		calls++
 		if r.Messages[len(r.Messages)-1].Role == provider.RoleTool {
-			return provider.Response{}, &provider.APIError{Status: 403}
+			return provider.Response{}, &provider.APIError{Status: 502}
 		}
 		return botCall("delegate", fmt.Sprintf(`{"helper":"codex","authorization_id":"partial","brief":"task one","scope":{"objects":[{"type":"project","id":"p"}],"operations":["execute"]},"deadline":%d,"title":"one","acceptance":"check"}`, f.now().Add(time.Minute).UnixMilli())), nil
 	}), tools)
@@ -1244,7 +1245,7 @@ func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 	}); !errors.Is(err, store.ErrBotConflict) {
 		t.Fatalf("retry write after a committed delegate: %v", err)
 	}
-	if f.next(opt, f.p.ID) || effects != 1 {
+	if f.next(opt, f.p.ID) || effects != 1 || calls != 2 {
 		t.Fatalf("partial delegate was reapplied: %d effects", effects)
 	}
 }
@@ -1264,9 +1265,9 @@ func TestBotModelRetryCommitsDelegationOnce(t *testing.T) {
 	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
 		calls++
 		switch calls {
-		case 1:
-			return provider.Response{}, &provider.APIError{Status: 400}
-		case 2:
+		case 1, 2, 3, 4:
+			return provider.Response{}, &provider.APIError{Status: 502}
+		case 5:
 			if !strings.Contains(requestText(r), "delegate one task") {
 				t.Fatal("retry did not receive the original input")
 			}
@@ -1301,7 +1302,7 @@ func TestBotModelRetryCommitsDelegationOnce(t *testing.T) {
 		t.Fatalf("retry did not commit and answer the original message: %+v %+v (%v)", finished, step, err)
 	}
 	retry()
-	if f.next(opt, f.p.ID) || effects != 1 || calls != 3 {
+	if f.next(opt, f.p.ID) || effects != 1 || calls != 6 {
 		t.Fatalf("retry duplicated work: %d effects, %d model calls", effects, calls)
 	}
 }
@@ -1315,8 +1316,6 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 		switch calls {
 		case 1:
 			return provider.Response{}, &provider.APIError{Status: 429}
-		case 2:
-			return provider.Response{}, &provider.APIError{Status: 413}
 		default:
 			return botCall("memory_search", fmt.Sprintf(`{"query":"%d"}`, calls)), nil
 		}

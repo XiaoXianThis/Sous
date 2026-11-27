@@ -287,7 +287,7 @@ func projectBotChat(w *Writer, ev event.Event) error {
 		return projectBotDelegation(w, ev)
 	case event.BotAutoWorkAssigned:
 		return projectBotAutoWork(w, ev)
-	case event.BotTurnStarted, event.BotTurnFinished, event.BotTurnStep, event.BotInboxProcessed:
+	case event.BotTurnStarted, event.BotTurnFinished, event.BotTurnModelRetry, event.BotTurnStep, event.BotInboxProcessed:
 		return projectBotTurn(w, ev)
 	}
 	return fmt.Errorf("unknown bot projection %q", ev.Type)

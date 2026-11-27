@@ -1,7 +1,7 @@
 import { confirmAction } from './ConfirmAction'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../lib/api'
-import { chat, loadThread, markSeen, sendToProject, useChat, useUi, useWb, withMentions } from '../lib/app'
+import { chat, loadThread, markSeen, openSupervisorSettings, sendToProject, useChat, useUi, useWb, withMentions } from '../lib/app'
 import { inThread, isSupervisor, useConversationSeen, type Conversation, type Todo } from '../lib/bot-chat'
 import { botApi, type BotAgent, type BotCandidate, type BotDelivery, type BotMessage as RemoteMessage } from '../lib/bot-api'
 import { defaultDelivery, deliveryModes, runningRecipient, writableAgent } from '../lib/bot-work-view'
@@ -452,7 +452,8 @@ export default function ChatPanel(props: Props) {
           const failure = m?.from === 'user' ? m.model_failure : undefined
           const modelFailure = m && failure ? {
             recipient: `bot:${remote.bot_id}`, turnNo: failure.turn_no, retryable: failure.retryable === true, reason: failure.reason,
-            cause: failure.cause, httpStatus: failure.http_status,
+            cause: failure.cause, httpStatus: failure.http_status, retryAttempt: failure.retry_attempt, retryExhausted: failure.retry_exhausted,
+            onModelSettings: readOnly ? undefined : openSupervisorSettings,
             onRetry: !readOnly && failure.retryable === true ? () => botSession.retryMessage(remote.id, m.id, failure.turn_no) : undefined,
             onTeam: () => { if (!teamOpen) onTeam() },
           } : undefined
@@ -472,6 +473,7 @@ export default function ChatPanel(props: Props) {
               note={m?.note_id ? notes.get(m.note_id) : undefined}
               warnings={warnings} onReply={m ? (text) => sendRemote(text, [], [], undefined, m) : undefined} onPlan={onPlan} onApprove={approve}
               resendRows={m?.receipts.some(r => r.state === 'undelivered' && r.reason === 'stopped') ? resendRows(m) : undefined}
+              onModelSettings={readOnly ? undefined : openSupervisorSettings}
               onRetryRelay={readOnly ? undefined : (relay, turnNo) => botSession.retryMessage(relay.conversation_id, relay.message_id, turnNo)}
               onJump={onJump} supervisorMain={supervisorMain} onResult={onResult} onAccess={onAccess} />}
             {m && warnings.filter((warning) => warning.anchor_message_id === m.id).map((warning) => <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}

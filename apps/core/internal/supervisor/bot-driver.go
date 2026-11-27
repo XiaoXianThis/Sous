@@ -139,6 +139,7 @@ type turnExecutor struct {
 	ordinal, reported     int
 	seen                  map[string]int
 	asked, silent, closed bool
+	retrying              bool
 	failure               error
 	admitted              map[int]bool
 	legacyReply           string // written only by the private builtin adapter
@@ -154,7 +155,7 @@ func (e *turnExecutor) usable(ctx context.Context) error {
 	if e.failure != nil {
 		return e.failure
 	}
-	if e.closed || e.silent {
+	if e.closed || e.silent || e.retrying {
 		return errBotStale
 	}
 	return nil
@@ -199,19 +200,7 @@ func (e *turnExecutor) StreamModel(ctx context.Context, n int, req provider.Requ
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(e.ctx, cancel)()
-	// Recheck at the last Hub boundary; reservation might have preceded a stop.
-	_, _, err = e.s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
-		return e.s.liveBotTurn(ctx, w, e.work)
-	})
-	if err != nil {
-		e.mu.Lock()
-		if e.failure == nil {
-			e.failure = err
-		}
-		e.mu.Unlock()
-		return provider.Response{}, err
-	}
-	return e.s.streamBotModel(ctx, e.work, n, e.s.opt.Provider, req, emit)
+	return e.streamWithModelRetry(ctx, n, req, emit)
 }
 
 func (e *turnExecutor) ProxyModel(ctx context.Context, path string, body []byte) provider.Served {
@@ -225,11 +214,21 @@ func (e *turnExecutor) ProxyModel(ctx context.Context, path string, body []byte)
 		}
 		limits.OnlyFunctionNamespace = "mcp__sous"
 	}
-	out := provider.ServeHTTPBody(ctx, leasedModel{e}, e.s.opt.Model, "", path, body, limits)
+	model := &leasedModel{e: e}
+	out := provider.ServeHTTPBody(ctx, model, e.s.opt.Model, "", path, body, limits)
 	// ServeHTTPBody buffers the full body, including SSE. Never release a late
 	// result to the Guest, even if the stop listener has not delivered cancel.
 	if err := e.proxyFence(ctx); err != nil {
 		return stoppedBotProxy(err)
+	}
+	if model.failure != nil {
+		// ACP may return a generic prompt error or attempt another request.
+		// Preserve the last upstream cause and fence subsequent guest calls.
+		e.mu.Lock()
+		if e.failure == nil {
+			e.failure = model.failure
+		}
+		e.mu.Unlock()
 	}
 	return out
 }
@@ -255,15 +254,20 @@ func (e *turnExecutor) proxyFence(ctx context.Context) error {
 	return err
 }
 
-type leasedModel struct{ e *turnExecutor }
+type leasedModel struct {
+	e       *turnExecutor
+	failure error
+}
 
-func (m leasedModel) Name() string { return m.e.s.opt.Provider.Name() }
-func (m leasedModel) Stream(ctx context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+func (m *leasedModel) Name() string { return m.e.s.opt.Provider.Name() }
+func (m *leasedModel) Stream(ctx context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
 	n, err := m.e.BeginModelCall(ctx)
 	if err != nil {
 		return provider.Response{}, err
 	}
-	return m.e.StreamModel(ctx, n, req, emit)
+	resp, err := m.e.StreamModel(ctx, n, req, emit)
+	m.failure = err
+	return resp, err
 }
 
 func (e *turnExecutor) Execute(ctx context.Context, batch TurnToolBatch) ([]TurnToolResult, error) {

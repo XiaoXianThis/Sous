@@ -590,9 +590,9 @@ export class BotSession {
         if (this.watching.has(id) && (p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
           page?.messages.some((m) => m.model_failure))) {
           if (page?.around) ignore(this.refreshModelFailure(id, page.around))
-          else if (p.state === 'started') ignore(this.latest(id, true))
+          else if (p.state === 'started' || p.state === 'retrying') ignore(this.latest(id, true))
         }
-        if (p.state === 'started') this.state.turns[id] = p.turn_no
+        if (p.state === 'started' || p.state === 'retrying') this.state.turns[id] = p.turn_no
         else if ((this.state.turns[id] ?? 0) <= p.turn_no) {
           delete this.state.turns[id]
           const generation = this.generation
