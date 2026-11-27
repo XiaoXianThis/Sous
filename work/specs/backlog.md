@@ -38,6 +38,7 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 
 - 审批前重启后，负责人会话首次审查该候选却提示「交付需要重新审查」。应区分首次审查和重新审查；界面文案由协调者决定。
 - Codex ACP 2.10.0（`source=sous`）尚未验收 `FreshRecovery`。原 ACP 会话 load 和桌面审批／合并状态恢复通过，不能代替新建 ACP 会话续接的资格验收。
+- Claude Code bot 驱动暂停：已发现的 macOS arm64 安装是 Mach-O，不能在 Linux arm64 Guest 运行。后续只评估两条隔离路径：用户自供可在 Guest 运行的 Linux arm64 ELF，或单独验证隔离的 macOS VM。两条路径均需重新验证 Sous 模型代理、凭据隔离与许可条件；Sous 不下载、不捆绑，不在宿主直接运行。
 
 ## 让主管和负责人学会协调子 agent
 
