@@ -434,6 +434,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		return
 	}
 	var recoveryInput botchat.PostedMessage
+	var beforeRecovery store.AgentRef
 	const recoveryBody = "fixture instruction queued before session loss"
 	if mode == "recover" {
 		wait("initial prompt at the runner", func() bool {
@@ -444,6 +445,11 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		f.call("GET", teamPath, "", 200, &team)
 		if len(team.Items) != 1 || team.Items[0].ConversationID == "" {
 			t.Fatalf("missing original child conversation: %+v", team)
+		}
+		var err error
+		beforeRecovery, err = f.Store.AgentForTask(deadline, team.Items[0].TaskID)
+		if err != nil || beforeRecovery.ACPSessionID != "private-fixture-session" {
+			t.Fatalf("missing original ACP session: %+v (%v)", beforeRecovery, err)
 		}
 		f.call("POST", "/api/v1/conversations/"+team.Items[0].ConversationID+"/messages",
 			`{"client_message_id":"recovery-input","delivery":"queue","body":"`+recoveryBody+`"}`, 202, &recoveryInput)
@@ -532,8 +538,13 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		t.Fatalf("terminal transition skipped the synthetic host fence: %v", err)
 	}
 	if mode == "recover" {
+		afterRecovery, err := f.Store.AgentForTask(f.ctx, beforeRecovery.TaskID)
+		if err != nil || afterRecovery.ID != beforeRecovery.ID || afterRecovery.CopyID != beforeRecovery.CopyID ||
+			afterRecovery.DelegationID != beforeRecovery.DelegationID || afterRecovery.ACPSessionID != "recovered-fixture-session" {
+			t.Fatalf("fresh ACP session changed the task, delegation or copy: %+v (%v)", afterRecovery, err)
+		}
 		var epoch, incarnation, attempts, interruption int64
-		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(a.record,'$.RuntimeEpoch'),json_extract(a.record,'$.SessionIncarnation'),
+		err = f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(a.record,'$.RuntimeEpoch'),json_extract(a.record,'$.SessionIncarnation'),
 		 (SELECT COUNT(*) FROM bot_agent_recoveries r WHERE r.agent_id=a.id),
 		 (SELECT MAX(interruption_seq) FROM bot_agent_recoveries r WHERE r.agent_id=a.id) FROM bot_agent_sessions a WHERE a.id=?`, owner.AgentID).
 			Scan(&epoch, &incarnation, &attempts, &interruption)
@@ -554,7 +565,8 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 		var prompt guestwork.PromptInput
-		if err := frame.Decode(&prompt); err != nil || !strings.Contains(prompt.Text, recoveryInput.MessageID) || !strings.Contains(prompt.Text, recoveryBody) {
+		if err := frame.Decode(&prompt); err != nil || !strings.Contains(prompt.Text, recoveryInput.MessageID) || !strings.Contains(prompt.Text, recoveryBody) ||
+			!strings.Contains(prompt.Text, beforeRecovery.TaskID) || !strings.Contains(prompt.Text, "不重复已完成的副作用") {
 			t.Fatalf("replacement did not receive the authorized child input: %v", err)
 		}
 	}

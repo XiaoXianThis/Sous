@@ -37,6 +37,20 @@ SOUS_TEST_P3_CODEX_WRITE_OFFLINE=1 go test -count=1 -v ./cmd/sous-execution-agen
 SOUS_TEST_WORKSTATION=1 go test -count=1 -v ./internal/localrun -run '^TestLivePrivateAgentIsolation$'
 ```
 
+## Codex 2.10.0 / `sous` 新会话续接
+
+用上面的三个运行时路径运行：
+
+```sh
+SOUS_TEST_P3_CODEX_FRESH=offline go test -count=1 -v ./cmd/sous-execution-agent -run '^TestLiveP3CodexFreshRecovery$'
+```
+
+用生产 Guest 驱动和预装 Codex CLI 0.171.0；先让合成 Responses 模型在私有副本里追加一次 `hello`，确认排空后把该测试 UID 的 Codex 状态移开。用原 ID 执行 `session/load`，真实适配器返回 `load_uncertain`，未调用模型。之后仅在测试里显式新建会话，送同一任务的续接简报；新会话只读取副本。宿主独立核对会话 ID 不同、清单哈希和文件字节未变、原项目未改。离线共 4 个本地 Responses 请求，上游 0。
+
+同任务与委派/副本不变、持久恢复键及单次自动续接由 `TestDesktopAgentAskAndStopE2E/recover_once`、`TestSealRecoveryPromptSQLite` 和 `TestRecoverAgentSecondCrashDoesNotRefreshAttempt` 覆盖。**不登记 `FreshRecovery`**：真实缺失会话目前被归为不确定，不是 `load_unsupported`；生产必须停住，不能因为新会话传输测试通过而回退。
+
+如需验收真实模型能自行遵守简报，在明确授权并提供下表 Codex 环境后，把 `SOUS_TEST_P3_CODEX_FRESH` 改为 `upstream`。只有新会话的验证轮用真实模型；原写入仍是脚本。宿主最多发起 **10 个 HTTP 请求**（含重试），不跟随重定向；模型列表本地回答，测试结尾报告请求数、响应中返回的 input/output/cached token。未配置凭据时不借用其他工作区的账号。
+
 ## 真实适配器：须先获用户授权
 
 优先选择 `codex/sous,claude/sous`，分别对应 Codex ACP **2.10.0** 和 Claude ACP **0.110.1**。`opencode/sous` 也是独立用例。所有适配器的 pin 和来源由 `guestwork.Agents` 展开；没有 pin 的旧适配器不参与。
