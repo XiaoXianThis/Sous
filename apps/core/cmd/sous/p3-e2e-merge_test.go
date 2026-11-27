@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +35,10 @@ const p3MergeStatusQuestion = "README.md 合并了没？"
 const p3ConflictResolution = "If these edits conflict, preserve both intents by writing z to README.md."
 
 type p3MergeScript struct {
-	independent bool
-	verify      string
-	seen        sync.Map
+	independent      bool
+	verify           string
+	seen             sync.Map
+	acceptSameRepair atomic.Bool
 }
 
 func (*p3MergeScript) Name() string { return "p3-merge-script" }
@@ -59,6 +61,9 @@ func (s *p3MergeScript) Stream(_ context.Context, req provider.Request, _ func(p
 				return text(`{"merge":true,"confidence":"high","reason":"combined result"}`)
 			}
 			if strings.Contains(prompt, "\n+ y\n") {
+				if s.acceptSameRepair.Load() {
+					return text(`{"merge":true,"confidence":"high","reason":"scripted second opinion"}`)
+				}
 				return text(`{"merge":false,"confidence":"high","reason":"candidate dropped target-side intent"}`)
 			}
 			return provider.Response{}, fmt.Errorf("repair review is missing the fixture diff")
@@ -192,6 +197,7 @@ func p3MergeRunner(t *testing.T, home, project string) *autowork.Config {
 		write("bytes-"+edit, []byte(after), 0o600)
 		write("checkpoint-"+edit, fmt.Appendf(nil, `{"ManifestDigest":"%x","Paths":["README.md"]}`, sha256.Sum256([]byte(after))), 0o600)
 	}
+	write("verify-project", []byte(project), 0o600)
 	write("merge-runner", []byte(`#!/bin/sh
 set -eu
 command=$1
@@ -199,7 +205,28 @@ case "$command" in
 identify)
   case "$2" in */.git) exec cat repository-identity ;; *) exec cat checkout-identity ;; esac ;;
 agent-protocol) printf '%s\n' '{"version":1}'; exit 0 ;;
-agent-fence) exit 0 ;;
+agent-fence|agent-verify-fence) exit 0 ;;
+agent-verify)
+  shift; task= tree= db=
+  while [ "$#" -gt 1 ]; do
+    case "$1" in
+    --task) task=$2 ;;
+    --workspace-db) db=$2 ;;
+    --expected-tree) tree=$2 ;;
+    esac
+    shift 2
+  done
+  case "$task" in ''|*[!0-9A-Z]*) exit 7 ;; esac
+  policy=$(/usr/bin/sqlite3 -readonly "$db" "SELECT b.perm_version FROM bots b JOIN auto_work a ON a.bot_id=b.id WHERE a.id='$task' AND a.verify='test -s README.md'")
+  [ -n "$policy" ]
+  verify_dir=$(mktemp -d ./merge-verify.XXXXXX)
+  trap 'rm -r "$verify_dir"' EXIT
+  git -C "$(cat verify-project)" show "$tree:README.md" > "$verify_dir/README.md"
+  status=0
+  (cd "$verify_dir" && test -s README.md) || status=$?
+  digest=$(printf '%s' 'test -s README.md' | shasum -a 256 | cut -d ' ' -f1)
+  printf '{"binding":{"tree_oid":"%s","policy_version":%s,"timeout_ms":600000,"command_sha256":"%s"},"exit_code":%s}\n' "$tree" "$policy" "$digest" "$status"
+  exit 0 ;;
 agent-checkpoint) [ -f hold-repair ]; exec cat checkpoint-y ;;
 agent-session) shift ;;
 *) exec ./runner "$@" ;;
@@ -874,6 +901,149 @@ func TestP3E2EMergeConflictFollowupRejectsOneSidedRepair(t *testing.T) {
 	if blocked.Approval != nil || f.merge(old).State != "conflict" || p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != target {
 		t.Fatalf("failed review exposed an approval or changed target: %+v", blocked)
 	}
+}
+
+func TestP3E2EMergeRetryReviewPinsFailureAcrossRestart(t *testing.T) {
+	t.Setenv("SOUS_BOT_AGENTS", "1")
+	t.Setenv("SOUS_BOT_CHAT", "1")
+	home, project := t.TempDir(), botAgentGitFixture(t)
+	t.Setenv("SOUS_HOME", home)
+	script := &p3MergeScript{verify: "test -s README.md"}
+	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: true, BotAgents: true, AutoWork: p3MergeRunner(t, home, project),
+		AgentProbeTimeout: 30 * time.Second,
+		AutoModel: func(identity string) (autowork.Model, bool) {
+			return autowork.Model{ID: "scripted-helper", Identity: identity, Provider: script}, identity != ""
+		},
+		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
+			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "scripted-v1", Provider: script}})
+		}}}
+	deepProfiles(&catalog, script)
+	initial, stop := deepRestartHub(t, home, catalog, func(ctx context.Context, h *hub.Hub) error {
+		if _, err := h.Log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: "project-one", Name: "project-one"})); err != nil {
+			return err
+		}
+		return h.AutoWork.Bind(ctx, "project-one", project)
+	})
+	deepWait(t, "P3 activation", initial.Store.BotAgentsEnabled)
+	f := &p3MergeE2E{botE2EHub: initial, t: t, project: project}
+	original, conflict, target := f.makeConflict()
+	deepFile(t, filepath.Join(home, "one-sided-repair"), "")
+	var follow struct {
+		TaskID string `json:"task_id"`
+	}
+	f.call("POST", "/api/v1/auto-tasks/"+original+"/delivery-action",
+		fmt.Sprintf(`{"action":"resolve_conflict","candidate_rev":%d}`, conflict.CandidateRev), 202, &follow)
+	task := follow.TaskID
+	type failurePin struct {
+		Reason     string                  `json:"reason"`
+		OID        string                  `json:"candidate_oid"`
+		Revision   int64                   `json:"candidate_rev"`
+		Generation int64                   `json:"failure_generation"`
+		Approval   *httpapi.MergeSelection `json:"approval_pin"`
+	}
+	failure := func(previous int64) (pin failurePin) {
+		t.Helper()
+		f.wait("actionable failed review", func() bool {
+			var page struct {
+				Todos []struct {
+					SourceID  string     `json:"source_id"`
+					MergeTodo failurePin `json:"merge_todo"`
+				}
+			}
+			f.call("GET", "/api/v1/todos?kind=blocked_change", "", 200, &page)
+			for _, todo := range page.Todos {
+				if todo.SourceID == task && todo.MergeTodo.Reason == "review_failed" && todo.MergeTodo.Generation > previous {
+					pin = todo.MergeTodo
+					return true
+				}
+			}
+			return false
+		})
+		if m := f.merge(task); m == nil || m.State != "blocked" || m.Approval != nil || pin.Approval != nil ||
+			pin.OID == "" || pin.Revision != m.CandidateRev || p3MergeGit(t, project, "rev-parse", "refs/heads/main") != target {
+			t.Fatalf("failed review exposed approval or changed target: merge=%+v pin=%+v", m, pin)
+		}
+		return pin
+	}
+	retry := func(id string, pin failurePin, status int) int64 {
+		t.Helper()
+		body := fmt.Sprintf(`{"action":"retry_review","candidate_rev":%d,"candidate_oid":%q,"failure_generation":%d}`, pin.Revision, pin.OID, pin.Generation)
+		var out struct {
+			Seq   int64
+			Error struct{ Code string }
+		}
+		f.call("POST", "/api/v1/auto-tasks/"+id+"/delivery-action", body, status, &out)
+		if status == 409 && out.Error.Code != "stale_version" || status == 202 && out.Seq <= pin.Generation {
+			t.Fatalf("unexpected retry response: %+v", out)
+		}
+		return out.Seq
+	}
+	first := failure(0)
+	invalid := first
+	invalid.OID = strings.Repeat("0", len(first.OID))
+	retry(task, invalid, 409)
+	invalid = first
+	invalid.Revision++
+	retry(task, invalid, 409)
+	invalid = first
+	invalid.Generation--
+	retry(task, invalid, 409)
+	conflictPin := failurePin{Revision: conflict.CandidateRev}
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(record,'$.CandidateOID'),json_extract(record,'$.Version')
+ FROM bot_merge_entries WHERE task_id=? AND candidate_rev=?`, original, conflictPin.Revision).Scan(&conflictPin.OID, &conflictPin.Generation); err != nil {
+		t.Fatal(err)
+	}
+	retry(original, conflictPin, 409)
+	before, err := f.Store.AgentForTask(f.ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRetry := retry(task, first, 202)
+	retry(task, first, 409)
+	second := failure(first.Generation)
+	if second.Revision != first.Revision || second.OID != first.OID {
+		t.Fatalf("retry changed the candidate: %+v -> %+v", first, second)
+	}
+	stop()
+	resumed, _ := deepRestartHub(t, home, catalog, nil)
+	deepWait(t, "P3 reactivation", resumed.Store.BotAgentsEnabled)
+	f.botE2EHub = resumed
+	if got := failure(first.Generation); got != second {
+		t.Fatalf("restart changed failure pin: %+v -> %+v", second, got)
+	}
+	retry(task, first, 409)
+	script.acceptSameRepair.Store(true)
+	secondRetry := retry(task, second, 202)
+	retry(task, second, 409)
+	fresh := f.approval(task)
+	if fresh.CandidateRev != first.Revision || fresh.CandidateOID != first.OID || fresh.TargetOID != target ||
+		p3MergeGit(t, project, "rev-parse", "refs/heads/main") != target {
+		t.Fatalf("retry did not wait with the same candidate and target: %+v", fresh)
+	}
+	if after, err := f.Store.AgentForTask(f.ctx, task); err != nil || after != before {
+		t.Fatalf("review retry relaunched or changed the development session: before=%+v after=%+v err=%v", before, after, err)
+	}
+	for _, window := range [][2]int64{{firstRetry, secondRetry}, {secondRetry, 1 << 62}} {
+		var checks int
+		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM events s JOIN events r
+	 ON r.task_id=s.task_id AND json_extract(r.payload,'$.start_seq')=s.seq AND r.type=?
+	 WHERE s.task_id=? AND s.type=? AND json_extract(s.payload,'$.Version')>? AND s.seq<?`, event.BotAgentVerificationFinished,
+			task, event.BotAgentVerificationStarted, window[0], window[1]).Scan(&checks); err != nil || checks != 1 {
+			t.Fatalf("retry %d did not run exactly one fresh acceptance verification: count=%d err=%v", window[0], checks, err)
+		}
+	}
+	var accepted, removals, approvals, applyIntents int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT
+	 (SELECT count(*) FROM events WHERE task_id=? AND type=? AND json_extract(payload,'$.action')='retry_review'),
+	 (SELECT count(*) FROM events WHERE type=? AND json_extract(payload,'$.source_id')=? AND json_extract(payload,'$.action')='remove'),
+	 (SELECT count(*) FROM bot_merge_approvals WHERE task_id=?),
+	 (SELECT count(*) FROM events WHERE task_id=? AND json_extract(payload,'$.value.State')='apply_intended')`,
+		task, event.BotAgentDeliveryAction, event.BotTodoChanged, task, task, task).Scan(&accepted, &removals, &approvals, &applyIntents); err != nil ||
+		accepted != 2 || removals != 2 || approvals != 0 || applyIntents != 0 {
+		t.Fatalf("unexpected retry journal: retries=%d removals=%d approvals=%d apply_intents=%d err=%v", accepted, removals, approvals, applyIntents, err)
+	}
+	f.approve(task, fresh)
+	f.merged(task, fresh.CandidateTreeOID)
 }
 
 func TestP3E2EMergeConflictFollowupResumesAfterRestart(t *testing.T) {

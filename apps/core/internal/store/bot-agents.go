@@ -298,6 +298,7 @@ type MergeCandidate struct {
 	Dependencies        []MergeDependency
 	State               string
 	BlockedCode         string `json:",omitempty"` // Trusted queue code, only while blocked.
+	RetryReviewAfter    int64  `json:",omitempty"` // Require independent sign-off and fresh acceptance after owner retry.
 	ManualReviewAfter   int64  `json:",omitempty"` // Owner requeue invalidates earlier intents and requires manual approval.
 	Version             int64
 }

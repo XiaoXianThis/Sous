@@ -10,11 +10,12 @@ import (
 )
 
 type deliveryAction struct {
-	Action   string `json:"action"`
-	Revision int64  `json:"candidate_rev"`
-	Version  int64  `json:"candidate_version"`
-	Followup string `json:"followup_task_id,omitempty"`
-	Target   string `json:"handoff_target_oid,omitempty"`
+	CandidateOID string `json:"candidate_oid,omitempty"`
+	Action       string `json:"action"`
+	Revision     int64  `json:"candidate_rev"`
+	Version      int64  `json:"candidate_version"`
+	Followup     string `json:"followup_task_id,omitempty"`
+	Target       string `json:"handoff_target_oid,omitempty"`
 }
 
 type ConflictFollowup struct {
@@ -74,10 +75,19 @@ func (w *Writer) ApplyDeliveryAction(taskID, action string, revision int64) (int
 	if err != nil {
 		return 0, err
 	}
-	if revision != c.Revision {
+	if revision != c.Revision || action == "retry_review" {
 		return 0, ErrBotConflict
 	}
 	ev := event.New(event.BotAgentDeliveryAction, event.ActorUser, "", deliveryAction{Action: action, Revision: revision, Version: c.Version})
+	ev.TaskID = taskID
+	written, err := w.Append(ev)
+	return written.Seq, err
+}
+
+// RetryDeliveryReview uses the generation the owner actually saw, not the
+// latest version at request time. Reusing an old pin cannot consume a new failure.
+func (w *Writer) RetryDeliveryReview(taskID string, revision int64, oid string, generation int64) (int64, error) {
+	ev := event.New(event.BotAgentDeliveryAction, event.ActorUser, "", deliveryAction{Action: "retry_review", Revision: revision, Version: generation, CandidateOID: oid})
 	ev.TaskID = taskID
 	written, err := w.Append(ev)
 	return written.Seq, err
@@ -107,6 +117,9 @@ func (w *Writer) supersedeResolvedConflicts(merged MergeCandidate) error {
 
 func projectDeliveryAction(w *Writer, ev event.Event, a deliveryAction) error {
 	c, err := w.MergeCandidate(ev.TaskID, a.Revision)
+	if a.Action == "retry_review" && errors.Is(err, ErrNotFound) {
+		return ErrBotConflict
+	}
 	if err != nil || c.Version != a.Version || !agentOneOf(c.State, "blocked", "conflict") || c.RuntimeEpoch <= 0 {
 		return errOrConflict(err)
 	}
@@ -125,6 +138,9 @@ func projectDeliveryAction(w *Writer, ev event.Event, a deliveryAction) error {
 	}
 	todo := MergeTodoFromNotice(flags)
 	if todo == nil || todo.TaskID != c.TaskID || todo.Revision != c.Revision {
+		return ErrBotConflict
+	}
+	if a.CandidateOID != "" && a.Action != "retry_review" {
 		return ErrBotConflict
 	}
 	if (a.Followup != "" || a.Target != "") && a.Action != "resolve_conflict" || a.Target != "" && !agentKey(a.Target) {
@@ -149,9 +165,17 @@ func projectDeliveryAction(w *Writer, ev event.Event, a deliveryAction) error {
 		return w.closeMergeTodo(ev, c.TaskID, owner.BotID)
 	case "discard":
 		c.State = "rejected"
-	case "requeue":
-		if c.State != "blocked" || c.BlockedCode != "target_moved" || todo.Reason != "ref_moved" ||
-			!strings.HasPrefix(c.TargetRef, "refs/heads/") || c.ReadySeq == 0 {
+	case "requeue", "retry_review":
+		if c.State != "blocked" || !strings.HasPrefix(c.TargetRef, "refs/heads/") || c.ReadySeq == 0 {
+			return ErrBotConflict
+		}
+		if a.Action == "retry_review" {
+			if !retryableReviewCandidate(c) || todo.Reason != "review_failed" ||
+				todo.CandidateOID != c.CandidateOID || a.CandidateOID != c.CandidateOID || todo.FailureGeneration != a.Version {
+				return ErrBotConflict
+			}
+			c.RetryReviewAfter = ev.Seq
+		} else if c.BlockedCode != "target_moved" || todo.Reason != "ref_moved" {
 			return ErrBotConflict
 		}
 		copy, err := w.CopyLease(c.CopyID)

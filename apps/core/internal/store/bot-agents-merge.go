@@ -79,7 +79,11 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		return err
 	}
 	if c.ManualReviewAfter != old.ManualReviewAfter && (ev.Type != event.BotAgentDeliveryAction || c.ManualReviewAfter != ev.Seq ||
-		old.State != "blocked" || old.BlockedCode != "target_moved" || c.State != "queued") {
+		old.State != "blocked" || !agentOneOf(old.BlockedCode, "target_moved", "review_failed") || c.State != "queued") {
+		return ErrBotConflict
+	}
+	if c.RetryReviewAfter != old.RetryReviewAfter && (ev.Type != event.BotAgentDeliveryAction ||
+		c.RetryReviewAfter != ev.Seq || c.ManualReviewAfter != ev.Seq || !retryableReviewCandidate(old) || c.State != "queued") {
 		return ErrBotConflict
 	}
 	if old.Version == 0 {
@@ -125,6 +129,23 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 	}
 	if err := w.checkMergeDependencies(c); err != nil {
 		return err
+	}
+	if c.State == "blocked" && c.BlockedCode == "review_failed" && c.ReviewSeq != 0 &&
+		(old.State != c.State || old.BlockedCode != c.BlockedCode || c.ReviewSeq != old.ReviewSeq) {
+		// The actionable failure must come from an actual independent verdict
+		// on this candidate during this reviewing generation, not an error
+		// in preflight, verification, authorization, or receipt persistence.
+		var failed bool
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE seq=? AND seq>? AND task_id=? AND type=? AND actor=?
+ AND json_extract(payload,'$.candidate.ProjectID')=? AND json_extract(payload,'$.candidate.TaskID')=?
+ AND json_extract(payload,'$.candidate.Revision')=? AND json_extract(payload,'$.candidate.TargetRef')=?
+ AND json_extract(payload,'$.candidate.CandidateOID')=? AND json_extract(payload,'$.candidate.ManifestDigest')=?
+ AND json_extract(payload,'$.hard_gate_ok')=1 AND json_extract(payload,'$.verified')=1
+ AND json_extract(payload,'$.require_independent')=1 AND json_extract(payload,'$.independent_ok')=0)`,
+			c.ReviewSeq, old.Version, c.TaskID, event.TaskReviewed, event.ActorSupervisor,
+			c.ProjectID, c.TaskID, c.Revision, c.TargetRef, c.CandidateOID, c.ManifestDigest).Scan(&failed); err != nil || !failed || old.State != "reviewing" {
+			return errOrConflict(err)
+		}
 	}
 	if c.State == "apply_intended" {
 		if c.ManualReviewAfter > 0 {

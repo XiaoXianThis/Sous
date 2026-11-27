@@ -683,7 +683,14 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
 	}
 	if review.RequireIndependent && !review.IndependentOK {
-		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_failed", prep.Paths)
+		// Only a current Git candidate with a completed hard gate and
+		// acceptance can offer the owner another independent review.
+		reason := ""
+		if strings.HasPrefix(e.TargetRef, "refs/heads/") {
+			reason = "review_failed"
+			e.ReviewSeq = review.Seq
+		}
+		return q.blockWithReason(ctx, e, MergeReviewing, MergeBlocked, "review_failed", reason, prep.Paths)
 	}
 	if manual && e.TargetRef != "" && e.ManualApprovalTargetOID != "" && e.ManualApprovalTargetOID != prep.TargetOID {
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "target_moved", prep.Paths)

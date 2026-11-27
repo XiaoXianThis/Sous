@@ -418,15 +418,29 @@ func (s *Server) postDeliveryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Action   string `json:"action"`
-		Revision int64  `json:"candidate_rev"`
+		Action            string          `json:"action"`
+		Revision          int64           `json:"candidate_rev"`
+		CandidateOID      json.RawMessage `json:"candidate_oid"`
+		FailureGeneration json.RawMessage `json:"failure_generation"`
 	}
 	if err := decodeBotRequest(r, &body); err != nil || body.Revision <= 0 {
 		botError(w, botchat.ErrInvalid)
 		return
 	}
+	var candidateOID string
+	var failureGeneration int64
 	switch body.Action {
+	case "retry_review":
+		if json.Unmarshal(body.CandidateOID, &candidateOID) != nil || !oid(candidateOID) ||
+			json.Unmarshal(body.FailureGeneration, &failureGeneration) != nil || failureGeneration <= 0 {
+			botError(w, botchat.ErrInvalid)
+			return
+		}
 	case "discard", "requeue", "resolve_conflict":
+		if body.CandidateOID != nil || body.FailureGeneration != nil {
+			botError(w, botchat.ErrInvalid)
+			return
+		}
 	default:
 		botError(w, botchat.ErrInvalid)
 		return
@@ -442,6 +456,10 @@ func (s *Server) postDeliveryAction(w http.ResponseWriter, r *http.Request) {
 				return botchat.ErrUnsupportedPhase
 			}
 			out.Seq, out.TaskID, err = s.BotAgents.Conflict.ResolveConflict(ctx, w, taskID, body.Revision)
+			return err
+		}
+		if body.Action == "retry_review" {
+			out.Seq, err = w.RetryDeliveryReview(taskID, body.Revision, candidateOID, failureGeneration)
 			return err
 		}
 		out.Seq, err = w.ApplyDeliveryAction(taskID, body.Action, body.Revision)
