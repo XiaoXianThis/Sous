@@ -137,6 +137,44 @@ func TestBotDriverCheckpointOrderingAndTrailingText(t *testing.T) {
 	}
 }
 
+func TestBotDriverStopFencesLeasedProxyAndDiscardedResult(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "first", "start model", "chat", "user", false, true, false)
+	entered := make(chan struct{})
+	stopped := make(chan int, 1)
+	opt := f.options(scriptedBot(func(ctx context.Context, _ provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		close(entered)
+		<-ctx.Done()
+		return botText("late upstream result"), nil
+	}), scriptedBotTools{})
+	useTestDriver(t, f, &opt, func(ctx context.Context, _ TurnInput, _ ToolCatalog, tools ToolExecutor) TurnResult {
+		response := tools.ProxyModel(ctx, "/v1/chat/completions", []byte(`{"model":"test","messages":[{"role":"user","content":"answer"}]}`))
+		stopped <- response.Status
+		return TurnResult{TailText: "late driver result"}
+	})
+	s := New(opt)
+	ctx, cancel := context.WithCancel(f.ctx)
+	s.Start(ctx)
+	defer func() { cancel(); s.Wait() }()
+	recvBot(t, entered)
+	turn := f.latest(f.p.ID)
+	router := &botchat.Router{Log: f.log, Now: f.now}
+	if _, err := router.PostUser(f.ctx, f.pm.ID, botchat.UserMessage{
+		ClientMessageID: "stop", Body: "stop now", Kind: botchat.KindStop, ExpectedTurnNo: turn.TurnNo,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status := recvBot(t, stopped); status != 409 {
+		t.Fatalf("late upstream response escaped proxy fence: HTTP %d", status)
+	}
+	cancel()
+	s.Wait()
+	msgs, err := f.st.ConversationMessagesAfter(f.ctx, f.pm.ID, 0, 0)
+	if err != nil || len(msgs) != 2 || f.latest(f.p.ID).State != "stopped" || f.receipt("first").ProcessedAt != 0 {
+		t.Fatalf("cancellation published or completed stale input: %+v %v", msgs, err)
+	}
+}
+
 type askContractTools struct{ scriptedBotTools }
 
 func (a askContractTools) Specs(ctx context.Context, b store.Bot, mode botchat.TurnMode) ([]provider.ToolSpec, error) {
