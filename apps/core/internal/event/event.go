@@ -263,4 +263,10 @@ type UsagePayload struct {
 	InputTokens  int    `json:"input_tokens"`
 	OutputTokens int    `json:"output_tokens"`
 	CachedTokens int    `json:"cached_tokens"`
+
+	// Bot requests include their Hub-owned turn and 1-based request number.
+	BotID          string `json:"bot_id,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	TurnNo         int64  `json:"turn_no,omitempty"`
+	RequestNo      int    `json:"request_no,omitempty"`
 }

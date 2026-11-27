@@ -943,7 +943,7 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 		if b.bot.Kind == string(botchat.RoleLead) {
 			modelReq = modelReq.WithNonStrictResponsesTool("delegate")
 		}
-		resp, err := s.opt.Provider.Stream(ctx, modelReq, func(d provider.Delta) {
+		resp, err := s.streamBotModel(ctx, b, n, s.opt.Provider, modelReq, func(d provider.Delta) {
 			streamed = streamed || d.Text != "" || d.Thinking != ""
 		})
 		if ctx.Err() != nil {
@@ -965,7 +965,6 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 			return "", ordinal, &botModelError{cause: err, attempts: n + 1}
 		}
 		retry = 0
-		s.record(b.conv.ThreadID, b.bot.Kind, provider.ModelOf(resp, s.opt.Model), s.opt.Provider, resp)
 		calls, text := resp.Message.ToolCalls(), resp.Message.PlainText()
 		if len(calls) == 0 {
 			// A stream can emit prose before asking for tools; only after
@@ -1083,9 +1082,7 @@ func (s *Supervisor) meterBotCall(ctx context.Context, b botWork, n int) error {
 		if err := s.liveBotTurn(ctx, w, b); err != nil {
 			return err
 		}
-		_, err := w.Append(botEvent(event.BotTurnStep, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotTurnStepPayload{
-			ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, Ordinal: store.BotModelOrdinal + n, Tool: "@model", ArgsHash: b.snapshot.RequestHash, State: "committed"}))
-		return err
+		return s.appendBotModelCall(w, b, n)
 	})
 	return err
 }
