@@ -42,6 +42,12 @@ export interface HelperTask {
   updated_at: number
 }
 
+export interface ReviewRetryPin {
+  candidate_rev: number
+  candidate_oid: string
+  failure_generation: number
+}
+
 export type DeliveryAction = 'resolve_conflict' | 'requeue' | 'discard'
 
 export type HelperAction = 'confirm' | 'cancel' | 'merge' | 'discard' | 'undo'
@@ -144,6 +150,8 @@ export const helperApi = {
   act: (id: string, action: HelperAction) => request<{ task: HelperTask }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/${action}`, {}),
   deliveryAction: (id: string, action: DeliveryAction, candidate_rev: number) =>
     request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action, candidate_rev }),
+  retryReview: (id: string, { candidate_rev, candidate_oid, failure_generation }: ReviewRetryPin) =>
+    request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action: 'retry_review', candidate_rev, candidate_oid, failure_generation }),
   approveMerge: (id: string, approval: MergeSelection) =>
     request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }

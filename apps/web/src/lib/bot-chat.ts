@@ -89,7 +89,7 @@ export function botTodos(todos: BotTodo[], all: Conversation[]): Todo[] {
     const [group, icon] = todoKinds[remote.kind]
     const code = remote.kind === 'blocked_work' ? remote.reason_code : undefined
     const reason = code ? blockedWorkReasons.get(code) : undefined
-    const title = remote.title?.trim() ? remote.title : remote.kind === 'blocked_work' ? reason ?? '需要处理' : ''
+    const title = remote.merge_todo?.reason === 'review_failed' ? '独立审查未通过' : remote.title?.trim() ? remote.title : remote.kind === 'blocked_work' ? reason ?? '需要处理' : ''
     const tip = remote.kind === 'blocked_work' && !retryInstallLabel(remote) ? reason ?? (code ? `需要处理（${code}）` : '需要处理') : undefined
     return { id: remote.id, title, tip, at: remote.created_at, project: all.find((c) => c.remote?.bot_id === remote.bot_id)?.id ?? '', group, icon, remote }
   })

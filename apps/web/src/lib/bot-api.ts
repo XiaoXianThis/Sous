@@ -1,7 +1,7 @@
 // Public Bot chat transport; see docs/api/core-bot-chat.md.
 import { request } from './api'
 import type { Attachment, Memory } from './types'
-import type { HelperState, MergeSelection } from './helper-tasks'
+import type { HelperState, MergeSelection, ReviewRetryPin } from './helper-tasks'
 
 export interface Bot {
   id: string
@@ -219,7 +219,7 @@ export interface BotTeamState {
 
 export type BotExpiredOutcome = 'reminded' | 'closed'
 export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'blocked_work' | 'access'
-export interface BotMergeTodo {
+export interface BotMergeTodo extends Partial<ReviewRetryPin> {
   task_id: string
   revision: number
   reason?: string

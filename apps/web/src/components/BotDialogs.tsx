@@ -21,6 +21,7 @@ import PlanDoc from './PlanDoc'
 import { topicsApi, touchesTopics } from '../lib/topics-plans'
 import ProjectTopics from './ProjectTopics'
 import { Dialog, DialogContent, DialogTitle, useDialogDismiss } from './ui/dialog'
+import RetryReviewAction, { useReviewRetryRequested } from './RetryReviewAction'
 import { SheetPageContext } from './Sheet'
 
 export function BotDialog({ icon, title, size, tabs, children, foot, onClose }: {
@@ -290,7 +291,18 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
   const [initiallyP3] = useState(() => !!task.merge)
   const p3 = initiallyP3 || !!task.merge || mergeFeedback.kind !== 'idle' || missingProjection
   const merge = missingProjection ? undefined : task.merge
-  const approval = merge?.approval
+  const failedReview = bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' &&
+    todo.merge_todo?.task_id === task.id && todo.merge_todo.reason === 'review_failed')?.merge_todo
+  const reviewFailed = !!failedReview || merge?.blocked_code === 'review_failed'
+  const reviewRetryRequested = useReviewRetryRequested(task.id)
+  const approvalTodo = reviewRetryRequested ? bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' &&
+    todo.merge_todo?.task_id === task.id && todo.merge_todo.reason === 'needs_review' && todo.merge_todo.approval)?.merge_todo : undefined
+  const returnedApproval = approvalTodo?.approval_pin
+  const sameApproval = returnedApproval && merge?.approval &&
+    (['candidate_rev', 'candidate_oid', 'candidate_tree_oid', 'target_oid', 'manifest_digest'] as const)
+      .every(key => returnedApproval[key] === merge.approval?.[key])
+  const approval = reviewFailed || reviewRetryRequested && !sameApproval ? undefined : merge?.approval
+  const waitingForReview = reviewRetryRequested && !reviewFailed && (merge?.state === 'queued' || merge?.state === 'reviewing')
   const pin = approval && JSON.stringify(approval, Object.keys(approval).sort())
   const previewRevision = `${task.updated_at}:${task.merge?.candidate_rev ?? ''}:${pin ?? ''}`
   const { work } = useAutoWork(task.id, true, previewRevision)
@@ -367,10 +379,11 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
       <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
       <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
     </div>}
-    foot={p3 ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{mergeStatus}</small>
+    foot={p3 || reviewFailed ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{reviewFailed ? '独立审查未通过' : waitingForReview ? '等待审查' : mergeStatus}</small>
+      {failedReview && <div className="flex flex-wrap gap-1 justify-end"><RetryReviewAction candidate={failedReview} disabled={busy} /></div>}
       {(canApprove || queued) && <div className="flex shrink-0 gap-1 justify-end">
         {canApprove && <button type="button" className="bc-btn" disabled={busy} onClick={onClose}>稍后</button>}
-        <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : '合并'}</button>
+        <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : reviewRetryRequested ? '确认合并' : '合并'}</button>
       </div>}
     </> : <><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
       {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('撤销合并？', '撤销后项目里的文件会恢复成合并前的样子。', '撤销合并', () => actOnHelper(task.id, 'undo'))}>撤销合并</button>}
