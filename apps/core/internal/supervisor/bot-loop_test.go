@@ -1347,9 +1347,11 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 func TestBotToolExecutorRejectsCall51(t *testing.T) {
 	// The limit must be enforced before a writer or adapter is touched, not
 	// by model providers or by checking only the number of model responses.
-	s := new(Supervisor)
-	_, err := s.runBotTool(context.Background(), botWork{}, 50, provider.ToolCall{}, "", 0, false, false, 1)
-	if !errors.Is(err, errBotLimit) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	e := &turnExecutor{s: &Supervisor{active: map[string]*activity{"": {}}}, ctx: ctx, cancel: cancel, ordinal: MaxSteps}
+	_, err := e.Execute(ctx, TurnToolBatch{Calls: []provider.ToolCall{{}}})
+	if !errors.Is(err, errBotToolBudget) {
 		t.Fatalf("call 51 got %v", err)
 	}
 }
