@@ -28,7 +28,7 @@ export const kvQueries = (sqlite, sql) => ({
 export async function runKVProject(h) {
   const { sqlite, git, env, project, peerProject, poll, rowBy, todoRail, openDialog,
     openConversation, sendChat, configureModel, openProject, literal: q, findHandoff, findLeadReply,
-    latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage, model, report } = h
+    latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage, model, report, chatEvidence } = h
   const long = 240_000
   const steps = report.steps.kv = {}
   const failedChecks = []
@@ -146,7 +146,7 @@ export async function runKVProject(h) {
     model.hold('retry-second')
     const { req, row } = await request('retry-recover', { failures: 2 })
     try {
-      await record('06-auto-retrying', row.getByText(/模型暂时没响应，正在重试/u))
+      await record('06-auto-retrying', row.getByText('模型暂时没响应，正在重试（2/3）', { exact: true }))
       assert.equal(await row.getByRole('button', exact('重试')).count(), 0)
     } finally { model.resume('retry-second') }
     const answer = '重试后已处理同一条 KV 消息。'
@@ -155,15 +155,52 @@ export async function runKVProject(h) {
     assert.equal(count('messages', `content=${q(answer)}`), 1)
     assert.equal(await page().getByText(answer, { exact: true }).count(), 1)
     assert.equal(model.retryRequests(), 3)
-    assert.equal(await row.locator('.bc-model-failure').count(), 0)
+    await row.locator('.bc-model-failure').waitFor({ state: 'detached' })
+    const sameTurn = chatEvidence(sqlite, req.id).filter(row => row.turn_no !== null)
+    assert.equal(sameTurn.length, 1)
+    assert.equal(sameTurn[0].turn_state, 'done')
+    assert.equal(sameTurn[0].model_attempts, 3)
+    assert.equal(sameTurn[0].tool_steps, 0)
     step.recovered = req.id
 
     stage('only after exhaustion does the original receipt have a manual retry')
     const exhausted = await request('retry-exhaustion', { failures: Infinity })
-    await record('06-retry-exhausted', exhausted.row.getByRole('button', exact('重试')))
-    assert.equal(await exhausted.row.getByRole('button', exact('重试')).count(), 1)
-    assert(model.retryRequests() > 1)
+    await exhausted.row.getByText('未回复 · 模型调用失败', { exact: true }).waitFor()
+    const retry = exhausted.row.getByRole('button', exact('重试'))
+    await record('06-retry-exhausted', retry)
+    assert.equal(await retry.count(), 1)
+    assert.equal(model.retryRequests(), 3)
+    const [failure] = chatEvidence(sqlite, exhausted.req.id).filter(row => row.turn_no !== null)
+    assert.equal(failure.turn_state, 'blocked')
+    const retryPath = id => `/api/v1/conversations/${lead.id}/messages/${id}/retry`
+    const path = retryPath(exhausted.req.id)
+    model.phase('retry', { case: 'retry-exhaustion' })
+    const [accepted] = await Promise.all([
+      page().waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST'),
+      retry.click(),
+    ])
+    assert.deepEqual(accepted.request().postDataJSON(), { turn_no: failure.turn_no })
+    assert.equal(accepted.status(), 202)
+    assert.equal(await h.post(path, { turn_no: failure.turn_no }), 202)
+    await find('exactly one successor consumes manual retry', () => {
+      const turns = chatEvidence(sqlite, exhausted.req.id).filter(row => row.turn_no !== null)
+      assert(turns.length <= 2, 'Duplicate retry started a second successor')
+      return turns.length === 2 && turns[1].turn_state === 'done'
+    })
+    assert.equal(model.retryRequests(), 1)
     step.exhausted = exhausted.req.id
+
+    stage('credentials and exhausted provider quota reject without retry')
+    for (const [cause, expectedHttp] of [['auth', 401], ['quota', 429]]) {
+      const denied = await request(`retry-${cause}`, { failures: Infinity, rejection: cause })
+      await denied.row.getByText('未回复 · 模型拒绝了请求', { exact: true }).waitFor()
+      await record(`06-retry-${cause}`, denied.row.getByRole('button', exact('打开模型设置')))
+      assert.equal(await denied.row.getByRole('button', exact('重试')).count(), 0)
+      const [failure] = chatEvidence(sqlite, denied.req.id).filter(row => row.turn_no !== null)
+      assert.equal(failure.http_status, expectedHttp)
+      assert.equal(await h.post(retryPath(denied.req.id), { turn_no: failure.turn_no }), 409)
+      assert.equal(model.retryRequests(), 1)
+    }
 
     stage('after a real send effect, model failure cannot replay automatically')
     const effect = 'KV 已提交一次可见告知。'

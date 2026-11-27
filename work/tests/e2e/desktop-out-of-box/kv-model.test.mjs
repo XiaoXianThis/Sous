@@ -70,6 +70,17 @@ test('fixture only injects opted-in transient failures, then succeeds', async t 
   assert.equal(model.counts().unexpected_requests, 0)
 })
 
+test('auth and provider-quota failures carry only their structured fixture codes', async t => {
+  const { model, response } = await wire(t, {})
+  for (const [rejection, status, code] of [['auth', 401, 'invalid_api_key'], ['quota', 429, 'insufficient_quota']]) {
+    model.phase('retry', { failures: Infinity, rejection })
+    const result = await response(['stay_silent'], line('retry'))
+    assert.equal(result.status, status)
+    assert.equal(result.body.error.code, code)
+  }
+  assert.equal(model.counts().upstream_requests, 0)
+})
+
 test('a Guest ask is a namespaced function with a resumable request ID', async t => {
   const { response } = await wire(t, {})
   const out = (await response([], line('question'), { tools: [

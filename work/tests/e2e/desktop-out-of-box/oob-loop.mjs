@@ -1722,7 +1722,7 @@ try {
     }
   } else if (kv) {
     const scenario = runKVProject({ sqlite, git, env, project, peerProject, evidence, poll, rowBy, navTab, todoRail, openDialog,
-      openConversation, sendChat, configureModel, openProject, literal, findHandoff, findLeadReply,
+      openConversation, sendChat, configureModel, openProject, literal, findHandoff, findLeadReply, chatEvidence,
       latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
       model: kvModel, report, page: () => page, peerGit: (...args) => gitAt(peerProject, ...args),
       prepareToolchain: async () => {
