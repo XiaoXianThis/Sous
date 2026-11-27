@@ -190,7 +190,7 @@ func (w *Writer) endCollaboration(c Collaboration, reason string, now time.Time)
 		if reason == "no_progress" {
 			body = "平级协作连续 3 轮无进展，已结束。"
 		}
-		base := event.New(event.MessageAssistant, event.ActorSystem, sup.ThreadID, event.MessagePayload{MessageID: id, Content: body})
+		base := event.New(event.MessageAssistant, event.ActorSystem, sup.ThreadID, event.MessagePayload{MessageID: id, Content: body + " 会话：" + c.ID})
 		base.TS = now.UnixMilli()
 		_, _, err = w.AppendBotMessage(base, event.BotMessageRoutedPayload{MessageID: id, ConversationID: sup.ID, From: "system", Origin: "system", Kind: "info",
 			Routes: []event.BotRoute{{Recipient: "bot:" + event.BotSupervisorID, Authority: "data", ReadyAt: now.UnixMilli()}},

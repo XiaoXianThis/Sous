@@ -443,6 +443,14 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 	if m.Legacy {
 		return v, nil
 	}
+	if v.Kind == string(botchat.KindAsk) {
+		if at, linked, err := s.log.Store.CollaborationQuestionDeadline(ctx, m.ID); err != nil {
+			return v, err
+		} else if linked {
+			v.Deadline, v.OnExpire = at, ""
+		}
+	}
+
 	var flags botchat.MessageFlags
 	if err := decodeFlags(m.Flags, &flags); err != nil {
 		return v, err

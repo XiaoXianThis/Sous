@@ -463,7 +463,7 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 	now := r.now().UnixMilli()
 	rows, err := q.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,
 		CASE WHEN t.kind='blocked_work' THEN m.content ELSE COALESCE(p.title,a.title,j.title,NULLIF(json_extract(e.payload,'$.quote'),''),q.content,m.content) END,
-		COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0),
+		CASE WHEN cq.source_id IS NOT NULL THEN 0 ELSE COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0) END,
 		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END,t.reason_code,t.revision,COALESCE(notice.flags,'{}'),
 		COALESCE(candidate.candidate_rev,0)
 		FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id JOIN messages m ON m.id=t.message_id
@@ -475,9 +475,10 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 		LEFT JOIN bot_merge_entries candidate ON t.kind='blocked_change' AND candidate.task_id=j.id AND candidate.project_id=j.project_id
 			AND candidate.candidate_rev=(SELECT MAX(latest.candidate_rev) FROM bot_merge_entries latest WHERE latest.task_id=j.id)
 		LEFT JOIN bot_messages b ON t.kind='ask' AND b.id=t.source_id
+  LEFT JOIN bot_collaboration_questions cq ON t.kind='ask' AND cq.user_message_id=t.source_id AND cq.holder='user' AND cq.state='open'
 		LEFT JOIN messages q ON q.id=m.original_message_id
 		WHERE t.closed_at=0 AND c.archived_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?)
-		AND COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,?)>?
+		AND (cq.source_id IS NOT NULL OR COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,?)>?)
 		AND (t.kind<>'plan' OR p.status='pending')
 		AND (t.kind<>'access' OR a.status='pending' AND a.review='user' OR j.state='awaiting_confirm')
 		AND (t.kind<>'blocked_change' OR j.state='done' AND COALESCE(json_extract(CAST(j.result AS TEXT),'$.changes'),0)>0)

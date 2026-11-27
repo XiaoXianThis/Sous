@@ -137,9 +137,6 @@ func (h *Hub) runBotDelivery(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	deliver := func() {
-		if err := router.TickCollaborations(ctx); err != nil && ctx.Err() == nil {
-			slog.Warn("bot chat: reconcile collaborations", "err", err)
-		}
 		if err := router.DeliverPending(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("bot chat: inbox delivery", "err", err)
 		}
@@ -152,6 +149,9 @@ func (h *Hub) runBotDelivery(ctx context.Context) {
 		case <-h.botWake:
 			deliver()
 		case <-ticker.C:
+			if err := router.TickCollaborations(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("bot chat: reconcile collaborations", "err", err)
+			}
 			if err := router.ExpireQuestions(ctx); err != nil && ctx.Err() == nil {
 				slog.Warn("bot chat: expire questions", "err", err)
 			}

@@ -45,9 +45,10 @@ CREATE TABLE bot_collaboration_questions (
  holder TEXT NOT NULL, sender TEXT NOT NULL, deadline INTEGER, state TEXT NOT NULL DEFAULT 'open',
  user_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX bot_collaboration_user_question ON bot_collaboration_questions(user_message_id) WHERE user_message_id IS NOT NULL;
 CREATE INDEX bot_collaboration_due_questions ON bot_collaboration_questions(deadline) WHERE state='open';
 CREATE TABLE bot_collaboration_subscriptions (
- bot_id TEXT NOT NULL REFERENCES bots(id), task_id TEXT NOT NULL REFERENCES tasks(id),
+ bot_id TEXT NOT NULL REFERENCES bots(id), task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
  fulfilled_at INTEGER, PRIMARY KEY(bot_id, task_id)
 );
 CREATE INDEX bot_collaboration_subscriptions_waiting ON bot_collaboration_subscriptions(task_id) WHERE fulfilled_at IS NULL;

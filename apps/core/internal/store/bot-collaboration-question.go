@@ -357,3 +357,14 @@ func (s *Store) CollaborationQuestionContent(ctx context.Context, actor, source 
  WHERE q.source_id=? AND q.holder=? AND q.state='open'`, source, actor).Scan(&body)
 	return body, botNotFound(err)
 }
+
+// CollaborationQuestionDeadline exposes the current human-visible layer, not
+// the unrelated guest authorization deadline of a child MCP wait.
+func (s *Store) CollaborationQuestionDeadline(ctx context.Context, message string) (int64, bool, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(deadline,0) FROM bot_collaboration_questions WHERE source_id=? OR user_message_id=?`, message, message).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return at, err == nil, err
+}
