@@ -23,6 +23,7 @@ import BotThread from './BotThread'
 import ChatPanel from './ChatPanel'
 import Icon from './Icon'
 import MergeTodoRow from './MergeTodoRow'
+import { RetryReviewScope } from './RetryReviewAction'
 import ProjectEditor from './ProjectEditor'
 import RunSheet from './RunSheet'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -355,7 +356,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   </button>
   const tabIndex = state.settings ? 3 : tabs.findIndex(([key]) => key === page)
 
-  return <>
+  return <RetryReviewScope>
     <div className="bc-shell" data-settings={state.settings ? '' : undefined}>
       <nav className="bc-rail" aria-label="主导航">
         {tabs.map(([key, icon, text]) => navButton(key, icon, text, false))}
@@ -464,5 +465,5 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     {state.notesOpen && <Suspense fallback={null}><NotesDialog onMessage={showConversation} /></Suspense>}
     {state.settings && <Suspense fallback={null}><SettingsModal onLogout={onLogout} /></Suspense>}
     {(botError || (wb.error && !wb.data)) && <p className="fixed bottom-4 left-1/2 -translate-x-1/2 bc-card p-3 z-40" role="alert">{botError || wb.error}</p>}
-  </>
+  </RetryReviewScope>
 }

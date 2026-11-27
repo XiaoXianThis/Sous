@@ -1,10 +1,13 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../lib/api'
+import { botSession } from '../lib/bot-session'
 import type { BotMergeTodo, BotTodo } from '../lib/bot-api'
 import { helperApi } from '../lib/helper-tasks'
 import ConfirmAction from './ConfirmAction'
 import MergeTodoRow from './MergeTodoRow'
+import RetryReviewAction, { RetryReviewScope } from './RetryReviewAction'
 
 vi.mock('../lib/bot-session', () => ({ botSession: { todos: vi.fn(async () => []) } }))
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -20,19 +23,22 @@ const click = (b: HTMLButtonElement) => act(async () => b.click())
 const rowError = () => el.querySelector('.bc-todo-error')?.textContent
 const confirmation = () => document.querySelector<HTMLElement>('.bc-confirm')!
 
-async function render(candidate: Partial<BotMergeTodo>) {
-  await act(async () => root.render(<>
-    <MergeTodoRow todo={todo} candidate={{ task_id: 'task', revision: 2, path_count: 0, ...candidate }} onDetails={details}>
+async function render(candidate: Partial<BotMergeTodo>, twin = false) {
+  const current = { task_id: 'task', revision: 2, path_count: 0, ...candidate }
+  await act(async () => root.render(<RetryReviewScope>
+    <MergeTodoRow todo={todo} candidate={current} onDetails={details}>
       <button type="button">定位</button>
     </MergeTodoRow>
+    {twin && <aside><RetryReviewAction candidate={current} /></aside>}
     <ConfirmAction />
-  </>))
+  </RetryReviewScope>))
 }
 
 beforeEach(() => {
   el = document.createElement('div'); document.body.append(el)
   root = createRoot(el)
   details.mockClear()
+  vi.mocked(botSession.todos).mockClear()
 })
 afterEach(() => {
   act(() => root.unmount()); el.remove()
@@ -68,6 +74,49 @@ describe('merge todo actions', () => {
     await click(button(label))
     expect(request.mock.calls).toEqual([['task', action, 2], ['task', action, 2]])
     expect(rowError()).toBeUndefined()
+  })
+
+  const failed = { reason: 'review_failed', candidate_rev: 2, candidate_oid: 'b'.repeat(40), failure_generation: 42 }
+
+  it.each([{}, { candidate_oid: undefined }, { candidate_oid: 'not-an-oid' }, { failure_generation: 0 }, { candidate_rev: 1 }])('does not offer retry without the whole matching pin: %j', async missing => {
+    await render(Object.keys(missing).length ? { ...failed, ...missing } : { reason: 'review_failed' })
+    expect(button('重新审查')).toBeUndefined()
+    expect(button('合并')).toBeUndefined()
+    expect(el.querySelector('.bc-todo-reason')?.textContent).toBe('未通过独立审查，候选已保留。')
+  })
+
+  it('locks the same pin in the row and details through a 202 and ignores a stale approval', async () => {
+    let finish!: (result: { seq: number }) => void
+    const submit = vi.spyOn(helperApi, 'retryReview').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture does not return extra task data'))
+    await render({ ...failed, approval: true, approval_pin: selection }, true)
+    const row = el.querySelector('.bc-merge-todo')!, detail = el.querySelector('aside')!
+    const rowButton = button('重新审查', row), detailButton = button('重新审查', detail)
+    await act(async () => { rowButton.click(); rowButton.click(); detailButton.click() })
+    expect(submit).toHaveBeenCalledExactlyOnceWith('task', { candidate_rev: 2, candidate_oid: 'b'.repeat(40), failure_generation: 42 })
+    expect(button('正在重新审查…', row).disabled).toBe(true)
+    expect(button('正在重新审查…', detail).disabled).toBe(true)
+    expect(row.querySelector('.bc-ring')).toBeNull()
+    expect(button('合并')).toBeUndefined()
+    expect(confirmation()).toBeNull()
+    await act(async () => finish({ seq: 7 }))
+    expect(botSession.todos).toHaveBeenCalledExactlyOnceWith(false, true)
+    expect(button('正在重新审查…', row).disabled).toBe(true)
+  })
+
+  it('keeps the view on 409, invalidates authoritative data, and accepts only a replacement pin', async () => {
+    const submit = vi.spyOn(helperApi, 'retryReview').mockRejectedValueOnce(new ApiError(409, 'stale_version', '候选已更新'))
+      .mockResolvedValue({ seq: 8 })
+    vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture does not return extra task data'))
+    await render(failed)
+    await click(button('重新审查'))
+    expect(button('定位')).toBeDefined()
+    expect(button('重新审查').disabled).toBe(true)
+    expect(el.querySelector('[role=alert]')?.textContent).toBe('候选已更新')
+    expect(botSession.todos).toHaveBeenCalledExactlyOnceWith(false, true)
+    await render({ ...failed, failure_generation: 44 })
+    await click(button('重新审查'))
+    expect(submit).toHaveBeenLastCalledWith('task', { candidate_rev: 2, candidate_oid: 'b'.repeat(40), failure_generation: 44 })
   })
 
   it('opens the shared conflict path popover', async () => {

@@ -8,6 +8,7 @@ import { topicsApi, type Plan } from '../lib/topics-plans'
 import type { Message } from '../lib/types'
 import { Appear, BotAsk, BotBubble, BotMessageRow, BotPlanCard, clock, EventLine, ResultFileCount } from './BotParts'
 import Fold from './Fold'
+import { useReviewRetryRequested } from './RetryReviewAction'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import { Attachments } from './Message'
@@ -256,7 +257,10 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   const current = result ?? task
   const pendingTask = taskTodo ?? (!currentTaskId && (todo?.kind === 'blocked_change' || todo?.kind === 'blocked_work') ? todo : undefined)
   const repair = !!cardTaskId && !!currentTaskId && cardTaskId !== currentTaskId
-  const cardStatus = taskTimelineStatus(current, pendingTask, repair)
+  const reviewRetryRequested = useReviewRetryRequested(currentTaskId ?? taskId)
+  const waitingForReview = reviewRetryRequested && !pendingTask && (current?.phase === 'merge_queued' || current?.phase === 'verifying')
+  const status = taskTimelineStatus(current, pendingTask, repair)
+  const cardStatus = status && waitingForReview ? { ...status, detail: '等待审查', tip: '等待审查' } : status
   const resultSummary = taskResultSummary(report ?? remote, cardStatus, pendingTask)
   const kind = followUp ? 'followup' : remote ? timelineKind(remote, todo) : message.role === 'user' ? 'user' : 'bubble'
   const recordedOutcome = remote?.expired_outcome
