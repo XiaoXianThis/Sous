@@ -850,7 +850,7 @@ func readMergeApplyIntent(w *store.Writer, e DeliveryEntry, p PreparedDelivery, 
 	if err != nil || c.State != MergeApplying || c.Version != e.Version || c.SourceBaseOID != e.SourceBaseOID || c.ProjectID != e.ProjectID || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.TargetRef != e.TargetRef || c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef || c.RuntimeEpoch != e.RuntimeEpoch || c.ManifestDigest != e.ManifestDigest || c.ExpectedTargetOID != p.TargetOID || c.ExpectedResultOID != p.ResultOID || c.ReviewSeq != review.Seq || c.PolicyVersion != review.PolicyVersion {
 		return c, botchat.ErrDenied
 	}
-	if c.CandidateTreeOID != p.ResultTreeOID || c.ManualReviewAfter != e.ManualReviewAfter {
+	if c.CandidateTreeOID != p.ResultTreeOID || c.ManualReviewAfter != e.ManualReviewAfter || c.RetryReviewAfter != e.RetryReviewAfter {
 		return c, ErrDeliveryTreeMismatch
 	}
 	return c, nil

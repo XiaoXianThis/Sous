@@ -610,9 +610,14 @@ func TestP3HTTPDeliveryActionRequiresFreshExactRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "discard", "candidate_rev": 1}, 401, "reauth")
+	retry := map[string]any{"action": "retry_review", "candidate_rev": 1, "candidate_oid": testDigest, "failure_generation": 1}
+	requireBotResponse(t, f.env, "POST", path, retry, 401, "reauth")
 	if _, err := f.log.Store.DB().Exec(`UPDATE sessions SET created_at=?`, time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
+	requireBotResponse(t, f.env, "POST", path, retry, 409, "stale_version")
+	delete(retry, "failure_generation")
+	requireBotResponse(t, f.env, "POST", path, retry, 400, "invalid")
 	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "requeue", "candidate_rev": 1, "target_oid": testDigest}, 400, "invalid")
 	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "discard", "candidate_rev": 2}, 409, "stale_version")
 }

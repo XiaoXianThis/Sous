@@ -274,7 +274,7 @@ func (h *storeMergeHost) reviewJob(ctx context.Context, w *store.Writer, e Deliv
 	c, err := w.MergeCandidate(e.TaskID, e.Revision)
 	if err != nil || c.State != MergeReviewing || c.Version != e.Version || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq ||
 		c.RuntimeEpoch != e.RuntimeEpoch || c.SourceBaseOID != e.SourceBaseOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef ||
-		c.ManualReviewAfter != e.ManualReviewAfter || deliveryCandidatePin(DeliveryEntry{MergeCandidate: c}, PreparedDelivery{}) != deliveryCandidatePin(e, PreparedDelivery{}) {
+		c.ManualReviewAfter != e.ManualReviewAfter || c.RetryReviewAfter != e.RetryReviewAfter || deliveryCandidatePin(DeliveryEntry{MergeCandidate: c}, PreparedDelivery{}) != deliveryCandidatePin(e, PreparedDelivery{}) {
 		return job{}, 0, ErrQueueChanged
 	}
 	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, e.TaskID))
@@ -314,7 +314,7 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	s := h.bridge.s
 	var j job
 	var conflict *conflictDeliveryReview
-	review := DeliveryReview{Candidate: p.host.pin}
+	review := DeliveryReview{Candidate: p.host.pin, RequireIndependent: e.RetryReviewAfter > 0}
 	_, err := s.log.Write(ctx, func(w *store.Writer) error {
 		var err error
 		j, review.PolicyVersion, err = h.reviewJob(ctx, w, e, p.host.grant)
@@ -443,7 +443,8 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 	if linkErr != nil && !errors.Is(linkErr, store.ErrNotFound) {
 		return linkErr
 	}
-	if (linkErr == nil) != r.RequireIndependent || r.RequireIndependent && !r.IndependentOK {
+	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0
+	if requireIndependent != r.RequireIndependent || requireIndependent && !r.IndependentOK {
 		return botchat.ErrManualMergeNeedsReview
 	}
 	if needsProspectiveVerification(e.MergeCandidate, p.ResultTreeOID) {

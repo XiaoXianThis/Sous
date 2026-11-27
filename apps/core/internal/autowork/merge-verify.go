@@ -58,7 +58,7 @@ var errDeliveryVerifyFailed = errors.New("verify_failed")
 func validVerifyExit(r localrun.AgentVerifyReceipt) bool { return r.ExitCode >= 0 && r.ExitCode <= 255 }
 
 func (v mergeVerification) matches(e DeliveryEntry, p PreparedDelivery, policy localrun.AgentVerifyPolicy) bool {
-	return policy.Valid() && v.start.Revision == e.Revision && v.start.Version <= e.Version && v.start.TargetOID == p.TargetOID &&
+	return policy.Valid() && v.start.Revision == e.Revision && v.start.Version <= e.Version && v.start.Version > e.RetryReviewAfter && v.start.TargetOID == p.TargetOID &&
 		v.start.Binding == policy.Binding(p.ResultTreeOID) && v.resultSeq > v.startSeq && v.result.StartSeq == v.startSeq &&
 		v.result.Receipt.Binding == v.start.Binding && validVerifyExit(v.result.Receipt)
 }
@@ -308,7 +308,7 @@ func (h *storeMergeHost) verifyDelivery(ctx context.Context, e DeliveryEntry, p 
 				return err
 			}
 			attempt := 1
-			if v.startSeq != 0 && v.resultSeq == 0 {
+			if v.startSeq != 0 && v.start.Version > e.RetryReviewAfter && v.resultSeq == 0 {
 				if v.start.Version >= e.Version || v.start.Attempt >= 2 {
 					return localrun.ErrAgentVerifyUnproven
 				}

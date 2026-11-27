@@ -219,7 +219,8 @@ type todoCursor struct {
 
 type mergeTodoView struct {
 	store.MergeTodo
-	ApprovalPin *MergeSelection `json:"approval_pin,omitempty"`
+	CandidateRev int64           `json:"candidate_rev,omitempty"`
+	ApprovalPin  *MergeSelection `json:"approval_pin,omitempty"`
 }
 
 type botTodoView struct {
@@ -353,6 +354,9 @@ func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, bo
 				row := botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Detail: t.Detail, Deadline: t.Deadline, Action: &t.Action}
 				if t.MergeTodo != nil {
 					row.MergeTodo = &mergeTodoView{MergeTodo: *t.MergeTodo}
+					if t.MergeTodo.FailureGeneration > 0 {
+						row.MergeTodo.CandidateRev = t.MergeTodo.Revision
+					}
 				}
 				out = append(out, row)
 			}
