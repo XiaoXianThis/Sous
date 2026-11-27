@@ -254,9 +254,8 @@ export function PlanDialog({ id, onClose }: { id: string; onClose: () => void })
 
 type MergeFeedback =
   | { kind: 'idle' }
-  | { kind: 'queued'; pin: string }
-  | { kind: 'stale'; pin: string }
-  | { kind: 'review' }
+  | { kind: 'queued' }
+  | { kind: 'stale' }
   | { kind: 'error'; message: string }
 
 function ConflictTasks({ task }: { task: HelperTask }) {
@@ -281,18 +280,22 @@ function ConflictTasks({ task }: { task: HelperTask }) {
   </section>
 }
 
-export function ResultDialog({ task, botId, initialReview, onClose }: { task: HelperTask; botId?: string; initialReview?: boolean; onClose: () => void }) {
+export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: { task: HelperTask; botId?: string; initialReview?: boolean; onClose: () => void }) {
+  // This dialog is the confirmation. A new store snapshot is not a new preview.
+  const [preview] = useState(liveTask)
+  const approval = preview.merge?.approval
+  const approvalVersion = approval?.approval_version
+  const hasVersion = typeof approvalVersion === 'string' && approvalVersion.length > 0
+  const [mergeFeedback, setMergeFeedback] = useState<MergeFeedback>(() => approval && !hasVersion ? { kind: 'stale' } : { kind: 'idle' })
+  const submitted = mergeFeedback.kind === 'queued'
+  const task = approval && !submitted ? preview : liveTask
   const bots = useBotSession()
   const botChat = bots.enabled
   const reviewTitle = bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' && todo.source_id === task.id && todo.reason_code === 'needs_review')?.title
-  const [mergeFeedback, setMergeFeedback] = useState<MergeFeedback>({ kind: 'idle' })
   const [missingProjection, setMissingProjection] = useState(false)
-  const [initiallyP3] = useState(() => !!task.merge)
-  const p3 = initiallyP3 || !!task.merge || mergeFeedback.kind !== 'idle' || missingProjection
+  const p3 = !!preview.merge || !!liveTask.merge || missingProjection
   const merge = missingProjection ? undefined : task.merge
-  const approval = merge?.approval
-  const pin = approval && JSON.stringify(approval, Object.keys(approval).sort())
-  const previewRevision = `${task.updated_at}:${task.merge?.candidate_rev ?? ''}:${pin ?? ''}`
+  const previewRevision = `${task.updated_at}:${task.merge?.candidate_rev ?? ''}`
   const { work } = useAutoWork(task.id, true, previewRevision)
   const files = work?.changes ?? []
   const [selected, setSelected] = useState(0)
@@ -327,35 +330,34 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
     finally { setBusy(false) }
   }
   const committing = useRef(false)
+  const stale = mergeFeedback.kind === 'stale'
+  useEffect(() => {
+    if (!stale) return
+    void refreshHelper(task.id).catch(() => {})
+    if (botChat) void botSession.todos(false, true).catch(() => {})
+  }, [stale, task.id, botChat])
+  const queued = submitted && merge?.approval?.approval_version === approvalVersion
+  const canApprove = !!approval && hasVersion && !stale && !submitted && !missingProjection
   async function approveMerge() {
-    if (!approval || !pin || committing.current) return
+    if (!canApprove || !approval || !hasVersion || committing.current) return
     committing.current = true
     setBusy(true)
     try {
-      // request() uses the existing recent-auth challenge and retries the same body.
-      await helperApi.approveMerge(task.id, approval)
-      setMergeFeedback({ kind: 'queued', pin })
+      // Recent-auth may retry the same body, but a conflict never does.
+      await helperApi.approveMerge(task.id, { ...approval, approval_version: approvalVersion })
+      setMergeFeedback({ kind: 'queued' })
+      if (botChat) void botSession.todos(false, true).catch(() => {})
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === 'stale_version') {
-        setMergeFeedback({ kind: 'stale', pin })
-        try { await refreshHelper(task.id); setMissingProjection(false) }
-        catch { setMissingProjection(true) }
-      } else if (e instanceof ApiError && e.status === 409 && e.code === 'needs_review') {
-        setMergeFeedback({ kind: 'review' })
-      } else {
-        setMergeFeedback({ kind: 'error', message: (e as Error).message })
-      }
+      setMergeFeedback(e instanceof ApiError && e.status === 409
+        ? { kind: 'stale' }
+        : { kind: 'error', message: (e as Error).message })
     } finally { committing.current = false; setBusy(false) }
   }
-  const queued = !!approval && mergeFeedback.kind === 'queued' && mergeFeedback.pin === pin
-  const canApprove = !!approval && !queued && mergeFeedback.kind !== 'review' && !(mergeFeedback.kind === 'stale' && mergeFeedback.pin === pin)
-  const stateStatus = merge && !approval ? mergeStateStatus(merge) : undefined
-  const mergeStatus = approval
-    ? queued ? '已确认 · 排队合并'
-      : mergeFeedback.kind === 'stale' ? '主干刚变了，请重新确认'
-      : mergeFeedback.kind === 'review' ? '还没有可确认的结果'
-      : mergeFeedback.kind === 'error' ? `没合上：${mergeFeedback.message}`
-      : '审查已通过，等你确认合并'
+  const stateStatus = merge && !canApprove && !queued ? mergeStateStatus(merge) : undefined
+  const mergeStatus = stale || (!canApprove && !queued && !!merge?.approval) ? '审批信息已更新，请重新查看并确认。'
+    : queued ? '已确认 · 排队合并'
+    : mergeFeedback.kind === 'error' ? `没合上：${mergeFeedback.message}`
+    : canApprove ? '审查已通过，等你确认合并'
     : merge?.blocked_code === 'needs_review' ? reviewTitle || stateStatus?.text : stateStatus?.text
   const actions = actionsFor(task)
   const previewable = file && !file.before.binary && !file.after.binary

@@ -12,6 +12,8 @@ export type HelperState =
   | 'blocked' | 'interrupted' | 'cancelled' | 'merged' | 'discarded'
 
 export interface MergeSelection {
+  // Older or incomplete projections may omit this opaque server token.
+  approval_version?: string
   candidate_rev: number
   candidate_oid?: string | null
   candidate_tree_oid?: string | null
@@ -144,7 +146,7 @@ export const helperApi = {
   act: (id: string, action: HelperAction) => request<{ task: HelperTask }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/${action}`, {}),
   deliveryAction: (id: string, action: DeliveryAction, candidate_rev: number) =>
     request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action, candidate_rev }),
-  approveMerge: (id: string, approval: MergeSelection) =>
+  approveMerge: (id: string, approval: MergeSelection & { approval_version: string }) =>
     request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }
 

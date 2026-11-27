@@ -47,10 +47,7 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
         <PathListPopup data={{ paths: candidate.paths ?? [], path_count: candidate.path_count }}
           trigger={button('查看冲突', candidate.paths?.length ? undefined : () => void run('查看冲突', () => onDetails()))} />
       </> : reason === 'ref_moved' ? button('重排', () => void mutate('重排', 'requeue'), true) : <>
-        {approved && button('合并', () => void run('合并', async () => {
-          try { await helperApi.approveMerge(id, pin) }
-          finally { refresh() }
-        }), true)}
+        {approved && button('合并', () => void run('合并', () => onDetails(true)), true)}
         {button(detail, () => void run(detail, () => onDetails(review)), review && !approved)}
       </>}
       {button('丢弃', () => confirmAction('丢弃这次成果？', '这次成果不会合并，候选分支会保留。', '丢弃', () => mutate('丢弃', 'discard')))}

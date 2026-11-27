@@ -87,26 +87,20 @@ describe('merge todo actions', () => {
     expect(details.mock.calls).toEqual([[review]])
   })
 
-  it.each([undefined, { ...selection, candidate_rev: 1 }])('requires a matching pin to offer direct approval', async (approval_pin) => {
+  it.each([undefined, { ...selection, candidate_rev: 1 }])('requires a matching pin to offer the merge shortcut', async (approval_pin) => {
     await render({ reason: 'needs_review', approval: true, approval_pin })
     expect(button('合并')).toBeUndefined()
     await click(button('查看改动'))
     expect(details.mock.calls).toEqual([[true]])
   })
 
-  it('sends the displayed pin, not a replacement for the same revision after requeue', async () => {
-    const get = vi.spyOn(helperApi, 'get')
+  it('opens the existing review preview instead of posting the todo projection', async () => {
     const approve = vi.spyOn(helperApi, 'approveMerge')
-      .mockRejectedValueOnce(new Error('目标已移动')).mockResolvedValue({ seq: 1, approval_id: 'approval' })
-    await render({ reason: 'needs_review', approval: true, approval_pin: selection })
+    await render({ reason: 'needs_review', approval: true, approval_pin: { ...selection, approval_version: 'todo-version' } })
     await click(button('合并'))
-    expect(rowError()).toBe('目标已移动')
-    const replacement = { ...selection, target_oid: 'new-target' }
-    await render({ reason: 'needs_review', approval: true, approval_pin: replacement })
-    await click(button('合并'))
-    expect(get).not.toHaveBeenCalled()
-    expect(approve.mock.calls).toEqual([['task', selection], ['task', replacement]])
-    expect(rowError()).toBeUndefined()
+    expect(details).toHaveBeenCalledExactlyOnceWith(true)
+    expect(approve).not.toHaveBeenCalled()
+    expect(confirmation()).toBeNull()
   })
 
   it('does not discard on cancel, and retries a failed confirmed discard', async () => {
