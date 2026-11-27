@@ -129,7 +129,7 @@ func (h *Hub) wakeBotDelivery() {
 func (h *Hub) runBotDelivery(ctx context.Context) {
 	router := h.botRouter
 	unlisten := h.Log.Listen(func(ev event.Event) {
-		if ev.Type == event.BotMessageCreated {
+		if ev.Type == event.BotMessageCreated || ev.Type == event.TaskStatus {
 			h.wakeBotDelivery()
 		}
 	})
@@ -137,6 +137,9 @@ func (h *Hub) runBotDelivery(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	deliver := func() {
+		if err := router.TickCollaborations(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("bot chat: reconcile collaborations", "err", err)
+		}
 		if err := router.DeliverPending(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("bot chat: inbox delivery", "err", err)
 		}

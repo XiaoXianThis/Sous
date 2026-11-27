@@ -99,6 +99,13 @@ func (r *Router) ReplyAgentAsk(ctx context.Context, w *store.Writer, botID, conv
 		return out, true, ErrDenied
 	}
 	now := r.now()
+	if q, err := w.CollaborationQuestion(ask.MessageID); err == nil {
+		if q.Holder != botID || q.State != "open" || q.Deadline != nil && *q.Deadline <= now.UnixMilli() {
+			return out, true, ErrStaleVersion
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return out, true, err
+	}
 	if err := checkAgentAskOpen(ask, now); err != nil {
 		return out, true, err
 	}
@@ -132,6 +139,13 @@ func (r *Router) ReplyAgentAsk(ctx context.Context, w *store.Writer, botID, conv
 func (r *Router) commitAgentAnswer(ctx context.Context, w *store.Writer, db AgentLedger, ask store.AskState, answerID string, now time.Time) error {
 	ask.State, ask.AnswerMessageID = "answered", answerID
 	if err := db.PutAgentAsk(ask, ask.Version); err != nil {
+		return err
+	}
+	if q, err := w.CollaborationQuestion(ask.MessageID); err == nil {
+		if err := w.FinishCollaborationQuestion(q.SourceID, q.Holder, "answered", now); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	return closeTodo(ctx, w, now, TodoAsk, ask.MessageID)

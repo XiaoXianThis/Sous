@@ -268,6 +268,9 @@ func (b *botTools) Specs(ctx context.Context, row store.Bot, mode botchat.TurnMo
 }
 
 func (b *botTools) hasHandler(name string) bool {
+	if botchat.IsCollaborationTool(name) {
+		return b.deps.BotRouter != nil
+	}
 	switch name {
 	case "thread_read", "thread_search", "stay_silent":
 		return true
@@ -360,6 +363,29 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 	args, err := botchat.ParseTool(botchat.Role(row.Kind), bt.Policy.Mode, c.Name, c.Args, b.opt.Now())
 	if err != nil {
 		return res, err
+	}
+	if botchat.IsCollaborationTool(c.Name) {
+		if !execute {
+			_, _, err = b.deps.BotRouter.RunCollaborationTool(ctx, w, row, args, false)
+			return res, err
+		}
+		err = w.WithCollaborationMutation(func() error {
+			var err error
+			res.Content, res.EffectRef, err = b.deps.BotRouter.RunCollaborationTool(ctx, w, row, args, true)
+			return err
+		})
+		switch {
+		case store.IsDatabaseError(err):
+			return res, err
+		case errors.Is(err, store.ErrCollaborationQueueFull):
+			res.Content, res.EffectRef, res.IsError = "collaboration_queue_full", "", true
+			return res, nil
+		case errors.Is(err, store.ErrCollaborationDenied), errors.Is(err, store.ErrCollaborationInvalid), errors.Is(err, store.ErrCollaborationClosed), errors.Is(err, store.ErrNotFound), errors.Is(err, botchat.ErrStaleVersion):
+			res.Content, res.EffectRef, res.IsError = botchat.ToolRefusalResult(err), "", true
+			return res, nil
+		default:
+			return res, err
+		}
 	}
 	switch c.Name {
 	case "thread_read", "thread_search":

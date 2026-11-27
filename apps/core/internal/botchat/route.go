@@ -31,11 +31,13 @@ const maxMessageRunes = 20000
 // Router is shared by HTTP, the bot loop and trusted domain adapters. Its
 // methods take server-resolved actors; PostUser is for the authenticated owner.
 type Router struct {
-	Log            *eventlog.Log
-	Files          *attach.Store
-	Now            func() time.Time
-	ResolveControl ControlResolver
-	Agents         *AgentMessaging
+	Log                      *eventlog.Log
+	Files                    *attach.Store
+	Now                      func() time.Time
+	ResolveControl           ControlResolver
+	Agents                   *AgentMessaging
+	CollaborationQuestions   bool
+	CollaborationHourlyLimit int
 }
 
 func (r *Router) agentMessagingEnabled() bool {
@@ -66,6 +68,7 @@ type UserMessage struct {
 	OnExpire        string            `json:"on_expire,omitempty"`
 	Delivery        string            `json:"delivery,omitempty"`
 	DelegationID    string            `json:"delegation_id,omitempty"`
+	ExpectedTurnNo  int64             `json:"expected_turn_no,omitempty"`
 	NoteIDs         []string          `json:"note_ids,omitempty"`
 }
 
@@ -95,16 +98,18 @@ func (*AmbiguousMentionError) Unwrap() error { return ErrAmbiguousMention }
 // MessageFlags carry presentation and navigation only. Never use them as
 // evidence of authorship, routing, or a grant.
 type MessageFlags struct {
-	Presentation   string       `json:"presentation,omitempty"`
-	Summary        string       `json:"summary,omitempty"`
-	RunLog         string       `json:"run_log,omitempty"`
-	Handoff        *HandoffLink `json:"handoff,omitempty"`
-	Control        *ControlLink `json:"control,omitempty"`
-	MarkerID       string       `json:"marker_id,omitempty"`
-	NoteID         string       `json:"note_id,omitempty"`
-	AgentAskID     string       `json:"agent_ask_id,omitempty"`
-	AgentAskNotice bool         `json:"agent_ask_notice,omitempty"`
-	AgentAskRemind bool         `json:"agent_ask_remind,omitempty"`
+	Presentation          string       `json:"presentation,omitempty"`
+	Summary               string       `json:"summary,omitempty"`
+	RunLog                string       `json:"run_log,omitempty"`
+	Handoff               *HandoffLink `json:"handoff,omitempty"`
+	Control               *ControlLink `json:"control,omitempty"`
+	MarkerID              string       `json:"marker_id,omitempty"`
+	NoteID                string       `json:"note_id,omitempty"`
+	AgentAskID            string       `json:"agent_ask_id,omitempty"`
+	AgentAskNotice        bool         `json:"agent_ask_notice,omitempty"`
+	CollaborationWake     string       `json:"collaboration_wake,omitempty"`
+	CollaborationQuestion string       `json:"collaboration_question,omitempty"`
+	AgentAskRemind        bool         `json:"agent_ask_remind,omitempty"`
 }
 
 type ControlLink struct {
@@ -138,7 +143,10 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 	default:
 		return PostedMessage{}, ErrInvalid
 	}
-	if req.Kind != KindAsk && (req.Wait || req.OnExpire != "" || req.Deadline != 0) ||
+	directControl := req.ExpectedTurnNo > 0
+	if req.ExpectedTurnNo < 0 || directControl && (req.Kind != KindSteer && req.Kind != KindStop || req.DelegationID != "" || req.ReplyToID != "" ||
+		req.Delivery != "" || len(req.AttachmentIDs) != 0 || len(req.NoteIDs) != 0) ||
+		req.Kind != KindAsk && (req.Wait || req.OnExpire != "" || req.Deadline != 0) ||
 		req.Kind != KindSteer && req.Kind != KindStop && req.DelegationID != "" ||
 		req.Delivery != "" && req.Delivery != "queue" && req.Delivery != "piggyback" && req.Delivery != "interrupt" {
 		return PostedMessage{}, ErrInvalid
@@ -172,6 +180,9 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 			return err
 		}
 		if from.Kind == "agent" || strings.HasPrefix(req.To, "agent:") {
+			if directControl {
+				return ErrInvalid
+			}
 			result, err = r.postAgentUser(ctx, w, from, req, hash)
 			return err
 		}
@@ -217,6 +228,36 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 				return err
 			}
 		}
+		if directControl {
+			if route != RouteDirect || to.ID != from.ID || (to.Kind != "main" && to.Kind != "topic") || !validText(req.Body, maxMessageRunes) {
+				return ErrInvalid
+			}
+			turn, err := w.ActiveBotTurn(to.BotID)
+			if errors.Is(err, store.ErrNotFound) || err == nil && (turn.ConversationID != to.ID || turn.TurnNo != req.ExpectedTurnNo) {
+				return ErrStaleVersion
+			}
+			if err != nil {
+				return err
+			}
+			p.Urgent = true
+			if req.Kind == KindStop {
+				// A stop is a Hub control receipt, not another model instruction.
+				p.Routes = nil
+			}
+			result, err = appendMessage(ctx, w, now, to, actor, event.MessagePayload{Content: req.Body}, p)
+			if err != nil {
+				return err
+			}
+			if req.Kind == KindStop {
+				if err := w.StopBotCollaborations(to.BotID, now); err != nil {
+					return err
+				}
+			}
+			return appendAt(w, now, event.BotTurnFinished, event.ActorSystem, to.ThreadID, event.BotTurnStatePayload{
+				BotID: turn.BotID, ConversationID: turn.ConversationID, TurnNo: turn.TurnNo, State: "stopped", ReasonCode: "user_control",
+			})
+		}
+
 		var control *controlUpdate
 		if req.Kind == KindSteer || req.Kind == KindStop {
 			if req.ReplyToID != "" || !validID(req.DelegationID) || !validText(req.Body, maxMessageRunes) {
@@ -251,12 +292,37 @@ func (r *Router) PostUser(ctx context.Context, conversationID string, req UserMe
 		if err != nil {
 			return err
 		}
+		if req.ReplyToID != "" {
+			q, err := w.CollaborationQuestionByUserMessage(req.ReplyToID)
+			if err == nil && q.CollaborationID != "" {
+				if q.Holder != "user" || q.State != "open" {
+					return ErrStaleVersion
+				}
+				if err := w.FinishCollaborationQuestion(q.SourceID, "user", "answered", now); err != nil {
+					return err
+				}
+				if err := closeTodo(ctx, w, now, TodoAsk, req.ReplyToID); err != nil {
+					return err
+				}
+				if err := appendCollaborationNotice(ctx, w, q.Sender, req.Body, nil, MessageFlags{Presentation: "event"}, false, now); err != nil {
+					return err
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+
 		if len(req.NoteIDs) > 0 {
 			if err := appendAt(w, now, event.NoteSent, event.ActorUser, to.ThreadID, event.NoteSentPayload{NoteIDs: req.NoteIDs, ThreadID: to.ThreadID, TopicID: result.TopicID, MessageID: result.MessageID}); err != nil {
 				return err
 			}
 		}
 		if control != nil {
+			if req.Kind == KindStop {
+				if err := w.StopBotCollaborations(to.BotID, now); err != nil {
+					return err
+				}
+			}
 			if err := control.apply(w, now, to); err != nil {
 				return err
 			}

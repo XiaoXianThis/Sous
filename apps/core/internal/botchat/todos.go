@@ -249,7 +249,7 @@ func (r *Router) ExpireQuestions(ctx context.Context) error {
 	_, err := r.Log.Write(ctx, func(w *store.Writer) error {
 		now := r.now()
 		rows, err := w.Tx().QueryContext(ctx, `SELECT t.source_id FROM bot_todos t JOIN bot_messages b ON b.id=t.source_id
-			WHERE t.kind='ask' AND t.closed_at=0 AND b.kind='ask' AND b.deadline<=? ORDER BY b.deadline,t.id`, now.UnixMilli())
+			WHERE t.kind='ask' AND t.closed_at=0 AND b.kind='ask' AND b.deadline<=? AND NOT EXISTS(SELECT 1 FROM bot_collaboration_questions q WHERE q.user_message_id=b.id) ORDER BY b.deadline,t.id`, now.UnixMilli())
 		if err != nil {
 			return err
 		}

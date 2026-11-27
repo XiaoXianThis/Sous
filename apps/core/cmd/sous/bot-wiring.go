@@ -62,7 +62,8 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.Pool
 		summaryLoop = d.AgentSummaryLoop(slots[0])
 	}
 	m, err := leadagent.NewBot(d, options, supervisor.BotOptions{
-		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions,
+		CollaborationHourlyLimit: d.Config.CollaborationHourlyLimit,
+		Tools:                    tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions,
 		Roots: func(ctx context.Context, t supervisor.BotTurnContext) (supervisor.BotRoots, error) {
 			var roots supervisor.BotRoots
 			if d.BotBridge != nil && t.Authorization.ProjectID != "" {

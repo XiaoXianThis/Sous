@@ -23,8 +23,8 @@
 
 ## Web 接口草案
 
-- `GET /bot/collaborations?bot_id=`：按成员过滤，返回 `{items:[{id, participants, topic, started_at, ended_at, read_only, legacy_thread_id?, summary?, stop_reason?}]}`。`GET /bot/collaborations/{id}` 返回会话和按 seq 排序的 `{messages, events}`；结束与迁移记录只读。旧会议正文通过已有只读历史 API 获取。仅认证的 Hub 用户查询，机器人不经此接口获得他人全文。
-- `GET /bot/collaborations/queue?bot_id=`：待处理计数和摘要/状态，不返回待办之外的内部运行时输入；`GET /bot/collaborations/{id}/questions` 返回关联问题的当前持有层级、期限与状态（若没有关联，空列表）。继续用已有待办 API 答用户层问题。
+- `GET /api/v1/bot/collaborations?bot_id=`：按成员过滤，返回 `{items:[{id, participants, topic, started_at, ended_at, read_only, legacy_thread_id?, stop_reason?, paused_reason?, resume_at?}]}`。`GET /api/v1/bot/collaborations/{id}` 返回会话和按 seq 排序的 `{messages, events}`；结束与迁移记录只读。旧会议正文通过已有只读历史 API 获取。仅认证的 Hub 用户查询，机器人不经此接口获得他人全文。现有负责人直接控制 `stop` 在同一 writer 中结束该负责人的活跃协作（`user_stopped`）；已结束的不改原因。小时额度只暂停（`paused_reason=hourly_quota`、`resume_at` 为 Unix 毫秒），恢复后发事件并清空。
+- `GET /api/v1/bot/collaborations/queue?bot_id=`：待处理计数和摘要/状态，不返回待办之外的内部运行时输入；`GET /api/v1/bot/collaborations/{id}/questions` 返回关联问题的当前持有层级、期限与状态（若没有关联，空列表）。继续用已有待办 API 答用户层问题。全局 `GET /api/v1/bot/questions?status=open` 为 `{items:[{id, conversation_id, collaboration_id?, from, to, holder_layer, deadline, status, summary?}]}`；原会话消息页 `question_events` 含 `question_id/from_layer/to_layer/waited_minutes/at`。`bot.collaboration.question.changed` 只通知重新拉取。
 - WebSocket 使用现有认证/重连机制；`bot.collaboration.changed` 携带 `collaboration_id`、`bot_ids` 与 `reason`，`bot.collaboration.queue.changed` 携带 `bot_id`、`collaboration_id` 与 `reason`，均作重新拉取的信号，不含原文。进度走 `bot.team.changed`。不增加绕过 Hub 权限的 Web 发信接口。
 
 ## 验收

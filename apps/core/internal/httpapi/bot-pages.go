@@ -159,7 +159,12 @@ func (s *Server) listBotMessages(w http.ResponseWriter, r *http.Request) {
 		botError(w, err)
 		return
 	}
-	res := map[string]any{"messages": out, "parts": parts, "last_seq": seq}
+	questionEvents, err := s.log.Store.CollaborationQuestionEvents(ctx, c.ThreadID)
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	res := map[string]any{"messages": out, "parts": parts, "last_seq": seq, "question_events": questionEvents}
 	if len(messages) > 0 && (len(messages) == limit || around != "") {
 		pos := messages[0].Position
 		older, err := s.log.Store.ConversationMessages(ctx, id, &pos, text, 1)
