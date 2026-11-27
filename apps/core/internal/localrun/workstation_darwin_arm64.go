@@ -178,11 +178,19 @@ type Session struct {
 	Box           *msb.Sandbox
 	use           *os.File
 	privateCopies bool
+	scoped        scopedGuestBinding
+	detachOnClose bool
 }
 
 func (s *Session) Close() {
 	if s.Box != nil {
-		_ = s.Box.Close()
+		if s.detachOnClose {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = s.Box.Detach(ctx)
+			cancel()
+		} else {
+			_ = s.Box.Close()
+		}
 	}
 	if s.use != nil {
 		_ = s.use.Close()
@@ -283,7 +291,8 @@ func (w Workstation) Open(ctx context.Context) (*Session, error) {
 	return s, nil
 }
 
-// Stop shuts the workstation down when no task is using it.
+// Stop shuts down the shared workstation when no task is using it. Dedicated
+// Guests are retained for their boot-pinned recovery fences.
 func (w Workstation) Stop(ctx context.Context) error {
 	if err := w.runtimeEnv(); err != nil {
 		return err

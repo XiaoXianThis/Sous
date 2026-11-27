@@ -86,11 +86,12 @@ type AgentRun struct {
 }
 
 type Result struct {
-	Summary      string `json:"summary"`
-	Directory    string `json:"directory"`
-	BaselineExit int    `json:"baseline_exit"`
-	VerifyExit   int    `json:"verify_exit"`
-	Changes      int    `json:"changes"`
+	TranscriptTail string `json:"transcript_tail,omitempty"` // trusted host detail, separate from legacy worker summaries
+	Summary        string `json:"summary"`
+	Directory      string `json:"directory"`
+	BaselineExit   int    `json:"baseline_exit"`
+	VerifyExit     int    `json:"verify_exit"`
+	Changes        int    `json:"changes"`
 }
 
 type Frame struct {

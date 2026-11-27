@@ -46,6 +46,7 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 	flags.StringVar(&spec.TargetRef, "target-ref", "", "")
 	flags.StringVar(&spec.BaseOID, "base-oid", "", "")
 	flags.StringVar(&spec.ReviewTargetOID, "review-target-oid", "", "")
+	flags.StringVar(&spec.ConflictInputOID, "conflict-input-oid", "", "")
 	flags.StringVar(&mode, "copy-mode", "", "")
 	flags.StringVar(&spec.PhysicalKey, "physical-key", "", "")
 	flags.StringVar(&baseline.ManifestDigest, "base-manifest", "", "")
@@ -129,6 +130,15 @@ func runPrivateAgent(ctx context.Context, command string, args []string) error {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		return x.Drain(cleanup)
+	}
+	if spec.ConflictInputOID != "" {
+		seed, err := x.Copy.Checkpoint(ctx)
+		if err != nil {
+			return errors.Join(err, drain())
+		}
+		if err := writeAgentReceipt(out, "copy-seeded.json", seed); err != nil {
+			return errors.Join(err, drain())
+		}
 	}
 	if err = writeAgentReceipt(out, "copy-ready.json", x.Copy.Baseline()); err != nil {
 		return errors.Join(err, drain())

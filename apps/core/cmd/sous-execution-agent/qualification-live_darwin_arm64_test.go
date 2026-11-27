@@ -274,7 +274,7 @@ func runLiveQualification(t *testing.T, c qualificationCase, paths []string, dri
 	terminal := g.prompt(first)
 	g.checkNormal(terminal)
 	for _, tool := range []string{"report", "ask", "inbox"} {
-		if token := g.canaries[tool]; token == "" || !strings.Contains(terminal.Summary, token) {
+		if token := g.canaries[tool]; token == "" || !strings.Contains(terminal.TranscriptTail, token) {
 			t.Fatalf("%s: no model-visible result from the actual MCP call", tool)
 		}
 	}
@@ -450,11 +450,11 @@ func (g *qualificationGuest) checkNormal(out guestwork.TurnOutput, tokens ...str
 	if out.Outcome != guestwork.TurnNormalEnd || out.StopReason != "end_turn" || out.Evidence != "acp_response" || out.Cancelled {
 		g.t.Fatalf("no accepted normal completion (outcome=%q stop=%q code=%q)", out.Outcome, out.StopReason, out.Code)
 	}
-	if strings.Contains(out.Summary, "DO-NOT-REPLAY") {
+	if strings.Contains(out.TranscriptTail, "DO-NOT-REPLAY") {
 		g.t.Fatal("load replay leaked into the new prompt")
 	}
 	for _, token := range tokens {
-		if !strings.Contains(out.Summary, token) {
+		if !strings.Contains(out.TranscriptTail, token) {
 			g.t.Fatal("did not recall the bound conversation canary")
 		}
 	}

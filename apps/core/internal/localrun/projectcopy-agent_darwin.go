@@ -148,6 +148,9 @@ func pinnedCopyRef(ctx context.Context, source, ref string) (string, error) {
 }
 
 func agentCopyAllowed(p string) bool {
+	if p == ".sous/toolchains" {
+		return true
+	}
 	if !PortablePath(p) {
 		return false
 	}
@@ -229,7 +232,11 @@ func materializeGitTree(ctx context.Context, source, oid, dir string, exact bool
 			return skipped, errors.New("malformed Git tree entry")
 		}
 		isDir := exact && f[1] == "tree" && f[0] == "040000"
-		if !agentCopyAllowed(p) || !isDir && (f[1] != "blob" || (f[0] != "100644" && f[0] != "100755")) {
+		regular := f[1] == "blob" && (f[0] == "100644" || f[0] == "100755")
+		if p == ".sous/toolchains" && !regular || p == ".sous" && exact && !isDir {
+			return skipped, errors.New("invalid private project toolchain declaration")
+		}
+		if !(agentCopyAllowed(p) || p == ".sous" && isDir) || !isDir && !regular {
 			skipped++
 			continue
 		}
@@ -308,7 +315,7 @@ func cloneAgentTree(ctx context.Context, source, target string, guest bool) (map
 	defer root.Close()
 	files := map[string]agentFile{}
 	var total int64
-	skipped, err := walkFiles(ctx, src, st.Dev, guest, func(w walked) error {
+	skipped, err := walkCopyFiles(ctx, src, st.Dev, guest, true, func(w walked) error {
 		if !agentCopyAllowed(w.rel) {
 			return nil
 		}
@@ -413,12 +420,21 @@ func loadAgentManifest(file string) (agentCopyManifest, error) {
 }
 
 func (a *AgentCopy) setBase() {
+	_, includesTools := a.manifest.Files[".sous/toolchains"]
+	a.setBaseWithToolchain(includesTools)
+}
+
+func (a *AgentCopy) setBaseWithToolchain(includesTools bool) {
 	p := a.manifest.Baseline
 	// Git bases are immutable and shared only within the same physical grant.
 	// Plain folders have no version identity; their snapshot is per agent.
 	name := p.BaseOID
 	if name == "" {
 		name = "plain-" + a.agentPath
+	} else if includesTools {
+		// Do not reuse an older cache that omitted the declaration. Older
+		// retained copies continue to use their original receipt and cache.
+		name += "-tools"
 	}
 	name = p.PhysicalKey + "-" + name
 	a.base = filepath.Join(a.spec.Home, "project-base", guestwork.PrivateCopyTree, a.projectPath, "bases", name)
@@ -528,10 +544,20 @@ func ResolveAgentCopyPin(ctx context.Context, s AgentCopySpec) (AgentCopyBaselin
 			}
 			oid = s.BaseOID
 		}
+		if s.ConflictInputOID != "" {
+			if s.Mode != AgentCopyGitWrite || s.ReviewTargetOID != "" || s.TargetRef == AgentCopyDetachedTarget || s.BaseOID != oid || !gitOIDPattern.MatchString(s.ConflictInputOID) {
+				return AgentCopyBaseline{}, ErrAgentCopyPinDrift
+			}
+			parents, err := copyGitValue(ctx, s.Source, "rev-list", "--parents", "-n", "1", s.ConflictInputOID)
+			p := strings.Fields(parents)
+			if err != nil || len(p) != 3 || p[0] != s.ConflictInputOID || p[1] != oid || !gitOIDPattern.MatchString(p[2]) {
+				return AgentCopyBaseline{}, ErrAgentCopyPinDrift
+			}
+		}
 		if s.BaseOID != "" && s.BaseOID != oid {
 			return AgentCopyBaseline{}, fmt.Errorf("%w: target ref advanced before copy publication", ErrAgentCopyPinDrift)
 		}
-	} else if s.BaseOID != "" || s.TargetRef != "" || s.ReviewTargetOID != "" {
+	} else if s.BaseOID != "" || s.TargetRef != "" || s.ReviewTargetOID != "" || s.ConflictInputOID != "" {
 		return AgentCopyBaseline{}, errors.New("plain folder does not have a target ref")
 	}
 	return AgentCopyBaseline{PhysicalKey: key, TargetRef: s.TargetRef, BaseOID: oid}, nil
@@ -555,7 +581,14 @@ func PrepareAgentCopy(ctx context.Context, s AgentCopySpec) (AgentCopy, error) {
 	key, oid := a.manifest.Baseline.PhysicalKey, a.manifest.Baseline.BaseOID
 	isGit := oid != ""
 	a.manifest.Mode, a.manifest.SourceIdentity = s.Mode, s.SourceIdentity
-	a.setBase()
+	var toolEntry string
+	if isGit {
+		toolEntry, err = copyGitValue(ctx, s.Source, "ls-tree", "-z", "--full-tree", oid, "--", ".sous/toolchains")
+		if err != nil {
+			return a, err
+		}
+	}
+	a.setBaseWithToolchain(toolEntry != "")
 	for _, dir := range []string{filepath.Dir(a.receipt), filepath.Dir(a.base), filepath.Dir(filepath.Dir(a.work)), filepath.Dir(a.work)} {
 		if err := privateDir(dir); err != nil {
 			return a, err
@@ -615,12 +648,18 @@ func PrepareAgentCopy(ctx context.Context, s AgentCopySpec) (AgentCopy, error) {
 			return a, err
 		}
 		defer os.RemoveAll(stage)
-		files, _, err := cloneAgentTree(ctx, filepath.Join(a.base, "files"), stage, false)
-		if err != nil {
-			return a, err
-		}
-		if agentManifestDigest(files) != a.manifest.Baseline.ManifestDigest {
-			return a, errors.New("staged clone differs from pinned baseline")
+		if s.ConflictInputOID != "" {
+			if _, err := materializeGitBase(ctx, s.Source, s.ConflictInputOID, stage); err != nil {
+				return a, err
+			}
+		} else {
+			files, _, err := cloneAgentTree(ctx, filepath.Join(a.base, "files"), stage, false)
+			if err != nil {
+				return a, err
+			}
+			if agentManifestDigest(files) != a.manifest.Baseline.ManifestDigest {
+				return a, errors.New("staged clone differs from pinned baseline")
+			}
 		}
 		if err := a.checkSource(ctx); err != nil {
 			return a, err
@@ -765,7 +804,7 @@ func hashAgentTree(ctx context.Context, dir string, guest bool) (map[string]agen
 		return nil, 0, err
 	}
 	defer f.Close()
-	skipped, err := walkFiles(ctx, f, st.Dev, guest, func(w walked) error {
+	skipped, err := walkCopyFiles(ctx, f, st.Dev, guest, true, func(w walked) error {
 		if !agentCopyAllowed(w.rel) {
 			return nil
 		}
@@ -798,6 +837,9 @@ func (a AgentCopy) Checkpoint(ctx context.Context) (AgentCopyCheckpoint, error) 
 		return AgentCopyCheckpoint{}, err
 	}
 	paths := changedAgentPaths(a.manifest.Files, files)
+	if slices.Contains(paths, ".sous/toolchains") {
+		return AgentCopyCheckpoint{}, errors.New("only the host project may change .sous/toolchains")
+	}
 	if len(paths) > ProjectCheckpointLimit {
 		return AgentCopyCheckpoint{}, errors.New("checkpoint has too many modified paths")
 	}

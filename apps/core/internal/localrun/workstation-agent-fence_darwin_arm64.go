@@ -24,18 +24,19 @@ import (
 // drain receipt. A new launch atomically replaces drained with mounting
 // before creating users or mounts, so an old receipt cannot mask a new UID.
 type agentFenceRecord struct {
-	Version        int           `json:"version"`
-	Project        string        `json:"project"`
-	Agent          string        `json:"agent"`
-	Mode           AgentCopyMode `json:"mode"`
-	PhysicalKey    string        `json:"physical_key"`
-	TargetRef      string        `json:"target_ref"`
-	BaseOID        string        `json:"base_oid"`
-	ManifestDigest string        `json:"manifest_digest"`
-	WorkID         string        `json:"work_identity"`
-	BootID         string        `json:"guest_boot_id"`
-	Phase          string        `json:"phase"`
-	QuotaNonce     string        `json:"quota_nonce,omitempty"`
+	Version        int                `json:"version"`
+	Project        string             `json:"project"`
+	Agent          string             `json:"agent"`
+	Mode           AgentCopyMode      `json:"mode"`
+	PhysicalKey    string             `json:"physical_key"`
+	TargetRef      string             `json:"target_ref"`
+	BaseOID        string             `json:"base_oid"`
+	ManifestDigest string             `json:"manifest_digest"`
+	WorkID         string             `json:"work_identity"`
+	BootID         string             `json:"guest_boot_id"`
+	Phase          string             `json:"phase"`
+	QuotaNonce     string             `json:"quota_nonce,omitempty"`
+	Guest          scopedGuestBinding `json:"guest,omitzero"`
 }
 
 var agentBootID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
@@ -51,7 +52,10 @@ func (r agentFenceRecord) matches(a AgentCopy) bool {
 	if r.QuotaNonce != "" && (!quotaNoncePattern.MatchString(r.QuotaNonce) || r.Phase == "mounting") {
 		return false
 	}
-	r.QuotaNonce = ""
+	if !r.Guest.valid() {
+		return false
+	}
+	r.QuotaNonce, r.Guest = "", scopedGuestBinding{}
 	return agentBootID.MatchString(r.BootID) && r == a.fenceRecord(r.BootID, r.Phase)
 }
 
@@ -114,7 +118,10 @@ func writeAgentFence(marker string, r agentFenceRecord) error {
 
 // Connect only to the original live workstation. Fencing must not restart,
 // rebuild or configure a different VM as a side effect of looking for proof.
-func (w Workstation) openFenceGuest(ctx context.Context) (*Session, error) {
+func (w Workstation) openFenceGuest(ctx context.Context, r agentFenceRecord) (*Session, error) {
+	if r.Guest != (scopedGuestBinding{}) {
+		return w.connectScopedGuest(ctx, r.Guest)
+	}
 	if err := w.runtimeEnv(); err != nil {
 		return nil, err
 	}

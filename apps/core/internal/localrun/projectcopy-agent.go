@@ -59,6 +59,7 @@ type AgentCopySpec struct {
 	PhysicalKey, TargetRef, BaseOID              string
 	Mode                                         AgentCopyMode
 	ReviewTargetOID                              string // initial launch only: checked-out commit before adding the reviewed candidate
+	ConflictInputOID                             string // initial work tree only; BaseOID remains the latest target
 }
 
 type AgentCopyBaseline struct {

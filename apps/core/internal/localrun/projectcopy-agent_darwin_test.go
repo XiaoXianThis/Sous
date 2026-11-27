@@ -59,6 +59,40 @@ func agentCopyTestRepo(t *testing.T) AgentCopySpec {
 	return AgentCopySpec{Home: realTemp(t), Project: "proj", Agent: "one", Source: src, SourceIdentity: id, TargetRef: "refs/heads/main", BaseOID: agentCopyGit(t, src, "rev-parse", "HEAD"), Mode: AgentCopyGitWrite}
 }
 
+func TestConflictInputChangesWorktreeNotBaseline(t *testing.T) {
+	spec := agentCopyTestRepo(t)
+	agentCopyGit(t, spec.Source, "switch", "-c", "fixture-source")
+	putCopyFile(t, spec.Source, "a.txt", "conflicted input\n")
+	agentCopyGit(t, spec.Source, "commit", "-qam", "input")
+	source := agentCopyGit(t, spec.Source, "rev-parse", "HEAD")
+	tree := agentCopyGit(t, spec.Source, "rev-parse", "HEAD^{tree}")
+	agentCopyGit(t, spec.Source, "switch", "main")
+	spec.ConflictInputOID = agentCopyGit(t, spec.Source, "commit-tree", tree, "-p", spec.BaseOID, "-p", source, "-m", "seed")
+	copy, err := PrepareAgentCopy(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(copy.work, "a.txt")); err != nil || string(got) != "conflicted input\n" {
+		t.Fatalf("seeded worktree bytes=%q (%v)", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(copy.base, "files", "a.txt")); err != nil || string(got) != "clean\n" || copy.Baseline().BaseOID != spec.BaseOID {
+		t.Fatalf("baseline changed to the seed: %q %+v (%v)", got, copy.Baseline(), err)
+	}
+	seed, err := copy.Checkpoint(t.Context())
+	if err != nil || !slices.Equal(seed.Paths, []string{"a.txt"}) {
+		t.Fatalf("seed changes were not recoverable: %+v (%v)", seed, err)
+	}
+	expected := copy.Baseline()
+	spec.ConflictInputOID = ""
+	resumed, err := OpenAgentCopy(spec, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next, err := resumed.Checkpoint(t.Context()); err != nil || next.ManifestDigest != seed.ManifestDigest || !slices.Equal(next.Paths, seed.Paths) {
+		t.Fatalf("reopen lost seed checkpoint: %+v (%v)", next, err)
+	}
+}
+
 func TestPrivateCopyPublishesAndReopensProductionULIDs(t *testing.T) {
 	s := agentCopyTestRepo(t)
 	s.Project, s.Agent = ids.New(), ids.New()

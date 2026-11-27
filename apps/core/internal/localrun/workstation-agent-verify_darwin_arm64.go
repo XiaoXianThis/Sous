@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	msb "github.com/superradcompany/microsandbox/sdk/go"
 	"golang.org/x/sys/unix"
 )
 
@@ -122,7 +123,7 @@ func (w Workstation) VerifyAgentTree(ctx context.Context, spec AgentCopySpec, tr
 
 func (x *AgentWorkspace) runVerificationCommand(ctx context.Context, kernel guestQuotaKernel, policy AgentVerifyPolicy) (int, error) {
 	var out bytes.Buffer
-	argv := append([]string{quotaPython}, kernel.args("verify", policy.Command)...)
+	argv := append([]string{quotaPython}, kernel.args("verify", x.s.verificationToolchainPath(policy.Command))...)
 	status, err := x.s.Stream(ctx, "root", x.cwd, map[string]string{"HOME": x.home, "CI": "1"}, argv, nil, &out, policy.Timeout+2*time.Second)
 	if err != nil || status != 0 {
 		return -1, errors.Join(ErrAgentVerifyUnproven, err)
@@ -205,7 +206,7 @@ func (w Workstation) fenceVerification(ctx context.Context, marker string, want 
 	}
 	if err != nil || r.Version != 1 || r.Mode != agentCopyVerify || r.TargetRef != "" || r.WorkID == "" ||
 		!agentBootID.MatchString(r.BootID) || !gitOIDPattern.MatchString(r.BaseOID) || !gitOIDPattern.MatchString(r.ManifestDigest) ||
-		len(r.ManifestDigest) != 64 || r.QuotaNonce != "" && !quotaNoncePattern.MatchString(r.QuotaNonce) {
+		len(r.ManifestDigest) != 64 || !r.Guest.valid() || r.QuotaNonce != "" && !quotaNoncePattern.MatchString(r.QuotaNonce) {
 		return agentFenceUnproven("invalid verification fence", err)
 	}
 	spec := AgentCopySpec{Home: filepath.Dir(w.Projects), Project: r.Project, Agent: r.Agent, Mode: r.Mode, PhysicalKey: r.PhysicalKey, BaseOID: r.BaseOID}
@@ -236,7 +237,7 @@ func (w Workstation) fenceVerification(ctx context.Context, marker string, want 
 	if err != nil {
 		return err
 	}
-	s, err := w.openFenceGuest(ctx)
+	s, err := w.openFenceGuest(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -261,6 +262,11 @@ userdel --remove "$1"
 [ ! -e "/home/$1" ] && [ ! -L "/home/$1" ]`, "sh", x.user}, nil, nil, 15*time.Second)
 	if err != nil || code != 0 {
 		return errors.Join(ErrAgentVerifyUnproven, err)
+	}
+	if x.s.scoped != (scopedGuestBinding{}) {
+		if err := x.s.Box.Destroy(ctx, msb.WithDestroyForce()); err != nil {
+			return err
+		}
 	}
 	if err := x.Copy.checkWorkIdentity(); err != nil {
 		return err

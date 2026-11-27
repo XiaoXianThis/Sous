@@ -150,15 +150,10 @@ func (w Workstation) openAgentWorkspace(ctx context.Context, spec AgentCopySpec,
 			return nil, err
 		}
 	}
-	s, err := w.Open(ctx)
-	if err != nil {
+	if err := w.runtimeEnv(); err != nil {
 		return nil, err
 	}
-	if !s.privateCopies {
-		s.Close()
-		return nil, errors.New("running workstation has not upgraded its private copy mounts")
-	}
-	x := &AgentWorkspace{Copy: a, s: s, user: agentGuestUser(spec.Project, spec.Agent)}
+	x := &AgentWorkspace{Copy: a, user: agentGuestUser(spec.Project, spec.Agent)}
 	defer func() {
 		if err != nil {
 			x.Release()
@@ -214,9 +209,30 @@ func (w Workstation) openAgentWorkspace(ctx context.Context, spec AgentCopySpec,
 	if err = syncAgentFenceDir(a.receipt); err != nil {
 		return nil, agentFenceUnproven("cannot persist the copy identity", err)
 	}
-	boot, err := s.privateAgentBootID(ctx)
+	if expected != nil && prior.Guest != (scopedGuestBinding{}) {
+		x.s, err = w.connectScopedGuest(ctx, prior.Guest)
+	} else if expected != nil {
+		x.s, err = w.Open(ctx)
+	} else {
+		var pins []toolchainPin
+		pins, err = declaredToolchains(a, verifyTree != "")
+		if err == nil {
+			if len(pins) == 0 {
+				x.s, err = w.Open(ctx)
+			} else {
+				x.s, err = w.openScopedGuest(ctx, a, pins)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
+	}
+	boot, err := x.s.privateAgentBootID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && prior.Guest != (scopedGuestBinding{}) && boot != prior.BootID {
+		return nil, agentFenceUnproven("dedicated Guest rebooted before the copy could be resumed", nil)
 	}
 	if git {
 		if _, err := checkedOutCopyRef(ctx, spec.Source); err != nil {
@@ -224,6 +240,7 @@ func (w Workstation) openAgentWorkspace(ctx context.Context, spec AgentCopySpec,
 		}
 	}
 	fence := a.fenceRecord(boot, "mounting")
+	fence.Guest = x.s.scoped
 	if err = writeAgentFence(x.marker, fence); err != nil {
 		return nil, agentFenceUnproven("cannot persist private mount intent", err)
 	}
@@ -276,10 +293,14 @@ awk '$2=="/proc" && $4 ~ /(^|,)hidepid=(2|invisible)(,|$)/ {ok=1} END {exit !ok}
 	if a.spec.Mode == AgentCopyReadOnly {
 		x.mount = "/var/lib/sous/readonly-agents/" + x.user + "/project"
 		x.cwd = x.mount
-		source := guestReadOnlyRoot + "/" + a.projectPath + "/" + filepath.Base(a.readOnly)
+		source := scopedReadOnlySource(a)
+		backing := guestReadOnlyRoot
+		if x.s.scoped != (scopedGuestBinding{}) {
+			backing = source
+		}
 		const mount = `set -eu
 u=$1; src=$2; dst=$3
-awk '$2=="/sous/readonly" && $4 ~ /(^|,)ro(,|$)/ {ok=1} END {exit !ok}' /proc/mounts
+awk -v backing="$4" '$2==backing && $4 ~ /(^|,)ro(,|$)/ {ok=1} END {exit !ok}' /proc/mounts
 [ -d "$src" ] && [ ! -L "$src" ]
 mkdir -p "$dst"
 chown "root:$u" "${dst%/*}"
@@ -289,7 +310,7 @@ if mountpoint -q "$dst"; then umount "$dst"; fi
 mount --bind "$src" "$dst"
 mount -o remount,bind,ro,nosuid,nodev "$dst"
 findmnt -n -o OPTIONS --mountpoint "$dst" | grep -Eq '(^|,)ro(,|$)'`
-		code, err = x.s.Stream(ctx, "root", "/", nil, []string{"/bin/sh", "-c", mount, "sh", x.user, source, x.mount}, nil, &out, 30*time.Second)
+		code, err = x.s.Stream(ctx, "root", "/", nil, []string{"/bin/sh", "-c", mount, "sh", x.user, source, x.mount, backing}, nil, &out, 30*time.Second)
 	} else {
 		x.cwd = a.writableGuestPath()
 		const own = `set -eu
@@ -414,7 +435,11 @@ func (x *AgentWorkspace) DriveWithDiagnostics(ctx context.Context, input io.Read
 		defer x.quota.close()
 		command, user, args = quotaPython, "root", x.quota.execArgs
 	}
-	h, err := x.s.Box.ExecStream(ctx, command, args, msb.WithExecCwd(x.cwd), msb.WithExecStdinPipe(), msb.WithExecUser(user), msb.WithExecEnv(map[string]string{"HOME": x.home, "PATH": "/usr/local/bin:/usr/bin:/bin"}))
+	env := map[string]string{"HOME": x.home, "PATH": "/usr/local/bin:/usr/bin:/bin"}
+	if paths := x.s.scoped.binPath(); paths != "" {
+		env["SOUS_TOOLCHAIN_PATH"] = paths
+	}
+	h, err := x.s.Box.ExecStream(ctx, command, args, msb.WithExecCwd(x.cwd), msb.WithExecStdinPipe(), msb.WithExecUser(user), msb.WithExecEnv(env))
 	if err != nil {
 		return err
 	}
@@ -588,7 +613,7 @@ func (w Workstation) FenceAgentWorkspace(ctx context.Context, spec AgentCopySpec
 	}
 	var s *Session
 	if r.Phase == "active" {
-		s, err = w.openFenceGuest(ctx)
+		s, err = w.openFenceGuest(ctx, r)
 		if err != nil {
 			return agentFenceUnproven("cannot open the retained Guest runtime", err)
 		}
@@ -676,6 +701,6 @@ func (x *AgentWorkspace) Verify(ctx context.Context, command string) (int, []byt
 		return 0, nil, nil
 	}
 	var out bytes.Buffer
-	code, err := x.s.Stream(ctx, x.user, x.cwd, map[string]string{"HOME": x.home, "CI": "1"}, []string{"/bin/sh", "-c", command}, nil, &out, 10*time.Minute)
+	code, err := x.s.Stream(ctx, x.user, x.cwd, map[string]string{"HOME": x.home, "CI": "1"}, []string{"/bin/sh", "-c", x.s.verificationToolchainPath(command)}, nil, &out, 10*time.Minute)
 	return code, out.Bytes(), err
 }

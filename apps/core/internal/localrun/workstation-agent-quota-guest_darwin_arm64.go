@@ -18,7 +18,8 @@ type guestQuotaKernel struct {
 }
 
 func (k guestQuotaKernel) args(action, arg string) []string {
-	return []string{"-I", "-c", quotaKernelScript, action, k.user, k.cwd, string(k.mode), wsDriver, k.boot, k.nonce, arg}
+	scoped := k.s != nil && k.s.scoped != (scopedGuestBinding{})
+	return []string{"-I", "-c", quotaKernelScript, action, k.user, k.cwd, string(k.mode), wsDriver, k.boot, k.nonce, arg, strconv.FormatBool(scoped)}
 }
 
 const quotaPython = "/usr/bin/python3"
@@ -49,7 +50,8 @@ const quotaKernelScript = `
 import fcntl, os, pwd, re, subprocess, sys, time
 from pathlib import Path
 
-act, user, copy, mode, driver, boot, nonce, arg = sys.argv[1:]
+act, user, copy, mode, driver, boot, nonce, arg, scoped = sys.argv[1:]
+scoped_write_mount = scoped == "true" and mode != "shared_ro"
 if act == "verify" and mode != "verify_only":
     raise RuntimeError("not a verification copy")
 if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot:
@@ -111,10 +113,12 @@ def mode_to(wanted):
     m = mountinfo()
     if m[0] != (marker / "mount").read_text().strip():
         raise RuntimeError("private mount changed")
-    if wanted not in m[5].split(","):
-        subprocess.run(["/usr/bin/mount", "-o", "remount,bind," + wanted, copy], check=True)
+    flags = {wanted, "nosuid", "nodev"} if scoped_write_mount else {wanted}
+    if not flags <= set(m[5].split(",")):
+        options = "remount,bind," + wanted + (",nosuid,nodev" if scoped_write_mount else "")
+        subprocess.run(["/usr/bin/mount", "-o", options, copy], check=True)
     live = mountinfo()
-    if live[0] != m[0] or wanted not in live[5].split(","):
+    if live[0] != m[0] or not flags <= set(live[5].split(",")):
         raise RuntimeError("permission transition not proven")
 
 def stat(pid):
@@ -152,7 +156,10 @@ def keepers(group, parent, child):
 if act == "prepare":
     if scope.exists() or marker.exists():
         raise RuntimeError("prior quota state remains")
-    if not readonly and any(r.split()[4] == copy for r in Path("/proc/self/mountinfo").read_text().splitlines()):
+    if scoped_write_mount:
+        if not {"rw", "nosuid", "nodev"} <= set(mountinfo()[5].split(",")):
+            raise RuntimeError("unexpected dedicated project mount flags")
+    elif not readonly and any(r.split()[4] == copy for r in Path("/proc/self/mountinfo").read_text().splitlines()):
         raise RuntimeError("unexpected project mount")
     marker.mkdir(mode=0o700, parents=True)
     (marker / "nonce").write_text(nonce)
@@ -161,7 +168,7 @@ if act == "prepare":
     keep.mkdir()
     if not (work / "cgroup.kill").exists() or not (keep / "cgroup.freeze").exists():
         raise RuntimeError("quota kernel unavailable")
-    if not readonly:
+    if not readonly and not scoped_write_mount:
         subprocess.run(["/usr/bin/mount", "--bind", copy, copy], check=True)
     (marker / "mount").write_text(mountinfo()[0])
     mode_to("ro" if readonly else "rw")
@@ -243,7 +250,9 @@ elif act == "clean":
             raise RuntimeError("quota workload lacks a generation pin")
         sys.exit(0)
     path = marker / "mount"
-    if not readonly and any(r.split()[4] == copy for r in Path("/proc/self/mountinfo").read_text().splitlines()):
+    if scoped_write_mount:
+        mode_to("rw") # the dedicated backing mount remains for a fenced resume
+    elif not readonly and any(r.split()[4] == copy for r in Path("/proc/self/mountinfo").read_text().splitlines()):
         if mountinfo()[0] != path.read_text().strip():
             raise RuntimeError("cannot prove private mount before unmount")
         subprocess.run(["/usr/bin/umount", "--", copy], check=True)

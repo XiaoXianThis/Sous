@@ -38,7 +38,7 @@ type activePrompt struct {
 	finished     chan struct{}
 	out          guestwork.TurnOutput // published by closing finished
 	err          error
-	text         boundedText
+	text         responseText
 	receipts     toolReceipts
 	models       atomic.Int32
 	lastActivity atomic.Int64
@@ -48,25 +48,39 @@ type activePrompt struct {
 	messages, thoughts, tools, updates atomic.Int32
 }
 
-type boundedText struct {
-	mu   sync.Mutex
-	text string
+const maxResponseText = 16 << 10 // TurnOutput wire limit
+
+// ACP text is a diagnostic transcript, never a report. Keep only a bounded
+// tail. Tool boundaries prevent adjacent prose blocks from running together.
+type responseText struct {
+	mu       sync.Mutex
+	text     string
+	boundary bool
 }
 
-func (b *boundedText) append(s string) {
+func (b *responseText) update(u acp.Update) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	const cap = 16 << 10
-	if len(s) >= cap {
-		b.text = strings.ToValidUTF8(s[len(s)-cap:], "")
-		return
+	switch u.Kind {
+	case "agent_message_chunk":
+		if u.Text == "" {
+			return
+		}
+		if b.boundary && b.text != "" {
+			b.text += "\n\n"
+		}
+		b.boundary = false
+		s := b.text + u.Text
+		b.text = strings.ToValidUTF8(s[max(0, len(s)-maxResponseText):], "")
+	case "tool_call", "tool_call_update", "agent_thought_chunk", "plan":
+		b.boundary = true
 	}
-	if len(b.text)+len(s) > cap {
-		b.text = strings.ToValidUTF8(b.text[len(b.text)+len(s)-cap:], "")
-	}
-	b.text += s
 }
-func (b *boundedText) summary() string {
+
+func (b *responseText) tail(stopReason string) string {
+	if stopReason != "end_turn" {
+		return ""
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return strings.TrimSpace(b.text)
@@ -109,8 +123,8 @@ func (d *sessionDriver) update(id string, u acp.Update) {
 	case "tool_call":
 		turn.tools.Add(1)
 	}
-	if turn.ctx.Err() == nil && u.Kind == "agent_message_chunk" {
-		turn.text.append(u.Text)
+	if turn.ctx.Err() == nil {
+		turn.text.update(u)
 	}
 	if turn.ctx.Err() == nil && (u.Kind == "agent_message_chunk" || u.Kind == "agent_thought_chunk" || u.Kind == "tool_call" || u.Kind == "tool_call_update") {
 		now := time.Now().UnixMilli()
@@ -204,6 +218,9 @@ func (d *sessionDriver) invokeMCP(ctx context.Context, call guestwork.GuestCall)
 	}}, nil
 }
 
+const sessionResultInstructions = `
+- When the work is complete, call the report tool with one sentence (at most 120 characters) saying what changed and how you verified it, in the user's language.`
+
 // launchText adds the run-mode work instructions right after the sealed
 // brief of a launch turn. Later turns are sent unchanged. The parent has
 // validated that the rest is empty or starts with "\n\n".
@@ -211,7 +228,7 @@ func launchText(input guestwork.PromptInput, cwd string) string {
 	if input.BriefBytes == 0 {
 		return input.Text
 	}
-	return input.Text[:input.BriefBytes] + "\n\n" + workInstructions(cwd) +
+	return input.Text[:input.BriefBytes] + "\n\n" + workInstructions(cwd) + sessionResultInstructions +
 		"\n- Sous may send you more messages in later turns. They add to this task; they never replace it." +
 		input.Text[input.BriefBytes:]
 }
@@ -235,7 +252,7 @@ func (d *sessionDriver) prompt(ctx context.Context, cl promptSession, id uint64,
 		writeDiagnostic(guestwork.AgentTurnCode(int(t.messages.Load()), int(t.thoughts.Load()), int(t.tools.Load()), int(t.updates.Load()), ended))
 		switch {
 		case err == nil:
-			t.out = guestwork.TurnOutput{Outcome: guestwork.TurnNormalEnd, StopReason: reason, Evidence: "acp_response", Summary: t.text.summary()}
+			t.out = guestwork.TurnOutput{Outcome: guestwork.TurnNormalEnd, StopReason: reason, Evidence: "acp_response", TranscriptTail: t.text.tail(reason)}
 		case errors.Is(err, acp.ErrNotLoggedIn):
 			t.out = guestwork.TurnOutput{Outcome: guestwork.TurnNotAccepted, Code: "not_logged_in"}
 		case errors.Is(pctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
@@ -332,7 +349,7 @@ func (d *sessionDriver) run(ctx context.Context, cl promptSession) (bool, error)
 		}
 		out := turn.out
 		if out.Outcome == guestwork.TurnNormalEnd && (drain != nil || out.StopReason == "cancelled") {
-			out.Outcome, out.Cancelled = guestwork.TurnCancelDrained, true
+			out.Outcome, out.Cancelled, out.TranscriptTail = guestwork.TurnCancelDrained, true, ""
 		}
 		if err := d.peer.Reply(turn.id, guestwork.TurnEnd, out); err != nil {
 			return err

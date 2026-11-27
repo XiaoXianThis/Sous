@@ -171,6 +171,10 @@ type walked struct {
 // walkFiles visits regular files under root that the import rules allow.
 // Directories the rules exclude (dependencies, VCS, secrets) are skipped.
 func walkFiles(ctx context.Context, root *os.File, device int32, guest bool, visit func(walked) error) (skipped int, err error) {
+	return walkCopyFiles(ctx, root, device, guest, false, visit)
+}
+
+func walkCopyFiles(ctx context.Context, root *os.File, device int32, guest, toolchains bool, visit func(walked) error) (skipped int, err error) {
 	entries := 0
 	var walk func(dir *os.File, prefix string, depth int) error
 	walk = func(dir *os.File, prefix string, depth int) error {
@@ -194,7 +198,9 @@ func walkFiles(ctx context.Context, root *os.File, device int32, guest bool, vis
 			if prefix != "" {
 				rel = prefix + "/" + name
 			}
-			if excluded(name) || !relative(rel) {
+			toolDir := toolchains && rel == ".sous"
+			toolFile := toolchains && rel == ".sous/toolchains"
+			if !toolDir && !toolFile && (excluded(name) || !relative(rel)) {
 				skipped++
 				continue
 			}
@@ -204,6 +210,12 @@ func walkFiles(ctx context.Context, root *os.File, device int32, guest bool, vis
 					continue
 				}
 				return err
+			}
+			if toolDir && (!ok || st.Mode&unix.S_IFMT != unix.S_IFDIR) || toolFile && (!ok || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > 4096) {
+				if f != nil {
+					f.Close()
+				}
+				return errors.New("invalid private project toolchain declaration")
 			}
 			if !ok || st.Dev != device {
 				if f != nil {

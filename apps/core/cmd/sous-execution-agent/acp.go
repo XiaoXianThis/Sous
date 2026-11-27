@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,9 +75,26 @@ func hasValue(m map[string]string, v string) bool {
 	return false
 }
 
+var toolchainBinPath = regexp.MustCompile(`^/sous/toolchains/(go|node|python)-[0-9]+\.[0-9]+\.[0-9]+/bin$`)
+
 func agentEnv(a guestwork.Agent, r *guestwork.AgentRun, relayURL, relayToken string) ([]string, error) {
+	path := filepath.Dir(a.ACP[0]) + ":/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+	if scoped := os.Getenv("SOUS_TOOLCHAIN_PATH"); scoped != "" {
+		if r.Source != guestwork.SourceSous || len(scoped) > 192 {
+			return nil, errors.New("invalid scoped toolchain environment")
+		}
+		seen := map[string]bool{}
+		for bin := range strings.SplitSeq(scoped, ":") {
+			m := toolchainBinPath.FindStringSubmatch(bin)
+			if m == nil || seen[m[1]] {
+				return nil, errors.New("invalid scoped toolchain PATH")
+			}
+			seen[m[1]] = true
+		}
+		path = scoped + ":" + path
+	}
 	env := []string{
-		"PATH=" + filepath.Dir(a.ACP[0]) + ":/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+		"PATH=" + path,
 		"HOME=" + r.Home, "USER=" + filepath.Base(r.Home), "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=dumb", "NO_COLOR=1", "CI=1",
 		"TMPDIR=" + filepath.Join(r.Home, ".tmp"),
 	}

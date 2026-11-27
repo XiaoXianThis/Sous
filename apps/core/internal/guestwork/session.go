@@ -107,12 +107,13 @@ const (
 )
 
 type TurnOutput struct {
-	Outcome    TurnOutcome `json:"outcome"`
-	Code       string      `json:"code,omitempty"`
-	StopReason string      `json:"stop_reason,omitempty"`
-	Summary    string      `json:"summary,omitempty"`
-	Evidence   string      `json:"evidence,omitempty"`  // acp_response, never inferred from a pipe write
-	Cancelled  bool        `json:"cancelled,omitempty"` // true only for cancel_drained
+	Outcome        TurnOutcome `json:"outcome"`
+	Code           string      `json:"code,omitempty"`
+	StopReason     string      `json:"stop_reason,omitempty"`
+	Summary        string      `json:"summary,omitempty"` // legacy Guest ACP transcript; not a result
+	TranscriptTail string      `json:"transcript_tail,omitempty"`
+	Evidence       string      `json:"evidence,omitempty"`  // acp_response, never inferred from a pipe write
+	Cancelled      bool        `json:"cancelled,omitempty"` // true only for cancel_drained
 }
 
 type ModelInput struct {
@@ -343,9 +344,9 @@ func validSessionFrame(f SessionFrame, sender SessionSide) error {
 	case *TurnOutput:
 		switch v.Outcome {
 		case TurnNotAccepted:
-			valid = (v.Code == "prompt_active" || v.Code == "not_logged_in") && v.StopReason == "" && v.Evidence == "" && v.Summary == "" && !v.Cancelled
+			valid = (v.Code == "prompt_active" || v.Code == "not_logged_in") && v.StopReason == "" && v.Evidence == "" && v.Summary == "" && v.TranscriptTail == "" && !v.Cancelled
 		case TurnNormalEnd, TurnCancelDrained:
-			valid = v.Code == "" && stopReason(v.StopReason) && v.Evidence == "acp_response" && len(v.Summary) <= 16<<10 &&
+			valid = v.Code == "" && stopReason(v.StopReason) && v.Evidence == "acp_response" && len(v.Summary)+len(v.TranscriptTail) <= 16<<10 && (v.Summary == "" || v.TranscriptTail == "") &&
 				v.Cancelled == (v.Outcome == TurnCancelDrained) && (v.StopReason != "cancelled" || v.Cancelled)
 		default:
 			valid = false
