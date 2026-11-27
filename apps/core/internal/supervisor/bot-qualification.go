@@ -51,6 +51,10 @@ type codexQualificationFixture struct {
 }
 
 func seedCodexQualification(ctx context.Context, log *eventlog.Log, role botchat.Role) (codexQualificationFixture, error) {
+	return seedCodexQualificationInput(ctx, log, role, "Use the Sous MCP reply tool exactly once. Set ref to the exact current inbox item ID and body to 'qualification ok'. Do not call other tools. Then finish.")
+}
+
+func seedCodexQualificationInput(ctx context.Context, log *eventlog.Log, role botchat.Role, body string) (codexQualificationFixture, error) {
 	var f codexQualificationFixture
 	projectID := ""
 	switch role {
@@ -80,7 +84,7 @@ func seedCodexQualification(ctx context.Context, log *eventlog.Log, role botchat
 		return f, errors.New("could not set fixture driver")
 	}
 	router := &botchat.Router{Log: log, Now: time.Now}
-	msg, err := router.PostUser(ctx, conv.ID, botchat.UserMessage{ClientMessageID: "qualification-once", Body: "Use the Sous MCP reply tool exactly once. Set ref to the exact current inbox item ID and body to 'qualification ok'. Do not call other tools. Then finish."})
+	msg, err := router.PostUser(ctx, conv.ID, botchat.UserMessage{ClientMessageID: "qualification-once", Body: body})
 	if err != nil {
 		return f, errors.New("could not post fixture inbox item")
 	}
