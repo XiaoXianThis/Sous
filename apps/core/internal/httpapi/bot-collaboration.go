@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -54,6 +55,26 @@ func (s *Server) getCollaboration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"collaboration": c, "messages": messages, "events": events})
+}
+
+func (s *Server) stopCollaboration(w http.ResponseWriter, r *http.Request) {
+	// This control belongs to the workspace user, not to a tunnel session.
+	// The common route wrapper checks the workspace cookie and CSRF header.
+	if _, tunnel := auth.TunnelOf(r.Context()); tunnel {
+		botError(w, botchat.ErrDenied)
+		return
+	}
+	var c store.Collaboration
+	_, err := s.log.Write(r.Context(), func(w *store.Writer) error {
+		var err error
+		c, err = w.StopCollaboration(r.PathValue("id"), time.Now())
+		return err
+	})
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"collaboration": c})
 }
 
 func (s *Server) collaborationQueue(w http.ResponseWriter, r *http.Request) {

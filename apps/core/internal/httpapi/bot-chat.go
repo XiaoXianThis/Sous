@@ -23,6 +23,7 @@ func (s *Server) botRoutes() {
 		"GET /api/v1/bot/collaborations":                             s.listCollaborations,
 		"GET /api/v1/bot/collaborations/queue":                       s.collaborationQueue,
 		"GET /api/v1/bot/collaborations/{id}":                        s.getCollaboration,
+		"POST /api/v1/bot/collaborations/{id}/stop":                  s.stopCollaboration,
 		"GET /api/v1/bot/collaborations/{id}/questions":              s.collaborationQuestions,
 		"GET /api/v1/bots":                                           s.listBots,
 		"GET /api/v1/bot-drivers":                                    s.listBotDrivers,

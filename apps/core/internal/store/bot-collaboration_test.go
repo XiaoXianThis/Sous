@@ -357,6 +357,42 @@ func TestCollaborationUserStopAndHourlyPauseAreDistinct(t *testing.T) {
 	}
 }
 
+func TestStopCollaborationClosesPausedSessionExactlyOnce(t *testing.T) {
+	f := newCollaborationFixture(t)
+	f.send("first", "tell", "normal", "", "", 0)
+	f.write(func(w *Writer) error {
+		if _, err := w.ClaimCollaborationTurn(f.c.ID, f.b.ID, "initial", f.now, 1); err != nil {
+			return err
+		}
+		return w.FinishCollaborationTurn("initial", "", false, true, f.now)
+	})
+	f.send("waiting", "tell", "normal", "", "", 2*time.Hour)
+	f.write(func(w *Writer) error { return w.ReconcileCollaborationPauses(f.now, 1) })
+	paused, err := f.Collaboration(context.Background(), f.c.ID)
+	if err != nil || paused.ReadOnly || paused.ResumeAt == nil {
+		t.Fatalf("expected paused session: %+v %v", paused, err)
+	}
+	stop := func(now time.Time) func(*Writer) error {
+		return func(w *Writer) error {
+			c, err := w.StopCollaboration(f.c.ID, now)
+			if err != nil {
+				return err
+			}
+			if !c.ReadOnly || c.StopReason != "user_stopped" || c.EndedAt == nil || *c.EndedAt != f.now.UnixMilli() || c.ResumeAt != nil || c.PausedReason != "" {
+				t.Fatalf("terminal state: %+v", c)
+			}
+			return nil
+		}
+	}
+	events := botWrite(t, f.Store, stop(f.now))
+	if len(events) != 3 || events[0].Type != event.BotCollaborationChanged || events[1].Type != event.BotCollaborationQueueChanged || events[2].Type != event.BotCollaborationQueueChanged {
+		t.Fatalf("expected one collaboration and two queue refreshes: %+v", events)
+	}
+	if events := botWrite(t, f.Store, stop(f.now.Add(time.Hour))); len(events) != 0 {
+		t.Fatalf("repeated stop emitted events: %+v", events)
+	}
+}
+
 func TestCollaborationSummaryCannotEchoWholeBody(t *testing.T) {
 	if got := collaborationSummary("Summary: THE   PRIVATE BODY", "The private body"); got != "有一条平级协作消息" {
 		t.Fatalf("forwarded original body as summary: %q", got)

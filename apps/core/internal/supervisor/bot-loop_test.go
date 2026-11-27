@@ -643,6 +643,102 @@ func TestBotPeerInterruptCannotStopUnrelatedTurn(t *testing.T) {
 	}
 }
 
+func TestBotStopCollaborationCancelsOnlyItsLiveStream(t *testing.T) {
+	for _, name := range []string{"user turn", "other collaboration"} {
+		t.Run(name, func(t *testing.T) {
+			f := newBotFixture(t)
+			qm, err := f.st.BotMainConversation(f.ctx, f.q.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &botchat.Router{Log: f.log, Now: f.now}
+			var selected, other store.Collaboration
+			if _, err := f.log.Write(f.ctx, func(w *store.Writer) error {
+				var err error
+				selected, err = w.CreateCollaboration(f.q.ID, f.p.ID, "selected", f.now())
+				if err != nil {
+					return err
+				}
+				other, err = w.CreateCollaboration(f.p.ID, f.q.ID, "other", f.now())
+				if err != nil {
+					return err
+				}
+				if _, _, err := r.RunCollaborationTool(f.ctx, w, f.q, &botchat.CollaborationSendArgs{ID: selected.ID, To: f.p.ID, Intent: "tell", Priority: "interrupt", Body: "Selected collaboration body", Summary: "Selected summary"}, true); err != nil {
+					return err
+				}
+				if name == "other collaboration" {
+					_, _, err = r.RunCollaborationTool(f.ctx, w, f.p, &botchat.CollaborationSendArgs{ID: other.ID, To: f.q.ID, Intent: "tell", Priority: "interrupt", Body: "Unrelated collaboration body", Summary: "Unrelated summary"}, true)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if name == "user turn" {
+				if _, err := r.PostUser(f.ctx, qm.ID, botchat.UserMessage{ClientMessageID: "user", Body: "Independent user work"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selectedEntered, otherEntered, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			selectedExit, otherExit := make(chan error, 1), make(chan error, 1)
+			var seenSelected, seenOther atomic.Bool
+			opt := f.options(scriptedBot(func(ctx context.Context, req provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+				switch {
+				case req.SessionID == f.pm.ID && !seenSelected.Swap(true):
+					close(selectedEntered)
+					<-ctx.Done()
+					selectedExit <- context.Cause(ctx)
+					return botText("late reply from cancelled collaboration"), nil
+				case req.SessionID == qm.ID && !seenOther.Swap(true):
+					close(otherEntered)
+					select {
+					case <-ctx.Done():
+						otherExit <- context.Cause(ctx)
+						return provider.Response{}, ctx.Err()
+					case <-release:
+						otherExit <- context.Cause(ctx)
+						return botText("unrelated turn completed"), nil
+					}
+				default:
+					return botText(""), nil
+				}
+			}), nil)
+			opt.Bot.Inbox = r
+			s := New(opt)
+			ctx, cancel := context.WithCancel(f.ctx)
+			s.Start(ctx)
+			defer func() { cancel(); s.Wait() }()
+			recvBot(t, selectedEntered)
+			recvBot(t, otherEntered)
+			selectedTurn, otherTurn := f.latest(f.p.ID), f.latest(f.q.ID)
+			if !selectedTurn.IsAuto || otherTurn.IsAuto != (name == "other collaboration") {
+				t.Fatal("unexpected turn kinds")
+			}
+			if _, err := f.log.Write(ctx, func(w *store.Writer) error {
+				_, err := w.StopCollaboration(selected.ID, f.now())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := recvBot(t, selectedExit); !errors.Is(err, errBotStopped) {
+				t.Fatalf("wrong runtime cancellation: %v", err)
+			}
+			if got := f.latest(f.p.ID); got.TurnNo != selectedTurn.TurnNo || got.State != "stopped" || got.Reason != "collaboration_user_stopped" {
+				t.Fatalf("wrong stopped generation: %+v", got)
+			}
+			if got, err := f.st.ActiveBotTurn(ctx, f.q.ID); err != nil || got.TurnNo != otherTurn.TurnNo || got.ConversationID != otherTurn.ConversationID {
+				t.Fatalf("unrelated generation changed: %+v %v", got, err)
+			}
+			if got, err := f.st.Collaboration(ctx, other.ID); err != nil || got.ReadOnly {
+				t.Fatalf("closed other collaboration: %+v %v", got, err)
+			}
+			close(release)
+			if err := recvBot(t, otherExit); err != nil {
+				t.Fatalf("unrelated stream cancelled: %v", err)
+			}
+		})
+	}
+}
+
 // A turn that only steers or delegates still answers every human input, while
 // stay_silent stays silent.
 func TestBotToolOnlyTurnAcknowledgesEachUserInput(t *testing.T) {

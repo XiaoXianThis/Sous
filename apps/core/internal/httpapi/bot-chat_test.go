@@ -91,6 +91,68 @@ func mainBotConversation(t *testing.T, e *env, project string) store.Conversatio
 	return c
 }
 
+func TestStopCollaborationRequiresWorkspaceCSRFAndClosesOnlySelected(t *testing.T) {
+	e := botEnv(t, true)
+	ctx := t.Context()
+	a := mainBotConversation(t, e, "p-one").BotID
+	b := mainBotConversation(t, e, "p-two").BotID
+	var selected, other, closed store.Collaboration
+	_, err := e.log.Write(ctx, func(w *store.Writer) error {
+		for _, c := range []*store.Collaboration{&selected, &other, &closed} {
+			var err error
+			*c, err = w.CreateCollaboration(a, b, "fixture", time.Now())
+			if err != nil {
+				return err
+			}
+		}
+		return w.CloseCollaboration(closed.ID, a, time.Now())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := func(id string) string { return "/api/v1/bot/collaborations/" + id + "/stop" }
+	if status := e.do(t, "POST", path(selected.ID), nil, nil); status != 401 {
+		t.Fatalf("unauthenticated stop: %d", status)
+	}
+	e.login(t)
+	req, err := http.NewRequestWithContext(ctx, "POST", e.srv.URL+path(selected.ID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("stop without CSRF: %d", resp.StatusCode)
+	}
+	stop := func(id string) store.Collaboration {
+		t.Helper()
+		var out struct{ Collaboration store.Collaboration }
+		if status := e.do(t, "POST", path(id), nil, &out); status != 200 {
+			t.Fatalf("stop: %d", status)
+		}
+		return out.Collaboration
+	}
+	stopped := stop(selected.ID)
+	if stopped.ID != selected.ID || !stopped.ReadOnly || stopped.EndedAt == nil || stopped.StopReason != "user_stopped" {
+		t.Fatalf("wrong stop response: %+v", stopped)
+	}
+	if got := stop(selected.ID); got.EndedAt == nil || *got.EndedAt != *stopped.EndedAt || got.StopReason != stopped.StopReason {
+		t.Fatalf("duplicate stop rewrote closure: %+v", got)
+	}
+	if got := stop(closed.ID); !got.ReadOnly || got.StopReason != "closed" {
+		t.Fatalf("overwrote terminal state: %+v", got)
+	}
+	if got, err := e.log.Store.Collaboration(ctx, other.ID); err != nil || got.ReadOnly {
+		t.Fatalf("closed unrelated collaboration: %+v %v", got, err)
+	}
+	if status := e.do(t, "POST", path("unknown"), nil, nil); status != 404 {
+		t.Fatalf("unknown collaboration: %d", status)
+	}
+}
+
 func TestBotChatFlagAndLegacyPaths(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
