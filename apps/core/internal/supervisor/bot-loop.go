@@ -163,17 +163,18 @@ type botCandidate struct {
 }
 
 type botSnapshot struct {
-	Collaboration   string           `json:"collaboration,omitempty"`
-	ProfileVersion  int64            `json:"profile_version"`
-	RetryOf         int64            `json:"retry_of,omitempty"`
-	SegmentSeq      int64            `json:"segment_seq,omitempty"`
-	Through         int64            `json:"through"`
-	Tail            string           `json:"tail"`
-	RequestHash     string           `json:"request_hash"`
-	PermissionsHash string           `json:"permissions_hash"`
-	DraftID         string           `json:"draft_id"`
-	Roots           BotRoots         `json:"roots"`
-	Delegations     map[string]int64 `json:"delegations,omitempty"`
+	Collaboration          string           `json:"collaboration,omitempty"`
+	CollaborationInboxItem *store.InboxItem `json:"collaboration_inbox_item,omitempty"`
+	ProfileVersion         int64            `json:"profile_version"`
+	RetryOf                int64            `json:"retry_of,omitempty"`
+	SegmentSeq             int64            `json:"segment_seq,omitempty"`
+	Through                int64            `json:"through"`
+	Tail                   string           `json:"tail"`
+	RequestHash            string           `json:"request_hash"`
+	PermissionsHash        string           `json:"permissions_hash"`
+	DraftID                string           `json:"draft_id"`
+	Roots                  BotRoots         `json:"roots"`
+	Delegations            map[string]int64 `json:"delegations,omitempty"`
 }
 
 type botWork struct {
@@ -656,7 +657,9 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 		return botWork{}, 0, err
 	}
 	if pick.collaboration != "" {
-		b.snapshot.Tail = botchat.RenderData("collaboration_queue", botchat.FormatCollaborationInbox(collaborationInbox)) + "\n" + b.snapshot.Tail
+		item := botchat.MakeCollaborationInboxItem(collaborationInbox, pick.ID, conv.ID, pick.collaboration, pick.Seq, pick.urgent)
+		b.snapshot.CollaborationInboxItem = &item
+		b.snapshot.Tail = botchat.RenderData(item.Intent, item.Body) + "\n" + b.snapshot.Tail
 	}
 	if err := s.prepareBotRequest(ctx, &b, perms, false); err != nil {
 		return botWork{}, 0, err

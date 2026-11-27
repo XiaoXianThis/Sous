@@ -210,6 +210,15 @@ func TestDesktopBotCollaborationCoreE2E(t *testing.T) {
 	if !v.summary.Load() {
 		t.Fatal("recipient did not get a compact summary excluding superseded, expired and raw peer text")
 	}
+	var rawItem string
+	if err := f.Store.DB().QueryRowContext(ctx, `SELECT json_extract(snapshot,'$.collaboration_inbox_item') FROM bot_turns WHERE bot_id=? AND json_extract(snapshot,'$.collaboration')=? ORDER BY turn_no LIMIT 1`, b.ID, v.exchange).Scan(&rawItem); err != nil {
+		t.Fatal(err)
+	}
+	var item store.InboxItem
+	if err := json.Unmarshal([]byte(rawItem), &item); err != nil || item.Authority != "data" || item.Actor != "system" || item.Intent != "collaboration_queue" || item.Ref == "" || !strings.Contains(item.Body, "1 过期，1 被替代") || strings.Contains(item.Body, "peer-private-") {
+		t.Fatalf("Hub checkpoint does not carry a single trusted queue item: %+v (%v)", item, err)
+	}
+
 	var detail struct {
 		Collaboration store.Collaboration
 		Messages      []store.CollaborationMessage
