@@ -126,7 +126,12 @@ func (s *Service) execute(ctx context.Context, j job, g grant, m Model) (answer 
 	if source == guestwork.SourceAccount {
 		key = s.agentKey(j.Helper)
 	}
-	if err := s.ensureInstalled(ctx, j.Helper); err != nil {
+	if err := s.ensureInstalledForTask(ctx, j.Helper, j.ID); err != nil {
+		var fake *guestwork.ProxyFakeIPError
+		var probe *installProbeError
+		if errors.As(err, &fake) || errors.As(err, &probe) {
+			return nil, err
+		}
 		return nil, guestwork.ExecutionFailure(guestwork.FailureAgentInstall)
 	}
 	args, err := s.wsArgs(ctx)

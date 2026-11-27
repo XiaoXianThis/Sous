@@ -689,6 +689,14 @@ body[data-resizing] iframe { pointer-events: none; }
 .bc-unread { min-width: 20px; justify-content: center; padding: 0 4px; background: var(--accent); color: var(--panel); }
 .bc-pinned-rule { height: 1px; margin: 4px 10px; background: var(--line); }
 .bc-todo-group { margin: 12px 10px 4px; }
+.bc-install-todo { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; padding-right: 10px; }
+.bc-install-todo .bc-row { height: auto; min-height: 56px; padding: 8px 0 8px 10px; }
+.bc-install-detail { overflow-wrap: anywhere; white-space: normal; }
+@media (max-width: 760px) {
+  .bc-install-todo { grid-template-columns: minmax(0, 1fr); padding: 0 0 8px; }
+  .bc-install-todo .bc-row { padding-right: 10px; }
+  .bc-install-todo .bc-install-retry { justify-self: start; margin-left: 56px; }
+}
 .bc-todo-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 0 10px 8px; }
 .bc-todo-action { min-height: 24px; height: 24px; gap: 4px; padding: 0 6px; font-size: 12px; line-height: 18px; }
 .bc-todo-action:not(.bc-primary) { color: var(--text); border-color: var(--line); background: transparent; }

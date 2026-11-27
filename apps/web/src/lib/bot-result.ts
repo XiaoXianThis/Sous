@@ -65,7 +65,9 @@ export function taskFollowUp(message: BotMessage | undefined, anchors: Map<strin
 export function pendingTaskTodos(todos: BotTodo[]) {
   const byTask = new Map<string, BotTodo>()
   for (const todo of todos) {
-    const id = mergeTask(todo) ?? (todo.kind === 'blocked_work' ? todo.source_id : undefined)
+    const work = todo.kind === 'blocked_work' && (todo.action?.kind === 'retry_install'
+      ? todo.action.type === 'open_task' && todo.action.object_id : todo.source_id)
+    const id = mergeTask(todo) ?? (work || undefined)
     if (id && (!byTask.has(id) || todo.kind === 'blocked_change')) byTask.set(id, todo)
   }
   return byTask

@@ -226,6 +226,7 @@ type botTodoView struct {
 	store.BotTodo
 	MergeTodo      *mergeTodoView      `json:"merge_todo,omitempty"`
 	Title          string              `json:"title"`
+	Detail         string              `json:"detail,omitempty"`
 	Deadline       int64               `json:"deadline,omitempty"`
 	Action         *botchat.TodoAction `json:"action,omitempty"`
 	ExpiredOutcome string              `json:"expired_outcome,omitempty"`
@@ -237,8 +238,9 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 	limit, err := botLimit(r)
 	var cursor todoCursor
 	agents := s.browserBotAgents(ctx)
+	installs := s.browserHelperInstalls(ctx)
 	groups := todoKinds
-	if agents {
+	if agents || installs {
 		groups = append(slices.Clone(todoKinds), botchat.TodoBlockedWork)
 	}
 	includeExpired := agents && q.Get("include_expired") == "1"
@@ -253,11 +255,11 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 	db := s.log.Store.DB()
 	var page map[string]any
 	var seq int64
-	if agents {
+	if agents || installs {
 		page, seq, err = botSnapshot(ctx, db, func(tx *sql.Tx) (map[string]any, error) {
 			page, err := botTodoPage(ctx, tx, func(ctx context.Context, kind botchat.TodoKind, id string, n int) ([]botchat.Todo, error) {
 				return router.TodosInTx(ctx, tx, kind, id, n)
-			}, groups, kind, botID, cursor, limit, agents, includeExpired)
+			}, groups, kind, botID, cursor, limit, agents, installs, includeExpired)
 			if err != nil || s.BotAgents.Merge == nil {
 				return page, err
 			}
@@ -277,7 +279,7 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 	} else {
 		seq, err = s.log.Store.LastSeq(ctx)
 		if err == nil {
-			page, err = botTodoPage(ctx, db, router.Todos, groups, kind, botID, cursor, limit, agents, includeExpired)
+			page, err = botTodoPage(ctx, db, router.Todos, groups, kind, botID, cursor, limit, agents, installs, includeExpired)
 		}
 	}
 	if err != nil {
@@ -289,7 +291,7 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 }
 
 func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, botchat.TodoKind, string, int) ([]botchat.Todo, error),
-	groups []botchat.TodoKind, kind, botID string, cursor todoCursor, limit int, agents, includeExpired bool) (map[string]any, error) {
+	groups []botchat.TodoKind, kind, botID string, cursor todoCursor, limit int, agents, installs, includeExpired bool) (map[string]any, error) {
 	if botID != "" {
 		var exists bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bots WHERE id=?)`, botID).Scan(&exists); err != nil {
@@ -320,6 +322,9 @@ func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, bo
 		}
 		counts[countName] = 0
 		for _, t := range todos {
+			if t.Action.Kind == "retry_install" && !installs || group == botchat.TodoBlockedWork && t.Action.Kind != "retry_install" && !agents {
+				continue
+			}
 			allowed, checked := visible[t.ConversationID]
 			if !checked {
 				if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conversation_id=? AND participant='user')`, t.ConversationID).Scan(&allowed); err != nil {
@@ -345,7 +350,7 @@ func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, bo
 			counts[countName]++
 			if (kind == "" || botchat.TodoKind(kind) == group) &&
 				(cursor.ID == "" || t.CreatedAt < cursor.At || t.CreatedAt == cursor.At && t.ID > cursor.ID) {
-				row := botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Deadline: t.Deadline, Action: &t.Action}
+				row := botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Detail: t.Detail, Deadline: t.Deadline, Action: &t.Action}
 				if t.MergeTodo != nil {
 					row.MergeTodo = &mergeTodoView{MergeTodo: *t.MergeTodo}
 				}

@@ -360,6 +360,9 @@ func projectBotTodo(w *Writer, ev event.Event) error {
 		return ErrBotConflict
 	}
 	if p.Kind == blockedWorkTodoKind {
+		if a, ok := HelperInstallTodoAgent(p.SourceID); ok {
+			return projectHelperInstallTodo(w, ev, p, a)
+		}
 		return projectBlockedWorkTodo(w, ev, p)
 	}
 	if p.Revision != 0 || p.ReasonCode != "" && (p.ReasonCode != event.BotTodoReasonStopped || ev.Actor != event.ActorSystem || p.Kind != "ask" || p.Action != "remove") {

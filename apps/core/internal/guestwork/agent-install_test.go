@@ -164,6 +164,24 @@ func TestNPMInstallReusesOnlyMatchingPinnedCopy(t *testing.T) {
 	}
 }
 
+func TestNPMInstallProbeRetainsBoundedRedactedStderr(t *testing.T) {
+	a, root, fixture, run := fakeNPMInstaller(t)
+	fixture(`printf '%s\n' 'useful failure marker' 'OPENAI_API_KEY=never-display-this' 'Authorization: Bearer fake-bearer-secret' 'config /Users/private/With Space/secret.json' 'path C:\Users\private\repo' >&2
+/usr/bin/yes extra-diagnostic | /usr/bin/head -n 10000 >&2
+exit 8
+`)
+	out, err := run(a.npmInstall(root, 5*time.Second))
+	text := string(out)
+	if err == nil || !strings.Contains(text, "ACP initialize 探测失败") || !strings.Contains(text, "useful failure marker") || !strings.Contains(text, "<路径>") || len(out) > 1250 {
+		t.Fatalf("missing or oversized failure diagnostic: %v, %q", err, text)
+	}
+	for _, secret := range []string{"never-display-this", "fake-bearer-secret", "/Users/private", "With Space", `C:\Users\private`} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("unredacted diagnostic: %q", text)
+		}
+	}
+}
+
 func TestNPMInstallRejectedProbeKeepsOriginal(t *testing.T) {
 	a, root, fixture, run := fakeNPMInstaller(t)
 	final, stage := filepath.Join(root, a.ID), filepath.Join(root, a.ID+".new")
