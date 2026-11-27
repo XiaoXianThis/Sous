@@ -274,6 +274,9 @@ func (w *Writer) EnqueueManualMerge(intent ManualMergeIntent, expectedQueueVersi
 	if !w.botAgents {
 		return 0, ErrBotAgentsDisabled
 	}
+	if err := w.CheckDeliveryUnfrozen(intent.TaskID, intent.Revision); err != nil {
+		return 0, err
+	}
 	intent.Version = 0
 	old, err := agentRecord[ManualMergeIntent](w.ctx, w.tx, `SELECT record FROM bot_merge_manual_intents WHERE id=?`, intent.ID)
 	if err == nil {
@@ -300,6 +303,9 @@ func projectManualMerge(w *Writer, ev event.Event, p agentChange[ManualMergeInte
 	m := p.Value
 	if !agentKey(m.ID) || m.TaskID != ev.TaskID || m.RuntimeEpoch <= 0 || m.Version != 0 {
 		return ErrBotConflict
+	}
+	if err := w.CheckDeliveryUnfrozen(m.TaskID, m.Revision); err != nil {
+		return err
 	}
 	version, err := mergeQueueVersion(w.ctx, w.tx, m.ProjectID)
 	if err != nil || version != p.ExpectedVersion {

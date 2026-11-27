@@ -846,6 +846,11 @@ func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, 
 }
 
 func readMergeApplyIntent(w *store.Writer, e DeliveryEntry, p PreparedDelivery, review DeliveryReview) (store.MergeCandidate, error) {
+	// Both automatic and manual effects recheck this inside the final writer;
+	// a cached approval or the first manual writer's consume is not authority.
+	if err := w.CheckDeliveryUnfrozen(e.TaskID, e.Revision); err != nil {
+		return store.MergeCandidate{}, errors.Join(botchat.ErrDenied, err)
+	}
 	c, err := w.MergeCandidate(e.TaskID, e.Revision)
 	if err != nil || c.State != MergeApplying || c.Version != e.Version || c.SourceBaseOID != e.SourceBaseOID || c.ProjectID != e.ProjectID || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.TargetRef != e.TargetRef || c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef || c.RuntimeEpoch != e.RuntimeEpoch || c.ManifestDigest != e.ManifestDigest || c.ExpectedTargetOID != p.TargetOID || c.ExpectedResultOID != p.ResultOID || c.ReviewSeq != review.Seq || c.PolicyVersion != review.PolicyVersion {
 		return c, botchat.ErrDenied

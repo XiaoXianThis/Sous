@@ -106,6 +106,19 @@ func (w *Writer) BotReworkFrozen(taskID string, rev int64) (bool, error) {
 	return botReworkFrozen(w.ctx, w.tx, taskID, rev)
 }
 
+// CheckDeliveryUnfrozen guards ordinary effects for one exact revision.
+// It must run in the writer that commits or performs the effect.
+func (w *Writer) CheckDeliveryUnfrozen(taskID string, rev int64) error {
+	frozen, err := w.BotReworkFrozen(taskID, rev)
+	if err != nil {
+		return err
+	}
+	if frozen {
+		return ErrBotConflict
+	}
+	return nil
+}
+
 func (w *Writer) AcceptBotRework(req BotReworkRequest, nowMS int64) (BotReworkIntent, bool, error) {
 	if !w.botAgents {
 		return BotReworkIntent{}, false, ErrBotAgentsDisabled

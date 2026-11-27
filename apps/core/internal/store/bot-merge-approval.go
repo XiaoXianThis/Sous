@@ -81,6 +81,9 @@ func projectManualMergeApproval(w *Writer, ev event.Event, a ManualMergeApproval
 	if err != nil {
 		return errOrConflictUnlessDB(err)
 	}
+	if err := w.CheckDeliveryUnfrozen(c.TaskID, c.Revision); err != nil {
+		return err
+	}
 	// An unchanged result tree does not prove that the target tip is unchanged.
 	// Seal the displayed target now so the final writer can compare both pins.
 	if c.ProjectID != a.ProjectID || c.RuntimeEpoch <= 0 || c.TargetRef != a.TargetRef || c.CandidateOID != a.CandidateOID ||
@@ -95,6 +98,16 @@ func projectManualMergeApproval(w *Writer, ev event.Event, a ManualMergeApproval
 func projectManualMergeApprovalUse(w *Writer, ev event.Event, p manualMergeApprovalUse) error {
 	if !agentKey(p.ID) || !agentKey(p.MergeEntryID) {
 		return ErrBotConflict
+	}
+	a, err := w.ManualMergeApproval(p.ID)
+	if err != nil {
+		return errOrConflictUnlessDB(err)
+	}
+	if a.TaskID != ev.TaskID {
+		return ErrBotConflict
+	}
+	if err := w.CheckDeliveryUnfrozen(a.TaskID, a.Revision); err != nil {
+		return err
 	}
 	// Older Git approvals have no target tip to compare. They remain readable
 	// as history, but can't be spent. Legacy plain-directory approvals can.

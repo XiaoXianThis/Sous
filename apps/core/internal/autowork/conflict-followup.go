@@ -17,6 +17,9 @@ import (
 // ResolveConflict creates a new, separately admitted execution under exactly
 // the original grant and delegation ceiling. The owner action adds no scope.
 func (b *BotBridge) ResolveConflict(ctx context.Context, w *store.Writer, taskID string, revision int64) (int64, string, error) {
+	if err := w.CheckDeliveryUnfrozen(taskID, revision); err != nil {
+		return 0, "", err
+	}
 	if link, err := store.ReadConflictFollowup(ctx, w.Tx(), taskID, true); err == nil && link.Revision == revision {
 		return link.Seq, link.TaskID, nil
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {

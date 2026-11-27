@@ -36,6 +36,9 @@ var mergeBranchRef = regexp.MustCompile(`^refs/heads/sous/[a-z0-9][a-z0-9-]{0,40
 
 func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandidate]) error {
 	c := p.Value
+	if err := w.CheckDeliveryUnfrozen(c.TaskID, c.Revision); err != nil {
+		return err
+	}
 	if c.State != "blocked" {
 		c.BlockedCode = ""
 	}

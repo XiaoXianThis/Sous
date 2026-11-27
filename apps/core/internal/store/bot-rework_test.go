@@ -14,12 +14,24 @@ func (f agentStoreFixture) reworkSource(t *testing.T) (AgentRef, BotReworkReques
 	t.Helper()
 	a := f.start(t, f.task(t, "p", "rework", true))
 	c := f.reviewForMergePins(t, f.deliveryCandidate(t, a))
+	return f.finishReworkSource(t, a, c, "review_failed")
+}
+
+func (f agentStoreFixture) finishReworkSource(t *testing.T, a AgentRef, c MergeCandidate, code string) (AgentRef, BotReworkRequest) {
+	t.Helper()
 	r := BotReworkRequest{TaskID: a.TaskID, LeadBotID: a.BotID, SourceRev: c.Revision,
 		TurnNo: 1, ToolStepKey: "rework-step", RequestHash: "request-digest", TargetOID: "target",
 		Instruction: "Correct the current candidate", PriorLeaseID: "lease-" + a.TaskID, DrainEvidenceID: "old-process-exited"}
 	botWrite(t, f.st, func(w *Writer) error {
 		c.State = "blocked"
-		if err := writeMergePinChange(w, c, nil, &MergeTodo{TaskID: a.TaskID, Revision: c.Revision, Code: "review_failed"}); err != nil {
+		if code == mergeReviewRequired {
+			c.ExpectedTargetOID, c.CandidateTreeOID = "newly-displayed-target", "newly-displayed-tree"
+		}
+		todo := MergeTodo{TaskID: a.TaskID, Revision: c.Revision, Code: code}
+		if code == "review_failed" && c.ReviewSeq > 0 {
+			todo.Reason = "review_failed"
+		}
+		if err := writeMergePinChange(w, c, nil, &todo); err != nil {
 			return err
 		}
 		if err := w.ReleaseResourceLease(LeaseRelease{LeaseID: r.PriorLeaseID, RuntimeEpoch: a.RuntimeEpoch, Kind: "exited", EvidenceID: r.DrainEvidenceID}); err != nil {
@@ -374,7 +386,7 @@ func TestBotReworkClaimRollsBackAcquiredLease(t *testing.T) {
 }
 
 func TestBotReworkClaimRejectsInvalidatedPins(t *testing.T) {
-	for _, name := range []string{"authority-revision", "authority-expired", "candidate", "todo", "copy"} {
+	for _, name := range []string{"authority-revision", "authority-expired", "todo", "copy"} {
 		t.Run(name, func(t *testing.T) {
 			f := newAgentStoreFixture(t)
 			a, r := f.reworkSource(t)
@@ -395,13 +407,6 @@ func TestBotReworkClaimRejectsInvalidatedPins(t *testing.T) {
 					d.Scope = []byte(`{"paths":["src/narrower"]}`)
 					_, err = w.Append(botEvent(event.BotDelegationPut, event.ActorSystem, "", f.now, d.BotDelegationPayload))
 					return err
-				case "candidate":
-					c, err := w.MergeCandidate(i.TaskID, i.SourceRev)
-					if err != nil {
-						return err
-					}
-					c.State = "queued"
-					return writeMergePinChange(w, c, nil, nil)
 				case "todo":
 					_, err := w.tx.Exec(`UPDATE bot_todos SET closed_at=? WHERE source_id=? AND kind='blocked_change'`, f.now, i.TaskID)
 					return err

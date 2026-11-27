@@ -265,6 +265,7 @@ func TestBotManualMergeAuthorityReadsAndConsumesRealApproval(t *testing.T) {
 		{"target-moved", ErrDeliveryMoved},
 		{"same-tree-new-target", botchat.ErrManualMergeNeedsReview},
 		{"already-consumed", botchat.ErrManualMergeNeedsReview},
+		{"source-frozen", store.ErrBotConflict},
 		{"wrong-tree", botchat.ErrManualMergeNeedsReview},
 		{"hard-gate-denied", botchat.ErrManualMergeNeedsReview},
 	} {
@@ -295,6 +296,16 @@ func TestBotManualMergeAuthorityReadsAndConsumesRealApproval(t *testing.T) {
 				}
 			}
 			e, review := f.applyIntent(e, p)
+			if tc.name == "source-frozen" {
+				// Normal admission excludes a live apply intent. Seed a freeze
+				// over an otherwise valid apply to isolate the final writer guard.
+				f.write(func(w *store.Writer) error {
+					if _, err := w.Tx().Exec(`INSERT INTO bot_rework_intents(intent_seq,task_id,source_rev,state,record) VALUES(?,?,?,'accepted','{}')`, e.Version, e.TaskID, e.Revision); err != nil {
+						return err
+					}
+					return nil
+				})
+			}
 			// Even if the queue supplies current pins, the durable approval is
 			// still for the original revision/tree and must be checked again.
 			e.ManualApprovalID, e.ManualApprovalTargetOID, e.ManualApprovalTreeOID = a.ID, p.TargetOID, p.ResultTreeOID
@@ -352,6 +363,34 @@ func TestBotManualMergeAuthorityReadsAndConsumesRealApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFrozenConflictFollowupDoesNotCreateWork(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the workstation identity fixture uses a POSIX runner")
+	}
+	f := newMergeAuthorityFixture(t, true)
+	e := f.candidate("candidate\n")
+	e.State = MergeReviewing
+	e = f.project(e, nil, nil)
+	e.State = MergeConflict
+	e = f.project(e, &DeliveryNotice{Kind: "conflict", Code: "merge_conflict", Reason: "conflict"}, nil)
+	f.write(func(w *store.Writer) error {
+		// Model a stale conflict view over a frozen source. Admission itself
+		// cannot freeze a conflict, and the projection cannot make it one.
+		if _, err := w.Tx().Exec(`INSERT INTO bot_rework_intents(intent_seq,task_id,source_rev,state,record) VALUES(?,?,?,'accepted','{}')`, e.Version, e.TaskID, e.Revision); err != nil {
+			return err
+		}
+		seq, task, err := f.bridge.ResolveConflict(f.ctx, w, e.TaskID, e.Revision)
+		if seq != 0 || task != "" || !errors.Is(err, store.ErrBotConflict) {
+			t.Fatalf("frozen conflict returned seq=%d task=%q err=%v", seq, task, err)
+		}
+		var count int
+		if err := w.Tx().QueryRowContext(f.ctx, `SELECT COUNT(*) FROM auto_work`).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("blocked conflict created work: count=%d err=%v", count, err)
+		}
+		return nil // Intentionally commit to prove the caller need not roll back a partial follows.
+	})
 }
 
 func TestDeliveryProjectionRefreshesStructuredMergeTodo(t *testing.T) {
