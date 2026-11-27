@@ -16,6 +16,7 @@ const (
 	BotTurnRetryRequested  Type = "bot.turn.retry_requested"
 	BotTurnFinished        Type = "bot.turn.finished"
 	BotTurnStep            Type = "bot.turn.step"
+	BotTrailingTextDropped Type = "bot.turn.trailing_text_dropped"
 	BotInboxProcessed      Type = "bot.inbox.processed"
 	BotAutoWorkAssigned    Type = "bot.autowork.assigned"
 	BotChanged             Type = "bot.changed"
@@ -236,6 +237,11 @@ type BotTurnStatePayload struct {
 	// Cause and HTTPStatus refine model_failed with provider.FailureCause.
 	Cause      string `json:"cause,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
+}
+
+type BotTrailingTextDroppedPayload struct {
+	Bytes int    `json:"bytes"`
+	Hash  string `json:"hash"`
 }
 
 type BotTurnStepPayload struct {

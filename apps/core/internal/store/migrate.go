@@ -837,6 +837,8 @@ CREATE INDEX bot_agent_delivery_turn ON bot_agent_deliveries(agent_id,turn_no);`
 	 WHERE type='bot.agent.merge.owner_action' AND actor='user' AND json_extract(payload,'$.action')='resolve_conflict';`,
 	// 41: collaboration sessions and queues; legacy meetings remain intact.
 	botCollaborationSchema,
+	// 42: persisted runtime identity; profile writes leave it unchanged.
+	`ALTER TABLE bots ADD COLUMN driver TEXT NOT NULL DEFAULT 'builtin';`,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never

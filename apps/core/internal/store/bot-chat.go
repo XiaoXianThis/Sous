@@ -24,8 +24,11 @@ type botQuerier interface {
 
 type botRow interface{ Scan(...any) error }
 
+const BuiltinBotDriver = "builtin"
+
 type Bot struct {
 	ID             string          `json:"id"`
+	Driver         string          `json:"driver"`
 	Kind           string          `json:"kind"`
 	ProjectID      string          `json:"project_id,omitempty"`
 	Name           string          `json:"name"`
@@ -39,12 +42,12 @@ type Bot struct {
 	ArchivedAt     int64           `json:"archived_at,omitempty"`
 }
 
-const botCols = `id,kind,COALESCE(project_id,''),name,avatar,persona,perms,perm_version,profile_version,created_at,updated_at,archived_at`
+const botCols = `id,kind,COALESCE(project_id,''),name,avatar,persona,perms,perm_version,profile_version,created_at,updated_at,archived_at,driver`
 
 func scanBot(row botRow) (Bot, error) {
 	var b Bot
 	var avatar, perms string
-	err := row.Scan(&b.ID, &b.Kind, &b.ProjectID, &b.Name, &avatar, &b.Persona, &perms, &b.PermVersion, &b.ProfileVersion, &b.CreatedAt, &b.UpdatedAt, &b.ArchivedAt)
+	err := row.Scan(&b.ID, &b.Kind, &b.ProjectID, &b.Name, &avatar, &b.Persona, &perms, &b.PermVersion, &b.ProfileVersion, &b.CreatedAt, &b.UpdatedAt, &b.ArchivedAt, &b.Driver)
 	b.Avatar, b.Perms = json.RawMessage(avatar), json.RawMessage(perms)
 	return b, botNotFound(err)
 }
