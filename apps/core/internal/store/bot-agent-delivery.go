@@ -16,6 +16,7 @@ type AgentDelivery struct {
 	Mode                 DeliveryMode
 	ClaimState           string // pending, claimed, uncertain, released, or replay
 	Accepted, Replayed   bool
+	Passive              bool // may accompany, but never initiate, a prompt
 }
 
 const agentMCPReturnEvidence = `SELECT 1 FROM bot_agent_delivery_evidence e WHERE e.kind='inbox_returned'`
@@ -51,8 +52,8 @@ func (w *Writer) PendingAgentDeliveries(agentID string, mode DeliveryMode, limit
 	return w.pendingAgentDeliveries(a, mode, time.Now().UnixMilli(), limit, false)
 }
 
-// PendingAgentPromptDeliveries excludes merge status hints from standalone
-// prompts. They are opportunistic MCP data, not an instruction to start work.
+// PendingAgentPromptDeliveries prioritizes initiating inputs before passive
+// status hints. The Router must not start a prompt for passive hints alone.
 func (w *Writer) PendingAgentPromptDeliveries(agentID string, limit int) ([]AgentDelivery, error) {
 	a, err := w.Agent(agentID)
 	if err != nil {
@@ -68,17 +69,17 @@ func (w *Writer) pendingAgentDeliveries(a AgentRef, mode DeliveryMode, at int64,
 	if !agentOneOf(string(mode), "", string(DeliveryQueue), string(DeliveryPiggyback), string(DeliveryInterrupt)) {
 		return nil, ErrBotConflict
 	}
-	rows, err := w.tx.QueryContext(w.ctx, `SELECT b.id,COALESCE(b.delivery,'piggyback'),COALESCE(d.claim_state,'pending'),COALESCE(d.claim_state='replay',0)
+	rows, err := w.tx.QueryContext(w.ctx, `SELECT b.id,COALESCE(b.delivery,'piggyback'),COALESCE(d.claim_state,'pending'),COALESCE(d.claim_state='replay',0), n.message_id IS NOT NULL AS passive
  FROM bot_inbox i JOIN bot_messages b ON b.id=i.message_id
  LEFT JOIN bot_agent_deliveries d ON d.message_id=i.message_id AND d.recipient=i.recipient
+ LEFT JOIN bot_merge_agent_notices n ON n.message_id=b.id AND i.recipient='agent:'||n.agent_id
  WHERE i.recipient=? AND b.conversation_id=? AND i.copy=0 AND i.ready_at<=? AND i.processed_at IS NULL
  AND i.state IN ('sending','delivered') AND (d.message_id IS NULL OR (d.claim_state IN ('released','replay')
  AND (d.request_id<>'' OR NOT EXISTS (SELECT 1 FROM bot_agent_turns t WHERE t.agent_id=d.agent_id AND t.turn_no=d.turn_no AND t.`+activeAgentPrompt+`))))
  AND (d.request_id IS NULL OR d.request_id='' OR d.claim_state<>'released' OR NOT EXISTS (`+agentMCPReturnEvidence+` AND e.agent_id=d.agent_id AND e.message_id=d.message_id))
  AND (?='' OR COALESCE(b.delivery,'piggyback')=?) AND NOT EXISTS (`+agentAskReservation+`)
- AND (NOT ? OR NOT EXISTS(SELECT 1 FROM bot_merge_agent_notices n WHERE n.message_id=b.id AND n.agent_id=?))
- ORDER BY i.message_seq,b.id LIMIT ?`, "agent:"+a.ID, a.ConversationID, at, mode, mode,
-		a.ID, a.RuntimeEpoch, a.SessionIncarnation, standalone, a.ID, agentLimit(limit))
+ ORDER BY CASE WHEN ? THEN passive ELSE 0 END,i.message_seq,b.id LIMIT ?`, "agent:"+a.ID, a.ConversationID, at, mode, mode,
+		a.ID, a.RuntimeEpoch, a.SessionIncarnation, standalone, agentLimit(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,7 @@ func (w *Writer) pendingAgentDeliveries(a AgentRef, mode DeliveryMode, at int64,
 	out := []AgentDelivery{}
 	for rows.Next() {
 		var d AgentDelivery
-		if err := rows.Scan(&d.MessageID, &d.Mode, &d.ClaimState, &d.Replayed); err != nil {
+		if err := rows.Scan(&d.MessageID, &d.Mode, &d.ClaimState, &d.Replayed, &d.Passive); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -273,7 +274,8 @@ func projectAgentDeliveryEnd(w *Writer, _ event.Event, p agentDeliveryEnd) error
 	}
 	_, err = w.tx.ExecContext(w.ctx, `UPDATE bot_agent_deliveries SET claim_state=CASE
  WHEN ?='unsent' AND request_id='' THEN 'released'
- WHEN ?='cancelled' AND request_id='' AND delivered_seq>0 THEN 'replay'
+ WHEN ?='cancelled' AND request_id='' AND delivered_seq>0
+ AND NOT EXISTS(SELECT 1 FROM bot_merge_agent_notices n WHERE n.message_id=bot_agent_deliveries.message_id AND n.agent_id=bot_agent_deliveries.agent_id) THEN 'replay'
  WHEN delivered_seq=0 THEN 'uncertain' ELSE claim_state END
  WHERE agent_id=? AND turn_no=? AND runtime_epoch=? AND incarnation=? AND claim_state IN ('claimed','uncertain') AND processed_seq=0`,
 		p.Reason, p.Reason, a.ID, t.TurnNo, t.RuntimeEpoch, t.SessionIncarnation)

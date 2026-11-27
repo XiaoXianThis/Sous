@@ -31,7 +31,7 @@ func (w writerAgentLedger) AgentTurnDeliveries(turn store.PromptIntent) ([]Agent
 func agentDeliveryView(rows []store.AgentDelivery) []AgentDelivery {
 	out := make([]AgentDelivery, len(rows))
 	for i, d := range rows {
-		out[i] = AgentDelivery{MessageID: d.MessageID, RequestID: d.RequestID, Accepted: d.Accepted, Replayed: d.Replayed}
+		out[i] = AgentDelivery{MessageID: d.MessageID, RequestID: d.RequestID, Accepted: d.Accepted, Replayed: d.Replayed, Passive: d.Passive}
 	}
 	return out
 }

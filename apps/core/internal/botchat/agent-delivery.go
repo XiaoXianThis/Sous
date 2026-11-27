@@ -1,6 +1,7 @@
 package botchat
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -288,7 +289,7 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		} else {
 			entries, err = db.PendingAgentPromptDeliveries(a.ID, maxAgentBatch)
 		}
-		if err != nil || !launch && len(entries) == 0 {
+		if err != nil || !launch && (len(entries) == 0 || entries[0].Passive) {
 			return err
 		}
 		// Do not drain a turn and then bury its trigger behind a long queue
@@ -308,7 +309,12 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		if err != nil {
 			return err
 		}
-		selected, _ := budgetAgentItems(items, budget, first)
+		required := first
+		if required == "" && !launch {
+			required = entries[0].MessageID
+		}
+		slices.SortFunc(items, func(a, b DeliveryItem) int { return cmp.Compare(a.Seq, b.Seq) })
+		selected, _ := budgetAgentItems(items, budget, required)
 		for _, i := range selected {
 			p.Items = append(p.Items, items[i])
 		}
