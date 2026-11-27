@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react'
+import { useEffect, useState, type ReactElement, type ReactNode } from 'react'
 import type { BotDelivery, BotMachine, BotQuotaPool, BotTodo, BotWorkWarning } from '../lib/bot-api'
 import { minutesLeft, queuePosition, quotaValue, timestamp, warningPaths, workStatus } from '../lib/bot-work-view'
 import { taskTimelineStatus } from '../lib/bot-result'
@@ -77,9 +77,9 @@ export function workTip(task: TeamTask, pool?: BotQuotaPool, todo?: BotTodo) {
   return `${name} · ${view.tip}${workStatus(task) === 'quota' && pool && timestamp(task.retryAt) ? `：${pool.label}冷却到 ${clock(task.retryAt)}` : ''}`
 }
 
-export function QuotaTable({ pools, machine }: { pools: BotQuotaPool[]; machine?: BotMachine }) {
+export function QuotaTable({ pools, machine, children }: { pools: BotQuotaPool[]; machine?: BotMachine; children?: ReactNode }) {
   const now = useNow(pools.some((p) => p.state === 'cooldown' && timestamp(p.retry_at)))
-  if (!pools.length) return null
+  if (!pools.length && !children) return null
   const row = (key: string, label: string, used: number, limit: number, value: string, full: boolean, unavailable = false) => <div className="bc-quota bc-pool-row" key={key}>
     <span className="bc-aux bc-ell" data-tip={label}>{label}</span>
     {unavailable ? <span className="bc-meter" aria-hidden="true" /> : limit > 0
@@ -88,7 +88,8 @@ export function QuotaTable({ pools, machine }: { pools: BotQuotaPool[]; machine?
   </div>
   return <section aria-label="额度"><h3 className="bc-aux font-semibold">额度</h3>
     {pools.map((p) => row(p.id, p.label, p.active_leases, p.effective_limit, quotaValue(p, now), p.state === 'full', p.state === 'unavailable'))}
-    {machine && row('machine', '机器', machine.active_leases, machine.configured_slots, `${machine.active_leases}/${machine.configured_slots}`, machine.configured_slots > 0 && machine.active_leases >= machine.configured_slots)}
+    {pools.length > 0 && machine && row('machine', '机器', machine.active_leases, machine.configured_slots, `${machine.active_leases}/${machine.configured_slots}`, machine.configured_slots > 0 && machine.active_leases >= machine.configured_slots)}
+    {children}
   </section>
 }
 

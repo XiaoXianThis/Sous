@@ -26,6 +26,10 @@
 运行 `bun run test:binding`，需要同一组 Core/Web 和 Chromium 构建。测试在隔离数据库中写入旧版留下的兼容主管绑定，不启动旧主管。重启后验证提供「不使用主管」「Sous 负责人」和「Sous ACP 主管」，显示停用提示且不会自动连接模型；ACP 探测失败保留原绑定。随后用两个回环 SSE 模型夹具验证繁忙时不能切换、取消、编辑配置不重定向当前会话、重启时已保存的 ACP 绑定迁移为负责人且配置变了不连接、显式重连，以及切回无主管后项目、任务、记忆和历史仍保留。可额外设置 `SOUS_TEST_BIND_LIVE_PROFILE` 指向测试专用本机模型 YAML，增加真实模型的探测、回复增量和持久化验证。
 ## 负责人模型首次配置（欢迎页）
 运行 `bun run test:model`，使用同一组 Core/Web 和 Chromium 构建。以 `--app-managed --desktop-agent-switch --agent acp` 启动隔离 Hub，通过 Chromium 虚拟 Passkey 走 Windows 风格的浏览器登录（不启动原生窗口）。检查全新工作区显示欢迎页、默认绑定负责人但没有模型时不启动，「稍后再选」后消息离线保存且重启后仍在。在欢迎页选「自定义」填写地址和密钥，自动读取模型列表，用「开始」完成工具调用测试并保存；再在「设置 → 模型」验证故障候选不会更改原配置，重启后仍能使用已保存的模型和密钥。浏览器不直连模型；接口响应、界面和 `supervisor.yaml` 均不回显测试密钥。不使用真实模型、凭据或工作区。
+## P4 bot 协作 Web 验收
+
+用同一组 Core/Web 构建和 Chromium，运行 `bun run test:bot-collaboration`。独立 `SOUS_HOME`、回环 Hub 和虚拟 Passkey 仍走真实路径；P4 及相关 bot 投影走 HTTP/WS 夹具，不调用模型。四种主题/尺寸组合都验证负责人入口、只读协作与旧会议、主管摘要展开、提问上浮至用户、队列更新以及无横向溢出。截图默认写入 `work/logs/p4-web/`，可用 `SOUS_P4_SHOTS` 指定目录。
+
 ## 独立云工作区 HTTPS 验收
 
 准备同一套 Core/Web 构建、Chromium 和 `openssl`，运行 `bun run test:hosted`。生成隔离证书和临时数据库，以实际 `sous hosted-hub` 独立监听；Chromium 仅信任测试证书的公钥。使用手机尺寸和触控、真实 HTTPS/WSS 与虚拟 Passkey，验证两项并发首次注册只允许一个、工作台保存、重启恢复、掉线提示和登出撤销。套件不需要云帐号或真实公网；不作为云工作机或真实手机公网 SLA 的验收。

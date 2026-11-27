@@ -21,8 +21,10 @@ import type { Attachment, Mention, Message } from '../lib/types'
 import ApprovalCard from './ApprovalCard'
 import AutoProjectStatus from './AutoProjectStatus'
 import { helperLabel, type TeamTask } from '../lib/bot-scene'
-import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, ResultFileCount, Ring } from './BotParts'
-import ChatView, { type RecipientRow } from './ChatView'
+import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, BotThreadHeading, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, ResultFileCount, Ring } from './BotParts'
+import ChatView, { type RecipientRow, type TimelineEvent } from './ChatView'
+import { CollaborationEntry, CollaborationSummaries } from './BotCollaboration'
+import { collaborationQuestionLevel, collaborationSummaryGroups, compareCollaborationPosition } from '../lib/bot-collaboration'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import MeetingView from './MeetingView'
@@ -34,6 +36,7 @@ interface Props {
   tasks: TeamTask[]
   onJump?: (conversation: string, message: string) => void
   onAccess?: (id: string) => void
+  onCollaboration?: (id: string, owner: string) => void
   onResend?: (id: string, text: string) => void
   resendDraft?: { text: string; consume: () => void }
   limit?: number
@@ -267,16 +270,12 @@ export default function ChatPanel(props: Props) {
   const threadTodo = taskTodos.get(threadAgent?.task_id ?? teamItem?.id ?? '')
   const askDeadline = [...todoByMessage.values()].find((t) => t.kind === 'ask' && t.conversation_id === remoteId)?.deadline
   const resultId = threadAgent?.result_task_id
-  const heading = agentThread ? <header className="bc-bar bc-chat-header">
-    <IconButton icon="previous" label={`返回${c.bot?.name ?? '主线'}`} data-back onClick={onBack} />
-    <div className="bc-crumbs bc-grow"><button type="button" className="bc-crumb bc-ell" onClick={onBack}>{c.bot?.name ?? '主线'}</button><span className="bc-fine">/</span>
-      <strong className="bc-ell">{teamItem ? helperLabel(teamItem) : c.name}</strong>{threadStatus &&
-        <span className="bc-pill bc-thread-phase"><TaskPhase dot task={threadStatus} deadline={askDeadline} todo={threadTodo} /></span>}
-    </div>
-    <div className="bc-chat-actions"><IconButton icon="panel" label="团队栏" className="bc-phone-only" onClick={onTeam} />
+  const heading = agentThread ? <BotThreadHeading name={c.bot?.name ?? '主线'} title={teamItem ? helperLabel(teamItem) : c.name} onBack={onBack}
+    status={threadStatus && <span className="bc-pill bc-thread-phase"><TaskPhase dot task={threadStatus} deadline={askDeadline} todo={threadTodo} /></span>}
+    actions={<><IconButton icon="panel" label="团队栏" className="bc-phone-only" onClick={onTeam} />
       {resultId && <IconButton icon="file" label="文件" onClick={() => onResult(resultId)} />}
-      {threadAgent?.can_stop && threadAgent.delegation_id && <IconButton icon="stop" label="叫停" onClick={() => void stopAgent()} disabled={stopping} />}</div>
-  </header> : <header className="bc-bar bc-chat-header">
+      {threadAgent?.can_stop && threadAgent.delegation_id && <IconButton icon="stop" label="叫停" onClick={() => void stopAgent()} disabled={stopping} />}</>}
+  /> : <header className="bc-bar bc-chat-header">
     <IconButton icon="previous" label={backLabel} className="bc-phone-only" data-back onClick={onBack} />
     <button type="button" className="bc-chat-title bc-grow" onClick={onProfile} aria-label={`${c.name}资料`}>
       <BotAvatar name={c.name} avatar={c.bot?.avatar} supervisor={supervisor} size="header-size" />
@@ -363,6 +362,41 @@ export default function ChatPanel(props: Props) {
   const locatedTask = locate && botResultTaskId(undefined, todoByMessage.get(locate.id))
   const locatedAnchor = locate && (followUpAnchor(source.get(locate.id)) || (locatedTask ? anchors.get(chains.root(locatedTask)) : undefined))
   const timelineLocate = locate && locatedAnchor ? { ...locate, id: locatedAnchor } : locate
+  const openCollaboration = props.onCollaboration
+  const timelineEvents: TimelineEvent[] = []
+  if (remote && openCollaboration) {
+    const botName = (id: string) => bots.bots[id]?.name ?? id
+    const details = bots.collaborations.flatMap(({ id }) => bots.collaborationDetails[id] ? [bots.collaborationDetails[id]] : [])
+    for (const event of page?.question_events ?? []) {
+      if (event.conversation_id !== remote.id) continue
+      const from = collaborationQuestionLevel[event.from_layer], to = collaborationQuestionLevel[event.to_layer]
+      timelineEvents.push({ id: `question:${event.question_id}:${event.to_layer}`, at: event.at, seq: 0, content: <EventLine>
+        <span className="bc-collab-event">提问已转给{to}（{from} {event.waited_minutes} 分钟未答）</span>
+      </EventLine> })
+    }
+    if (remote.kind === 'main' && supervisor) {
+      const separatorRows = [...stored.map((m) => ({ at: m.created_at, seq: m.seq })), ...timelineEvents]
+      for (const rows of collaborationSummaryGroups(details, separatorRows)) {
+        const { id, at, seq } = rows[0]
+        const content = rows.length >= 3 ? <CollaborationSummaries rows={rows} name={botName} onOpen={openCollaboration} /> : undefined
+        if (content) timelineEvents.push({ id: `summary:${id}`, at, seq, content })
+        else for (const row of rows) timelineEvents.push({ id: `summary:${row.id}`, at: row.at, seq: row.seq,
+          content: <CollaborationSummaries rows={[row]} name={botName} onOpen={openCollaboration} /> })
+      }
+    } else if (remote.kind === 'main') {
+      for (const listItem of bots.collaborations) {
+        const item = bots.collaborationDetails[listItem.id]?.collaboration ?? listItem
+        const other = item.participants.find((id) => id !== remote.bot_id)
+        if (!other || !item.participants.includes(remote.bot_id)) continue
+        timelineEvents.push({ id: `start:${item.id}`, seq: 0, at: item.started_at,
+          content: <CollaborationEntry item={item} peer={botName(other)} onOpen={() => openCollaboration(item.id, remote.bot_id)} /> })
+      }
+    }
+  }
+  const boundary = (m: RemoteMessage) => ({ at: m.created_at, seq: m.seq })
+  const first = stored[0], last = stored.at(-1)
+  const visibleEvents = timelineEvents.filter((event) => (!page?.next_before || !first || compareCollaborationPosition(event, boundary(first)) >= 0)
+    && (!page?.around || hasTail || !last || compareCollaborationPosition(event, boundary(last)) <= 0))
   return <ChatView threadId={remoteId || threadId} title={c.name} avatar={null} label={agentThread ? '子 agent 线程' : `${c.name}会话`}
     placeholder={focusInput ? `说说要做什么，${c.bot?.name ?? c.name} 会派给新的助手` : !remote || agentRows.length ? '发消息；@ 子 agent 可以直接对它说' : '发消息'}
     disabled={readOnly || (agentThread && !writableAgent(threadAgent))}
@@ -378,7 +412,7 @@ export default function ChatPanel(props: Props) {
     bot={{ header: heading, recipient: remote ? agentThread ? <span className="bc-pill">对 {recipientName}</span>
       : <button type="button" className="bc-pill bc-ell" {...recipientTrigger}>对 {recipientName}</button> : targets(),
       mention: remote ? ((canRoute || agentRows.length > 0) && <button type="button" className="bc-icon-btn" aria-label="选择收件人" {...recipientTrigger}>@</button>) : targets(true),
-      resendDraft: props.resendDraft, messages, threadIds: c.threads.map((t) => t.id), locate: timelineLocate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
+      resendDraft: props.resendDraft, messages, timelineEvents: visibleEvents, threadIds: c.threads.map((t) => t.id), locate: timelineLocate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
       recipients: remote && !agentThread ? { open: recipientOpen, setOpen: setRecipientOpen, ambiguous: candidates.length > 0,
         mentions: [...available.map(recipientDetails), ...agentRows],
         rows: [ ...(candidates.length ? [] : [{ id: remote.bot_id, name: c.name, avatar: c.bot?.avatar, supervisor, choose: () => { setRecipient(undefined); setAgentTarget(undefined) } }, ...agentRows]),
