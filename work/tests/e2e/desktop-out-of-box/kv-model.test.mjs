@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { baseUsage, combinedUsage, guestCommand, marker } from './kv-fixture.mjs'
+import { startKVModel } from './kv-model.mjs'
+import { safeEvidenceText } from './kv-project.mjs'
+
+async function wire(t, readers) {
+  const model = await startKVModel(readers)
+  t.after(() => { model.server.closeAllConnections(); model.server.close() })
+  const response = async (tools, input = [], extra = {}) => {
+    const r = await fetch(`${model.config.url}/responses`, { method: 'POST', redirect: 'error',
+      body: JSON.stringify({ model: model.config.model, tools: tools.map(name => ({ type: 'function', name })), input, stream: false, ...extra }),
+    })
+    return { status: r.status, body: await r.json() }
+  }
+  return { model, response }
+}
+const line = (key) => [{ role: 'user', content: marker(key) }]
+const result = item => ({ type: 'function_call_output', call_id: item.call_id, output: 'ok' })
+
+test('relay uses the exact IDs and waits for explicit UI release', async t => {
+  const { model, response } = await wire(t, { userMessage: () => 'user-message', handoff: () => ({ id: 'copy' }) })
+  model.phase('relay', { lead: { id: 'supervisor' }, recipient: { bot_id: 'lead' } })
+  const probe = (await response(['sous_connection_check'])).body.output[0]
+  assert.deepEqual(JSON.parse(probe.arguments), { ok: true })
+  const handoff = (await response(['stay_silent', 'handoff'], line('relay'))).body.output[0]
+  assert.deepEqual(JSON.parse(handoff.arguments), { message_id: 'user-message', to: 'bot:lead' })
+  const next = (await response(['stay_silent', 'handoff'], [...line('relay'), result(handoff)])).body.output[0]
+  assert.equal(next.name, 'stay_silent')
+  model.hold('relay-answer')
+  let returned = false
+  const reply = response(['stay_silent', 'reply'], line('relay')).then(r => { returned = true; return r })
+  // The harmless check forces a real round trip through the same local server.
+  await response(['sous_connection_check'])
+  assert.equal(returned, false)
+  model.resume('relay-answer')
+  const output = (await reply).body.output[0]
+  assert.equal(output.name, 'reply')
+  assert.deepEqual(JSON.parse(output.arguments), { ref: 'copy', body: '17 × 19 = 323。' })
+  assert.equal(model.counts().upstream_requests, 0)
+})
+
+test('paired dispatch sends two scoped calls and does not repeat after tool results', async t => {
+  const { model, response } = await wire(t, { userMessage: () => 'instruction' })
+  model.phase('parallel', { lead: { project_id: 'project' }, jobs: ['separators', 'case'] })
+  const out = (await response(['stay_silent', 'delegate'], line('parallel'))).body.output
+  assert.equal(out.length, 2)
+  assert.notEqual(out[0].call_id, out[1].call_id)
+  for (const item of out) {
+    const args = JSON.parse(item.arguments)
+    assert.equal(args.authorization_id, 'instruction')
+    assert.deepEqual(args.scope, { objects: [{ type: 'project', id: 'project' }], operations: ['execute'], paths: ['main.go'] })
+    assert.equal(args.verify, 'go test ./...')
+  }
+  const sent = (await response(['stay_silent', 'delegate'], [...line('parallel'), ...out.map(result)])).body.output
+  assert.deepEqual(sent.map(x => x.name), ['stay_silent'])
+})
+
+test('fixture only injects an opted-in transient failure, exactly once', async t => {
+  const { model, response } = await wire(t, {})
+  model.phase('retry')
+  model.injectTransient()
+  assert.equal((await response(['stay_silent'], line('retry'))).status, 503)
+  assert.equal((await response(['stay_silent'], line('retry'))).status, 200)
+  assert.equal(model.counts().unexpected_requests, 0)
+})
+
+test('exact fixture command output works from a fresh directory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sous-kv-fixture-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const execute = kind => execFileSync('sh', ['-c', guestCommand(kind)], { cwd: dir, encoding: 'utf8' })
+  const main = () => readFile(join(dir, 'main.go'), 'utf8')
+  assert.match(execute('skeleton'), /kv-fixture-skeleton-written/u)
+  assert((await main()).includes(baseUsage))
+  execute('separators')
+  execute('repair')
+  assert((await main()).includes(combinedUsage))
+  execute('rejected')
+  assert((await main()).includes('// TODO_UNSAFE'))
+  execute('corrected')
+  assert(!(await main()).includes('// TODO_UNSAFE'))
+  assert((await main()).includes('// KV values are persisted as JSON.'))
+})
+
+test('evidence denies credential patterns, actual addresses and known values', () => {
+  assert(safeEvidenceText('{"report":"passed"}', ['non-secret-fixture-value']))
+  for (const v of ['Bearer ABCDEFGHIJKLMNOP', 'sk-ABCDEFGHIJKLMNOP', 'http://127.0.0.1:1000', 'https://example.invalid', 'TEST.EXAMPLE.INVALID', 'test-token-value']) {
+    assert.equal(safeEvidenceText(v, ['test.example.invalid', 'test-token-value']), false)
+  }
+})
