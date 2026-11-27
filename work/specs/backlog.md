@@ -26,6 +26,12 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 - 根因还没定位：失败后 cleanup 会 cancel supervisor，日志里 compaction 的 canceled 记录分不出哪个是先因。
 - 处理：P3 提交前在最终树上跑一次全量 race。如果再次失败，就带首个错误和 goroutine dump 单独调查，不能只调大超时。
 
+## StopThenDelegateAgain 偶发 TempDir 清理失败
+
+P4 G 开发期间，在多个工作树并行跑测试、机器负载较高时，`cmd/sous` 的 `TestBotDeepScenarioS12StopThenDelegateAgain` 失败一次：测试结束清理 TempDir 时报告 `unlinkat …/001: directory not empty`。未定位到仍在写入的进程或 goroutine。
+
+单独运行 `go test -race -count=20 -run '^TestBotDeepScenarioS12StopThenDelegateAgain$' ./cmd/sous`，20 次均通过。暂不继续调查，也不增加等待或跳过测试。
+
 ## bot-chat P3 暂缓项
 
 为了尽快交付 P3，下面这些先不做：
