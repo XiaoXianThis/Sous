@@ -1343,3 +1343,13 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 		t.Fatal("rejected retry reissued the turn")
 	}
 }
+
+func TestBotToolExecutorRejectsCall51(t *testing.T) {
+	// The limit must be enforced before a writer or adapter is touched, not
+	// by model providers or by checking only the number of model responses.
+	s := new(Supervisor)
+	_, err := s.runBotTool(context.Background(), botWork{}, 50, provider.ToolCall{}, "", 0, false, false, 1)
+	if !errors.Is(err, errBotLimit) {
+		t.Fatalf("call 51 got %v", err)
+	}
+}

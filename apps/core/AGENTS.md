@@ -29,6 +29,8 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 | build-cloud-worker | GOOS=linux CGO_ENABLED=1 go build -trimpath -tags sous_linux_worker -ldflags "-s -w" -o "$WOK_OUT/linux-worker/sous" ./cmd/sous | echo build-cloud-worker requires Linux amd64 or arm64 and a C compiler for the target |
 | build-ec2-driver | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver | set GOOS=linux&& set GOARCH=amd64&& set CGO_ENABLED=0&& go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver |
 
+P4 bot 协作的滚动小时自动轮默认 30；`hub.yaml` 的 `collaboration_hourly_limit` 可设正整数。小时额度用尽只暂停自动轮，不阻止用户手动消息；`resume_at` 使用 Unix 毫秒。Hub 持有 `store.InboxItem`、协作 claim 和回执；驱动不能改写授权或计数。
+
 ## Conventions
 
 - 桌面本机专用登录只在 `sous hub --app-managed --desktop-native-auth` 启用；登录授权来自继承管道并在回环同源交换为内存会话。与命令行 Passkey、云 Hub、Relay 和沙盒审批分开，见 `docs/api/core-hub-http.md`。

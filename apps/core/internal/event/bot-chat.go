@@ -7,27 +7,30 @@ import (
 )
 
 const (
-	BotBackfilled          Type = "bot.backfilled"
-	BotPut                 Type = "bot.put"
-	BotConversationPut     Type = "bot.conversation.put"
-	BotMessageRouted       Type = "bot.message.routed"
-	BotDelegationPut       Type = "bot.delegation.put"
-	BotTurnStarted         Type = "bot.turn.started"
-	BotTurnRetryRequested  Type = "bot.turn.retry_requested"
-	BotTurnFinished        Type = "bot.turn.finished"
-	BotTurnStep            Type = "bot.turn.step"
-	BotTrailingTextDropped Type = "bot.turn.trailing_text_dropped"
-	BotInboxProcessed      Type = "bot.inbox.processed"
-	BotAutoWorkAssigned    Type = "bot.autowork.assigned"
-	BotChanged             Type = "bot.changed"
-	BotConversationChanged Type = "bot.conversation.changed"
-	BotMessageCreated      Type = "bot.message.created"
-	BotMessageReceipt      Type = "bot.message.receipt"
-	BotConversationRead    Type = "bot.conversation.read"
-	BotMessageDelta        Type = "bot.message.delta"
-	BotTeamChanged         Type = "bot.team.changed"
-	BotTodoChanged         Type = "bot.todo.changed"
-	BotTurnState           Type = "bot.turn.state"
+	BotCollaborationQuestionChanged Type = "bot.collaboration.question.changed"
+	BotCollaborationChanged         Type = "bot.collaboration.changed"
+	BotCollaborationQueueChanged    Type = "bot.collaboration.queue.changed"
+	BotBackfilled                   Type = "bot.backfilled"
+	BotPut                          Type = "bot.put"
+	BotConversationPut              Type = "bot.conversation.put"
+	BotMessageRouted                Type = "bot.message.routed"
+	BotDelegationPut                Type = "bot.delegation.put"
+	BotTurnStarted                  Type = "bot.turn.started"
+	BotTurnRetryRequested           Type = "bot.turn.retry_requested"
+	BotTurnFinished                 Type = "bot.turn.finished"
+	BotTrailingTextDropped          Type = "bot.turn.trailing_text_dropped"
+	BotTurnStep                     Type = "bot.turn.step"
+	BotInboxProcessed               Type = "bot.inbox.processed"
+	BotAutoWorkAssigned             Type = "bot.autowork.assigned"
+	BotChanged                      Type = "bot.changed"
+	BotConversationChanged          Type = "bot.conversation.changed"
+	BotMessageCreated               Type = "bot.message.created"
+	BotMessageReceipt               Type = "bot.message.receipt"
+	BotConversationRead             Type = "bot.conversation.read"
+	BotMessageDelta                 Type = "bot.message.delta"
+	BotTeamChanged                  Type = "bot.team.changed"
+	BotTodoChanged                  Type = "bot.todo.changed"
+	BotTurnState                    Type = "bot.turn.state"
 )
 
 const (
@@ -261,6 +264,7 @@ type BotInboxProcessedPayload struct {
 }
 
 var publicBotTypes = []Type{
+	BotCollaborationChanged, BotCollaborationQueueChanged, BotCollaborationQuestionChanged,
 	BotChanged, BotConversationChanged, BotMessageCreated, BotMessageReceipt,
 	BotConversationRead, BotMessageDelta, BotTeamChanged, BotTodoChanged, BotTurnState,
 	BotQuotaChanged, BotWorkWarningChanged,

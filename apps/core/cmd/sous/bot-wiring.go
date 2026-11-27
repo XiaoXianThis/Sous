@@ -67,7 +67,8 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.Pool
 		drivers[botdriver.DriverCodex] = supervisor.CodexDriver{Guest: d.AutoWork.BotGuest}
 	}
 	m, err := leadagent.NewBot(d, options, supervisor.BotOptions{
-		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions, Drivers: drivers,
+		CollaborationHourlyLimit: d.Config.CollaborationHourlyLimit,
+		Tools:                    tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions, Drivers: drivers,
 		Roots: func(ctx context.Context, t supervisor.BotTurnContext) (supervisor.BotRoots, error) {
 			var roots supervisor.BotRoots
 			if d.BotBridge != nil && t.Authorization.ProjectID != "" {

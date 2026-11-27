@@ -1007,6 +1007,34 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 	if roots := b.snapshot.Roots.GrantIDs; len(roots) > 0 {
 		lines = append(lines, "本轮可核对的授权来源："+strings.Join(roots, "、"))
 	}
+	if b.bot.ID == event.BotSupervisorID {
+		items, err := st.CollaborationSummaries(ctx, 0, -50)
+		if err != nil {
+			return "", err
+		}
+		for _, it := range items {
+			lines = append(lines, botchat.RenderData("collaboration_summary", fmt.Sprintf("%s %s (%s): %s", it.Actor, it.Intent, it.CollaborationID, it.Summary)))
+		}
+	}
+
+	for _, m := range b.messages {
+		if m.Origin != "system" || m.From != "system" || m.BotKind != "info" || !m.Urgent {
+			continue
+		}
+		var f botchat.MessageFlags
+		if json.Unmarshal(m.Flags, &f) != nil || f.CollaborationQuestion == "" {
+			continue
+		}
+		body, err := st.CollaborationQuestionContent(ctx, b.bot.ID, f.CollaborationQuestion)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, botchat.RenderData("collaboration_question", fmt.Sprintf("问题 %s：%s。能答用 collaboration_answer，不能答用 collaboration_escalate。", f.CollaborationQuestion, body)))
+	}
+
 	// ReadyInbox supplies details only for claimable rows. Keep other pending
 	// deliveries count-only rather than reimplementing D's inbox scan.
 	pending, err := s.opt.Bot.Inbox.PendingForBot(ctx, b.bot.ID, 0)

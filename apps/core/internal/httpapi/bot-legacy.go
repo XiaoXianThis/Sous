@@ -124,6 +124,20 @@ func (s *Server) botStreamVisible(ctx context.Context, ev event.Event, device bo
 		if device || !enabled || !ev.Type.BotPublic() || (ev.Seq == 0) != ev.Type.Ephemeral() {
 			return false, nil
 		}
+		if ev.Type == event.BotCollaborationChanged || ev.Type == event.BotCollaborationQueueChanged {
+			return collaborationStreamVisible(ev), nil
+		}
+		if ev.Type == event.BotCollaborationQuestionChanged {
+			var change store.CollaborationQuestionEscalation
+			if ev.Decode(&change) != nil || change.ConversationID == "" {
+				return false, nil
+			}
+			c, err := s.userConversation(ctx, change.ConversationID)
+			if errors.Is(err, store.ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && c.ThreadID == ev.ThreadID, err
+		}
 		if ev.Type.IsBotAgents() {
 			return s.p3StreamVisible(ctx, ev)
 		}

@@ -417,11 +417,45 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		f.call("GET", "/api/v1/todos?kind=ask", "", 200, &page)
 		return page.Todos
 	}
+	// Advance only the current P4 layer's deadline. The live Hub, not the
+	// fixture, performs both durable transitions, wakes, and todo creation.
+	var source store.CollaborationQuestion
+	for _, layer := range []string{"lead", "supervisor"} {
+		wait("question at "+layer, func() bool {
+			var page struct{ Items []store.CollaborationQuestion }
+			f.call("GET", "/api/v1/bot/questions?status=open", "", 200, &page)
+			if len(page.Items) != 1 || page.Items[0].HolderLayer != layer {
+				return false
+			}
+			source = page.Items[0]
+			if got := readTodos(); len(got) != 0 {
+				t.Fatalf("question reached the owner before escalation: %+v", got)
+			}
+			return true
+		})
+		duration := 10 * time.Minute
+		if layer == "supervisor" {
+			duration = 30 * time.Minute
+		}
+		_, err := f.Log.Write(f.ctx, func(w *store.Writer) error {
+			now := time.Now()
+			_, err := w.Tx().ExecContext(f.ctx, `UPDATE bot_collaboration_questions SET deadline=?,updated_at=? WHERE source_id=? AND holder=?`, now.UnixMilli(), now.Add(-duration).UnixMilli(), source.SourceID, source.Holder)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var asks []store.BotTodo
-	wait("blocking ask in todo list", func() bool {
-		asks = readTodos()
-		return len(asks) == 1
-	})
+	wait("blocking ask in todo list", func() bool { asks = readTodos(); return len(asks) == 1 })
+	var timeline struct {
+		QuestionEvents []store.CollaborationQuestionEscalation `json:"question_events"`
+	}
+	f.call("GET", "/api/v1/conversations/"+source.ConversationID+"/messages", "", 200, &timeline)
+	if es := timeline.QuestionEvents; len(es) != 2 || es[0].FromLayer != "lead" || es[0].ToLayer != "supervisor" || es[0].WaitedMinutes != 10 || es[1].ToLayer != "user" || es[1].WaitedMinutes != 30 {
+		t.Fatalf("persisted escalation timeline: %+v", es)
+	}
+
 	var team httpapi.AgentTeamView
 	f.call("GET", teamPath, "", 200, &team)
 	if team.MaxParallel != 10 || team.RunningCount != 1 || len(team.Items) != 1 ||

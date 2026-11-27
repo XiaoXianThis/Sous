@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -35,8 +36,9 @@ type BotOptions struct {
 	BindingVersion string
 	// Drivers supplies qualified in-process adapters by the persisted driver ID.
 	// builtin is reserved for the Hub implementation.
-	Drivers map[string]TurnDriver
-	Tools   BotTools
+	Drivers                  map[string]TurnDriver
+	Tools                    BotTools
+	CollaborationHourlyLimit int
 	// AgentTools publishes and revalidates the separately gated lead → agent tools.
 	AgentTools BotTools
 	// AgentSummaries runs a background refresh loop and returns on cancellation.
@@ -160,9 +162,11 @@ type botCandidate struct {
 	gather        bool
 	control       bool
 	retryOf       int64
+	collaboration string
 }
 
 type botSnapshot struct {
+	Collaboration          string               `json:"collaboration,omitempty"`
 	CollaborationInboxItem *store.InboxItem     `json:"collaboration_inbox_item,omitempty"`
 	ProfileVersion         int64                `json:"profile_version"`
 	RetryOf                int64                `json:"retry_of,omitempty"`
@@ -414,6 +418,8 @@ func (s *Supervisor) botCandidates(ctx context.Context, bot store.Bot, now int64
 	// for the user, rather than treating it as a fresh instruction on restart.
 	var held map[botInput]bool
 	var out []botCandidate
+	var hourlyReady time.Time
+	var hourlyChecked bool
 	for _, row := range rows {
 		m, err := st.ResolveMessage(ctx, row.ConversationID, row.MessageID)
 		if err != nil {
@@ -426,13 +432,41 @@ func (s *Supervisor) botCandidates(ctx context.Context, bot store.Bot, now int64
 		if c.BotID != bot.ID || (c.Kind != "main" && c.Kind != "topic") || m.Legacy {
 			continue
 		}
+		var flags botchat.MessageFlags
+		if m.From == "system" && m.Origin == "system" && m.Content == botchat.CollaborationWake && len(m.Flags) > 0 {
+			if err := json.Unmarshal(m.Flags, &flags); err != nil {
+				return nil, next, err
+			}
+		}
+		if flags.CollaborationWake != "" {
+			if !hourlyChecked {
+				hourlyReady, err = st.CollaborationBudgetReady(ctx, bot.ID, time.UnixMilli(now), s.opt.Bot.CollaborationHourlyLimit)
+				if err != nil {
+					return nil, next, err
+				}
+				hourlyChecked = true
+			}
+			if !hourlyReady.IsZero() {
+				if next.IsZero() || next.After(hourlyReady) {
+					next = hourlyReady
+				}
+				continue
+			}
+			q, err := st.CollaborationQueueFor(ctx, bot.ID, flags.CollaborationWake, time.UnixMilli(now))
+			if err != nil {
+				return nil, next, err
+			}
+			if q.Total == 0 {
+				continue
+			}
+		}
 		input := botInput{ID: m.ID, Seq: row.MessageSeq, Authority: row.Receipt.Authority}
 		human := row.Receipt.Authority == "instruction" && m.Origin == "user" && m.From == "user"
 		control := row.Receipt.Authority == "instruction" && (m.BotKind == "steer" || m.BotKind == "stop")
 		// D owns info deadlines. An urgent/elapsed batch can include items
 		// whose individual ReadyAt is still in the future.
 		out = append(out, botCandidate{botInput: input, conv: c.ID, ready: min(now, row.ReadyAt), human: human,
-			urgent: m.Urgent || control, control: control})
+			urgent: m.Urgent || control, control: control, collaboration: flags.CollaborationWake})
 	}
 	if triage {
 		signals, err := st.Signals(ctx, store.SignalFilter{ProjectID: bot.ProjectID, Status: event.SignalPending, Limit: 200})
@@ -542,8 +576,22 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 	if !next.IsZero() {
 		wait = max(time.Millisecond, next.Sub(time.UnixMilli(now)))
 	}
+	if len(candidates) > 0 {
+		resume, err := s.opt.Log.Store.CollaborationBudgetReady(ctx, bot.ID, time.UnixMilli(now), s.opt.Bot.CollaborationHourlyLimit)
+		if err != nil {
+			return b, 0, err
+		}
+		if !resume.IsZero() {
+			candidates = slices.DeleteFunc(candidates, func(c botCandidate) bool { return !c.human })
+			d := max(time.Millisecond, resume.Sub(time.UnixMilli(now)))
+			if wait == 0 || wait > d {
+				wait = d
+			}
+		}
+	}
+
 	if latest.AutoStreak >= MaxAutoTurns {
-		candidates = slices.DeleteFunc(candidates, func(c botCandidate) bool { return !c.human })
+		candidates = slices.DeleteFunc(candidates, func(c botCandidate) bool { return !c.human && c.collaboration == "" })
 	}
 	if len(candidates) == 0 {
 		return b, wait, nil
@@ -593,8 +641,9 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 		b.turn.Mode = string(botchat.ModeTriage)
 	}
 	b.snapshot.RetryOf = pick.retryOf
+	b.snapshot.Collaboration = pick.collaboration
 	for _, c := range candidates {
-		if c.conv != pick.conv || c.Signal != pick.Signal || len(b.inputs) >= botBatch ||
+		if c.conv != pick.conv || c.Signal != pick.Signal || c.collaboration != pick.collaboration || len(b.inputs) >= botBatch ||
 			(pick.retryOf != 0 && c.ID != pick.ID) || c.retryOf != pick.retryOf {
 			continue
 		}
@@ -629,9 +678,25 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 		}
 	}
 	b.snapshot.Environment = &EnvironmentSnapshot{Revision: b.snapshot.Through, At: now}
+	var collaborationInbox store.CollaborationInbox
+	if pick.collaboration != "" {
+		collaborationInbox, err = st.CollaborationQueueFor(ctx, bot.ID, pick.collaboration, time.UnixMilli(now))
+		if err != nil {
+			return botWork{}, 0, err
+		}
+	}
+	if pick.collaboration != "" {
+		queue := CollaborationQueueSnapshot(collaborationInbox)
+		b.snapshot.Environment.CollaborationQueue = &queue
+	}
 	b.snapshot.Tail, err = s.botTail(ctx, b, perms, candidates)
 	if err != nil {
 		return botWork{}, 0, err
+	}
+	if pick.collaboration != "" {
+		item := botchat.MakeCollaborationInboxItem(collaborationInbox, pick.ID, conv.ID, pick.collaboration, pick.Seq, pick.urgent)
+		b.snapshot.CollaborationInboxItem = &item
+		b.snapshot.Tail = botchat.RenderData(item.Intent, item.Body) + "\n" + b.snapshot.Tail
 	}
 	if err := s.prepareBotRequest(ctx, &b, perms, false); err != nil {
 		return botWork{}, 0, err
@@ -645,9 +710,21 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 		if b.turn.TurnNo, err = w.NextBotTurnNo(conv.ID); err != nil {
 			return err
 		}
+		if pick.collaboration != "" {
+			claimed, err := w.ClaimCollaborationTurn(pick.collaboration, bot.ID, store.CollaborationTurnKey(conv.ID, b.turn.TurnNo), time.UnixMilli(now), s.opt.Bot.CollaborationHourlyLimit)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(claimed, collaborationInbox) {
+				return errBotDrift
+			}
+		}
 		_, err := w.Append(botEvent(event.BotTurnStarted, conv.ThreadID, max(now, latest.CreatedAt+1), b.turn))
 		return err
 	})
+	if pick.collaboration != "" && (errors.Is(err, store.ErrCollaborationBudget) || errors.Is(err, store.ErrCollaborationClosed) || errors.Is(err, store.ErrNotFound) || errors.Is(err, errBotDrift)) {
+		return botWork{}, s.opt.Bot.Sweep, nil
+	}
 	return b, 0, err
 }
 
@@ -927,6 +1004,9 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 }
 
 func (s *Supervisor) publishBuiltinDraft(ctx context.Context, b botWork, text string) error {
+	if b.snapshot.Collaboration != "" {
+		return nil // no chat drafts for private collaboration turns
+	}
 	// Serialize ephemeral draft publication with the durable cancellation fence.
 	_, _, err := s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
 		if err := s.liveBotTurn(ctx, w, b); err != nil {
@@ -1176,7 +1256,7 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 				}
 				return err
 			}
-			if strings.TrimSpace(text) != "" {
+			if b.snapshot.Collaboration == "" && strings.TrimSpace(text) != "" {
 				if err := s.appendBotTurnReplies(ctx, w, b, boundBotReply(text), at); err != nil {
 					return err
 				}
