@@ -120,7 +120,7 @@ const timelineOnly = args[0] === '--timeline', restartOnly = args[0] === '--go-t
 const goTodo = args[0] === '--go-todo' || restartOnly
 const dry = args[0] === '--dry' || timelineOnly, full = args[0] === '--full'
 const root = new URL('../../../../', import.meta.url)
-const bundle = process.env.SOUS_TEST_E2E_BUNDLE || fileURLToPath(new URL('build/desktop-e2e/sous.app/', root))
+const bundle = process.env.SOUS_TEST_E2E_BUNDLE || fileURLToPath(new URL('build/desktop/e2e/sous.app/', root))
 const runs = fileURLToPath(new URL('work/tmp/desktop-out-of-box/runs/', root))
 const { chromium } = await import('playwright-core')
 await mkdir(runs, { recursive: true, mode: 0o700 })

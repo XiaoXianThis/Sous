@@ -5,7 +5,7 @@
 ## 前置条件
 
 - Apple Silicon macOS，Node.js 24、Bun 1.3.14、Git 和支持 `-json` 的系统 SQLite。
-- 按[桌面打包说明](../../../../apps/desktop/AGENTS.md#本机-e2e-专用包apple-silicon)生成 `build/desktop-e2e/sous.app`。须为带 `sous_e2e` 标签的 `dev` 专用包，包含当前 Core、Web、sandbox runner、guest agent、Microsandbox 运行时和校验过的内置 Codex 助手镜像。不要用正式包替代。
+- 按[桌面打包说明](../../../../apps/desktop/AGENTS.md#本机-e2e-专用包apple-silicon)生成 `build/desktop/e2e/sous.app`。须为带 `sous_e2e` 标签的 `dev` 专用包，包含当前 Core、Web、sandbox runner、guest agent、Microsandbox 运行时和校验过的内置 Codex 助手镜像。不要用正式包替代。
 - 在本目录执行 `bun install --frozen-lockfile`，然后用 `bunx playwright-core install chromium` 安装浏览器；也可用 `SOUS_TEST_CHROMIUM` 指定现有 Chromium 可执行文件。
 
 ## 运行

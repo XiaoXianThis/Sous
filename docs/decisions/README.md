@@ -52,4 +52,5 @@ Architecture decision records: what was decided, why, and which options were rej
 | [0035](0035-sous-cloud-service.md) | Sous 云服务：账号、设备登录、模型网关和加密收件箱 | Accepted |
 | [0036](0036-autopilot-desktop.md) | 开箱即用的桌面负责人：分支交付、联网助手、免解锁和常驻负责人 | Accepted；D2 的一次性虚拟机、D3 的固定 Codex 和手动合并由 0037 取代；D6 单一负责人由 0038 取代 |
 | [0037](0037-workstation-acp-helpers.md) | 常驻工作机、选装的 ACP 助手和审查后自动合并 | Accepted；同项目串行和每项目一份副本由 0038 改为每 agent 一份副本加合并队列 |
-| [0038](0038-bots-and-chat.md) | Bot 和聊天：一个主管、每个项目一个负责人、各自带子 agent 团队 | Accepted |
+| [0038](0038-bots-and-chat.md) | Bot 和聊天：一个主管、每个项目一个负责人、各自带子 agent 团队 | Accepted；第 1 条的运行时限制由 0039 替代 |
+| [0039](0039-bot-runtime-drivers.md) | Bot 运行时可替换：Hub 持有契约，驱动只做一轮决策 | Accepted |
