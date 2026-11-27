@@ -2,9 +2,8 @@ package autowork
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
-	"fmt"
+	"encoding/hex"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -42,17 +41,13 @@ func (b *BotBridge) ReworkAuthority(ctx context.Context, w *store.Writer, i stor
 	if out.Agent.ID != i.AgentID || out.Agent.CopyID != i.CopyID || out.Agent.SessionIncarnation != i.SessionIncarnation {
 		return ReworkJobAuthority{}, botchat.ErrStaleVersion
 	}
-	// Bind the live leaf, including scope and absolute expiry, to the claim
-	// in addition to revalidating the policy chain above.
-	leaf, err := w.BotDelegation(j.Delegation)
+	// The live chain being valid is not enough: it must still be the chain
+	// frozen at admission, including changes to any ancestor.
+	digest, err := w.CheckBotReworkAuthority(i, time.Now().UnixMilli())
 	if err != nil {
-		return ReworkJobAuthority{}, err
+		return ReworkJobAuthority{}, errors.Join(botchat.ErrDenied, err)
 	}
-	raw, err := json.Marshal(leaf)
-	if err != nil {
-		return ReworkJobAuthority{}, err
-	}
-	return ReworkJobAuthority{AgentJobAuthority: out, ScopeDigest: fmt.Sprintf("%x", sha256.Sum256(raw))}, nil
+	return ReworkJobAuthority{AgentJobAuthority: out, ScopeDigest: hex.EncodeToString(digest[:])}, nil
 }
 
 // ReworkSourcePin identifies one immutable candidate and one host-observed

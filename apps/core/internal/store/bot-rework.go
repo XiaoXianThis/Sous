@@ -188,6 +188,35 @@ func (w *Writer) botReworkAuthority(o agentWorkOwner, now int64) ([sha256.Size]b
 	return [sha256.Size]byte{}, ErrBotConflict
 }
 
+// CheckBotReworkAuthority compares the exact journal generation and its frozen
+// delegation chain in the writer that owns a rework effect. It does not grant
+// policy, directory, or phase authority; the effect owner must check those too.
+func (w *Writer) CheckBotReworkAuthority(expected BotReworkIntent, nowMS int64) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	if nowMS <= 0 {
+		return zero, ErrBotConflict
+	}
+	i, err := w.botReworkRecord(expected.TaskID, expected.IntentSeq)
+	if err != nil || i.BotReworkIntent != expected || i.State == BotReworkBlocked {
+		return zero, errOrConflict(err)
+	}
+	return w.checkBotReworkAuthority(i, nowMS)
+}
+
+func (w *Writer) checkBotReworkAuthority(i botReworkRecord, nowMS int64) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	o, err := w.agentWorkOwner(i.TaskID)
+	if err != nil || !o.Active || !o.p3() || o.State != "done" || o.BotID != i.LeadBotID ||
+		o.ProjectID != i.ProjectID || o.DelegationID != i.DelegationID || o.DirectoryEpoch != i.DirectoryEpoch {
+		return zero, errOrConflict(err)
+	}
+	authority, err := w.botReworkAuthority(o, nowMS)
+	if err != nil || authority != i.AuthorityHash {
+		return zero, errOrConflict(err)
+	}
+	return authority, nil
+}
+
 // pinBotReworkSource builds a snapshot; claim compares it with the stored
 // snapshot and never promotes any of the newly read values into the record.
 func (w *Writer) pinBotReworkSource(i *botReworkRecord, now int64) error {
@@ -321,13 +350,8 @@ func projectBotReworkAdvance(w *Writer, ev event.Event, p botReworkChange) error
 	if p.Next == BotReworkBlocked && i.State != BotReworkBlocked && i.State != BotReworkAwaitingApproval {
 		i.BlockedFrom = i.State // Keep the task exclusive, including unknown effects.
 	} else {
-		o, err := w.agentWorkOwner(i.TaskID)
-		if err != nil || !o.Active || o.BotID != i.LeadBotID || o.ProjectID != i.ProjectID || o.DelegationID != i.DelegationID || o.DirectoryEpoch != i.DirectoryEpoch {
-			return errOrConflict(err)
-		}
-		authority, err := w.botReworkAuthority(o, ev.TS)
-		if err != nil || authority != i.AuthorityHash {
-			return errOrConflict(err)
+		if _, err := w.checkBotReworkAuthority(i, ev.TS); err != nil {
+			return err
 		}
 		source, err := w.MergeCandidate(i.TaskID, i.SourceRev)
 		if err != nil || source.Version != i.SourceVersion {

@@ -385,6 +385,60 @@ func TestBotReworkClaimRollsBackAcquiredLease(t *testing.T) {
 	})
 }
 
+func TestBotReworkEffectAuthorityFencesAncestorChanges(t *testing.T) {
+	f := newAgentStoreFixture(t)
+	a, r := f.reworkSource(t)
+	// Give this journal a multi-hop chain without changing the leaf during
+	// the subsequent authority checks. SQL only seeds the ancestor fixture.
+	botWrite(t, f.st, func(w *Writer) error {
+		if _, err := w.tx.Exec(`INSERT INTO bot_delegations(id,message_id,issuer,assignee,bot_id,project_id,parent_id,source_kind,source_seq,task_index,scope,expires_at,revision,state,created_at)
+ SELECT 'ancestor',?, 'bot:supervisor',issuer,bot_id,project_id,NULL,source_kind,source_seq,task_index,scope,expires_at,revision,state,created_at
+ FROM bot_delegations WHERE id=?`, "root-"+a.TaskID, a.DelegationID); err != nil {
+			return err
+		}
+		_, err := w.tx.Exec(`UPDATE bot_delegations SET parent_id='ancestor',source_kind='delegate' WHERE id=?`, a.DelegationID)
+		return err
+	})
+	i := acceptRework(t, f, r)
+	l := f.reworkLease(a, "effect-authority")
+	var claimed BotReworkIntent
+	var leaf BotDelegation
+	botWrite(t, f.st, func(w *Writer) error {
+		var err error
+		if claimed, err = w.ClaimBotRework(r.TaskID, i.IntentSeq, i.Version, l, f.limits()); err != nil {
+			return err
+		}
+		if _, err := w.CheckBotReworkAuthority(i, f.now); !errors.Is(err, ErrBotConflict) {
+			return fmt.Errorf("stale generation = %v", err)
+		}
+		if _, err := w.CheckBotReworkAuthority(claimed, f.now); err != nil {
+			return err
+		}
+		leaf, err = w.BotDelegation(a.DelegationID)
+		return err
+	})
+	botWrite(t, f.st, func(w *Writer) error {
+		parent, err := w.BotDelegation("ancestor")
+		if err != nil {
+			return err
+		}
+		parent.Revision++
+		parent.Scope = []byte(`{"paths":["src/narrower"]}`)
+		_, err = w.Append(botEvent(event.BotDelegationPut, event.ActorSystem, "", f.now, parent.BotDelegationPayload))
+		return err
+	})
+	botWrite(t, f.st, func(w *Writer) error {
+		current, err := w.BotDelegation(a.DelegationID)
+		if err != nil || current.Revision != leaf.Revision || string(current.Scope) != string(leaf.Scope) {
+			return fmt.Errorf("fixture changed the leaf: %+v %v", current, err)
+		}
+		if _, err := w.CheckBotReworkAuthority(claimed, f.now); !errors.Is(err, ErrBotConflict) {
+			return fmt.Errorf("changed active ancestor = %v", err)
+		}
+		return nil
+	})
+}
+
 func TestBotReworkClaimRejectsInvalidatedPins(t *testing.T) {
 	for _, name := range []string{"authority-revision", "authority-expired", "todo", "copy"} {
 		t.Run(name, func(t *testing.T) {
