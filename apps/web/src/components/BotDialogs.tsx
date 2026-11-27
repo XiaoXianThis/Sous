@@ -21,7 +21,7 @@ import PlanDoc from './PlanDoc'
 import { topicsApi, touchesTopics } from '../lib/topics-plans'
 import ProjectTopics from './ProjectTopics'
 import { Dialog, DialogContent, DialogTitle, useDialogDismiss } from './ui/dialog'
-import RetryReviewAction, { useReviewRetryRequested } from './RetryReviewAction'
+import RetryReviewAction, { useCandidateMutation, useReviewRetryRequested } from './RetryReviewAction'
 import { SheetPageContext } from './Sheet'
 
 export function BotDialog({ icon, title, size, tabs, children, foot, onClose }: {
@@ -338,14 +338,18 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
     catch (e) { setError(actionError(e, action)) }
     finally { setBusy(false) }
   }
+  const mutation = useCandidateMutation(task.id, merge?.candidate_rev ?? 0)
   const committing = useRef(false)
   async function approveMerge() {
     if (!approval || !pin || committing.current) return
+    const release = mutation.acquire()
+    if (!release) return
     committing.current = true
     setBusy(true)
     try {
       // request() uses the existing recent-auth challenge and retries the same body.
-      await helperApi.approveMerge(task.id, approval)
+      try { await helperApi.approveMerge(task.id, approval) }
+      finally { release() }
       setMergeFeedback({ kind: 'queued', pin })
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.code === 'stale_version') {
@@ -380,10 +384,10 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
       <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
     </div>}
     foot={p3 || reviewFailed ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{reviewFailed ? '独立审查未通过' : waitingForReview ? '等待审查' : mergeStatus}</small>
-      {failedReview && <div className="flex flex-wrap gap-1 justify-end"><RetryReviewAction candidate={failedReview} disabled={busy} /></div>}
+      {failedReview && <div className="flex flex-wrap gap-1 justify-end"><RetryReviewAction candidate={failedReview} /></div>}
       {(canApprove || queued) && <div className="flex shrink-0 gap-1 justify-end">
         {canApprove && <button type="button" className="bc-btn" disabled={busy} onClick={onClose}>稍后</button>}
-        <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : reviewRetryRequested ? '确认合并' : '合并'}</button>
+        <button type="button" className="bc-btn bc-primary" disabled={busy || queued || mutation.inFlight} onClick={() => void approveMerge()}>{queued ? '已排队' : reviewRetryRequested ? '确认合并' : '合并'}</button>
       </div>}
     </> : <><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
       {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('撤销合并？', '撤销后项目里的文件会恢复成合并前的样子。', '撤销合并', () => actOnHelper(task.id, 'undo'))}>撤销合并</button>}
