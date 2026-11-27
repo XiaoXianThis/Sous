@@ -3,6 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "bun workspace.test.ts", "test:auto-work": "bun auto-work.test.ts", "test:sandbox": "bun sandbox-dispatch.test.ts", "test:desktop-sandbox": "bun desktop-sandbox.test.ts", "test:binding": "bun supervisor-binding.test.ts", "test:model": "bun supervisor-model.test.ts", "test:hosted": "bun hosted-workspace.test.ts" },
+  "scripts": { "test": "bun workspace.test.ts", "test:auto-work": "bun auto-work.test.ts", "test:sandbox": "bun sandbox-dispatch.test.ts", "test:desktop-sandbox": "bun desktop-sandbox.test.ts", "test:binding": "bun supervisor-binding.test.ts", "test:model": "bun supervisor-model.test.ts", "test:hosted": "bun hosted-workspace.test.ts", "test:bot-collaboration": "bun bot-collaboration.test.ts" },
   "devDependencies": { "playwright-core": "1.56.1" }
 }

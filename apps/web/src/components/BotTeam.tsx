@@ -7,6 +7,7 @@ import { statusCategory, statusCategoryOrder, workStatusOrder } from '../lib/bot
 import Icon from './Icon'
 import { freeTeamSlots, helperLabel, type TeamTask } from '../lib/bot-scene'
 import { BotAvatar, HelperAvatar, HelperStatus, IconButton } from './BotParts'
+import { CollaborationQueueRows } from './BotCollaboration'
 import { QuotaTable, TaskPhase, workTip } from './BotWorkParts'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -64,6 +65,7 @@ export interface TeamProps {
   remote?: boolean
   pools?: BotQuotaPool[]
   machine?: BotMachine
+  collaborationQueues?: { id: string; name: string; count: number }[]
   finished?: TeamTask[]
   todos?: BotTodo[]
   leads?: TeamLead[]
@@ -123,7 +125,9 @@ export default function BotTeam({ phone, ...props }: TeamProps & { phone?: boole
           {finished.map(taskSlot)}
         </PopoverContent>
       </Popover>}
-      {props.remote ? <QuotaTable pools={props.pools ?? []} machine={props.machine} />
+      {props.remote ? <QuotaTable pools={props.pools ?? []} machine={props.machine}>
+        {props.collaborationQueues?.some(({ count }) => count > 0) ? <CollaborationQueueRows rows={props.collaborationQueues} /> : undefined}
+      </QuotaTable>
         : quotaNodes(data).length > 0 && <section aria-label="额度"><h3 className="bc-aux font-semibold">额度</h3><QuotaRows data={data} /></section>}
       <button type="button" className="bc-card bc-profile-link bc-aux" onClick={onProfile}><Icon name="info" size={16} />话题 · 方案 · 记忆 · 权限</button>
     </div>

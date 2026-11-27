@@ -25,6 +25,24 @@ import TopicList from './TopicList'
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from './ui/popover'
 
 type Item = { kind: 'message'; seq: number; message: Message } | { kind: 'run'; seq: number; run: RunView } | { kind: 'task'; seq: number; id: string }
+export interface TimelineEvent { id: string; at: number; seq: number; content: ReactNode }
+type TimelineItem = Item | { kind: 'event'; event: TimelineEvent }
+
+function insertTimelineEvents(items: Item[], events: TimelineEvent[]): TimelineItem[] {
+  const sorted = [...events].sort((a, b) => a.at - b.at || a.seq - b.seq)
+  const merged: TimelineItem[] = []
+  let i = 0
+  for (const item of items) {
+    if (item.kind === 'message') {
+      const { created_at: at, seq } = item.message
+      while (i < sorted.length && (sorted[i].at < at || (sorted[i].at === at && sorted[i].seq <= seq))) {
+        merged.push({ kind: 'event', event: sorted[i++] })
+      }
+    }
+    merged.push(item)
+  }
+  return [...merged, ...sorted.slice(i).map((event) => ({ kind: 'event' as const, event }))]
+}
 
 const statusText = { connecting: '连接中', online: '在线', offline: '离线，正在重连' }
 
@@ -75,14 +93,15 @@ export function RecipientList({ id, active, rows, setActive, choose, takeFocus }
  * the project chats share it; they differ in which threads they list and how
  * a message is sent.
  */
-export default function ChatView({ threadId, title, avatar, onSend, onSendIn, inbox = false, context, onDropContext, placeholder, empty, actions, leading, label, footerNotice, disabled = false, focusSeq = 0, onConfigureSupervisor = openSupervisorSettings, bot }: {
+export default function ChatView({ threadId, title, avatar, onSend, onSendIn, inbox = false, context, onDropContext, placeholder, empty, actions, leading, label, footerNotice, readOnlyFooter, disabled = false, focusSeq = 0, onConfigureSupervisor = openSupervisorSettings, bot }: {
   /** The shown thread; '' before a project chat's first message. */
   threadId: string
   footerNotice?: React.ReactNode
+  readOnlyFooter?: ReactNode
   title: string
   avatar: ReactNode
   /** Sends from the main input; may return the topic the message started. */
-  onSend: (text: string, attachments: string[], mentions: Mention[], files?: Attachment[], deliveryMode?: BotDelivery) => Promise<unknown>
+  onSend?: (text: string, attachments: string[], mentions: Mention[], files?: Attachment[], deliveryMode?: BotDelivery) => Promise<unknown>
   /** Replies inside a topic; without it the chat has no topic view. */
   onSendIn?: (topicId: string, text: string) => Promise<unknown>
   /** The topic view starts with what needs the user. */
@@ -106,6 +125,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     recipient: ReactNode
     mention: ReactNode
     messages: Message[]
+    timelineEvents?: TimelineEvent[]
     threadIds: string[]
     locate?: { id: string; nonce: number; highlightEvent?: boolean }
     content: (item: Item, previous?: Item) => ReactNode
@@ -263,6 +283,11 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     timeline.push({ kind: 'task', seq: next ? next.seq - 0.25 : (shown.at(-1)?.seq ?? 0) + 0.25, id: t.id })
   }
   if (!bot?.authoritative) timeline.sort((a, b) => a.seq - b.seq)
+  const visibleTimeline = bot?.timelineEvents?.length ? insertTimelineEvents(timeline, bot.timelineEvents) : timeline
+  const previousItem = (index: number) => {
+    const item = visibleTimeline[index - 1]
+    return item?.kind === 'event' ? undefined : item
+  }
   const projectOfThread = chatState.threads.find((t) => t.id === threadId)?.project_id
   const busyCount = Object.values(helpers.tasks).filter((t) => isActive(t.state) && (!projectOfThread || t.project_id === projectOfThread)).length
   const last = messages[messages.length - 1]
@@ -287,7 +312,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     // Don't follow the tail while an explicit jump is waiting on an anchored page.
     if (topics || (locate && flashedBot.current !== locate.nonce)) return
     if (stick.current && scroller.current) scroller.current.scrollTo({ top: scroller.current.scrollHeight })
-  }, [topics, threadId, messages.length, lastLength, uiState.tab, uiState.chatOpen, answering, timeline.length, locate])
+  }, [topics, threadId, messages.length, lastLength, uiState.tab, uiState.chatOpen, answering, visibleTimeline.length, locate])
 
   useLayoutEffect(measureLatest)
   useEffect(() => {
@@ -363,7 +388,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     pane.addEventListener('animationend', settled)
     pane.addEventListener('animationcancel', settled)
     return cleanup
-  }, [locate, timeline.length, bot?.extra, reducedMotion])
+  }, [locate, visibleTimeline.length, bot?.extra, reducedMotion])
 
   // A minutes reference ([#12], linked as #seq-12): bring the cited message into view and flash it.
   const flashed = useRef(0)
@@ -533,7 +558,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
 
   const ids = readyIds(pending)
   const removeAttachments = attachmentsLocked && pending.length > 0
-  const canSend = !disabled && (!agent || writableAgent(agent)) && !removeAttachments && !recipients?.ambiguous && (draft.trim() !== '' || ids.length > 0) && !uploading(pending) && !sending
+  const canSend = !disabled && !!onSend && (!agent || writableAgent(agent)) && !removeAttachments && !recipients?.ambiguous && (draft.trim() !== '' || ids.length > 0) && !uploading(pending) && !sending
 
   const showStop = !bot?.authoritative && acpPreview && answering && activeReplyTo > 0
   const stopLabel = stopping ? '正在停止…' : '停止本轮'
@@ -547,6 +572,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
     setSendError('')
     let needsRecipient = false
     try {
+      if (!onSend) return
       const topic = await (bot?.authoritative ? onSend(text, ids, mentions, pending.flatMap((p) => p.attachment ? [p.attachment] : []), deliveryMode) : onSend(text, ids, mentions))
       if (typeof topic === 'string' && topic && topics) {
         // Bring the topic the message started into view, folded: opening it is the user's click.
@@ -654,10 +680,10 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
         ) : (
         <div ref={messageList} className={bot ? "bc-messages" : "mx-auto max-w-[820px] px-4 pt-4 pb-4 grid grid-cols-[minmax(0,1fr)] gap-5"}>
           {bot?.earlier}
-          {timeline.length === 0 && !answering && <div className="grid justify-items-center gap-3 text-center pt-[14dvh] px-2 rise">{empty}</div>}
-          {timeline.map((item, i) => (
+          {visibleTimeline.length === 0 && !answering && <div className="grid justify-items-center gap-3 text-center pt-[14dvh] px-2 rise">{empty}</div>}
+          {visibleTimeline.map((item, i) => item.kind === 'event' ? <Fragment key={`event-${item.event.id}`}>{item.event.content}</Fragment> : (
             <Fragment key={item.kind === 'message' ? item.message.id : item.kind === 'task' ? `task-${item.id}` : item.run.run.id}>
-              {bot ? bot.content(item, timeline[i - 1]) : item.kind === 'message' ? (
+              {bot ? bot.content(item, previousItem(i)) : item.kind === 'message' ? (
               <div data-seq={item.message.seq} className="min-w-0">
                 <MessageView message={item.message} delivery={item.message.role === 'user' && item.message.kind !== 'trigger' && !disabled ? delivery(item.message, messages) : undefined} />
               </div>
@@ -668,7 +694,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
             )}
             </Fragment>
           ))}
-          {bot && timeline.length > 0 && <div ref={latestRow} className="bc-timeline-end" aria-hidden="true" />}
+          {bot && visibleTimeline.length > 0 && <div ref={latestRow} className="bc-timeline-end" aria-hidden="true" />}
           {bot?.extra}
           {answering && !messages.some((m) => m.streaming) && (
             <div className="flex items-center gap-2 text-[13px] text-muted h-6" aria-label="正在思考">
@@ -688,7 +714,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
         </div>
         )}
       </div>
-      {bot && (!latestLoaded || (timeline.length > 0 && !latestVisible)) && <button type="button" className="bc-back-latest bc-inline bc-aux"
+      {bot && (!latestLoaded || (visibleTimeline.length > 0 && !latestVisible)) && <button type="button" className="bc-back-latest bc-inline bc-aux"
         disabled={returning} onClick={() => void returnToLatest()}><Icon name="down" size={14} />{bot.unread ? `${bot.unread} 条新消息` : '回到最新'}</button>}
       </div>
 
@@ -909,6 +935,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
         </Popover>
         {bot && composeNotices}
       </form>}
+      {disabled && readOnlyFooter}
     </section>
   )
 }

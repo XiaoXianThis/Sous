@@ -53,6 +53,19 @@ export function HelperStatus({ task, short = false }: { task: TeamTask; short?: 
   return <span className="bc-inline"><Icon name={icon} size={12} />{helperStateText(task.state)}</span>
 }
 
+export function BotThreadHeading({ name, title, onBack, backLabel = `返回${name}`, onCrumb = onBack, separator = '/', status, actions }: {
+  name: string; title: string; onBack: () => void; backLabel?: string; onCrumb?: (() => void) | null; separator?: string; status?: ReactNode; actions?: ReactNode
+}) {
+  return <header className="bc-bar bc-chat-header">
+    <IconButton icon="previous" label={backLabel} data-back onClick={onBack} />
+    <div className="bc-crumbs bc-grow">{onCrumb ? <button type="button" className="bc-crumb bc-ell" onClick={onCrumb}>{name}</button>
+      : <span className="bc-ell">{name}</span>}<span className="bc-fine">{separator}</span>
+      <strong className="bc-ell">{title}</strong>{status}
+    </div>
+    {actions && <div className="bc-chat-actions">{actions}</div>}
+  </header>
+}
+
 export function EventLine({ children }: { children: ReactNode }) {
   return <div className="bc-event bc-fine">{children}</div>
 }

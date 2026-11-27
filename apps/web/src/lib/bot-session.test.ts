@@ -43,6 +43,38 @@ describe('Bot source selection', () => {
   })
 })
 
+it('refreshes collaboration and question projections from HTTP rather than WS payload data', async () => {
+  const cid = 'collab'
+  const first = { id: cid, participants: [lead.id, 'peer'], topic: '导航', started_at: 1, read_only: false }
+  const ended = { ...first, read_only: true, ended_at: 2, stop_reason: 'closed' }
+  const list = vi.spyOn(botApi, 'collaborations').mockResolvedValueOnce({ items: [first] }).mockResolvedValue({ items: [ended] })
+  vi.spyOn(botApi, 'collaboration').mockResolvedValueOnce({ collaboration: first, events: [], messages: [] })
+    .mockResolvedValue({ collaboration: ended, events: [], messages: [] })
+  const queue = vi.spyOn(botApi, 'collaborationQueue').mockResolvedValueOnce({ total: 41 }).mockResolvedValue({ total: 0 })
+  const escalation = { question_id: 'ask', conversation_id: id, from_layer: 'lead', to_layer: 'supervisor', waited_minutes: 10, at: 10, automatic: true } as const
+  const messages = vi.spyOn(botApi, 'messages').mockResolvedValueOnce({ ...page([msg('ask', 1, 'agent:helper')]), question_events: [] })
+    .mockResolvedValue({ ...page([msg('ask', 1, 'agent:helper')]), question_events: [escalation] })
+  const questions = vi.spyOn(botApi, 'openQuestions').mockResolvedValue({ items: [] })
+  await session.start()
+  await Promise.all([session.collaborations(), session.collaboration(cid), session.collaborationQueue(lead.id), session.page(id, 'around', 'ask')])
+  const unwatch = session.watch(id)
+  session.event(event('bot.collaboration.changed', 8, { collaboration_id: cid, read_only: false }))
+  session.event(event('bot.collaboration.queue.changed', 9, { collaboration_id: cid, total: 49 }))
+  session.event(event('bot.collaboration.question.changed', 10, { waited_minutes: 99 }))
+  await vi.waitFor(() => {
+    expect(session.state.collaborationDetails[cid].collaboration).toEqual(ended)
+    expect(session.state.collaborationQueues[lead.id]).toBe(0)
+    expect(session.state.messages[id].question_events).toEqual([escalation])
+    expect(session.state.openQuestions).toEqual([])
+  })
+  expect(session.state.messages[id].around).toBe('ask')
+  expect(list).toHaveBeenCalledTimes(2)
+  expect(queue).toHaveBeenCalledTimes(2)
+  expect(messages).toHaveBeenCalledTimes(2)
+  expect(questions).toHaveBeenCalledOnce()
+  unwatch()
+})
+
 describe('Bot result teams', () => {
   it('keeps finished items out of the live team and refreshes both views on a change', async () => {
     const base = { bot_id: lead.id, max_parallel: 1, running_count: 0, queued_count: 0, pools: [] as [], last_seq: 7 }

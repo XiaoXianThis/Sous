@@ -270,8 +270,65 @@ export interface BotAccepted {
   replayed: boolean
 }
 
+export interface BotCollaboration {
+  id: string
+  participants: string[]
+  topic: string
+  started_at?: number
+  ended_at?: number
+  read_only: boolean
+  legacy_thread_id?: string
+  stop_reason?: string
+  paused_reason?: 'hourly_quota'
+  resume_at?: number
+}
+export interface BotCollaborationMessage {
+  id: string
+  seq: number
+  collaboration_id: string
+  sender: string
+  recipient: string
+  intent: 'ask' | 'tell'
+  body: string
+  summary: string
+  created_at: number
+  state: string
+}
+export type BotQuestionLayer = 'lead' | 'supervisor' | 'user' | 'subagent'
+export interface BotCollaborationQuestion {
+  id: string
+  conversation_id: string
+  collaboration_id?: string
+  from: string
+  to: string
+  holder_layer: BotQuestionLayer
+  deadline: number | null
+  status: string
+  summary?: string
+  created_at: number
+  updated_at: number
+  user_message_id?: string
+}
+export interface BotCollaborationEscalation {
+  question_id: string
+  conversation_id: string
+  collaboration_id?: string
+  from_layer: BotQuestionLayer
+  to_layer: BotQuestionLayer
+  waited_minutes: number
+  at: number
+  automatic: boolean
+}
+export interface BotCollaborationDetail {
+  collaboration: BotCollaboration
+  messages: BotCollaborationMessage[]
+  events: { seq: number; ts: number; type: string; payload: unknown }[]
+}
+export type BotCollaborationChange = { collaboration_id: string; reason: string }
+export type BotCollaborationQueueChange = BotCollaborationChange & { bot_id: string }
+
 interface Watermark { last_seq: number }
-export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string }
+export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string; question_events?: BotCollaborationEscalation[] }
 type BotTodoCountKind = Exclude<BotTodoKind, 'blocked_work'> | 'blocked'
 export type BotTodoPage = Watermark & { todos: BotTodo[]; counts: Record<Exclude<BotTodoCountKind, 'blocked'>, number> & { blocked?: number }; counts_truncated?: BotTodoCountKind[]; next_cursor?: string }
 export type BotConversationPage = Watermark & { conversations: BotConversation[]; next_cursor?: string }
@@ -289,7 +346,15 @@ function path(base: string, params: Record<string, string | undefined> = {}) {
 const botPath = (id: string) => `bots/${encodeURIComponent(id)}`
 const conversationPath = (id: string) => `conversations/${encodeURIComponent(id)}`
 
+const collaborationsPath = 'bot/collaborations'
+const collaborationPath = (id: string) => `${collaborationsPath}/${encodeURIComponent(id)}`
+
 export const botApi = {
+  collaborations: (bot_id?: string) => request<{ items: BotCollaboration[] }>('GET', path(collaborationsPath, { bot_id })),
+  collaboration: (id: string) => request<BotCollaborationDetail>('GET', path(collaborationPath(id))),
+  collaborationQueue: (bot_id: string) => request<{ total: number }>('GET', path(`${collaborationsPath}/queue`, { bot_id })),
+  collaborationQuestions: (id: string) => request<{ items: BotCollaborationQuestion[] }>('GET', path(`${collaborationPath(id)}/questions`)),
+  openQuestions: () => request<{ items: BotCollaborationQuestion[] }>('GET', path('bot/questions', { status: 'open' })),
   conversations: (params?: { cursor?: string; q?: string; include_archived?: '1' }) => request<BotConversationPage>('GET', path('conversations', params)),
   conversation: (id: string) => request<BotConversationDetail>('GET', path(conversationPath(id))),
   messages: (id: string, params?: { before?: string; around?: string; q?: string }) => request<BotMessagesPage>('GET', path(`${conversationPath(id)}/messages`, params)),
