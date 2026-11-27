@@ -261,36 +261,59 @@ func (w *Writer) StopBotCollaborations(bot string, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		if err := w.endCollaboration(c, "user_stopped", now); err != nil {
+		if err := w.stopCollaboration(c, bot, now); err != nil {
 			return err
 		}
-		for _, other := range c.Participants {
-			if other == bot {
-				continue
-			} // direct control already finishes the stopped bot
-			turn, err := w.ActiveBotTurn(other)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			var same bool
-			if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_collaboration_turns WHERE id=? AND collaboration_id=?)`, CollaborationTurnKey(turn.ConversationID, turn.TurnNo), id).Scan(&same); err != nil {
-				return err
-			}
-			if !same {
-				continue
-			}
-			conv, err := w.Conversation(turn.ConversationID)
-			if err != nil {
-				return err
-			}
-			ev := event.New(event.BotTurnFinished, event.ActorSystem, conv.ThreadID, event.BotTurnStatePayload{BotID: other, ConversationID: turn.ConversationID, TurnNo: turn.TurnNo, State: "stopped", ReasonCode: "collaboration_user_stopped"})
-			ev.TS = now.UnixMilli()
-			if _, err := w.Append(ev); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+// StopCollaboration is scoped to the collaboration selected by the authenticated
+// workspace user. A terminal session is returned without changing its history.
+func (w *Writer) StopCollaboration(id string, now time.Time) (Collaboration, error) {
+	c, err := readCollaboration(w.ctx, w.tx, id)
+	if err != nil || c.ReadOnly {
+		return c, err
+	}
+	if err := w.stopCollaboration(c, "", now); err != nil {
+		return Collaboration{}, err
+	}
+	return readCollaboration(w.ctx, w.tx, id)
+}
+
+func (w *Writer) stopCollaboration(c Collaboration, directStopBot string, now time.Time) error {
+	if err := w.endCollaboration(c, "user_stopped", now); err != nil {
+		return err
+	}
+	for _, bot := range c.Participants {
+		if bot == directStopBot {
+			continue // the bot-wide control already finishes this bot's turn
+		}
+		turn, err := w.ActiveBotTurn(bot)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !turn.IsAuto {
+			continue
+		}
+		var same bool
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_collaboration_turns WHERE id=? AND collaboration_id=? AND bot_id=?)`, CollaborationTurnKey(turn.ConversationID, turn.TurnNo), c.ID, bot).Scan(&same); err != nil {
+			return err
+		}
+		if !same {
+			continue
+		}
+		conv, err := w.Conversation(turn.ConversationID)
+		if err != nil {
+			return err
+		}
+		ev := event.New(event.BotTurnFinished, event.ActorSystem, conv.ThreadID, event.BotTurnStatePayload{BotID: bot, ConversationID: turn.ConversationID, TurnNo: turn.TurnNo, State: "stopped", ReasonCode: "collaboration_user_stopped"})
+		ev.TS = now.UnixMilli()
+		if _, err := w.Append(ev); err != nil {
+			return err
 		}
 	}
 	return nil

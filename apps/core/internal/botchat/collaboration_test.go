@@ -82,6 +82,31 @@ func TestCollaborationPeerQuestionEscalatesAsSummaryAndUserCanAnswer(t *testing.
 	}
 }
 
+func TestStopCollaborationLeavesIndependentChildPromptUntouched(t *testing.T) {
+	f := seedWriterAgentFixture(t, newRouteFixture(t, ":memory:"), false)
+	peer := f.project("peer", "Peer")
+	starter := f.post(f.child, UserMessage{Body: "independent work", Delivery: "queue"}).MessageID
+	prompt := writerAgentPrompt(t, f, "independent", starter)
+	before, err := f.Log.Store.AgentForTask(f.ctx, f.agent.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(func(w *store.Writer) error {
+		c, err := w.CreateCollaboration(f.main.BotID, peer.BotID, "separate work", f.now())
+		if err != nil {
+			return err
+		}
+		_, err = w.StopCollaboration(c.ID, f.now())
+		return err
+	})
+	if after, err := f.Log.Store.AgentForTask(f.ctx, f.agent.TaskID); err != nil || after != before {
+		t.Fatalf("child session changed: before=%+v after=%+v err=%v", before, after, err)
+	}
+	if after, err := f.Log.Store.AgentPromptByKey(f.ctx, f.agent.ID, prompt.Key); err != nil || after.State != prompt.State || after.Version != prompt.Version {
+		t.Fatalf("child prompt changed: before=%+v after=%+v err=%v", prompt, after, err)
+	}
+}
+
 func TestCollaborationChildAskEscalationSurvivesReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "collaboration-ask.db")
 	// The native delivery ledger validates claims against event wall time.
