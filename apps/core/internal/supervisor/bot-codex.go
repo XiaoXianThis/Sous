@@ -58,6 +58,7 @@ func (d CodexDriver) run(ctx context.Context, in TurnInput, catalog ToolCatalog,
 	// signal needed to recognize a solitary stay_silent, not Guest testimony.
 	var mu sync.Mutex
 	var standaloneSilent bool
+	refused := make(map[string]struct{})
 	services := botdriver.Services{
 		Catalog: catalog.Specs(),
 		Model: func(ctx context.Context, req botdriver.ModelRequest) botdriver.ModelReply {
@@ -72,16 +73,27 @@ func (d CodexDriver) run(ctx context.Context, in TurnInput, catalog ToolCatalog,
 		Tool: func(ctx context.Context, req botdriver.ToolRequest) (botdriver.ToolReply, error) {
 			mu.Lock()
 			defer mu.Unlock()
+			hasText := req.Name == silentSpec.Name && !standaloneSilent
+			standaloneSilent = false
+			// Replaying a ledger step after recovery can return the same refusal.
+			// Within this Guest run, don't send it to the Hub a second time, even
+			// if the model rewrites the JSON without changing its arguments.
+			key := req.Name + "\x00" + botArgsHash(req.Args)
+			if _, retry := refused[key]; retry {
+				return botdriver.ToolReply{Content: "same tool call was already refused; change the arguments or stop", IsError: true}, nil
+			}
 			out, err := executor.Execute(ctx, TurnToolBatch{
 				Calls:   []provider.ToolCall{{Name: req.Name, Args: req.Args}},
-				HasText: req.Name == silentSpec.Name && !standaloneSilent,
+				HasText: hasText,
 			})
-			standaloneSilent = false
 			if err != nil {
 				return botdriver.ToolReply{}, err
 			}
 			if len(out) != 1 {
 				return botdriver.ToolReply{}, botdriver.ErrPrompt
+			}
+			if out[0].IsError {
+				refused[key] = struct{}{}
 			}
 			return botdriver.ToolReply{Content: out[0].Content, IsError: out[0].IsError}, nil
 		},
