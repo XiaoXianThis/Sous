@@ -68,7 +68,10 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.Pool
 	}
 	m, err := leadagent.NewBot(d, options, supervisor.BotOptions{
 		CollaborationHourlyLimit: d.Config.CollaborationHourlyLimit,
-		Tools:                    tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions, Drivers: drivers,
+		// Claim from the same router that delivers agent asks so both sides
+		// apply the current holder and agent-messaging gates.
+		Inbox: router,
+		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions, Drivers: drivers,
 		Roots: func(ctx context.Context, t supervisor.BotTurnContext) (supervisor.BotRoots, error) {
 			var roots supervisor.BotRoots
 			if d.BotBridge != nil && t.Authorization.ProjectID != "" {

@@ -648,6 +648,16 @@ func deepAnswerAsLead(t *testing.T, f botE2EHub, child, ask string, allow chan s
 	raw, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "premature-owner-answer", Body: "premature owner answer", ReplyToID: ask})
 	f.call("POST", "/api/v1/conversations/"+child+"/messages", string(raw), http.StatusNotFound, nil)
 	close(allow)
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		q, askErr := f.Store.AgentAsk(f.ctx, ask)
+		turn, turnErr := f.Store.LatestBotTurn(f.ctx, f.lead.BotID)
+		step, stepErr := f.Store.BotTurnStep(f.ctx, f.lead.ID, turn.TurnNo, 0)
+		t.Logf("lead answer fixture: ask=%s sender=%q (%v); turn=%d %s/%s (%v); step=%s %s (%v)",
+			q.State, q.AnswerSender, askErr, turn.TurnNo, turn.State, turn.Reason, turnErr, step.Tool, step.Result, stepErr)
+	}()
 	deepWait(t, "child ask answered by its lead", func() bool {
 		var sender, body string
 		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT b.sender,m.content,
