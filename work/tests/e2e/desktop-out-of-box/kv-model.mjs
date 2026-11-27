@@ -18,6 +18,7 @@ export async function startKVModel(readers) {
   let retryFailures = 0, retryRequests = 0
   const mismatch = Object.create(null)
   const release = new Map()
+  const dispatched = new Set()
   const counts = () => ({ scripted_requests: requestCount, upstream_requests: 0, unexpected_requests: failures, mismatches: { ...mismatch } })
   const summaryReceived = () => summaryChecked
   const hold = key => {
@@ -40,6 +41,10 @@ export async function startKVModel(readers) {
   const goTool = (key, tools, args) => issue(key, tools, 'exec_command', args)
   const handle = async (body, signal) => {
     const tools = new Set(body.tools?.filter(t => t.type === 'function').map(t => t.name) ?? [])
+    const sousNS = body.tools?.find(t => t.type === 'namespace' && t.name === 'mcp__sous')
+    for (const member of sousNS?.tools ?? []) {
+      if (member.type === 'function') tools.add(`${sousNS.name}__${member.name}`)
+    }
     const input = Array.isArray(body.input) ? body.input : []
     const text = JSON.stringify(input)
     const emit = (key, name, args) => issue(key, tools, name, args)
@@ -47,6 +52,7 @@ export async function startKVModel(readers) {
     const wait = key => {
       const gate = release.get(key)
       if (!gate?.paused) return Promise.resolve()
+      gate.entered = true
       return new Promise((resolve, reject) => {
         if (signal.aborted) return reject(signal.reason)
         const abort = () => reject(signal.reason)
@@ -56,9 +62,9 @@ export async function startKVModel(readers) {
     }
     if (tools.has('sous_connection_check')) return [emit('probe', 'sous_connection_check', { ok: true })]
     if (/independent code reviewer/.test(body.instructions ?? '')) {
-      const pass = !text.includes('+// TODO_UNSAFE')
+      const pass = !text.includes('+ // TODO_UNSAFE')
       if (!pass) await wait('rejected-review')
-      if (text.includes('+// KV values are persisted as JSON.')) await wait('corrected-review')
+      if (text.includes('+ // KV values are persisted as JSON.')) await wait('corrected-review')
       return chat(JSON.stringify({ merge: pass, confidence: 'high', reason: pass ? '本次改动满足验收。' : '候选夹带 TODO_UNSAFE 标记，需修正。' }))
     }
     if (tools.has('exec_command')) {
@@ -72,8 +78,13 @@ export async function startKVModel(readers) {
         return chat('## 结果\n已完成本次 KV 任务；交给宿主验收。')
       }
       if (kind === 'question') {
-        const askTool = [...tools].find(name => /(?:^|__)ask_supervisor$/.test(name))
-        return [emit('guest-question', askTool, { question })]
+        const askTool = [...tools].find(name => /(?:^|__)ask$/.test(name))
+        assert(askTool, sousNS ? 'guest_namespace_no_ask' : 'guest_missing_sous_mcp')
+        const invocation = emit('guest-question', askTool, {
+          request_id: 'kv-child-question', question, wait: true, deadline: Date.now() + 19 * 60_000, on_expire: 'close',
+        })
+        if (askTool === 'mcp__sous__ask' && sousNS) Object.assign(invocation, { name: 'ask', namespace: sousNS.name })
+        return [invocation]
       }
       await wait(`guest-${kind}`)
       return [goTool(`guest-${kind}`, tools, { cmd: guestCommand(kind), yield_time_ms: 1000, max_output_tokens: 1000 })]
@@ -116,6 +127,8 @@ export async function startKVModel(readers) {
     if (active.jobs && text.includes(marker(key)) && !isFinished(input, key)) {
       const id = await readers.userMessage(active)
       assert(id, 'missing_fixture_message')
+      if (dispatched.has(id)) return silent()
+      dispatched.add(id)
       return active.jobs.map(kind => {
         const [title, brief, paths] = jobs[kind]
         const data = { helper: 'codex', kind: 'dev', authorization_id: id, title,
@@ -130,7 +143,7 @@ export async function startKVModel(readers) {
       const c = readers.collaboration(active.topic)
       const members = [active.lead.bot_id, active.peer.bot_id]
       const send = (from, opts) => emit(`${key}-send`, 'collaboration_send', {
-        collaboration_id: c.id, to: members.find(id => id !== from), priority: 'normal', ...opts,
+        collaboration_id: c.id, to: `bot:${members.find(id => id !== from)}`, priority: 'normal', ...opts,
       })
       const turn = !tools.has('handoff') && text.includes('collaboration_queue') && c && readers.activeCollaboration(c.id)
       if (turn) {
@@ -145,7 +158,7 @@ export async function startKVModel(readers) {
           await wait(`${key}-active`)
           return silent()
         }
-        return [emit(turnKey, 'collaboration_send', { collaboration_id: c.id, to: members.find(id => id !== turn.bot_id),
+        return [emit(turnKey, 'collaboration_send', { collaboration_id: c.id, to: `bot:${members.find(id => id !== turn.bot_id)}`,
           priority: 'normal', intent: 'tell', body: `KV progress witness ${c.rounds}`, summary: `协作进展 ${c.rounds}`,
           ...(active.mode === 'quota-fill' ? { ttl_seconds: 7200 } : {}) })]
       }
@@ -202,7 +215,7 @@ export async function startKVModel(readers) {
       if (!io.signal.aborted) {
         failures++
         const code = ['missing_tool', 'unrecognized_guest_task', 'missing_guest_witness', 'missing_fixture_message', 'unexpected_model',
-          'supervisor_private_body', 'missing_supervisor_summary']
+          'supervisor_private_body', 'missing_supervisor_summary', 'guest_namespace_no_ask', 'guest_missing_sous_mcp']
           .includes(error.message) ? error.message : 'invalid_scripted_request'
         mismatch[code] = (mismatch[code] ?? 0) + 1
         res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":{"message":"fixture contract mismatch"}}')
@@ -211,5 +224,5 @@ export async function startKVModel(readers) {
   })
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
   return { server, config: { model, url: `http://127.0.0.1:${server.address().port}/v1` }, phase, hold, resume, counts,
-    retryRequests: () => retryRequests, summaryReceived }
+    retryRequests: () => retryRequests, waiting: key => Boolean(release.get(key)?.entered && release.get(key)?.paused), summaryReceived }
 }
