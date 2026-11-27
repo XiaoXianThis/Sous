@@ -8,6 +8,8 @@ import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay 
 
 export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
 const live = process.env.OOB_KV_LIVE === '1'
+const p4Only = process.env.OOB_KV_P4_ONLY === '1'
+assert(!(p4Only && (live || kvRetryEnabled)), 'P4 diagnostic is independent and offline-only')
 const hour = 3_600_000
 const match = (actual, regex, message) => assert.match(actual, regex, message)
 const exact = name => ({ name, exact: true })
@@ -87,7 +89,8 @@ export async function runKVProject(h) {
     return result
   }
   const card = task => rowBy('task-card', task.task_id)
-  const status = (task, text) => card(task).getByText(text, { exact: true })
+  // The stable status can be followed by a real Guest result summary.
+  const status = (task, text) => card(task).getByText(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?: · |$)`, 'u')).first()
   const count = (table, where = '1') => sqlite(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n
   const projectTasks = (lead, request) => sqlite(`SELECT a.id AS task_id,a.title,a.state,a.review_task_id,a.helper,s.id AS agent_id,s.copy_id
      FROM auto_work a LEFT JOIN bot_agent_sessions s ON s.task_id=a.id
@@ -123,6 +126,7 @@ export async function runKVProject(h) {
     step.initial_dev = head()
   })
   const lead = await openProject(project, 'test-project')
+  steps.setup.lead = lead
   const supervisor = sqlite("SELECT id FROM conversations WHERE bot_id='sup' AND kind='main'")[0]
   assert(supervisor)
 
@@ -171,6 +175,12 @@ export async function runKVProject(h) {
     untouched(before)
     step.effect = afterEffect.req.id
   })
+
+  if (p4Only) {
+    await runP4()
+    assert(!failedChecks.length && report.coverage_complete !== false, 'Desktop P4 coverage is incomplete')
+    return
+  }
 
   let relayProof, skeletonTask
   await run('01-relay', async (stage, step) => {
@@ -241,7 +251,7 @@ export async function runKVProject(h) {
     assert.equal(candidate(task).TargetRef, 'refs/heads/dev')
     assert.deepEqual(sqlite(`SELECT verify, json_extract(result,'$.verify_exit') AS code FROM auto_work WHERE id=${q(task.task_id)}`),
       [{ verify: 'go test ./...', code: 0 }])
-    await record('02-approved', status(task, '等你处理 · 审查已通过'))
+    await record('02-approved', status(task, '等你处理 · 审查已通过，等你确认合并'))
     step.merge = await merge(task, approval)
     await openConversation(lead.id)
     await record('02-merged', status(task, '完成 · 已合并'))
@@ -320,6 +330,12 @@ export async function runKVProject(h) {
       return r?.verified === 1 && r.ok === 0 && r
     })
     assert.equal(count('bot_merge_approvals', `task_id=${q(first.task_id)}`), 0)
+    step.rejected_review_seq = rejection.seq
+    await checkAndContinue('negative_review_must_not_read_as_passed', async () => {
+      await card(first).waitFor()
+      await shot('kv-04-negative-review')
+      assert.doesNotMatch(await card(first).innerText(), /审查已通过/u)
+    }, step)
     untouched(discardHead)
     stage('correct candidate and prove re-review wording (not first review)')
     model?.hold('corrected-review')
@@ -368,7 +384,7 @@ export async function runKVProject(h) {
     assert.deepEqual(snapshot(), before)
     await start()
     await openConversation(lead.id)
-    await record('05-restarted', status(fixed, '等你处理 · 审查已通过'))
+    await record('05-restarted', status(fixed, '等你处理 · 审查已通过，等你确认合并'))
     await todoRail()
     await rowBy('bot-row', approval.id).getByRole('button', exact('合并')).waitFor()
     assert.deepEqual(snapshot(), before, 'Pending approval, candidate, task or Guest identity changed across restart')
@@ -388,14 +404,17 @@ export async function runKVProject(h) {
     stage('real project timeline, task detail and To-do at 390×844 in both themes')
     const before = head(), taskCount = count('auto_work')
     const { fixed } = keep
-    await page().setViewportSize({ width: 390, height: 844 })
     for (const theme of ['light', 'dark']) {
+      stage(`set ${theme} theme and open supervisor on phone`)
+      await page().setViewportSize({ width: 1440, height: 900 })
       await setAppearance(theme)
+      await page().setViewportSize({ width: 390, height: 844 })
       await openConversation(supervisor.id)
       const receipt = rowBy('locate', relayProof.original).locator('[data-receipt-state="replied"]')
       await record(`08-mobile-relay-${theme}`, receipt.getByRole('button', { name: /已回复/u }))
       await receipt.getByRole('button', { name: /已回复/u }).click()
       await rowBy('locate', relayProof.reply).waitFor()
+      stage(`check merged and discarded project cards on ${theme} phone`)
       await waits(status(skeletonTask, '完成 · 已合并'))
       await record(`08-mobile-${theme}`, status(fixed, '完成 · 已丢弃'))
       await card(fixed).getByRole('button', exact('详情')).click()
@@ -411,7 +430,7 @@ export async function runKVProject(h) {
     step.screens = ['kv-08-mobile-light.png', 'kv-08-mobile-dark.png']
   })
 
-  await run('07-p4', async (stage, step) => {
+  async function runP4() { return run('07-p4', async (stage, step) => {
     const before = head()
     const peerHead = h.peerGit('rev-parse', 'dev').trim()
     stage('second project via the same signed bridge and a controlled restart')
@@ -429,6 +448,7 @@ export async function runKVProject(h) {
       JOIN conversations c ON c.bot_id=b.id AND c.kind='main' WHERE b.kind='lead' ORDER BY b.project_id`)
     assert.deepEqual(participants, [lead, peer].map(x => ({ project_id: x.project_id, bot_id: x.bot_id, conversation_id: x.id }))
       .sort((a, b) => a.project_id.localeCompare(b.project_id)))
+    step.bindings = participants
     const p4 = kvQueries(sqlite, q)
     const collab = async (key, mode, prompt, hold = false) => {
       const topic = `KV 协作 ${key}`
@@ -482,12 +502,16 @@ export async function runKVProject(h) {
     const { tasks: [child] } = await dispatch(lead, 'question', ['question'])
     const questionRow = () => sqlite(`SELECT q.source_id,q.holder,q.deadline,q.user_message_id,q.created_at FROM bot_collaboration_questions q
       JOIN bot_agent_sessions s ON q.sender='agent:'||s.id WHERE s.task_id=${q(child.task_id)}`)[0]
-    const initial = await find('child ask at lead', questionRow)
-    assert.equal(initial.holder, lead.bot_id)
-    assert.equal(initial.deadline - initial.created_at, 10 * 60_000)
-    assert.equal(initial.user_message_id, null)
-    await todoRail()
-    await record('07-question-lead', page().getByRole('complementary', { name: '待办' }).getByText(/在负责人 · 剩 \d+ 分钟/u).first())
+    let initial
+    await checkAndContinue('child_question_at_lead', async () => {
+      initial = await find('child ask at lead', questionRow, 90_000)
+      assert.equal(initial.holder, lead.bot_id)
+      assert.equal(initial.deadline - initial.created_at, 10 * 60_000)
+      assert.equal(initial.user_message_id, null)
+      await todoRail()
+      await record('07-question-lead', page().getByRole('complementary', { name: '待办' }).getByText(/在负责人 · 剩 \d+ 分钟/u).first())
+      step.child_question = initial.source_id
+    }, step)
 
     stage('12 real automatic rounds close the pair and expose its read-only reason')
     const cycle = await collab('cycle', 'cycle', '先给对方发一条 tell，之后每次收到都用不同序号反馈一条新进展，直到系统停止；不要自行结束。')
@@ -502,21 +526,25 @@ export async function runKVProject(h) {
     step.limit = cycle.id
 
     stage('authenticated owner stops an active collaboration; UI says 已叫停')
-    const stopCase = await collab('stop', 'stop', '发送一条 tell 后，让对方在自动轮维持工作直到用户叫停，不要自行关闭。', true)
-    try {
-      const turn = await find('peer has active automatic turn', () => p4.activeCollaboration(stopCase.id))
-      const [conversation, number] = turn.id.split('/')
-      assert.equal(conversation, peer.id)
-      // The Collaboration UI currently has no lead stop button. Use the same
-      // authenticated member action (not a Store update), then assert the UI.
-      const result = await h.post(`/api/v1/conversations/${conversation}/messages`, {
-        client_message_id: randomUUID(), kind: 'stop', body: '叫停', expected_turn_no: Number(number),
-      })
-      assert.equal(result.status(), 202)
-      const done = await find('user stop persisted', () => p4.collaboration(stopCase.topic).stop_reason === 'user_stopped' && p4.collaboration(stopCase.topic))
-      assert(done.ended_at)
-      await record('07-user-stop', page().getByRole('button', { name: /协作已结束 · 已叫停/u }).first())
-    } finally { model?.resume('stop-active') }
+    await checkAndContinue('user_stop', async () => {
+      const stopCase = await collab('stop', 'stop', '发送一条 tell 后，让对方在自动轮维持工作直到用户叫停，不要自行关闭。', true)
+      try {
+        const turn = await find('peer has active automatic turn', () => p4.activeCollaboration(stopCase.id))
+        if (model) await find('active peer model request reaches the test hold', () => model.waiting('stop-active'), 12_000)
+        const [conversation, number] = turn.id.split('/')
+        assert.equal(conversation, peer.id)
+        // The Collaboration UI currently has no lead stop button. Use the same
+        // authenticated member action (not a Store update), then assert the UI.
+        const result = await h.post(`/api/v1/conversations/${conversation}/messages`, {
+          client_message_id: randomUUID(), kind: 'stop', body: '叫停', expected_turn_no: Number(number),
+        })
+        step.stop_http_status = result
+        assert.equal(result, 202, 'Authenticated direct stop failed')
+        const done = await find('user stop persisted', () => p4.collaboration(stopCase.topic).stop_reason === 'user_stopped' && p4.collaboration(stopCase.topic))
+        assert(done.ended_at)
+        await record('07-user-stop', page().getByRole('button', { name: /协作已结束 · 已叫停/u }).first())
+      } finally { model?.resume('stop-active') }
+    }, step)
 
     stage('charge real rolling hourly budget until a queued item pauses')
     let paused
@@ -546,6 +574,7 @@ export async function runKVProject(h) {
       step.deferred_checks = ['question_lead_to_supervisor_to_user', 'hourly_quota_resume']
       report.coverage_complete = false
     } else {
+      assert(initial, 'Child question must exist before advancing its deadlines')
       stage('cross each question deadline in the isolated Hub create exactly one user to-do')
       const escalation = () => sqlite(`SELECT json_extract(payload,'$.from_layer') AS from_layer,
         json_extract(payload,'$.to_layer') AS to_layer,json_extract(payload,'$.waited_minutes') AS waited,
@@ -598,6 +627,8 @@ export async function runKVProject(h) {
     assert.equal(h.peerGit('status', '--porcelain').trim(), '')
   })
 
+  }
+
   await run('final-cli', async (stage, step) => {
     stage('Go tests and four CLI commands in separate processes with on-disk JSON')
     const before = head()
@@ -618,6 +649,7 @@ export async function runKVProject(h) {
     assert(count('bot_merge_entries', "state='merged'") >= 3)
     step.dev = before
   })
+  await runP4()
   if (report.coverage_complete === false) failedChecks.push('desktop_time_boundaries_not_run')
   if (failedChecks.length) {
     setStage('KV: one or more required acceptance checks failed')

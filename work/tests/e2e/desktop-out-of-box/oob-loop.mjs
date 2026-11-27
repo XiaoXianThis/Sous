@@ -1731,7 +1731,11 @@ try {
         git('add', '--', '.sous/toolchains')
         git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '-m', 'Declare fixture Go toolchain')
       },
-      post: (path, data) => context.request.post(new URL(path, origin).href, { data, headers: { Origin: origin }, maxRedirects: 0 }),
+      post: (path, data) => page.evaluate(async ({ path, data }) => {
+        const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data), redirect: 'error' })
+        return response.status
+      }, { path, data }),
     })
     if (kvLive) {
       const stopped = new Promise((_, reject) => upstreamStop.signal.addEventListener('abort', () => reject(upstreamStop.signal.reason), { once: true }))

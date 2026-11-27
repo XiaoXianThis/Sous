@@ -70,6 +70,20 @@ test('fixture only injects opted-in transient failures, then succeeds', async t 
   assert.equal(model.counts().unexpected_requests, 0)
 })
 
+test('a Guest ask is a namespaced function with a resumable request ID', async t => {
+  const { response } = await wire(t, {})
+  const out = (await response([], line('question'), { tools: [
+    { type: 'function', name: 'exec_command' },
+    { type: 'namespace', name: 'mcp__sous', tools: [{ type: 'function', name: 'ask' }] },
+  ] })).body.output[0]
+  assert.equal(out.name, 'ask')
+  assert.equal(out.namespace, 'mcp__sous')
+  const args = JSON.parse(out.arguments)
+  assert.equal(args.request_id, 'kv-child-question')
+  assert.equal(args.wait, true)
+  assert(args.deadline > Date.now())
+})
+
 test('exact fixture command output works from a fresh directory', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'sous-kv-fixture-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
