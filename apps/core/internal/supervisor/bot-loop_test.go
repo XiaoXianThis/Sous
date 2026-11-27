@@ -1007,11 +1007,11 @@ func TestBotRecoveryStepLedgerAndAtomicReply(t *testing.T) {
 						return botText("final evidence"), nil
 					}
 					cancel()
-					return provider.Response{}, context.Canceled
+					return botText("confirmed upstream result before shutdown"), nil
 				}
 				if !tc.afterStep {
 					cancel()
-					return provider.Response{}, context.Canceled
+					return botText("confirmed upstream result before shutdown"), nil
 				}
 				return botCall("memory_search", `{"query":"unchanged"}`), nil
 			}), tools)
@@ -1114,7 +1114,7 @@ func TestBotUncertainIntentAndBindingChangeNeverRepeatEffect(t *testing.T) {
 			defer cancel()
 			opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
 				cancel()
-				return provider.Response{}, context.Canceled
+				return botText("confirmed upstream result before shutdown"), nil
 			}), scriptedBotTools{})
 			if err := durableBotRun(ctx, opt, f.p.ID); !errors.Is(err, context.Canceled) {
 				t.Fatalf("didn't interrupt: %v", err)

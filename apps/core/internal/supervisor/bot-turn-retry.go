@@ -94,11 +94,15 @@ func (s *Supervisor) waitForBotModel(ctx context.Context, due time.Time) error {
 // A parked claim resumes its remaining wait before the driver can consume the
 // next admission. If a retry already spent its admission when the process
 // stopped, its outcome is unknown: do not send that attempt again.
-func (s *Supervisor) resumeBotModelRetry(ctx context.Context, b botWork) (event.BotTurnModelRetryPayload, bool, error) {
+func (s *Supervisor) resumeBotModelRetry(ctx context.Context, b botWork) (bool, error) {
 	var retry event.BotTurnModelRetryPayload
 	var spent bool
 	_, _, err := s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
 		var err error
+		spent, err = w.BotModelAdmissionUnconfirmed(b.conv.ID, b.turn.TurnNo)
+		if err != nil || spent {
+			return err
+		}
 		retry, err = w.LatestBotModelAutoRetry(b.conv.ID, b.turn.TurnNo)
 		if err != nil || retry.Attempt == 0 {
 			return err
@@ -117,7 +121,7 @@ func (s *Supervisor) resumeBotModelRetry(ctx context.Context, b botWork) (event.
 	if err == nil && !spent && retry.Attempt != 0 {
 		err = s.waitForBotModel(ctx, time.UnixMilli(retry.At))
 	}
-	return retry, spent, err
+	return spent, err
 }
 
 func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
@@ -140,14 +144,21 @@ func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req prov
 		e.retrying = false
 		e.mu.Unlock()
 	}()
+	var lastFailure *botModelError
 	for {
 		if err := s.waitForBotModel(ctx, due); err != nil {
+			if lastFailure != nil {
+				return provider.Response{}, lastFailure // the Guest lost the wait, not the observed upstream response
+			}
 			return provider.Response{}, err
 		}
 		if retry.AfterRequest == n+1 {
 			// This admission is also the public transition out of the wait.
 			n, err = s.reserveProxyModelCall(ctx, b)
 			if err != nil {
+				if lastFailure != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					return provider.Response{}, lastFailure
+				}
 				return provider.Response{}, err
 			}
 			s.mu.Lock()
@@ -159,6 +170,12 @@ func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req prov
 			if err != nil {
 				return provider.Response{}, err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			if lastFailure != nil {
+				return provider.Response{}, lastFailure
+			}
+			return provider.Response{}, errBotModelUnconfirmed
 		}
 		// Never expose a discarded attempt to the driver. In particular a
 		// partial stream cannot become a reply or a tool call.
@@ -203,12 +220,15 @@ func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req prov
 			Attempt: attempt, AfterRequest: n + 1, At: next.UnixMilli(), Cause: cause, HTTPStatus: status}
 		ok, scheduleErr := e.scheduleModelRetry(ctx, retry)
 		if scheduleErr != nil {
+			if errors.Is(scheduleErr, context.Canceled) || errors.Is(scheduleErr, context.DeadlineExceeded) {
+				return resp, err
+			}
 			return provider.Response{}, scheduleErr
 		}
 		if !ok {
 			return resp, err
 		}
-		due = next
+		due, lastFailure = next, failed
 	}
 }
 

@@ -48,7 +48,7 @@ func TestBotModelProxySharesUsageShape(t *testing.T) {
 		turn     int64
 	}{{f.p.ID, f.pm.ID, first.TurnNo}, {f.q.ID, f.qm.ID, b.turn.TurnNo}} {
 		expected := event.UsagePayload{Provider: "scripted", Model: "actual-model", Role: f.p.Kind,
-			InputTokens: 19, OutputTokens: 6, CachedTokens: 8, BotID: want.id, ConversationID: want.conv, TurnNo: want.turn, RequestNo: 1}
+			InputTokens: 19, OutputTokens: 6, CachedTokens: 8, BotID: want.id, ConversationID: want.conv, TurnNo: want.turn, RequestNo: 1, OutcomeConfirmed: true}
 		if got[i] != expected {
 			t.Fatalf("usage %d = %+v, want %+v", i, got[i], expected)
 		}

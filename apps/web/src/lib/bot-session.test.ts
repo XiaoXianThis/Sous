@@ -205,7 +205,7 @@ describe('Bot model retry', () => {
     expect(isBotThinking(session.state, 'other')).toBe(true)
   })
 
-  it.each(['model_failed', 'model_limit'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
+  it.each(['model_failed', 'model_limit', 'model_unconfirmed'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
     const later = msg('later', 9, 'user', [receipt('delivered')])
     const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original, later], undefined, 9))
     await session.start(); session.watch(id)

@@ -28,9 +28,9 @@ type ModelFailureLine = { recipient: string; turnNo: number; retryable: boolean;
 // Short label for the receipt line, and a longer explanation behind 详情.
 // Only Core's closed cause codes and the HTTP status reach this; never a body.
 const causeUI: Record<ModelFailureCause, (status?: number) => [string, string]> = {
-  upstream_error: (s) => [s ? `上游返回 ${s}` : '上游服务出错', '模型服务暂时出错，已自动重试仍未成功。通常稍后重试即可。'],
-  timeout: (s) => [s ? `请求超时（${s}）` : '请求超时', '模型服务在规定时间内没有返回，已自动重试仍未成功。'],
-  rate_limited: () => ['请求过于频繁', '模型服务限制了请求速度，已自动重试仍未成功。稍等片刻再重试。'],
+  upstream_error: (s) => [s ? `上游返回 ${s}` : '上游服务出错', '模型服务暂时出错，通常稍后重试即可。'],
+  timeout: (s) => [s ? `请求超时（${s}）` : '请求超时', '模型服务在规定时间内没有返回。'],
+  rate_limited: () => ['请求过于频繁', '模型服务限制了请求速度，稍等片刻再重试。'],
   quota_exhausted: () => ['额度已用完', '模型账号的额度或余额已用完，充值或更换模型后再重试。'],
   auth_failed: (s) => [`鉴权失败${s ? `（${s}）` : ''}`, '模型服务拒绝了凭据。检查模型设置里的密钥是否有效。'],
   model_unavailable: () => ['模型不可用', '所选模型不存在或当前账号无权使用。检查模型设置。'],
@@ -59,6 +59,9 @@ function ModelFailureReceipt({ failure, name, at, ordinary }: { failure: ModelFa
   }
   if (failure.retryAttempt) return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_retrying" role="status">
     {name}<span>模型暂时没响应，正在重试（{failure.retryAttempt}/3）</span><time>{clock(at)}</time>
+  </div>
+  if (failure.reason === 'model_unconfirmed') return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_failed">
+    {name}<span>上次模型请求的结果未确认，未自动重试。</span><time>{clock(at)}</time>
   </div>
   if (state === 'accepted' && failure.retryable) return ordinary
   const cause = !failure.reason && failure.cause ? causeUI[failure.cause]?.(failure.httpStatus) : undefined

@@ -530,6 +530,20 @@ describe('model failure receipt', () => {
     expect(el.textContent).not.toContain('模型调用失败')
   })
 
+  it('shows an unconfirmed model outcome without any replay action', async () => {
+    await draw({ ...failure, reason: 'model_unconfirmed', retryable: false, onRetry: vi.fn(), onTeam: vi.fn() })
+    const receipt = el.querySelector('.bc-model-failure')!
+    expect(receipt.querySelector('span')!.textContent).toBe('上次模型请求的结果未确认，未自动重试。')
+    expect(receipt.querySelector('button')).toBeNull()
+  })
+
+  it('does not say retries were exhausted when a rate-limit wait was interrupted', async () => {
+    await draw({ ...failure, cause: 'rate_limited', httpStatus: 429, onRetry: vi.fn() })
+    act(() => el.querySelector<HTMLButtonElement>('.bc-model-failure-toggle')!.click())
+    expect(el.querySelector('.bc-model-failure-detail')!.textContent).toContain('模型服务限制了请求速度')
+    expect(el.textContent).not.toContain('已自动重试仍未成功')
+  })
+
   it('distinguishes the per-turn limit from a model service failure', async () => {
     await draw({ ...failure, reason: 'model_limit', onRetry: vi.fn() })
     expect(el.textContent).toContain('未回复 · 本轮模型调用达到上限')

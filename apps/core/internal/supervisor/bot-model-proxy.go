@@ -50,18 +50,28 @@ func (s *Supervisor) appendBotModelCall(w *store.Writer, b botWork, n int) error
 func (s *Supervisor) streamBotModel(ctx context.Context, b botWork, n int, p provider.Provider, req provider.Request, onDelta func(provider.Delta)) (provider.Response, error) {
 	resp, streamErr := p.Stream(ctx, req, onDelta)
 	usage := resp.Usage
+	unconfirmed := modelOutcomeUnconfirmed(ctx, streamErr)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := s.opt.Log.Append(writeCtx, event.New(event.UsageRecorded, event.ActorSupervisor, b.conv.ThreadID, event.UsagePayload{
 		Provider: p.Name(), Model: provider.ModelOf(resp, req.Model), Role: b.bot.Kind,
 		InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, CachedTokens: usage.CachedTokens,
 		BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, RequestNo: n + 1,
+		OutcomeConfirmed: !unconfirmed,
 	})); err != nil {
 		// Fail closed instead of returning an unmetered result to the driver.
 		return provider.Response{}, err
+	}
+	if unconfirmed {
+		return resp, errBotModelUnconfirmed
 	}
 	if streamErr != nil {
 		return resp, &botModelError{cause: streamErr, attempts: n + 1}
 	}
 	return resp, nil
+}
+
+func modelOutcomeUnconfirmed(ctx context.Context, err error) bool {
+	var upstream *provider.APIError
+	return err != nil && !errors.As(err, &upstream) && (ctx.Err() != nil || errors.Is(err, context.Canceled))
 }
