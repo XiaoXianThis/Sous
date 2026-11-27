@@ -491,6 +491,12 @@ func (h *storeMergeHost) reviewJob(ctx context.Context, w *store.Writer, e Deliv
 func (h *storeMergeHost) automaticMergeAllowed(ctx context.Context, e DeliveryEntry, _ DeliveryReview) (bool, error) {
 	var gateErr error
 	_, err := h.bridge.s.log.Write(ctx, func(w *store.Writer) error {
+		if _, rework, err := w.BotReworkDelivery(e.TaskID, e.Revision); err != nil {
+			return err
+		} else if rework {
+			gateErr = botchat.ErrDenied
+			return nil
+		}
 		j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, e.TaskID))
 		if err != nil {
 			return err
@@ -514,6 +520,7 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	s := h.bridge.s
 	var j job
 	var conflict *conflictDeliveryReview
+	var rework bool
 	review := DeliveryReview{Candidate: p.host.pin, RequireIndependent: e.RetryReviewAfter > 0}
 	_, err := s.log.Write(ctx, func(w *store.Writer) error {
 		var err error
@@ -521,6 +528,11 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 		if err != nil {
 			return err
 		}
+		_, rework, err = w.BotReworkDelivery(e.TaskID, e.Revision)
+		if err != nil {
+			return err
+		}
+		review.RequireIndependent = review.RequireIndependent || rework
 		link, err := store.ReadConflictFollowup(ctx, w.Tx(), j.ID, false)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
@@ -573,7 +585,7 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 		// Only relax the delivery question when the pinned authorization
 		// cannot auto-merge, even if the live settings change during review.
 		var snap botPolicy
-		ownerGated := e.ManualReviewAfter > 0 || (json.Unmarshal([]byte(j.Policy), &snap) == nil && !snap.AutoMerge)
+		ownerGated := rework || e.ManualReviewAfter > 0 || (json.Unmarshal([]byte(j.Policy), &snap) == nil && !snap.AutoMerge)
 		review.HardGateOK, review.IndependentOK, reason = reviewProspectiveGitDelivery(ctx, p.host.grant.Directory, j.ID, j.Goal, j.Acceptance, m, p, verifiedCommand, ownerGated, conflict)
 	} else {
 		review.HardGateOK, review.IndependentOK, reason = ReviewPlainDelivery(ctx, j.ID, j.Goal, j.Acceptance, m, p.host.plain)
@@ -643,7 +655,11 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 	if linkErr != nil && !errors.Is(linkErr, store.ErrNotFound) {
 		return linkErr
 	}
-	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0
+	_, rework, err := w.BotReworkDelivery(e.TaskID, e.Revision)
+	if err != nil {
+		return err
+	}
+	requireIndependent := rework || linkErr == nil || e.RetryReviewAfter > 0
 	if requireIndependent != r.RequireIndependent || requireIndependent && !r.IndependentOK {
 		return botchat.ErrManualMergeNeedsReview
 	}

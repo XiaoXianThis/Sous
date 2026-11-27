@@ -336,6 +336,15 @@ func projectManualMerge(w *Writer, ev event.Event, p agentChange[ManualMergeInte
 	if err := w.checkAgentDelegation(owner.DelegationID, owner.BotID, owner.ProjectID, ev.TS); err != nil {
 		return err
 	}
+	if i, rework, err := w.BotReworkDelivery(c.TaskID, c.Revision); err != nil {
+		return err
+	} else if rework {
+		a, err := w.ManualMergeApproval(m.ID)
+		if err != nil || i.State != BotReworkAwaitingApproval || c.State != "blocked" || c.BlockedCode != mergeReviewRequired ||
+			a.ConsumedBy != "" || a.ReviewSeq != c.ReviewSeq || !matchesReworkApproval(c, a) {
+			return errOrConflict(err)
+		}
+	}
 	tree := ""
 	if c.State == "blocked" && c.BlockedCode == mergeReviewRequired && c.ExpectedTargetOID != "" && c.ExpectedResultOID == "" {
 		a, err := w.ManualMergeApproval(m.ID)

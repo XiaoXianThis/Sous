@@ -375,7 +375,7 @@ func TestBotReworkNewRevisionHandoff(t *testing.T) {
 		c.State, c.ExpectedTargetOID, c.CandidateTreeOID, c.PolicyVersion = "blocked", i.TargetOID, "reviewed-result-tree", 1
 		putReview := func(rev int64) error {
 			ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{
-				"verified": true, "hard_gate_ok": true, "policy_version": c.PolicyVersion,
+				"verified": true, "hard_gate_ok": true, "policy_version": c.PolicyVersion, "require_independent": true, "independent_ok": true,
 				"candidate": map[string]any{"TaskID": c.TaskID, "ProjectID": c.ProjectID, "Revision": rev,
 					"TargetRef": c.TargetRef, "TargetOID": c.ExpectedTargetOID, "CandidateOID": c.CandidateOID,
 					"CandidateTreeOID": c.CandidateTreeOID, "ManifestDigest": c.ManifestDigest},

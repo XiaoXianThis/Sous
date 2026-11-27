@@ -232,6 +232,18 @@ func WriteDeliveryProjection(w *store.Writer, project string, expected int64, ch
 		}
 	}
 	v, err := w.ApplyMergeQueueChange(project, expected, next)
+	if err == nil && next.Todo != nil && next.Todo.Code == "review_required" && len(next.Entries) == 1 {
+		c := next.Entries[0]
+		if c.State == MergeBlocked && c.ReviewSeq > 0 && c.ExpectedTargetOID != "" && c.CandidateTreeOID != "" {
+			var i store.BotReworkIntent
+			i, _, err = w.BotReworkDelivery(c.TaskID, c.Revision)
+			if err == nil && i.State == store.BotReworkReviewPending {
+				// The pending review and the owner-visible pin commit together.
+				_, err = w.AdvanceBotRework(c.TaskID, i.IntentSeq, i.Version, store.BotReworkAwaitingApproval,
+					fmt.Sprintf("git-rework-review:%d", c.ReviewSeq), time.Now().UnixMilli())
+			}
+		}
+	}
 	if errors.Is(err, store.ErrBotConflict) {
 		return v, errors.Join(ErrQueueChanged, err)
 	}

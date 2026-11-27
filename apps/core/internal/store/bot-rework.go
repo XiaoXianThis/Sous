@@ -463,6 +463,48 @@ func projectBotReworkAdvance(w *Writer, ev event.Event, p botReworkChange) error
 	return w.agentExec(`UPDATE bot_rework_intents SET state=?,record=? WHERE intent_seq=? AND json_extract(record,'$.Version')=?`, i.State, agentRecordJSON(i), i.IntentSeq, p.ExpectedVersion)
 }
 
+// BotReworkDelivery identifies the candidate produced by a rework, rather
+// than inferring its delivery policy from the revision or retry markers.
+func (w *Writer) BotReworkDelivery(taskID string, rev int64) (BotReworkIntent, bool, error) {
+	if rev <= 1 {
+		return BotReworkIntent{}, false, nil
+	}
+	i, err := agentRecord[BotReworkIntent](w.ctx, w.tx, `SELECT record FROM bot_rework_intents WHERE task_id=? AND source_rev=?`, taskID, rev-1)
+	if errors.Is(err, ErrNotFound) {
+		return BotReworkIntent{}, false, nil
+	}
+	if err == nil && i.NextRev != rev {
+		err = ErrBotConflict
+	}
+	return i, err == nil, err
+}
+
+// CheckBotReworkWriteback is used inside both manual authority writers,
+// including the last one before Git. Even a low-level caller needs a real
+// post-enqueue independent review, not supplied review booleans.
+func (w *Writer) CheckBotReworkWriteback(c MergeCandidate, approvalID string) error {
+	i, rework, err := w.BotReworkDelivery(c.TaskID, c.Revision)
+	if err != nil || !rework {
+		return err
+	}
+	m, err := w.LatestManualMergeIntent(c.TaskID, c.Revision)
+	if err != nil || approvalID == "" || m.ID != approvalID || c.ReviewSeq <= m.Version ||
+		i.State != BotReworkAwaitingApproval || c.ReviewSeq <= i.Version || i.ProjectID != c.ProjectID ||
+		i.CopyID != c.CopyID || i.RuntimeEpoch != c.RuntimeEpoch || m.ProjectID != c.ProjectID || m.RuntimeEpoch != c.RuntimeEpoch {
+		return errOrConflict(err)
+	}
+	a, err := w.ManualMergeApproval(approvalID)
+	if err != nil || a.ReviewSeq <= i.BranchAttemptSeq || a.ReviewSeq >= m.Version || !matchesReworkApproval(c, a) {
+		return errOrConflict(err)
+	}
+	if err := w.checkBotReworkReview(c); err != nil {
+		return err
+	}
+	c.ReviewSeq = a.ReviewSeq
+	c.ExpectedResultOID = "" // approval binds the reviewed tree, not a generated commit ID
+	return w.checkBotReworkReview(c)
+}
+
 // Only a trusted queue review for these exact pins can hand off a new rev.
 // The candidate's ReviewSeq by itself is not evidence of a positive review.
 func (w *Writer) checkBotReworkReview(c MergeCandidate) error {
@@ -473,9 +515,10 @@ func (w *Writer) checkBotReworkReview(c MergeCandidate) error {
  AND json_extract(payload,'$.candidate.TargetOID')=? AND json_extract(payload,'$.candidate.CandidateOID')=?
  AND json_extract(payload,'$.candidate.CandidateTreeOID')=? AND json_extract(payload,'$.candidate.ManifestDigest')=?
  AND json_extract(payload,'$.policy_version')=? AND json_extract(payload,'$.verified')=1 AND json_extract(payload,'$.hard_gate_ok')=1
- AND (COALESCE(json_extract(payload,'$.require_independent'),0)=0 OR json_extract(payload,'$.independent_ok')=1))`,
+ AND json_extract(payload,'$.require_independent')=1 AND json_extract(payload,'$.independent_ok')=1
+ AND (?='' OR json_extract(payload,'$.result_oid')=?))`,
 		c.ReviewSeq, event.TaskReviewed, event.ActorSupervisor, c.TaskID, c.ProjectID, c.Revision, c.TargetRef,
-		c.ExpectedTargetOID, c.CandidateOID, c.CandidateTreeOID, c.ManifestDigest, c.PolicyVersion).Scan(&valid)
+		c.ExpectedTargetOID, c.CandidateOID, c.CandidateTreeOID, c.ManifestDigest, c.PolicyVersion, c.ExpectedResultOID, c.ExpectedResultOID).Scan(&valid)
 	if err != nil || !valid {
 		return errOrConflict(err)
 	}

@@ -813,6 +813,11 @@ func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, 
 		if err != nil {
 			return err
 		}
+		if _, rework, err := w.BotReworkDelivery(c.TaskID, c.Revision); err != nil {
+			return err
+		} else if rework {
+			return botchat.ErrDenied
+		}
 		if c.ManualReviewAfter > 0 {
 			return ErrDeliveryTreeMismatch
 		}
@@ -878,6 +883,9 @@ func (b *BotBridge) WithManualMergeAuthority(ctx context.Context, e DeliveryEntr
 		_, err := b.s.log.Write(ctx, func(w *store.Writer) error {
 			c, err := readMergeApplyIntent(w, e, p, review)
 			if err != nil {
+				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+			}
+			if err := w.CheckBotReworkWriteback(c, e.ManualApprovalID); err != nil {
 				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
 			}
 			if c.ManualReviewAfter > 0 {
