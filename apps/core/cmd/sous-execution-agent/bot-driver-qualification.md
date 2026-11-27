@@ -64,9 +64,27 @@ SOUS_TEST_BOT_CODEX=offline-replay go test -tags=sous_bot_live_test -count=1 -p 
 
 模型重试边界：429 可延长当前 Hub 进程内各 bot 共享的冷却，该状态不跨重启；已持久化的轮内等待跨重启，下一次请求未记账时先等剩余时间。`TestBotModelRetryRecoveryDoesNotReplayUnconfirmedFirstAdmission` 用内置及合成外部驱动验证：首次请求已记账但无结果确认时，重开磁盘库后原轮以 `model_unconfirmed` 停止，不再调用驱动或重发，也不能手动重试。这不是已结算模型请求之后丢失工具回执：`TestBotCodexGuestReplaysCommittedReplyOffline` 在合入栅栏后，仍用真实 Guest 和合成模型验证主管、负责人可重放已提交的 MCP `reply` 回执，且只发布一次。
 
-`TestBotModelRetryGuestDeadlinePreservesObserved429` 用合成 Guest 寿命和 10 分钟 `Retry-After` 验证：到期保留已观察到的 429，不发下一次请求；用户停止和授权变更优先。未在真实 Codex Guest 上让 `Retry-After` 超过实际 5 分钟寿命，也未向真实模型验证这些重试路径。
+`TestBotModelRetryGuestDeadlinePreservesObserved429` 用合成 Guest 寿命验证用户停止和授权变更优先。实际 Guest 的同一重试路径可在独立进程复现：
 
-这里的实机、合成模型、持久 Hub 分层证据不能相互替代，不登记任何组合。
+```sh
+SOUS_TEST_BOT_CODEX=offline-rate-limit go test -tags=sous_bot_live_test -count=1 -p 1 -v ./internal/localrun -run '^TestBotCodexGuestPreserves429Offline$'
+```
+
+在集成基线 `13c2721` 上，由真实 Codex 启动请求，宿主仅向本机回环 HTTP fixture 发送一次 Responses 请求，收到 `429` 和 `Retry-After: 600`。测试只向 `BotGuest.Run` 传入更早的 15 秒 deadline；正常 Guest 回收路径执行，Hub 仍有时间结算，不改变生产的 5 分钟运行上下文和 6 分钟 VM TTL。主管、负责人各保留一笔原轮请求预留及用量；Hub 的原轮失败回执保留 `429 / rate_limited`，没有后续请求，也不标记重试耗尽，输入仍未结算。这里的 429 是 Hub 持久回执，不是发给已退出 Codex 的 HTTP 响应。未等待生产的 5 分钟，也未验证真实上游。
+
+上述行为已在两种角色的真实 Guest 上实测通过。测试随后新增了对持久重试计划的断言：要求计划属于原轮、对应首笔 429，且距离写入时间至少 9 分钟。该断言尚待实机复验：加入后两次复跑分别在镜像导入和 Go 链接阶段因磁盘空间不足停止，未进入断言。
+
+## 精确组合与资格状态
+
+| 驱动及可执行来源 | 模型来源 | 角色 | 证据及生产资格 |
+|---|---|---|---|
+| `codex`：Sous 固定 Linux arm64 helper 镜像，`@agentclientprotocol/codex-acp@2.10.0` + `@openai/codex@0.171.0` | `sous`：Hub 租约代理；测试用宿主合成模型 | `supervisor`（主管） | 实机离线 MCP、在途取消、提交后丢回执续接、429 到期；未做真实模型资格，未登记 |
+| 同一镜像、ACP 和 CLI 精确版本 | `sous` | `lead`（负责人） | 同四类实机离线场景独立通过；未做真实模型资格，未登记 |
+| Codex 其他版本、架构、宿主自装来源 | 任意 | 两角色 | 没有可继承资格；未登记 |
+| Codex 同一固定版本 | `account` 等非 `sous` 来源 | 两角色 | 不是 Bot Guest 测试或启用路径；未登记 |
+| `claude-code` 用户自装入口 | 未接入 | 两角色 | 只有安装发现和假可执行文件验证；无实际 Guest 或真实模型资格，未登记 |
+
+实机使用 Apple Silicon macOS 上的 Microsandbox，固定 Linux arm64 helper 镜像 OCI 摘要为 `sha256:3a45cd13016deba083208f93c981d101ac1e57ad409b3d407ff8c19244183b32`。不把 P3 执行助手的来源或账户资格继承给 Bot；表中两条 Codex 证据不覆盖真实模型判断、真实服务商 402/429、共享模型额度及账单、实机主动静默、实机 P4 协作或其他副作用窗口。这里的实机、合成模型、持久 Hub 分层证据不能相互替代，不登记任何组合。
 
 ## 真实模型单次资格检查（有费用，需事先批准）
 
