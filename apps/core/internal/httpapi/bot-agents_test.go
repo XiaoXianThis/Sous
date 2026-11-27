@@ -36,12 +36,13 @@ var testDigest = strings.Repeat("a", 64)
 
 type p3Fixture struct {
 	*env
-	router     *botchat.Router
-	main       store.Conversation
-	agent      store.AgentRef
-	clock      atomic.Int64
-	legacy     atomic.Int64
-	staleQueue atomic.Bool
+	router          *botchat.Router
+	main            store.Conversation
+	agent           store.AgentRef
+	clock           atomic.Int64
+	legacy          atomic.Int64
+	staleQueue      atomic.Bool
+	liveMergePolicy atomic.Int64
 }
 
 func newP3Fixture(t *testing.T, path string, activate bool) *p3Fixture {
@@ -287,6 +288,8 @@ func (f *p3Fixture) AgentConversation(_ context.Context, _ *sql.Tx, c store.Conv
 		DeliveryModes: []string{"queue", "interrupt"}, DefaultDelivery: "queue", CanStop: true, DelegationID: testGrant}, nil
 }
 
+func (f *p3Fixture) mergePolicyVersion() int64 { return max(1, f.liveMergePolicy.Load()) }
+
 func (f *p3Fixture) TaskMerge(ctx context.Context, tx *sql.Tx, id string) (*httpapi.TaskMergeView, error) {
 	var raw []byte
 	if err := tx.QueryRowContext(ctx, `SELECT record FROM bot_merge_entries WHERE task_id=? ORDER BY candidate_rev DESC LIMIT 1`, id).Scan(&raw); err != nil {
@@ -296,7 +299,7 @@ func (f *p3Fixture) TaskMerge(ctx context.Context, tx *sql.Tx, id string) (*http
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, err
 	}
-	selection := &httpapi.MergeSelection{CandidateRev: c.Revision, ManifestDigest: c.ManifestDigest}
+	selection := &httpapi.MergeSelection{CandidateRev: c.Revision, ManifestDigest: c.ManifestDigest, ApprovalVersion: httpapi.MergeApprovalVersion(c, f.mergePolicyVersion())}
 	if c.TargetRef != "" {
 		selection.CandidateOID, selection.CandidateTreeOID, selection.TargetOID = c.CandidateOID, c.CandidateTreeOID, c.ExpectedTargetOID
 		selection.ManifestDigest = ""
@@ -316,7 +319,7 @@ func (f *p3Fixture) ManualMerge(_ context.Context, w *store.Writer, id string) (
 	if f.staleQueue.Load() {
 		m.QueueVersion--
 	}
-	m.Approval = store.ManualMergeApproval{ProjectID: c.ProjectID, TaskID: c.TaskID, Revision: c.Revision, ManifestDigest: c.ManifestDigest, PolicyRev: 1}
+	m.Approval = store.ManualMergeApproval{ProjectID: c.ProjectID, TaskID: c.TaskID, Revision: c.Revision, ManifestDigest: c.ManifestDigest, PolicyRev: f.mergePolicyVersion()}
 	if c.TargetRef != "" {
 		m.Approval.TargetRef, m.Approval.TargetOID = c.TargetRef, c.ExpectedTargetOID
 		m.Approval.CandidateOID, m.Approval.CandidateTreeOID = c.CandidateOID, c.CandidateTreeOID
@@ -645,7 +648,7 @@ func TestP3HTTPManualMergeFreshExactAndAtomic(t *testing.T) {
 	requireBotResponse(t, f.env, "POST", path+"/merge", wrong, 409, "stale_version")
 	for _, target := range []any{strings.Repeat("d", 40), "", nil} {
 		requireBotResponse(t, f.env, "POST", path+"/merge", map[string]any{
-			"candidate_rev": 1, "manifest_digest": testDigest, "target_oid": target,
+			"candidate_rev": 1, "manifest_digest": testDigest, "target_oid": target, "approval_version": detail.Merge.Approval.ApprovalVersion,
 		}, 422, "unsupported_phase")
 	}
 	before, _ := f.log.Store.LastSeq(t.Context())
@@ -695,7 +698,16 @@ func TestP3HTTPManualMergePinsGitTarget(t *testing.T) {
 			}
 			c.State, c.BlockedCode = state, blockedCode
 			if blockedCode == "review_required" {
-				c.CandidateTreeOID, c.ExpectedTargetOID, c.PolicyVersion = selection.CandidateTreeOID, selection.TargetOID, 1
+				c.CandidateTreeOID, c.ExpectedTargetOID, c.PolicyVersion = selection.CandidateTreeOID, selection.TargetOID, f.mergePolicyVersion()
+			}
+			if blockedCode == "review_required" {
+				ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", event.TaskReviewedPayload{Pass: true})
+				ev.TaskID = c.TaskID
+				saved, err := w.Append(ev)
+				if err != nil {
+					return err
+				}
+				c.ReviewSeq = saved.Seq
 			}
 			return w.PutMergeCandidate(c, c.Version)
 		})
@@ -706,13 +718,56 @@ func TestP3HTTPManualMergePinsGitTarget(t *testing.T) {
 	if code := f.do(t, "GET", path, nil, &detail); code != 200 || detail.Merge.TargetBranch != "main" || detail.Merge.Approval != nil {
 		t.Fatalf("blocked candidate without trusted pins advertised an approval: %d %+v", code, detail.Merge)
 	}
-	requireBotResponse(t, f.env, "POST", path+"/merge", selection, 409, "needs_review")
+	requireBotResponse(t, f.env, "POST", path+"/merge", selection, 409, "stale_version")
 	move("queued", "")
 	move("reviewing", "")
 	move("blocked", "review_required")
-	if code := f.do(t, "GET", path, nil, &detail); code != 200 || detail.Merge.Approval == nil || *detail.Merge.Approval != selection {
+	if code := f.do(t, "GET", path, nil, &detail); code != 200 || detail.Merge.Approval == nil || detail.Merge.Approval.ApprovalVersion == "" {
 		t.Fatalf("GET did not expose the exact preflight pins: %d %+v", code, detail.Merge.Approval)
 	}
+	initial := *detail.Merge.Approval
+	pins := initial
+	pins.ApprovalVersion = ""
+	if pins != selection {
+		t.Fatalf("GET exposed different Git pins: %+v, want %+v", pins, selection)
+	}
+	assertStale := func(submitted httpapi.MergeSelection) {
+		t.Helper()
+		before, _ := f.log.Store.LastSeq(t.Context())
+		requireBotResponse(t, f.env, "POST", path+"/merge", submitted, 409, "stale_version")
+		if after, _ := f.log.Store.LastSeq(t.Context()); after != before {
+			t.Fatalf("stale request appended events: %d -> %d", before, after)
+		}
+	}
+	assertStale(selection) // legacy client, with otherwise exact Git pins
+	malformed := initial
+	malformed.ApprovalVersion = "not-a-version"
+	assertStale(malformed)
+	refresh := func(previous httpapi.MergeSelection) httpapi.MergeSelection {
+		t.Helper()
+		if code := f.do(t, "GET", path, nil, &detail); code != 200 || detail.Merge.Approval == nil {
+			t.Fatalf("GET approval: %d %+v", code, detail.Merge)
+		}
+		fresh := *detail.Merge.Approval
+		oldVersion := previous.ApprovalVersion
+		previous.ApprovalVersion = fresh.ApprovalVersion
+		if fresh != previous || fresh.ApprovalVersion == "" || fresh.ApprovalVersion == oldVersion {
+			t.Fatalf("expected new version and identical Git pins: %+v", fresh)
+		}
+		return fresh
+	}
+	move("queued", "")
+	move("reviewing", "")
+	move("blocked", "review_required")
+	assertStale(initial) // same Git pins, different review
+	reviewedAgain := refresh(initial)
+	f.liveMergePolicy.Store(2)
+	assertStale(reviewedAgain) // changed policy before a new review is displayed
+	move("queued", "")
+	move("reviewing", "")
+	move("blocked", "review_required")
+	assertStale(reviewedAgain) // new policy reviewed, but not yet approved
+	selection = refresh(reviewedAgain)
 	before, err := f.log.Store.LastSeq(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -734,7 +789,7 @@ func TestP3HTTPManualMergePinsGitTarget(t *testing.T) {
 	}
 	f.write(t, func(w *store.Writer) error {
 		a, err := w.ManualMergeApproval(result.ID)
-		if err != nil || a.TargetOID != selection.TargetOID || a.CandidateTreeOID != selection.CandidateTreeOID || a.ConsumedBy != "" {
+		if err != nil || a.TargetOID != selection.TargetOID || a.CandidateTreeOID != selection.CandidateTreeOID || a.PolicyRev != 2 || a.ConsumedBy != "" {
 			return fmt.Errorf("wrong persisted Git approval: %+v (%w)", a, err)
 		}
 		c, err := w.MergeCandidate(testTaskID, 1)

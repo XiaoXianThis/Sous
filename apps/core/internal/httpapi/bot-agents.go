@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -169,11 +172,25 @@ type TaskMergeView struct {
 // MergeSelection binds the displayed candidate and, for Git, its merge
 // tree and target commit. The target ref and policy are resolved server-side.
 type MergeSelection struct {
+	ApprovalVersion  string `json:"approval_version"`
 	CandidateRev     int64  `json:"candidate_rev"`
 	CandidateOID     string `json:"candidate_oid,omitempty"`
 	CandidateTreeOID string `json:"candidate_tree_oid,omitempty"`
 	TargetOID        string `json:"target_oid,omitempty"`
 	ManifestDigest   string `json:"manifest_digest,omitempty"`
+}
+
+// MergeApprovalVersion identifies the exact owner-visible decision, not a
+// capability. Owner reauthentication and the Writer still authorize the POST.
+// Keep queue-wide order/version out: unrelated candidates can move independently.
+func MergeApprovalVersion(c store.MergeCandidate, policy int64) string {
+	body, _ := json.Marshal(struct {
+		Project, Task, Copy, Ref, Target, Candidate, Tree, Manifest  string
+		Revision, Epoch, Version, Review, ReviewedPolicy, LivePolicy int64
+	}{c.ProjectID, c.TaskID, c.CopyID, c.TargetRef, c.ExpectedTargetOID, c.CandidateOID,
+		c.CandidateTreeOID, c.ManifestDigest, c.Revision, c.RuntimeEpoch, c.Version, c.ReviewSeq, c.PolicyVersion, policy})
+	sum := sha256.Sum256(append([]byte("sous.merge-approval.v1\x00"), body...))
+	return hex.EncodeToString(sum[:])
 }
 
 type ManualMergeCandidate struct {

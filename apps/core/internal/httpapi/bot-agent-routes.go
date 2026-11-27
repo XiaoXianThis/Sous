@@ -386,7 +386,7 @@ func (s *Server) getAgentTask(w http.ResponseWriter, r *http.Request) {
 
 func approvableMerge(m TaskMergeView) bool {
 	a := *m.Approval
-	if a.CandidateRev != m.CandidateRev || !validMergeResult(a) || m.WarningID != "" {
+	if a.CandidateRev != m.CandidateRev || !validMergeResult(a) || !validMergeApprovalVersion(a.ApprovalVersion) || m.WarningID != "" {
 		return false
 	}
 	if m.TargetBranch != "" {
@@ -398,6 +398,10 @@ func approvableMerge(m TaskMergeView) bool {
 func validMergeResult(m MergeSelection) bool {
 	return m.CandidateRev > 0 && ((oid(m.CandidateOID) && oid(m.CandidateTreeOID) && m.ManifestDigest == "") ||
 		(m.CandidateOID == "" && m.CandidateTreeOID == "" && len(m.ManifestDigest) == 64 && oid(m.ManifestDigest)))
+}
+
+func validMergeApprovalVersion(s string) bool {
+	return len(s) == 64 && oid(s)
 }
 
 func oid(s string) bool {
@@ -494,10 +498,17 @@ func (s *Server) postManualMerge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.MergeSelection
+	if !validMergeApprovalVersion(req.ApprovalVersion) {
+		botError(w, botchat.ErrStaleVersion)
+		return
+	}
 	id := ids.New()
 	var seq int64
 	_, err := s.log.Write(ctx, func(w *store.Writer) error {
 		pin, err := s.BotAgents.Merge.ManualMerge(ctx, w, taskID)
+		if errors.Is(err, botchat.ErrManualMergeNeedsReview) {
+			return botchat.ErrStaleVersion
+		}
 		if err != nil {
 			return err
 		}
@@ -509,6 +520,10 @@ func (s *Server) postManualMerge(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		version := MergeApprovalVersion(c, a.PolicyRev)
+		if req.ApprovalVersion != version {
+			return botchat.ErrStaleVersion
+		}
 		if c.TargetRef == "" {
 			if body.Target != nil {
 				return botchat.ErrUnsupportedPhase
@@ -518,14 +533,14 @@ func (s *Server) postManualMerge(w http.ResponseWriter, r *http.Request) {
 			// blocked preflight can say what would be merged and into what.
 			if c.State != "blocked" || c.BlockedCode != "review_required" || !oid(c.ExpectedTargetOID) ||
 				!oid(c.CandidateTreeOID) || c.ExpectedResultOID != "" || c.PolicyVersion <= 0 || c.PolicyVersion != a.PolicyRev {
-				return botchat.ErrManualMergeNeedsReview
+				return botchat.ErrStaleVersion
 			}
 			if json.Unmarshal(body.Target, &req.TargetOID) != nil || !oid(req.TargetOID) {
 				return botchat.ErrInvalid
 			}
 		}
 		if c.State != "queued" && c.State != "blocked" || c.CandidateTreeOID != a.CandidateTreeOID || c.ExpectedTargetOID != a.TargetOID ||
-			a.TaskID != taskID || (MergeSelection{CandidateRev: a.Revision, CandidateOID: a.CandidateOID,
+			a.TaskID != taskID || (MergeSelection{ApprovalVersion: version, CandidateRev: a.Revision, CandidateOID: a.CandidateOID,
 			CandidateTreeOID: a.CandidateTreeOID, TargetOID: a.TargetOID, ManifestDigest: a.ManifestDigest}) != req {
 			return botchat.ErrStaleVersion
 		}
