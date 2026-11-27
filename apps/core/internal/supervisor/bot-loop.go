@@ -868,7 +868,7 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 		return false, 0, err
 	}
 	if b.restored {
-		retry, spent, err := s.resumeBotModelRetry(turnCtx, b)
+		spent, err := s.resumeBotModelRetry(turnCtx, b)
 		if errors.Is(context.Cause(turnCtx), errBotStopped) {
 			return true, 0, nil
 		}
@@ -876,8 +876,11 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 			return false, 0, err
 		}
 		if spent {
-			b.cause, b.httpStatus = retry.Cause, retry.HTTPStatus
-			return true, 0, s.endBotTurn(ctx, b, "blocked", "model_failed", "", 0)
+			err := s.endBotTurn(ctx, b, "blocked", "model_unconfirmed", "", 0)
+			if errors.Is(err, errBotStale) {
+				err = s.endBotTurn(ctx, b, "blocked", "authority_changed", "", 0)
+			}
+			return err == nil, 0, err
 		}
 	}
 	driverCtx, cancelDriver := context.WithCancelCause(turnCtx)
@@ -955,6 +958,8 @@ func (s *Supervisor) publishBuiltinDraft(ctx context.Context, b botWork, text st
 	return err
 }
 
+var errBotModelUnconfirmed = errors.New("bot model request outcome not confirmed")
+
 type botModelError struct {
 	cause    error
 	attempts int
@@ -976,6 +981,8 @@ func botEndState(err error) (state, reason string) {
 		return "blocked", "uncertain_effect"
 	case errors.Is(err, errBotBudget):
 		return "blocked", "model_limit"
+	case errors.Is(err, errBotModelUnconfirmed):
+		return "blocked", "model_unconfirmed"
 	case errors.Is(err, errBotToolBudget):
 		return "blocked", "tool_limit"
 	case errors.Is(err, errBotArguments):
@@ -1182,10 +1189,12 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 		if err != nil {
 			return err
 		}
-		if state == "done" {
+		if state == "done" || reason == "model_failed" || reason == "model_unconfirmed" {
 			if err := s.liveBotTurn(ctx, w, b); err != nil {
 				return err
 			}
+		}
+		if state == "done" {
 			if _, err := w.BotTurnStep(b.conv.ID, b.turn.TurnNo, ordinal); !errors.Is(err, store.ErrNotFound) {
 				if err == nil {
 					return errBotDrift

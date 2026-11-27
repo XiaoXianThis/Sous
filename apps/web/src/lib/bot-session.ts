@@ -525,7 +525,7 @@ export class BotSession {
         // the lead's reply or failure, not of the supervisor's own inbox.
         if (id) this.invalidateRelays(id)
         const page = this.state.messages[id]
-        if (this.watching.has(id) && (p.state === 'resumed' || p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
+        if (this.watching.has(id) && (p.state === 'resumed' || p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'model_unconfirmed' || p.reason_code === 'tool_arguments' ||
           page?.messages.some((m) => m.model_failure))) {
           if (page?.around) ignore(this.refreshModelFailure(id, page.around))
           else if (p.state === 'started' || p.state === 'retrying' || p.state === 'resumed') ignore(this.latest(id, true))

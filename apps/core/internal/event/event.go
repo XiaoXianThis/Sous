@@ -269,4 +269,6 @@ type UsagePayload struct {
 	ConversationID string `json:"conversation_id,omitempty"`
 	TurnNo         int64  `json:"turn_no,omitempty"`
 	RequestNo      int    `json:"request_no,omitempty"`
+	// OutcomeConfirmed distinguishes a returned model attempt from usage reported by a canceled transport.
+	OutcomeConfirmed bool `json:"outcome_confirmed,omitempty"`
 }

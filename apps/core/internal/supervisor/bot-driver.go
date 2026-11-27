@@ -183,6 +183,10 @@ func (e *turnExecutor) BeginModelCall(ctx context.Context) (int, error) {
 }
 
 func (e *turnExecutor) StreamModel(ctx context.Context, n int, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+	return e.streamModel(ctx, n, req, emit, false)
+}
+
+func (e *turnExecutor) streamModel(ctx context.Context, n int, req provider.Request, emit func(provider.Delta), proxied bool) (provider.Response, error) {
 	e.modelMu.Lock()
 	defer e.modelMu.Unlock()
 	e.mu.Lock()
@@ -200,11 +204,21 @@ func (e *turnExecutor) StreamModel(ctx context.Context, n int, req provider.Requ
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(e.ctx, cancel)()
-	return e.streamWithModelRetry(ctx, n, req, emit)
+	resp, err := e.streamWithModelRetry(ctx, n, req, emit)
+	if proxied && err != nil {
+		// Record the result before releasing modelMu: a Guest timeout can
+		// return from RunTurn without waiting for its HTTP response handler.
+		e.mu.Lock()
+		if e.failure == nil {
+			e.failure = err
+		}
+		e.mu.Unlock()
+	}
+	return resp, err
 }
 
 func (e *turnExecutor) ProxyModel(ctx context.Context, path string, body []byte) provider.Served {
-	if err := e.proxyFence(ctx); err != nil {
+	if err := e.proxyFence(ctx, false); err != nil {
 		return stoppedBotProxy(err)
 	}
 	var limits provider.ServeLimits
@@ -218,28 +232,28 @@ func (e *turnExecutor) ProxyModel(ctx context.Context, path string, body []byte)
 	out := provider.ServeHTTPBody(ctx, model, e.s.opt.Model, "", path, body, limits)
 	// ServeHTTPBody buffers the full body, including SSE. Never release a late
 	// result to the Guest, even if the stop listener has not delivered cancel.
-	if err := e.proxyFence(ctx); err != nil {
+	if err := e.proxyFence(ctx, model.failure != nil); err != nil {
 		return stoppedBotProxy(err)
-	}
-	if model.failure != nil {
-		// ACP may return a generic prompt error or attempt another request.
-		// Preserve the last upstream cause and fence subsequent guest calls.
-		e.mu.Lock()
-		if e.failure == nil {
-			e.failure = model.failure
-		}
-		e.mu.Unlock()
 	}
 	return out
 }
 
-func (e *turnExecutor) proxyFence(ctx context.Context) error {
+func (e *turnExecutor) proxyFence(ctx context.Context, returningFailure bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cause := context.Cause(e.ctx); cause != nil {
 		return cause
 	}
-	if err := e.usable(ctx); err != nil {
+	if returningFailure {
+		// The proxy can return its own failure, but not past the Guest or Hub
+		// lifetime, nor past a new control or authority boundary.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.closed || e.silent || e.retrying {
+			return errBotStale
+		}
+	} else if err := e.usable(ctx); err != nil {
 		return err
 	}
 	_, _, err := e.s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
@@ -265,7 +279,7 @@ func (m *leasedModel) Stream(ctx context.Context, req provider.Request, emit fun
 	if err != nil {
 		return provider.Response{}, err
 	}
-	resp, err := m.e.StreamModel(ctx, n, req, emit)
+	resp, err := m.e.streamModel(ctx, n, req, emit, true)
 	m.failure = err
 	return resp, err
 }

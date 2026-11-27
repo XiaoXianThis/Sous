@@ -2,10 +2,12 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -194,5 +196,153 @@ func TestBotModelRetryWaitSurvivesWorkerRestart(t *testing.T) {
 	}
 	if !f.next(opt, f.p.ID) || calls != 2 || f.receipt(id).Receipt.State != "replied" || f.latest(f.p.ID).TurnNo != 1 {
 		t.Fatalf("did not continue the original turn after waiting: calls=%d", calls)
+	}
+}
+
+func TestBotModelRetryRecoveryDoesNotReplayUnconfirmedFirstAdmission(t *testing.T) {
+	for _, driver := range []string{"builtin", "guest"} {
+		t.Run(driver, func(t *testing.T) {
+			f := &botFixture{t: t, ctx: context.Background()}
+			f.clock.Store(time.Now().UnixMilli())
+			path := filepath.Join(t.TempDir(), "workspace.db")
+			f.open(path)
+			f.seed()
+			const id = "unconfirmed"
+			f.msg(f.pm, id, "do not repeat", "chat", "user", false, true, false)
+			var calls, driverRuns int
+			p := scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+				calls++
+				return provider.Response{}, context.Canceled
+			})
+			opt := f.options(p, nil)
+			if driver == "guest" {
+				useTestDriver(t, f, &opt, func(ctx context.Context, _ TurnInput, _ ToolCatalog, tools ToolExecutor) TurnResult {
+					driverRuns++
+					tools.ProxyModel(ctx, "/v1/responses", []byte(`{"input":"do not repeat"}`))
+					return TurnResult{}
+				})
+			}
+			s := New(opt)
+			bot, err := f.st.Bot(f.ctx, f.p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _, err := s.claimBotWork(f.ctx, bot, store.BotTurn{})
+			if err != nil || b.turn.TurnNo != 1 {
+				t.Fatalf("claim: %+v (%v)", b.turn, err)
+			}
+			if n, err := s.reserveProxyModelCall(f.ctx, b); err != nil || n != 0 {
+				t.Fatalf("first admission = %d (%v)", n, err)
+			}
+			// Simulate disappearance after a send but before the accounting write.
+			_, _ = p.Stream(f.ctx, b.req, nil)
+			if err := f.st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			f.open(path)
+			if err := f.log.EnableBotChat(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			opt.Log = f.log
+			if !f.next(opt, f.p.ID) || f.next(opt, f.p.ID) || calls != 1 || driverRuns != 0 {
+				t.Fatalf("restart replayed upstream or driver: calls=%d driver=%d", calls, driverRuns)
+			}
+			if got := f.latest(f.p.ID); got.State != "blocked" || got.Reason != "model_unconfirmed" || got.TurnNo != 1 {
+				t.Fatalf("incorrect recovery outcome: %+v", got)
+			}
+			failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, id)
+			if err != nil || failure == nil || failure.Reason != "model_unconfirmed" || failure.Retryable || failure.RetryExhausted {
+				t.Fatalf("receipt = %+v (%v)", failure, err)
+			}
+			_, err = f.log.Write(f.ctx, func(w *store.Writer) error { return w.RequestBotModelRetry(f.pm.ID, id, 1) })
+			if !errors.Is(err, store.ErrBotConflict) || f.next(opt, f.p.ID) {
+				t.Fatalf("explicit replay escaped the fence: %v", err)
+			}
+			if _, err := f.st.BotTurnStep(f.ctx, f.pm.ID, 1, store.BotModelOrdinal+1); !errors.Is(err, store.ErrNotFound) || len(proxyUsage(t, f)) != 0 {
+				t.Fatalf("recovery created another admission or fabricated usage: %v", err)
+			}
+		})
+	}
+}
+
+func TestBotModelRetryGuestDeadlinePreservesObserved429(t *testing.T) {
+	for _, boundary := range []string{"deadline", "user_stop", "authority_changed"} {
+		t.Run(boundary, func(t *testing.T) {
+			f := newBotFixture(t)
+			const id = "guest-rate-limit"
+			f.msg(f.pm, id, "go", "chat", "user", false, true, false)
+			var calls int
+			waiting := make(chan struct{})
+			wire := make(chan provider.Served, 1)
+			opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+				calls++
+				return provider.Response{}, &provider.APIError{Status: 429, RetryAfter: "600"}
+			}), nil)
+			opt.Bot.retryWait = func(ctx context.Context, due time.Time) error {
+				if due.Sub(f.now()) != 10*time.Minute {
+					t.Errorf("wrong cooldown: %v", due.Sub(f.now()))
+				}
+				close(waiting)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			var s *Supervisor
+			useTestDriver(t, f, &opt, func(ctx context.Context, in TurnInput, _ ToolCatalog, tools ToolExecutor) TurnResult {
+				var guest context.Context
+				var expire context.CancelFunc
+				guest, expire = context.WithCancel(ctx)
+				defer expire()
+				go func() { wire <- tools.ProxyModel(guest, "/v1/responses", []byte(`{"input":"go"}`)) }()
+				<-waiting
+				// Start the short fake-Guest lifetime only after reaching wait, so
+				// fixture setup time cannot race the first scripted request.
+				timeout, stop := context.WithTimeout(ctx, 5*time.Millisecond)
+				defer stop()
+				switch boundary {
+				case "user_stop":
+					f.append(event.BotTurnFinished, event.ActorUser, f.pm.ThreadID, event.BotTurnStatePayload{
+						BotID: f.p.ID, ConversationID: f.pm.ID, TurnNo: in.Checkpoint.TurnNo, State: "stopped", ReasonCode: "stopped",
+					})
+					s.cancelBotTurn(f.p.ID, f.pm.ID, in.Checkpoint.TurnNo)
+				case "authority_changed":
+					f.append(event.BotPut, event.ActorUser, "", event.BotPutPayload{BotID: f.p.ID,
+						ExpectedPermVersion: &f.p.PermVersion, Perms: json.RawMessage(`{"tools":[]}`)})
+				}
+				<-timeout.Done()
+				expire()
+				// The driver unwinds before its request handler returns.
+				return TurnResult{Err: timeout.Err()}
+			})
+			s = New(opt)
+			more, _, err := s.nextBotTurn(f.ctx, f.p.ID)
+			if err != nil || !more || calls != 1 || len(proxyUsage(t, f)) != 1 {
+				t.Fatalf("expected one metered call: again=%v calls=%d error=%v", more, calls, err)
+			}
+			if out := recvBot(t, wire); out.Status != http.StatusConflict {
+				t.Fatalf("expired guest received a provider result: %+v", out)
+			}
+			turn := f.latest(f.p.ID)
+			failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch boundary {
+			case "deadline":
+				if turn.Reason != "model_failed" || failure == nil || failure.HTTPStatus != 429 || failure.Cause != provider.CauseRateLimited || failure.RetryExhausted || failure.RetryAttempt != 0 {
+					t.Fatalf("lost rate-limit cause or claimed exhaustion: %s %+v", turn.Reason, failure)
+				}
+			case "user_stop":
+				if turn.State != "stopped" || failure != nil {
+					t.Fatalf("model failure overwrote user stop: %+v %+v", turn, failure)
+				}
+			case "authority_changed":
+				if turn.Reason != "authority_changed" || failure != nil {
+					t.Fatalf("model failure overrode stale fence: %+v %+v", turn, failure)
+				}
+			}
+			if _, err := f.st.BotTurnStep(f.ctx, f.pm.ID, 1, store.BotModelOrdinal+1); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("Guest acquired a retry admission beyond its lifetime: %v", err)
+			}
+		})
 	}
 }
