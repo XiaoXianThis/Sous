@@ -330,6 +330,12 @@ func (b botWork) driverInput() TurnInput {
 }
 
 func makeDriverInbox(b botWork) []store.InboxItem {
+	// The collaboration claim consists only of coalescing wake markers. Hub
+	// checkpoints one summary for them; never give drivers each wake nor the
+	// underlying private messages as independent work.
+	if item := b.snapshot.CollaborationInboxItem; item != nil {
+		return []store.InboxItem{*item}
+	}
 	out := make([]store.InboxItem, 0, len(b.inputs))
 	messages := make(map[string]store.ConversationMessage, len(b.messages))
 	for _, m := range b.messages {

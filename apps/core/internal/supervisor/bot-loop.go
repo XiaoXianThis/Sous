@@ -163,18 +163,19 @@ type botCandidate struct {
 }
 
 type botSnapshot struct {
-	ProfileVersion  int64                `json:"profile_version"`
-	RetryOf         int64                `json:"retry_of,omitempty"`
-	SegmentSeq      int64                `json:"segment_seq,omitempty"`
-	Through         int64                `json:"through"`
-	Driver          string               `json:"driver,omitempty"`
-	Environment     *EnvironmentSnapshot `json:"environment,omitempty"`
-	Tail            string               `json:"tail"`
-	RequestHash     string               `json:"request_hash"`
-	PermissionsHash string               `json:"permissions_hash"`
-	DraftID         string               `json:"draft_id"`
-	Roots           BotRoots             `json:"roots"`
-	Delegations     map[string]int64     `json:"delegations,omitempty"`
+	CollaborationInboxItem *store.InboxItem     `json:"collaboration_inbox_item,omitempty"`
+	ProfileVersion         int64                `json:"profile_version"`
+	RetryOf                int64                `json:"retry_of,omitempty"`
+	SegmentSeq             int64                `json:"segment_seq,omitempty"`
+	Through                int64                `json:"through"`
+	Driver                 string               `json:"driver,omitempty"`
+	Environment            *EnvironmentSnapshot `json:"environment,omitempty"`
+	Tail                   string               `json:"tail"`
+	RequestHash            string               `json:"request_hash"`
+	PermissionsHash        string               `json:"permissions_hash"`
+	DraftID                string               `json:"draft_id"`
+	Roots                  BotRoots             `json:"roots"`
+	Delegations            map[string]int64     `json:"delegations,omitempty"`
 }
 
 // turnClaim is never passed across the driver boundary.

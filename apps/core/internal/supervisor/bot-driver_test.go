@@ -231,3 +231,23 @@ func TestBotDriverExecutorOwnsToolLimits(t *testing.T) {
 		t.Fatalf("budget failure was not authoritative: effects=%d turn=%+v", effects, f.latest(f.p.ID))
 	}
 }
+
+func TestBotDriverUsesOnlyCheckpointedCollaborationSummary(t *testing.T) {
+	summary := store.InboxItem{ID: "anchor", Seq: 10, Ref: "anchor", CollaborationID: "room", Authority: "data", Actor: "system", Intent: "collaboration_queue", Priority: "interrupt", Body: "one coalesced summary", ExpiresAt: 20, Supersedes: "prior", MergeKey: "key"}
+	snapshot, err := json.Marshal(botSnapshot{CollaborationInboxItem: &summary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := botWork{inputs: []botInput{{ID: "anchor", Seq: 10}, {ID: "another-wake", Seq: 12}}}
+	if err := json.Unmarshal(snapshot, &b.snapshot); err != nil {
+		t.Fatal(err)
+	}
+	got := makeDriverInbox(b)
+	if !reflect.DeepEqual(got, []store.InboxItem{summary}) {
+		t.Fatalf("wrong collaboration envelope: %+v", got)
+	}
+	got[0].Body = "mutated"
+	if b.snapshot.CollaborationInboxItem.Body != summary.Body {
+		t.Fatal("driver modified checkpointed summary")
+	}
+}
