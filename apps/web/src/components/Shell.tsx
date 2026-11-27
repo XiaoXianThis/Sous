@@ -3,8 +3,8 @@ import { api } from '../lib/api'
 import { go, followHash, loadInbox, loadOverview, loadThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
 import { botConversation, botTodos, conversations, isSupervisor, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
 import { botApi, type BotCollaborationQuestion, type BotConversation, type BotMachine, type BotQuotaPool } from '../lib/bot-api'
-import { collaborationEnded } from '../lib/bot-collaboration'
-import { CollaborationQuestionTimer, CollaborationThread } from './BotCollaboration'
+import { collaborationPeerId, isCurrentLead } from '../lib/bot-collaboration'
+import { CollaborationQuestionTimer, CollaborationThread, collaborationSummaryAnchor } from './BotCollaboration'
 import { QuotaTable } from './BotWorkParts'
 import { highestTaskCategory, statusCategory } from '../lib/bot-work-view'
 import { botSession, useBotSession } from '../lib/bot-session'
@@ -94,7 +94,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const todos = bot.enabled ? botTodos(bot.todos?.todos ?? [], all) : todosOf(all, chat.messages, plans, wb.inbox, wb.data)
   const [project, setProject] = useState('')
   const [helper, setHelper] = useState('')
-  const [collaboration, setCollaboration] = useState<{ id: string; owner: string; parent: string; route: string; locate?: { id: string; nonce: number } }>()
+  const [collaboration, setCollaboration] = useState<{ id: string; owner: string; parent: string; route: string; summaryId?: string; locate?: { id: string; nonce: number } }>()
   const [phoneList, setPhoneList] = useState(true)
   const [team, setTeam] = useState<boolean>()
   const [mobileTeam, setMobileTeam] = useState(false)
@@ -134,8 +134,10 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const currentCollaboration = collaboration?.route === `${route.view}:${route.id}` && collaboration.parent === c.id ? collaboration : undefined
   const collaborationDetail = currentCollaboration && bot.collaborationDetails[currentCollaboration.id]
   const collaborationItem = collaborationDetail?.collaboration ?? bot.collaborations.find((item) => item.id === currentCollaboration?.id)
-  const collaborationOwner = currentCollaboration && leadMain(currentCollaboration.owner)
-  const collaborationPeer = collaborationItem?.participants.find((id) => id !== currentCollaboration?.owner)
+  const candidateOwner = currentCollaboration && leadMain(currentCollaboration.owner)
+  const collaborationOwner = currentCollaboration && candidateOwner && !candidateOwner.remote?.archived &&
+    isCurrentLead(currentCollaboration.owner, bot.bots) ? candidateOwner : undefined
+  const collaborationPeer = collaborationItem && currentCollaboration && collaborationPeerId(collaborationItem, currentCollaboration.owner, bot.bots)
   const supervisorCollaborationIds = supervisor && page === 'chat' ? bot.collaborations.filter((item) => !item.legacy_thread_id).map((item) => item.id).join(',') : ''
   const queueIds = bot.collaborations.length && (teamOpen || mobileTeam) ? [...new Set([botId, ...leadRows.map((row) => row.bot_id)])].filter(Boolean).join(',') : ''
   const collaborationTodos: (Todo & { question: BotCollaborationQuestion })[] = page === 'todo' ? (bot.openQuestions ?? []).flatMap((listed) => {
@@ -288,8 +290,8 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
       }).catch((e: Error) => setBotError(e.message))
     }
   }
-  function showCollaboration(id: string, owner: string, message?: string) {
-    setCollaboration({ id, owner, parent: c.id, route: `${route.view}:${route.id}`, locate: message ? { id: message, nonce: Date.now() } : undefined })
+  function showCollaboration(id: string, owner: string, { message, summaryId }: { message?: string; summaryId?: string } = {}) {
+    setCollaboration({ id, owner, parent: c.id, route: `${route.view}:${route.id}`, summaryId, locate: message ? { id: message, nonce: Date.now() } : undefined })
     setPhoneList(false); setMobileTeam(false)
     void botSession.collaboration(id).catch(() => {})
     const item = bot.collaborations.find((row) => row.id === id)
@@ -300,7 +302,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     const navigation = ++todoNavigation.current
     if (item.question) {
       const { collaboration_id, conversation_id, from, id } = item.question
-      if (collaboration_id) showCollaboration(collaboration_id, from, id)
+      if (collaboration_id) showCollaboration(collaboration_id, from, { message: id })
       else {
         setCollaboration(undefined); setProject(conversation_id); setHelper(''); setStartTask(0); setPhoneList(false); setBotError('')
         setLocate({ id, nonce: Date.now() })
@@ -480,9 +482,14 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
           </ReorderRows>
         </aside>}
         {!mobileList && <main className="bc-main" aria-label="聊天" data-page={phone ? '' : undefined}>
-          {currentCollaboration && collaborationItem && collaborationPeer && (collaborationOwner || collaborationEnded(collaborationItem)) ? <CollaborationThread key={collaborationItem.id} item={collaborationItem} detail={collaborationDetail}
-            owner={{ name: collaborationOwner?.name ?? botName(currentCollaboration.owner), conversationId: collaborationOwner?.id ?? '' }} peer={botName(collaborationPeer)} bots={bot.bots} locate={currentCollaboration.locate}
-            onBack={() => { setCollaboration(undefined); if (page === 'todo') setPhoneList(true) }} onOwner={() => { if (collaborationOwner) showConversation(collaborationOwner.id) }} />
+          {currentCollaboration && collaborationItem && (collaborationPeer || collaborationItem.legacy_thread_id) ? <CollaborationThread key={collaborationItem.id} item={collaborationItem} detail={collaborationDetail}
+            owner={{ name: collaborationOwner?.name ?? botName(currentCollaboration.owner), conversationId: collaborationOwner?.id ?? '' }} peer={collaborationPeer ? botName(collaborationPeer) : undefined} bots={bot.bots} locate={currentCollaboration.locate}
+            backLabel={page === 'todo' ? '返回待办' : `返回${c.name}`}
+            onBack={() => {
+              setCollaboration(undefined)
+              if (currentCollaboration.summaryId) setLocate({ id: collaborationSummaryAnchor(currentCollaboration.summaryId), nonce: Date.now(), highlightEvent: true })
+              if (page === 'todo') setPhoneList(true)
+            }} onOwner={() => { if (collaborationOwner) showConversation(collaborationOwner.id) }} />
           : bot.enabled && (pendingConversation || !c.remote) ? <p className="bc-fine px-4 py-3">{botError ? '无法读取会话' : '正在读取会话…'}</p>
           : selectedHelper && !bot.enabled ? <BotThread key={selectedHelper.id} task={selectedHelper} name={c.name} supervisor={supervisor}
             onBack={() => setHelper('')} onTeam={showTeam} onResult={() => showResult(selectedHelper.id)} />
@@ -492,7 +499,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
               else showPage('chat')
             }}
             onProfile={profile} onTask={showHelper} onPlan={showPlan} onResult={showResult} onArchive={() => showPage('chat')}
-            onJump={showConversation} onCollaboration={showCollaboration} onAccess={showAccess} resendDraft={resendDraft?.id === c.id ? resendDraft : undefined}
+            onJump={showConversation} onCollaboration={(id, owner, summaryId) => showCollaboration(id, owner, { summaryId })} onAccess={showAccess} resendDraft={resendDraft?.id === c.id ? resendDraft : undefined}
             onResend={(id, text) => { showConversation(id); setResendDraft({ id, text, consume: () => setResendDraft(undefined) }) }}
             onLocate={(id) => setLocate({ id, nonce: Date.now() })} plans={plans} todos={todos} locate={locate} focusInput={startTask}
             onApprove={async (plan, via) => {

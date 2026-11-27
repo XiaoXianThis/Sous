@@ -273,11 +273,13 @@ export interface BotCollaboration {
   id: string
   participants: string[]
   topic: string
-  started_at: number
+  started_at?: number
   ended_at?: number
   read_only: boolean
   legacy_thread_id?: string
   stop_reason?: string
+  paused_reason?: 'hourly_quota'
+  resume_at?: number
 }
 export interface BotCollaborationMessage {
   id: string

@@ -65,7 +65,8 @@ try {
     const external: string[] = []
     const collaborationWrites: string[] = []
     const requested = new Set<string>()
-    let stage = 'lead', ended = false, queue = 41, seq = 20
+    let stage = 'lead', ended = false, paused = false, queue = 41, seq = 20
+    const resumeAt = now + 20 * 60_000
     let socket: WebSocketRoute | undefined
     const sockets = new Set<WebSocketRoute>()
     const signal = (type: string, payload: object) => {
@@ -83,8 +84,12 @@ try {
       requested.add(`${path}${url.search}`)
       const json = (body: object) => route.fulfill({ json: body })
       const collaboration = { id: 'collab', participants: ['a', 'b'], topic, started_at: start, read_only: ended,
-        ...(ended ? { ended_at: now, stop_reason: 'user_stopped' } : {}) }
+        ...(ended ? { ended_at: now, stop_reason: 'user_stopped' } : paused ? { paused_reason: 'hourly_quota', resume_at: resumeAt } : {}) }
       const historic = { id: 'legacy', participants: ['a', 'b'], topic: '旧会议', started_at: start - 1000, read_only: true, legacy_thread_id: 'old-meeting' }
+      const single = { ...historic, id: 'single', participants: ['a'], topic: '导航评审', legacy_thread_id: 'single-meeting', ended_at: start, stop_reason: 'legacy_meeting' }
+      const singleReadOnly = { ...historic, id: 'single-read-only', participants: ['a'], topic: single.topic, started_at: start - 86_400_000 }
+      const longLegacy = { ...historic, id: 'long-legacy', participants: ['a'], topic: topic.repeat(3) }
+      const unmatched = { ...historic, id: 'unmatched', participants: [], topic: '无匹配会议' }
       const ordinary = { id: original.id, conversation_id: 'chat-a', from: 'agent:helper', to: stage === 'user' ? 'user' : stage === 'lead' ? 'a' : 'sup',
         holder_layer: stage, deadline: stage === 'user' ? null : Date.now() + (stage === 'lead' ? 460_000 : 100_000), status: 'open', summary: original.body,
         created_at: original.created_at, updated_at: now, ...(stage === 'user' ? { user_message_id: 'user-ask' } : {}) }
@@ -97,13 +102,14 @@ try {
         id: 'todo-ask', kind: 'ask', source_id: ordinary.id, bot_id: 'sup', conversation_id: 'chat-sup', message_id: 'user-ask', title: ordinary.summary, created_at: now, action: { type: 'reply', object_id: 'user-ask' },
       }] : [] })
       if (path === 'quota-pools') return json({ pools: [pool], last_seq: seq })
-      if (path === 'bot/collaborations') return json({ items: [collaboration, historic] })
+      if (path === 'bot/collaborations') return json({ items: [collaboration, historic, single, singleReadOnly, longLegacy, unmatched] })
       if (path === 'bot/collaborations/queue') return json({ total: url.searchParams.get('bot_id') === 'a' ? queue : 0, pending: [] })
       if (path === 'bot/collaborations/collab') return json({ collaboration, messages, events: [] })
       if (path === 'bot/collaborations/legacy') return json({ collaboration: historic, messages: [], events: [] })
+      if (path === 'bot/collaborations/single') return json({ collaboration: single, messages: [], events: [] })
       if (path === 'bot/collaborations/collab/questions') return json({ items: [] })
       if (path === 'bot/questions') return json({ items: [ordinary] })
-      if (path === 'threads/old-meeting/messages') return json({ messages: [{ id: 'old-message', role: 'assistant', thread_id: 'old-meeting', content: '保留旧会议原文。', seq: 1, created_at: start - 500 }], last_seq: seq })
+      if (path === 'threads/old-meeting/messages' || path === 'threads/single-meeting/messages') return json({ messages: [{ id: 'old-message', role: 'assistant', thread_id: path.split('/')[1], content: '保留旧会议原文。', seq: 1, created_at: start - 500 }], last_seq: seq })
       const chat = /^conversations\/(chat-[^/]+)(?:\/(\w+))?$/.exec(path)
       if (chat) {
         const chosen = conversations.find((row) => row.id === chat[1])
@@ -146,6 +152,24 @@ try {
       await thread.getByRole('link', { name: '官网 会话' }).waitFor()
       assert.equal(await thread.locator('form').count(), 0)
       await save('thread')
+      paused = true
+      signal('bot.collaboration.changed', { collaboration_id: 'collab', bot_ids: ['a', 'b'], reason: 'hourly_quota' })
+      await thread.getByText(/本小时自动轮数已用完，已暂停 · \d{2}:\d{2} 后继续/).waitFor()
+      assert.equal(await thread.locator('.bc-collab-footer time').getAttribute('datetime'), new Date(resumeAt).toISOString())
+      assert.equal(await thread.locator('form, .bc-collab-footer a').count(), 0)
+      await save('paused-thread')
+      await thread.getByRole('button', { name: '返回官网' }).click()
+      await active.getByText('· 已暂停').waitFor()
+      assert.equal(await active.getByRole('img', { name: '进行中' }).count(), 0)
+      await save('paused-entry')
+      await active.click()
+      await thread.getByText(/本小时自动轮数已用完，已暂停/).waitFor()
+      paused = false
+      signal('bot.collaboration.changed', { collaboration_id: 'collab', bot_ids: ['a', 'b'], reason: 'resumed' })
+      await thread.getByRole('link', { name: '官网 会话' }).waitFor()
+      await thread.getByRole('link', { name: '官网 会话' }).click()
+      await active.getByRole('img', { name: '进行中' }).waitFor()
+      await active.click()
       ended = true
       signal('bot.collaboration.changed', { collaboration_id: 'collab', bot_ids: ['a', 'b'], reason: 'user_stopped' })
       await thread.getByText(/协作已结束 · 已叫停/).waitFor()
@@ -156,6 +180,38 @@ try {
       await thread.getByText('保留旧会议原文。').waitFor()
       assert.equal(await thread.locator('.bc-collab-footer time, form').count(), 0)
       await save('legacy')
+      await thread.getByRole('button', { name: '返回官网' }).click()
+      const singleMeeting = page.getByRole('button', { name: '↔ 旧会议：导航评审 · 已结束', exact: true })
+      const readOnlyMeeting = page.getByRole('button', { name: '↔ 旧会议：导航评审 · 只读', exact: true })
+      await readOnlyMeeting.waitFor()
+      const endedTip = await singleMeeting.getAttribute('data-tip'), readOnlyTip = await readOnlyMeeting.getAttribute('data-tip')
+      assert(endedTip?.includes(' – ') && readOnlyTip?.endsWith(' 起') && endedTip !== readOnlyTip)
+      const longMeeting = page.getByRole('button', { name: `↔ 旧会议：${topic.repeat(3)} · 只读`, exact: true })
+      assert(await longMeeting.evaluate((button) => {
+        const [title, suffix] = [...button.children] as HTMLElement[]
+        const a = title.getBoundingClientRect(), b = suffix.getBoundingClientRect(), box = button.getBoundingClientRect()
+        return title.scrollWidth > title.clientWidth && getComputedStyle(title).textOverflow === 'ellipsis' &&
+          b.top === a.top && b.right <= box.right && suffix.scrollWidth <= suffix.clientWidth && suffix.textContent?.endsWith('只读')
+      }), 'long legacy title ellipsizes on a single line without clipping its suffix')
+      if (screen.name === 'desktop') {
+        await singleMeeting.hover()
+        const tooltip = page.getByRole('tooltip').filter({ hasText: '导航评审' })
+        await tooltip.waitFor()
+        assert.equal(await tooltip.textContent(), endedTip)
+        await readOnlyMeeting.hover()
+        await tooltip.filter({ hasText: /起$/ }).waitFor()
+        assert.equal(await tooltip.textContent(), readOnlyTip)
+      }
+      await save('legacy-entry')
+      await singleMeeting.click()
+      await thread.locator('.bc-crumbs').getByText('旧会议：导航评审', { exact: true }).waitFor()
+      assert.equal(await thread.locator('.bc-crumbs').getByText('旧会议', { exact: true }).count(), 0)
+      await save('legacy-single')
+      await nav('消息').click()
+      await list.getByRole('button', { name: /设计系统/ }).click()
+      await page.getByRole('button', { name: '与 官网 的协作已结束 · 已结束' }).waitFor()
+      assert.equal(await singleMeeting.count(), 0)
+      assert.equal(await page.getByText('无匹配会议', { exact: false }).count(), 0)
       await nav('消息').click()
       await list.getByRole('button', { name: /主管/ }).click()
       const group = page.getByRole('button', { name: '官网 ↔ 设计系统 协作中 · 3 条往来' })
@@ -165,7 +221,13 @@ try {
       assert.equal(await page.getByText('第一版导航说明。').count(), 0)
       await save('summaries')
       await row.click()
-      await thread.getByRole('button', { name: '返回设计系统' }).waitFor()
+      await thread.getByRole('button', { name: '返回主管' }).click()
+      await row.and(page.locator(':focus')).waitFor()
+      assert(page.url().endsWith('#/conversation=chat-sup'))
+      await row.click()
+      await thread.locator('.bc-crumbs').getByRole('button', { name: '设计系统', exact: true }).click()
+      await page.getByRole('button', { name: '设计系统资料', exact: true }).waitFor()
+      assert(page.url().endsWith('#/conversation=chat-b'))
       await nav('待办').click()
       const todos = page.getByRole('complementary', { name: '待办' })
       await todos.getByText('在负责人 · 剩 8 分钟').waitFor()

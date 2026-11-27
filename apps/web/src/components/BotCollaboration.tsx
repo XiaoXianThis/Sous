@@ -8,15 +8,39 @@ import { BotBubble, BotThreadHeading, EventLine, clock } from './BotParts'
 import ChatView from './ChatView'
 import Markdown from './Markdown'
 
-export function CollaborationEntry({ item, peer, onOpen }: { item: BotCollaboration; peer: string; onOpen: () => void }) {
+const meetingDate = (at: number, year = false) => new Date(at).toLocaleDateString('zh-CN', { year: year ? 'numeric' : undefined, month: 'long', day: 'numeric' })
+const meetingTime = (at?: number) => at ? `${meetingDate(at, true)} ${clock(at)}` : ''
+
+function meetingTopic({ topic, started_at, ended_at }: BotCollaboration) {
+  const date = started_at || ended_at
+  return topic?.trim() || (date ? `未命名会议（${meetingDate(date)}）` : '未命名会议')
+}
+
+function meetingTip(item: BotCollaboration) {
+  const from = meetingTime(item.started_at), to = meetingTime(item.ended_at)
+  const range = from && to ? `${from} – ${to}` : from ? `${from} 起` : to
+  return [meetingTopic(item), range].filter(Boolean).join('\n')
+}
+
+export function CollaborationEntry({ item, peer, onOpen }: { item: BotCollaboration; peer?: string; onOpen: () => void }) {
   const ended = collaborationEnded(item)
+  const reason = collaborationStopReason(item.stop_reason)
+  if (!peer && item.legacy_thread_id) return <button type="button" className="bc-handoff bc-pill bc-collab-entry bc-collab-legacy-single" data-tip={meetingTip(item)} onClick={onOpen}>
+    <span className="bc-ell">↔ 旧会议：{meetingTopic(item)}</span><span className="shrink-0"> · {item.ended_at ? '已结束' : '只读'}</span>
+  </button>
   return <button type="button" className="bc-handoff bc-pill bc-collab-entry" onClick={onOpen}>
-    {ended ? `与 ${peer} 的协作已结束 · ${collaborationStopReason(item.stop_reason)}` : <>↔ 与 {peer} 协作：{item.topic}<span className="bc-collab-running" role="img" aria-label="进行中" /></>}
+    {ended ? `与 ${peer} 的协作已结束 · ${reason}` : <>↔ 与 {peer} 协作：{item.topic}{item.paused_reason
+      ? <span className="bc-fine"> · 已暂停</span> : <span className="bc-collab-running" role="img" aria-label="进行中" />}</>}
   </button>
 }
 
-export function CollaborationSummaries({ rows, name, onOpen }: { rows: ReturnType<typeof collaborationSummaryGroups>[number]; name: (id: string) => string; onOpen: (id: string, owner: string) => void }) {
-  const [expanded, setExpanded] = useState(false)
+export const collaborationSummaryAnchor = (id: string) => `collaboration-summary:${id}`
+
+export function CollaborationSummaries({ rows, name, returnedTo, onOpen }: {
+  rows: ReturnType<typeof collaborationSummaryGroups>[number]; name: (id: string) => string; returnedTo?: string
+  onOpen: (id: string, owner: string, summaryId: string) => void
+}) {
+  const [expanded, setExpanded] = useState(() => rows.some(({ id }) => returnedTo === collaborationSummaryAnchor(id)))
   const listId = useId()
   const first = rows[0]
   if (!first) return null
@@ -26,7 +50,7 @@ export function CollaborationSummaries({ rows, name, onOpen }: { rows: ReturnTyp
       {name(first.sender)} ↔ {name(first.recipient)} 协作中 · {rows.length} 条往来
     </button></EventLine>}
     <div id={listId} hidden={collapsible && !expanded} className="bc-collab-summaries">
-      {rows.map((row) => <EventLine key={row.id}><button type="button" className="bc-collab-event" onClick={() => onOpen(row.collaboration_id, row.sender)}>
+      {rows.map((row) => <EventLine key={row.id}><button type="button" className="bc-collab-event bc-location-event" data-locate={collaborationSummaryAnchor(row.id)} onClick={() => onOpen(row.collaboration_id, row.sender, row.id)}>
         {name(row.sender)} → {name(row.recipient)}：{row.summary}
       </button></EventLine>)}
     </div>
@@ -51,15 +75,17 @@ export function CollaborationFooter({ item, owner, onOwner }: { item: BotCollabo
   const at = item.ended_at
   return <p className="bc-fine bc-collab-footer">{collaborationEnded(item) ? <>
     协作已结束 · {collaborationStopReason(item.stop_reason)}{at != null && <> · <time dateTime={new Date(at).toISOString()}>{new Date(at).toLocaleDateString('zh-CN')} {clock(at)}</time></>}
-  </> : <>bot 之间的协作，你可以在 <a href={routeHash({ view: 'conversation', id: owner.conversationId })} onClick={(event) => {
+  </> : item.paused_reason ? <>
+    本小时自动轮数已用完，已暂停{item.resume_at != null && <> · <time dateTime={new Date(item.resume_at).toISOString()}>{clock(item.resume_at)}</time> 后继续</>}
+  </> : !owner.conversationId ? 'bot 之间的协作' : <>bot 之间的协作，你可以在 <a href={routeHash({ view: 'conversation', id: owner.conversationId })} onClick={(event) => {
     if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return
     event.preventDefault(); onOwner()
   }}>{owner.name} 会话</a>里叫停</>}</p>
 }
 
-export function CollaborationThread({ item, detail, owner, peer, bots, locate, onBack, onOwner }: {
-  item: BotCollaboration; detail?: BotCollaborationDetail; owner: Owner; peer: string; bots: Record<string, Bot>
-  locate?: { id: string; nonce: number }; onBack: () => void; onOwner: () => void
+export function CollaborationThread({ item, detail, owner, peer, bots, locate, backLabel, onBack, onOwner }: {
+  item: BotCollaboration; detail?: BotCollaborationDetail; owner: Owner; peer?: string; bots: Record<string, Bot>
+  locate?: { id: string; nonce: number }; backLabel?: string; onBack: () => void; onOwner: () => void
 }) {
   const legacyId = item.legacy_thread_id
   const [history, setHistory] = useState<Message[]>([])
@@ -85,11 +111,12 @@ export function CollaborationThread({ item, detail, owner, peer, bots, locate, o
       setMore(older.length >= 50); setHistory((previous) => [...older, ...previous])
     }, () => setError(true)).finally(() => setLoading(false))
   }}>加载更早的消息</button></EventLine>
-  return <ChatView threadId={`collaboration:${item.id}`} title={`与 ${peer} 协作`} avatar={null} label="协作线程" placeholder="" disabled
+  const title = peer ? `与 ${peer} 协作` : `旧会议：${meetingTopic(item)}`
+  return <ChatView threadId={`collaboration:${item.id}`} title={title} avatar={null} label="协作线程" placeholder="" disabled
     empty={<p className="bc-fine">{error ? '无法读取消息' : !legacyId && !detail ? '正在读取消息…' : '暂无消息'}</p>}
     readOnlyFooter={<CollaborationFooter item={item} owner={owner} onOwner={onOwner} />}
-    bot={{ authoritative: true, header: <BotThreadHeading name={owner.name} title={`与 ${peer} 协作`} separator="›" onBack={onBack}
-      status={legacyId && <span className="bc-fine shrink-0">旧会议</span>} />,
+    bot={{ authoritative: true, header: <BotThreadHeading name={owner.name} title={title} separator="›" onBack={onBack} backLabel={backLabel} onCrumb={owner.conversationId ? onOwner : null}
+      status={legacyId && peer && <span className="bc-fine shrink-0">旧会议</span>} />,
       recipient: null, mention: null, messages, threadIds: [], earlier, locate,
       extra: error && messages.length > 0 ? <EventLine>无法读取消息</EventLine> : undefined,
       content: (entry) => {

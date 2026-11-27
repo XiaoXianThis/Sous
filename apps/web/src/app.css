@@ -743,6 +743,8 @@ body[data-resizing] iframe { pointer-events: none; }
 .bc-handoff:hover { color: var(--text); }
 .bc-handoff + * { margin-top: 8px; }
 .bc-collab-entry { height: auto; min-height: 24px; padding-block: 4px; white-space: normal; overflow-wrap: anywhere; }
+.bc-collab-legacy-single { display: flex; white-space: nowrap; }
+.bc-collab-legacy-single .bc-ell { min-width: 0; }
 .bc-collab-running { display: inline-block; width: 6px; height: 6px; margin-inline-start: 4px; border-radius: var(--r-pill); background: var(--muted); }
 .bc-collab-event { min-width: 0; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
 button.bc-collab-event:hover { color: var(--text); }

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '../lib/api'
 import type { BotCollaboration, BotCollaborationDetail, BotCollaborationMessage, BotCollaborationQuestion } from '../lib/bot-api'
 import { collaborationQuestionTime, collaborationStopReason, collaborationSummaryGroups } from '../lib/bot-collaboration'
-import { CollaborationBubble, CollaborationQueueRows, CollaborationQuestionTimer, CollaborationSummaries, CollaborationThread } from './BotCollaboration'
+import { CollaborationBubble, CollaborationEntry, CollaborationQueueRows, CollaborationQuestionTimer, CollaborationSummaries, CollaborationThread } from './BotCollaboration'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let el: HTMLDivElement
@@ -53,8 +53,62 @@ it('groups only adjacent exchanges, then expands to navigable summary rows', asy
   expect(list.hidden).toBe(false)
   expect([...list.querySelectorAll('button')].map((b) => b.textContent)).toEqual(rows.map((r) => `官网 → 设计系统：${r.summary}`))
   act(() => list.querySelector('button')!.click())
-  expect(open).toHaveBeenCalledWith('c', 'a')
+  expect(open).toHaveBeenCalledWith('c', 'a', 'm-0')
   expect(el.textContent).not.toContain(message.body)
+})
+
+const meetingStart = new Date(2026, 0, 8, 9, 30).getTime()
+const meetingEnd = new Date(2026, 0, 9, 10, 45).getTime()
+const singleMeeting = { ...item, participants: ['a'], started_at: meetingStart, legacy_thread_id: 'old', read_only: true }
+
+it('keeps both legacy titles and shows the ended and read-only suffixes', async () => {
+  await render(<><CollaborationEntry item={{ ...singleMeeting, ended_at: meetingEnd }} onOpen={vi.fn()} />
+    <CollaborationEntry item={singleMeeting} onOpen={vi.fn()} /></>)
+  expect([...el.querySelectorAll('button')].map((node) => node.textContent)).toEqual(['↔ 旧会议：导航 · 已结束', '↔ 旧会议：导航 · 只读'])
+})
+
+it.each([
+  [meetingStart, meetingEnd, '未命名会议（1月8日）'], [undefined, meetingEnd, '未命名会议（1月9日）'], [undefined, undefined, '未命名会议'],
+])('uses the available date for an untitled legacy meeting (%s, %s)', async (started_at, ended_at, title) => {
+  await render(<CollaborationEntry item={{ ...singleMeeting, topic: ' ', started_at, ended_at }} onOpen={vi.fn()} />)
+  expect(el.querySelector('.bc-ell')?.textContent).toBe(`↔ 旧会议：${title}`)
+})
+
+it('distinguishes same-title legacy meetings by their full tooltip time ranges', async () => {
+  await render(<><CollaborationEntry item={{ ...singleMeeting, ended_at: meetingEnd }} onOpen={vi.fn()} />
+    <CollaborationEntry item={{ ...singleMeeting, started_at: meetingEnd }} onOpen={vi.fn()} /></>)
+  expect([...el.querySelectorAll('button')].map((node) => node.getAttribute('data-tip'))).toEqual([
+    '导航\n2026年1月8日 09:30 – 2026年1月9日 10:45', '导航\n2026年1月9日 10:45 起',
+  ])
+})
+
+it.each([undefined, now + 60_000])('shows an hourly pause without marking the thread ended (%s)', async (resume_at) => {
+  const paused: BotCollaboration = { ...item, paused_reason: 'hourly_quota', resume_at }
+  await render(<><CollaborationEntry item={paused} peer="设计系统" onOpen={vi.fn()} />
+    <CollaborationThread item={paused} owner={owner} detail={detail} peer="设计系统" bots={{}} onBack={vi.fn()} onOwner={vi.fn()} /></>)
+  expect(el.querySelector('.bc-collab-entry')?.textContent).toContain('· 已暂停')
+  expect(el.querySelector('.bc-collab-running, form')).toBeNull()
+  const footer = el.querySelector('.bc-collab-footer')!
+  expect(footer.textContent).toMatch(resume_at ? /^本小时自动轮数已用完，已暂停 · \d{2}:\d{2} 后继续$/ : /^本小时自动轮数已用完，已暂停$/)
+  expect(footer.querySelector('time')?.dateTime).toBe(resume_at ? new Date(resume_at).toISOString() : undefined)
+})
+
+it('uses separate targets for the supervisor back arrow and the sender breadcrumb', async () => {
+  const back = vi.fn(), home = vi.fn()
+  await render(<CollaborationThread item={item} owner={owner} detail={detail} peer="设计系统" bots={{}} backLabel="返回主管" onBack={back} onOwner={home} />)
+  act(() => el.querySelector<HTMLButtonElement>('[data-back]')!.click())
+  expect(back).toHaveBeenCalledOnce()
+  expect(home).not.toHaveBeenCalled()
+  act(() => el.querySelector<HTMLButtonElement>('.bc-crumbs button')!.click())
+  expect(back).toHaveBeenCalledOnce()
+  expect(home).toHaveBeenCalledOnce()
+})
+
+it('renders an unavailable sender as non-interactive breadcrumb text', async () => {
+  await render(<CollaborationThread item={item} owner={{ ...owner, conversationId: '' }} detail={detail} peer="设计系统" bots={{}} backLabel="返回主管" onBack={vi.fn()} onOwner={vi.fn()} />)
+  expect(el.querySelector('.bc-crumbs')?.textContent).toContain('官网')
+  expect(el.querySelector('.bc-crumbs :is(button,a), .bc-collab-footer a')).toBeNull()
+  expect(el.querySelector('[data-back]')?.getAttribute('aria-label')).toBe('返回主管')
 })
 
 const question: BotCollaborationQuestion = { id: 'm', conversation_id: 'lead-a', from: 'a', to: 'b', holder_layer: 'lead', status: 'open', updated_at: now, created_at: now, deadline: now + 120_000 }

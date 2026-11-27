@@ -23,8 +23,8 @@ import AutoProjectStatus from './AutoProjectStatus'
 import { helperLabel, type TeamTask } from '../lib/bot-scene'
 import { Appear, BotAvatar, BotMessage, BotMessageRow, BotPlanCard, BotThreadHeading, EventLine, HelperAvatar, HelperStatus, IconButton, isLegacyBotRow, ResultFileCount, Ring } from './BotParts'
 import ChatView, { type RecipientRow, type TimelineEvent } from './ChatView'
-import { CollaborationEntry, CollaborationSummaries } from './BotCollaboration'
-import { collaborationQuestionLevel, collaborationSummaryGroups, compareCollaborationPosition } from '../lib/bot-collaboration'
+import { CollaborationEntry, CollaborationSummaries, collaborationSummaryAnchor } from './BotCollaboration'
+import { collaborationPeerId, collaborationQuestionLevel, collaborationSummaryGroups, compareCollaborationPosition, isCurrentLead } from '../lib/bot-collaboration'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import MeetingView from './MeetingView'
@@ -36,7 +36,7 @@ interface Props {
   tasks: TeamTask[]
   onJump?: (conversation: string, message: string) => void
   onAccess?: (id: string) => void
-  onCollaboration?: (id: string, owner: string) => void
+  onCollaboration?: (id: string, owner: string, summaryId?: string) => void
   onResend?: (id: string, text: string) => void
   resendDraft?: { text: string; consume: () => void }
   limit?: number
@@ -132,6 +132,7 @@ export default function ChatPanel(props: Props) {
     id: agentTarget.id, state: '', task_id: '', delivery_modes: [],
   }))
   const retry = useRef(new Map<string, string>())
+  const summaryTarget = !!locate?.id.startsWith(collaborationSummaryAnchor(''))
   const targetFound = !!locate && stored.some((m) => m.id === locate.id)
   const lastJump = useRef<number | undefined>(undefined)
   const tailVisible = useRef(false)
@@ -148,17 +149,17 @@ export default function ChatPanel(props: Props) {
     const unwatch = botSession.watch(remoteId)
     let active = true
     // A jump loads its own page; a latest-page response must not replace it.
-    void Promise.all([botSession.detail(remoteId), locate ? undefined : botSession.page(remoteId, 'latest')]).catch((e: Error) => { if (active) setError(e.message) })
+    void Promise.all([botSession.detail(remoteId), locate && (!summaryTarget || page) ? undefined : botSession.page(remoteId, 'latest')]).catch((e: Error) => { if (active) setError(e.message) })
     return () => { active = false; unwatch() }
   }, [remoteId])
   useEffect(() => {
-    if (!remoteId || !locate || lastJump.current === locate.nonce) return
+    if (!remoteId || !locate || summaryTarget || lastJump.current === locate.nonce) return
     lastJump.current = locate.nonce
     if (targetFound) return
     let active = true
     void botSession.page(remoteId, 'around', locate.id).catch((e: Error) => { if (active) setError(e.message) })
     return () => { active = false }
-  }, [remoteId, locate, targetFound])
+  }, [remoteId, locate, summaryTarget, targetFound])
   useEffect(() => {
     if (resultsBot) void botSession.teamWithResults(resultsBot).catch(() => {})
   }, [resultsBot])
@@ -378,18 +379,19 @@ export default function ChatPanel(props: Props) {
       const separatorRows = [...stored.map((m) => ({ at: m.created_at, seq: m.seq })), ...timelineEvents]
       for (const rows of collaborationSummaryGroups(details, separatorRows)) {
         const { id, at, seq } = rows[0]
-        const content = rows.length >= 3 ? <CollaborationSummaries rows={rows} name={botName} onOpen={openCollaboration} /> : undefined
+        const content = rows.length >= 3 ? <CollaborationSummaries rows={rows} name={botName} returnedTo={locate?.id} onOpen={openCollaboration} /> : undefined
         if (content) timelineEvents.push({ id: `summary:${id}`, at, seq, content })
         else for (const row of rows) timelineEvents.push({ id: `summary:${row.id}`, at: row.at, seq: row.seq,
-          content: <CollaborationSummaries rows={[row]} name={botName} onOpen={openCollaboration} /> })
+          content: <CollaborationSummaries rows={[row]} name={botName} returnedTo={locate?.id} onOpen={openCollaboration} /> })
       }
     } else if (remote.kind === 'main') {
       for (const listItem of bots.collaborations) {
         const item = bots.collaborationDetails[listItem.id]?.collaboration ?? listItem
-        const other = item.participants.find((id) => id !== remote.bot_id)
-        if (!other || !item.participants.includes(remote.bot_id)) continue
-        timelineEvents.push({ id: `start:${item.id}`, seq: 0, at: item.started_at,
-          content: <CollaborationEntry item={item} peer={botName(other)} onOpen={() => openCollaboration(item.id, remote.bot_id)} /> })
+        if (!item.participants.includes(remote.bot_id)) continue
+        const other = collaborationPeerId(item, remote.bot_id, bots.bots)
+        if (item.legacy_thread_id ? !isCurrentLead(remote.bot_id, bots.bots) : !other) continue
+        timelineEvents.push({ id: `start:${item.id}`, seq: 0, at: item.started_at || item.ended_at || 0,
+          content: <CollaborationEntry item={item} peer={other ? botName(other) : undefined} onOpen={() => openCollaboration(item.id, remote.bot_id)} /> })
       }
     }
   }

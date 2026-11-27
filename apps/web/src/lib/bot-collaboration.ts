@@ -1,6 +1,14 @@
-import type { BotCollaboration, BotCollaborationDetail, BotCollaborationMessage, BotCollaborationQuestion, BotQuestionLayer } from './bot-api'
+import type { Bot, BotCollaboration, BotCollaborationDetail, BotCollaborationMessage, BotCollaborationQuestion, BotQuestionLayer } from './bot-api'
 
 export const collaborationEnded = (item: BotCollaboration) => item.read_only || item.ended_at != null || !!item.legacy_thread_id
+
+export function collaborationPeerId(item: BotCollaboration, owner: string, bots: Record<string, Bot>) {
+  return item.participants.find((id) => id !== owner && (!item.legacy_thread_id || isCurrentLead(id, bots)))
+}
+
+export function isCurrentLead(id: string, bots: Record<string, Bot>) {
+  return bots[id]?.kind === 'lead' && !bots[id].archived_at
+}
 
 export function collaborationStopReason(reason?: string) {
   switch (reason) {
