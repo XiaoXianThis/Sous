@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,6 +37,7 @@ func TestDesktopAgentAskAndStopE2E(t *testing.T) {
 	t.Run("unproven fence retains the lease", func(t *testing.T) { runDesktopAgentAsk(t, "unproven-fence") })
 	t.Run("loss before ready has no durable baseline", func(t *testing.T) { runDesktopAgentAsk(t, "pre-ready-loss") })
 	t.Run("detached checkout blocks before launch", func(t *testing.T) { runDesktopAgentAsk(t, "detached") })
+	t.Run("detached after pin blocks before launch", func(t *testing.T) { runDesktopAgentAsk(t, "detached-cached") })
 }
 
 func TestDesktopAgentModelProtocolMismatchE2E(t *testing.T) {
@@ -131,6 +133,36 @@ func botAgentProjectDir(t *testing.T) string {
 	return project
 }
 
+// The wrapper detaches this disposable checkout at the end of the HEAD-file
+// discovery call, after Git has already returned a valid attached copy pin.
+// Without the admission recheck the Hub seals and invokes the runner.
+func detachAfterAgentPin(t *testing.T, project string) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'" }
+	dir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+git=` + quote(git) + `
+if [ "$PWD" = ` + quote(project) + ` ]; then
+  case " $* " in
+    *' --git-path HEAD '*)
+      "$git" "$@"
+      "$git" switch -q --detach HEAD
+      exit 0 ;;
+  esac
+fi
+exec "$git" "$@"
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func runDesktopAgentAsk(t *testing.T, mode string) {
 	t.Helper()
 	t.Setenv("SOUS_BOT_AGENTS", "1")
@@ -164,16 +196,20 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		lead = &botAgentTwoPoolLead{botWorkScript: script}
 	}
 	project := botAgentGitFixture(t)
-	if mode == "detached" {
+	switch mode {
+	case "detached":
 		botWorkGit(t, project, "switch", "--detach", "HEAD")
+	case "detached-cached":
+		detachAfterAgentPin(t, project)
 	}
+	detached := mode == "detached" || mode == "detached-cached"
 	quotaControl := mode == "quota-continue" || mode == "quota-fail"
 	timeout := 12 * time.Second
 	if quotaControl || mode == "quota" {
 		timeout = 25 * time.Second
 	}
 	f := newBotE2EHubWithTimeout(t, timeout, lead, func(home string) *autowork.Config {
-		if mode != "answer" && mode != "stop" && mode != "detached" {
+		if mode != "answer" && mode != "stop" && !detached {
 			if err := os.WriteFile(filepath.Join(home, mode+"-fixture"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +284,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			}
 		}
 	}
-	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" || mode == "verify-exit1" {
+	if detached || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" || mode == "verify-exit1" {
 		var todos struct{ Todos []store.BotTodo }
 		wait("blocked work todo", func() bool {
 			f.call("GET", "/api/v1/todos?kind=blocked_work", "", 200, &todos)
@@ -313,9 +349,12 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 					t.Errorf("missing diagnostic %s", line)
 				}
 			}
-		} else if mode == "detached" {
-			if todo.ReasonCode != "detached_head" || copies != 0 {
-				t.Fatalf("detached HEAD must block before reserving a copy: %+v, copies=%d", todo, copies)
+		} else if detached {
+			var intents int
+			err := f.Store.DB().QueryRowContext(f.ctx, `SELECT COUNT(*) FROM events WHERE type IN (?, ?, ?, ?, ?)`,
+				event.BotAgentCopyPut, event.BotAgentLeaseAcquired, event.BotAgentSessionPut, event.BotAgentInterruptPut, event.BotAgentPromptBegun).Scan(&intents)
+			if todo.ReasonCode != "detached_head" || copies != 0 || intents != 0 || err != nil {
+				t.Fatalf("detached HEAD must block before launch: %+v, copies=%d intents=%d (%v)", todo, copies, intents, err)
 			}
 		} else {
 			if todo.ReasonCode != "recovery_evidence_incomplete" || copies != 1 {

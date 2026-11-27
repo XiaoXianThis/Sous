@@ -47,7 +47,7 @@ type legacyOccupant struct {
 // ready reads both startup recoveries and ordinary work from the durable
 // queue, preserving the first interruption seq on repeated failure. Healthy,
 // intentionally stopped, and quota-paused sessions are not interruptions.
-// The writer-side hooks do not run process or file I/O. ready and
+// The writer-side hooks do not start runtimes or mutate files. ready and
 // legacyConflict check both directions of physical copy exclusion, including
 // aliases and parked non-Git writers. ready must not filter on machine/bot
 // slot counts; a summary probe also omits transient P2 occupancy so queued

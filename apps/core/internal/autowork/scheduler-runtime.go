@@ -14,7 +14,8 @@ import (
 // Install only after attesting the runner protocol. Ready must check the exact
 // helper/version/source capability profile, current authority and physical copy
 // eligibility; a Guest assertion does not qualify a candidate. Writer hooks
-// must not send frames, start processes, or open another writer.
+// must not send frames, start runtimes, mutate files, or open another writer.
+// A host metadata check must be read-only and bounded.
 type AgentRuntime struct {
 	FenceStartup   func(context.Context) error
 	ActiveLeases   func(*store.Writer) ([]store.ResourceLease, error)

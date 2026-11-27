@@ -24,9 +24,10 @@ type agentQueuedWork struct {
 }
 
 type agentPreparedLaunch struct {
-	work  agentQueuedWork
-	plan  agentLaunchPlan
-	model DesktopAgentModel
+	work     agentQueuedWork
+	plan     agentLaunchPlan
+	model    DesktopAgentModel
+	headFile string // trusted preflight location; empty for plain directories
 }
 
 // The scheduler owns capacity and admission. Hub prepares only host-observed
@@ -121,6 +122,12 @@ func (q *agentLaunchQueue) loadPrepared(ctx context.Context, taskID string) (out
 	}
 	if err != nil {
 		return out, err
+	}
+	if pin.TargetRef != "" {
+		out.headFile, err = nativeAgentHeadFile(ctx, pin.Source)
+		if err != nil {
+			return out, err
+		}
 	}
 	var input autowork.ReviewInput
 	if j.reviewTask != "" {
@@ -322,6 +329,22 @@ func (q *agentLaunchQueue) readyInitial(ctx context.Context, w *store.Writer, le
 		}
 		if conflict {
 			continue
+		}
+		// The cached pin may have been waiting for a slot. Re-observe HEAD
+		// in the admission writer before a lease or start intent can exist.
+		if p.headFile != "" {
+			if err := nativeAgentCheckHead(ctx, p.plan.Copy.Source, p.headFile); err != nil {
+				if errors.Is(err, localrun.ErrAgentDetachedHead) {
+					if err := q.service.BlockUnlaunchedAgentWork(ctx, w, p.work.id, "detached_head"); err != nil {
+						return nil, err
+					}
+				}
+				// A blocked or uncertain observation invalidates this cached pin.
+				q.mu.Lock()
+				delete(q.prepared, p.work.id)
+				q.mu.Unlock()
+				continue
+			}
 		}
 		out = append(out, autowork.AgentReady{EnqueueSeq: p.work.enqueueSeq, BotLimit: desktopAgentBotLimit,
 			Lease: store.ResourceLease{Kind: store.WorkExecution, TaskID: p.work.id, BotID: p.work.bot, ProjectID: p.work.project,
