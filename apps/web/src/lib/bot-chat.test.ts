@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { botTodos, conversations, inThread, TODO_GROUPS, todosOf } from './bot-chat'
+import { botTodos, conversations, inThread, retryInstallLabel, TODO_GROUPS, todosOf } from './bot-chat'
 import type { BotTodo } from './bot-api'
 import type { HelperTask } from './helper-tasks'
 import type { Plan } from './topics-plans'
@@ -41,6 +41,17 @@ describe('Bot blocked work todos', () => {
     expect(botTodos([{ ...base, reason_code: 'agent_verification_command_missing' }, { ...base, reason_code: 'agent_verification_failed' }], [])).toMatchObject([
       { title: '隔离环境里没有验收命令，现场已保留' },
       { title: '验收命令没通过，现场已保留' },
+    ])
+  })
+
+  it('uses the inline retry only when both its action and detail are present', () => {
+    const todo: BotTodo = { ...base, reason_code: 'proxy_fake_ip', title: '本机代理拦住了助手安装', detail: '代理正以 fake-IP 模式解析 registry.npmjs.org。',
+      action: { type: 'open_helper_settings', object_id: 'codex', kind: 'retry_install', label: '重试' } }
+    expect(retryInstallLabel(todo)).toBe('重试')
+    expect(retryInstallLabel({ ...todo, detail: undefined })).toBeUndefined()
+    expect(retryInstallLabel({ ...todo, action: base.action })).toBeUndefined()
+    expect(botTodos([todo, { ...todo, action: base.action }], [])).toMatchObject([
+      { title: todo.title, tip: undefined }, { title: todo.title, tip: '需要处理（proxy_fake_ip）' },
     ])
   })
 

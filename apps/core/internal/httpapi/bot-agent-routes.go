@@ -29,6 +29,11 @@ func (s *Server) browserBotAgents(ctx context.Context) bool {
 	return !tunnel && s.botAgentsOn()
 }
 
+func (s *Server) browserHelperInstalls(ctx context.Context) bool {
+	_, tunnel := auth.TunnelOf(ctx)
+	return !tunnel && s.cfg.LocalWorkspace && s.cfg.LocalDesktopAuth
+}
+
 type botQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)

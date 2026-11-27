@@ -72,6 +72,9 @@ const (
 // BlockedWorkText is the task-facing explanation of a machine block reason.
 // Unknown codes do not belong in task cards or prompts.
 func BlockedWorkText(reason string) string {
+	if reason == guestwork.FailureProxyFakeIP {
+		return guestwork.ProxyFakeIPTitle
+	}
 	if text := blockedWorkText(reason); text != "" {
 		return text
 	}

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import selectors
 import shutil
 import signal
@@ -17,6 +18,24 @@ import time
 
 SIZE_RECORD = ".sous-binary-size"
 MAX_PROBE_OUTPUT = 1024 * 1024
+MAX_PROBE_STDERR = 8192
+
+
+# Only a bounded, cleaned diagnostic leaves the guest. The probe has no
+# user's environment, but adapters can still print credential-shaped text.
+def probe_detail(data):
+    text = data.decode("utf-8", "replace")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = "".join(c for c in text if c.isprintable() or c in "\n\t")
+    text = re.sub(r"(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)", "***", text)
+    text = re.sub(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s]*@", r"\1***@", text)
+    text = re.sub(r"(?i)(\b(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=-]+", r"\1***", text)
+    text = re.sub(r"(?i)([\w-]*(?:secret|token|password|passwd|api[_-]?key|private[_-]?key|authorization|credential|cookie)[\w-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|[^\s,;&]+)", r"\1***", text)
+    text = re.sub(r"(?i)\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|xox[baprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,})", "***", text)
+    # Typical host homes (including macOS temp paths), workspace paths,
+    # absolute Windows paths and Guest install/probe paths.
+    text = re.sub(r"(?i)(?:file://)?(?:/[\w.-]+/|[A-Z]:[\\/]|\\\\)[^\r\n\"'<>),;]*", "<路径>", text)
+    return " ".join(text.split()).encode("utf-8")[:1024].decode("utf-8", "ignore")
 
 
 def binary_size(directory, entry):
@@ -122,6 +141,10 @@ def run_npm(stage, scratch, packages):
                 stop_group(proc)
 
 
+class ProbeError(ValueError):
+    pass
+
+
 def probe(stage, scratch, cfg):
     home, tools = scratch / "probe-home", scratch / "probe-bin"
     home.mkdir(mode=0o700)
@@ -148,34 +171,70 @@ def probe(stage, scratch, cfg):
     request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "sous-install-probe", "version": "1"}}}
     argv = [str(stage / cfg["Check"])] + (cfg["Args"] or [])
     with subprocess.Popen(argv, cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True, **identity) as proc:
+                          stderr=subprocess.PIPE, start_new_session=True, bufsize=0, **identity) as proc:
+        captured = bytearray()
+        stderr = proc.stderr.fileno()
+        os.set_blocking(stderr, False)
+
+        def save(data):
+            captured.extend(data[:max(0, MAX_PROBE_STDERR + 1 - len(captured))])
+
         try:
-            proc.stdin.write(json.dumps(request).encode() + b"\n")
-            proc.stdin.flush()
-            deadline = time.monotonic() + cfg["Timeout"]
-            with selectors.DefaultSelector() as reads:
-                reads.register(proc.stdout, selectors.EVENT_READ)
-                total, pending = 0, b""
-                while (remaining := deadline - time.monotonic()) > 0 and reads.select(remaining):
-                    part = os.read(proc.stdout.fileno(), 8192)
-                    total += len(part)
-                    if not part or total > MAX_PROBE_OUTPUT:
-                        raise ValueError("ACP initialize 未返回有效响应")
-                    pending += part
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        response = json.loads(line.decode("utf-8"))
-                        if not isinstance(response, dict) or response.get("jsonrpc") != "2.0":
-                            raise ValueError("ACP initialize 响应无效")
-                        if "id" not in response and "method" in response:
-                            continue
-                        result = response.get("result")
-                        if type(response.get("id")) is int and response["id"] == 1 and "error" not in response and isinstance(result, dict) and type(result.get("protocolVersion")) is int and result["protocolVersion"] == 1:
-                            return
-                        raise ValueError("ACP initialize 响应无效")
-            raise ValueError("ACP initialize 探测超时")
-        finally:
-            stop_group(proc)
+            try:
+                probe_exchange(proc, cfg["Timeout"], request, save)
+            finally:
+                stop_group(proc)
+        except (OSError, ValueError) as error:
+            # stdout can reach EOF before select reports the final stderr.
+            try:
+                while len(captured) <= MAX_PROBE_STDERR:
+                    part = os.read(stderr, 8192)
+                    if not part:
+                        break
+                    save(part)
+            except BlockingIOError:
+                pass
+            data = bytes(captured)
+            if len(data) > MAX_PROBE_STDERR:
+                data = data[:MAX_PROBE_STDERR].rpartition(b"\n")[0] or data[:MAX_PROBE_STDERR]
+            detail = probe_detail(data)
+            reason = f"（{error}）" if isinstance(error, ProbeError) else ""
+            raise ValueError("ACP initialize 探测失败" + reason + (f"：{detail}" if detail else "")) from error
+
+
+def probe_exchange(proc, timeout, request, save):
+    proc.stdin.write(json.dumps(request).encode() + b"\n")
+    proc.stdin.flush()
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as reads:
+        reads.register(proc.stdout, selectors.EVENT_READ)
+        reads.register(proc.stderr, selectors.EVENT_READ)
+        total, pending = 0, b""
+        while (remaining := deadline - time.monotonic()) > 0 and (events := reads.select(remaining)):
+            for key, _ in events:
+                part = os.read(key.fd, 8192)
+                if key.fileobj is proc.stderr:
+                    if part:
+                        save(part)
+                    else:
+                        reads.unregister(key.fileobj)
+                    continue
+                total += len(part)
+                if not part or total > MAX_PROBE_OUTPUT:
+                    raise ProbeError("未返回有效响应")
+                pending += part
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    response = json.loads(line.decode("utf-8"))
+                    if not isinstance(response, dict) or response.get("jsonrpc") != "2.0":
+                        raise ProbeError("响应无效")
+                    if "id" not in response and "method" in response:
+                        continue
+                    result = response.get("result")
+                    if type(response.get("id")) is int and response["id"] == 1 and "error" not in response and isinstance(result, dict) and type(result.get("protocolVersion")) is int and result["protocolVersion"] == 1:
+                        return
+                    raise ProbeError("响应无效")
+    raise ProbeError("探测超时")
 
 
 def exchange(stage, final):

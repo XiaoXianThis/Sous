@@ -1,8 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { api } from '../lib/api'
 import { go, followHash, loadInbox, loadOverview, loadThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
-import { botConversation, botTodos, conversations, isSupervisor, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
-import { botApi, type BotConversation, type BotMachine, type BotQuotaPool } from '../lib/bot-api'
+import { botConversation, botTodos, conversations, isSupervisor, retryInstallLabel, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
+import { botApi, type BotConversation, type BotMachine, type BotQuotaPool, type BotTodo } from '../lib/bot-api'
 import { QuotaTable } from './BotWorkParts'
 import { highestTaskCategory, statusCategory } from '../lib/bot-work-view'
 import { botSession, useBotSession } from '../lib/bot-session'
@@ -103,6 +103,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const [taskClosed, setTaskClosed] = useState('')
   const [botError, setBotError] = useState('')
   const [todoLoading, setTodoLoading] = useState(false)
+  const [installRetries, setInstallRetries] = useState<Record<string, { pending: boolean; failedRevision?: number }>>({})
   const [searchResult, setSearchResult] = useState<{ query: string; rows: BotConversation[] }>()
   const route = state.route
   const page: Page = route.view === 'system' ? 'scene' : route.view === 'inbox' ? 'todo' : 'chat'
@@ -261,6 +262,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     const navigation = ++todoNavigation.current
     const remoteTodo = item.remote
     if (remoteTodo?.kind === 'blocked_work') {
+      if (remoteTodo.action?.type === 'open_helper_settings') { openSettings('model:helpers'); return }
       if (remoteTodo.action?.type !== 'open_task') { showPage('chat'); return }
       if (remoteTodo.conversation_id && remoteTodo.message_id) {
         showConversation(remoteTodo.conversation_id, remoteTodo.message_id, true)
@@ -293,6 +295,18 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     }
     setMobileTeam(false); setPhoneList(false); setHelper(id); setStartTask(0); setLocate(undefined)
     void loadHelper(id)
+  }
+  async function retryInstall(todo: BotTodo) {
+    if (!todo.revision || installRetries[todo.id]?.pending) return
+    const revision = todo.revision
+    setInstallRetries((current) => ({ ...current, [todo.id]: { pending: true } }))
+    let failedRevision: number | undefined
+    try { await botApi.retryInstall(todo.source_id, revision) }
+    catch {
+      failedRevision = revision
+      void botSession.todos(false, true).catch(() => {})
+    }
+    finally { setInstallRetries((current) => ({ ...current, [todo.id]: { pending: false, failedRevision } })) }
   }
   const close = () => setModal(null)
   const profile = () => {
@@ -405,11 +419,22 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
                 {items.map((item) => {
                   const remote = item.remote
                   const candidate = remote?.merge_todo
-                  const button = <button type="button" className="bc-row" key={item.id} data-bot-row={candidate ? undefined : item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
+                  const retry = retryInstallLabel(remote)
+                  const install = installRetries[item.id]
+                  const error = install?.failedRevision !== undefined && install.failedRevision === remote?.revision
+                  const button = <button type="button" className="bc-row" key={item.id} data-bot-row={candidate || retry ? undefined : item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
                     <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
-                      <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
+                      <strong className={retry ? 'block' : 'bc-ell block'}>{firstText(item.title)}</strong>
+                      <small className={retry ? 'bc-aux bc-install-detail block' : 'bc-aux bc-ell block'}>{retry ? (error ? '无法重试安装，请再试一次。' : remote?.detail)
+                        : <>来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</>}</small>
                     </span>
                   </button>
+                  if (retry && remote) return <div key={item.id} data-bot-row={item.id} className="bc-install-todo" aria-busy={!!install?.pending}>
+                    {button}
+                    <button type="button" className="bc-btn bc-install-retry" disabled={!!install?.pending} onClick={(e) => {
+                      e.stopPropagation(); void retryInstall(remote)
+                    }}>{install?.pending ? '重试中…' : retry}</button>
+                  </div>
                   return candidate && remote ? <MergeTodoRow key={item.id} todo={remote} candidate={candidate}
                     onDetails={(review) => reviewTodo(candidate.task_id, remote.bot_id, review)}>{button}</MergeTodoRow> : button
                 })}

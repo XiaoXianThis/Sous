@@ -147,9 +147,16 @@ func (s *Server) botStreamVisible(ctx context.Context, ev event.Event, device bo
 			TaskID         string `json:"task_id"`
 			MessageID      string `json:"message_id"`
 			Kind           string `json:"kind"`
+			SourceID       string `json:"source_id"`
 		}
-		if err := ev.Decode(&ref); err != nil || ev.Type == event.BotTodoChanged && ref.Kind == "blocked_work" && !s.browserBotAgents(ctx) {
+		if err := ev.Decode(&ref); err != nil {
 			return false, nil
+		}
+		if ev.Type == event.BotTodoChanged && ref.Kind == "blocked_work" {
+			_, install := store.HelperInstallTodoAgent(ref.SourceID)
+			if install && !s.browserHelperInstalls(ctx) || !install && !s.browserBotAgents(ctx) {
+				return false, nil
+			}
 		}
 		if ref.ConversationID != "" {
 			c, err := s.userConversation(ctx, ref.ConversationID)

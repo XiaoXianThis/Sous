@@ -237,13 +237,14 @@ export interface BotTodo {
   conversation_id?: string
   message_id?: string
   title?: string
+  detail?: string
   created_at: number
   deadline?: number
   expired_outcome?: BotExpiredOutcome
   merge_todo?: BotMergeTodo
   revision?: number
   reason_code?: string
-  action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task'; object_id: string }
+  action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task' | 'open_helper_settings'; object_id: string; kind?: 'retry_install'; label?: string }
 }
 export type BotTodoChange = Pick<BotTodo, 'kind' | 'source_id' | 'conversation_id' | 'message_id' | 'reason_code'> & {
   todo_id: string; action: 'upsert' | 'remove'
@@ -309,5 +310,7 @@ export const botApi = {
     request<unknown>('PATCH', path(`quota-pools/${encodeURIComponent(id)}`), body),
   workWarnings: (id: string, params?: { cursor?: string; limit?: string; active?: '1' }) => request<BotWarningPage>('GET', path(`${botPath(id)}/work-warnings`, params)),
   memories: (id: string, params?: { limit?: string; cursor?: string }) => request<BotMemoryPage>('GET', path(`${botPath(id)}/memories`, params)),
+  retryInstall: (source: string, revision: number) => request<{ installed: boolean }>('POST',
+    path(`helper-install-todos/${encodeURIComponent(source)}/retry`), { revision }),
   todos: (params?: { cursor?: string; kind?: BotTodoKind; bot_id?: string }) => request<BotTodoPage>('GET', path('todos', params)),
 }

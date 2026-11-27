@@ -582,6 +582,8 @@ func (s *Session) Install(ctx context.Context, id string, remove bool, out io.Wr
 	script := a.InstallCommand()
 	if remove {
 		script = a.UninstallCommand()
+	} else if err := guestwork.CheckInstallDNS(ctx, a, nil); err != nil {
+		return err
 	}
 	env := map[string]string{"HOME": "/root", "npm_config_update_notifier": "false", "CI": "1"}
 	code, err := s.Stream(ctx, "root", "/", env, []string{"/bin/bash", "-c", script}, nil, out, 20*time.Minute)
