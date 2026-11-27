@@ -81,6 +81,14 @@ Hub 运行 `sous-sandbox auto-agent --source <目录> --source-identity <身份>
 - 调度：同一项目的 `queued` 任务按提交顺序（`created_at,id`）一次运行一个。即使状态已是 `cancelled`，执行进程退出前仍占用项目和槽位；同项目的待运行任务不占槽位。不同项目可以并行，总数受槽位限制。
 - 项目副本：`SOUS_HOME/projects/<项目键>` 可写地挂载为 `/sous/projects`（virtiofs，`nosuid`、`nodev`）；宿主私有的基线在 `SOUS_HOME/project-base/<项目键>`。任务开始同步前，工作机先清理该项目用户的遗留进程；宿主再按导入规则把原项目同步进副本和基线（APFS 克隆，非 APFS 时复制；排除的目录如 `node_modules` 留在副本里作为缓存），结束时清理任务进程并 `sync`，再对比副本与基线写成结果目录。宿主不跟随副本里的链接，跳过 Guest 建的链接和特殊文件，从不在副本上运行 git。
 
+### P3 私有副本的工具链
+
+项目可在 `.sous/toolchains` 中每行声明 `名称 版本`，支持空行和以 `#` 开头的注释。目前固定 Linux arm64 的 Go 1.27.4、Node 22.12.0、CPython 3.12.16；不支持猜测或回退到其他版本。该文件必须是普通文件，不引入 `.sous` 下的其他文件；执行期间的副本改动不能更换本次工具链。没有声明的项目沿用原工作机和镜像内的 Go。
+
+宿主校验固定的上游归档 SHA-256，然后在无外部网络、无宿主挂载、无项目和账号数据的独立构建 Guest 内生成固定 ext4 镜像。宿主将镜像和摘要缓存为 `SOUS_HOME/toolchains/<名称>-<版本>-<归档 SHA 前 12 位>.img` 及其校验记录；缓存命中不下载，挂载前重验镜像 SHA-256。校验失败不换源、不挂载。
+
+声明工具链的 P3 副本使用独立 Guest，只持有所需镜像及原本允许访问的那一份项目副本。工具链挂在 `/sous/toolchains/<名称>-<版本>`，`ro,nosuid,nodev`，不共享账号目录、不放宽出站网络。只在验收命令及 Sous 来源的助手执行环境中前置相应 `bin` 路径。恢复凭宿主记录核对原 Guest 身份、启动标识和配置摘要；找不到原实例或无法证明一致时阻塞，不启动替代实例。
+
 ## 工作机里的 sous-execution-agent
 
 sous-sandbox 以项目用户运行 `/opt/sous/driver/sous-execution-agent`，第一行写 `Reply {goal, helper, agent: {source, model?, cwd, home, env?}}`。之后 Guest 写 `Request`，宿主写 `Reply`：

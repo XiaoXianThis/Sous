@@ -31,7 +31,6 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 为了尽快交付 P3，下面这些先不做：
 
 - 封存 launch 前在 Hub 层复查 detached 状态，并测试 detached 启动不产生 copy/start intent。现在启动时已经有 `detached_head` 阻塞待办兜底。
-- P3.6：结果卡上精确的 +/- 行数。
 - P4（bot 之间的协作）的开发：调研报告在 [p4-research.md](bot-chat/p4-research.md)，等用户看过 P3 的效果再定。
 - P5.1 基准测试：需要用户授权模型、账号和费用上限。
 
@@ -68,6 +67,8 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 
 2026-11-26 先按方案 A 在 helper 镜像里预装 Go 1.27.4（固定 SHA-256，镜像约 472 MB），让 `go test ./...` 这类验收命令能在 Guest 里跑。其他语言（Rust、Java、新版 Go 等）仍会以 exit 127 受阻。
 
-- 后续：按项目声明需要的工具链和版本，首次用到时在 Guest 内下载到共享缓存，并用固定校验和核对，不再一律打进镜像。
-- 要定的：声明放在哪里（项目配置还是负责人推断）、缓存位置和配额、`limited` 网络档的允许名单、离线时的受阻提示。
-- 不做的：挂载宿主工具链。宿主是 darwin 二进制，Guest 里跑不了。
+- 安全边界已确认：首版只支持 Go、Node、Python，各固定一个 Linux arm64 版本。宿主下载对应归档，用代码内固定的 SHA-256 校验；校验失败删除归档并明确报错，不改用其他来源。
+- 宿主不在 APFS 上解压。用固定工具确定地生成 ext4 或 squashfs 镜像 `SOUS_HOME/toolchains/<名字>-<版本>-<归档 SHA 前 12 位>.img`，记录镜像 SHA-256，每次挂载前复验，缓存命中不再下载。Python 使用 CPython Linux aarch64 固定归档。生成不能使用 Guest 网络；若需要安装新的宿主工具或扩大权限，先确认。
+- 只有声明工具链的项目使用独立 Guest，持久绑定配置摘要与真实 Guest 身份。恢复找不到原 Guest 时停止，不以新 Guest 替代。仅将所声明的镜像挂在独立的 `/sous/toolchains/<名字>-<版本>`，只读且 `nosuid,nodev`，不与项目副本、HOME 或 `/sous/readonly` 共用目录。
+- 项目用 `.sous/toolchains` 或已有的等价项目配置声明名称与版本；没有声明时保留镜像内的 Go，不猜测。只在验收或执行命令的环境里前置工具链路径，不开放 Guest 下载、宿主命令或新增可写挂载。
+- 验收：归档校验失败明确拒绝；镜像哈希被改动后拒绝挂载；Guest 无法写入工具链；不挂载未声明工具；缓存命中不再下载。
