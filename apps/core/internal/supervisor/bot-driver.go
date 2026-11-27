@@ -47,13 +47,25 @@ type InboxReferences struct {
 	AttachmentIDs                         []string
 }
 
+// CollaborationQueueSnapshot is the Hub preview validated again when the
+// turn is claimed. It contains summary records, not original message bodies.
+// The separate Inbox contains at most one coalesced collaboration wake item.
+type CollaborationQueueSnapshot struct {
+	Total      int               `json:"total"`
+	Pending    []store.InboxItem `json:"pending"`
+	Expired    []string          `json:"expired"`
+	Superseded []string          `json:"superseded"`
+	Dropped    []string          `json:"dropped"`
+}
+
 type EnvironmentSnapshot struct {
-	Receipts map[string]DeliveryReceipt `json:"receipts,omitempty"`
-	Revision int64                      `json:"revision"`
-	At       int64                      `json:"at"`
-	Projects []EnvironmentProject       `json:"projects,omitempty"`
-	Pending  int                        `json:"pending,omitempty"`
-	Todos    []EnvironmentTodo          `json:"todos,omitempty"`
+	CollaborationQueue *CollaborationQueueSnapshot `json:"collaboration_queue,omitempty"`
+	Receipts           map[string]DeliveryReceipt  `json:"receipts,omitempty"`
+	Revision           int64                       `json:"revision"`
+	At                 int64                       `json:"at"`
+	Projects           []EnvironmentProject        `json:"projects,omitempty"`
+	Pending            int                         `json:"pending,omitempty"`
+	Todos              []EnvironmentTodo           `json:"todos,omitempty"`
 }
 
 type EnvironmentProject struct {
@@ -285,6 +297,12 @@ func cloneEnvironment(e EnvironmentSnapshot) EnvironmentSnapshot {
 	}
 	e.Todos = slices.Clone(e.Todos)
 	e.Receipts = maps.Clone(e.Receipts)
+	if e.CollaborationQueue != nil {
+		q := *e.CollaborationQueue
+		q.Pending, q.Expired = slices.Clone(q.Pending), slices.Clone(q.Expired)
+		q.Superseded, q.Dropped = slices.Clone(q.Superseded), slices.Clone(q.Dropped)
+		e.CollaborationQueue = &q
+	}
 	return e
 }
 

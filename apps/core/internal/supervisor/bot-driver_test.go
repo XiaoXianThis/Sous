@@ -234,7 +234,8 @@ func TestBotDriverExecutorOwnsToolLimits(t *testing.T) {
 
 func TestBotDriverUsesOnlyCheckpointedCollaborationSummary(t *testing.T) {
 	summary := store.InboxItem{ID: "anchor", Seq: 10, Ref: "anchor", CollaborationID: "room", Authority: "data", Actor: "system", Intent: "collaboration_queue", Priority: "interrupt", Body: "one coalesced summary", ExpiresAt: 20, Supersedes: "prior", MergeKey: "key"}
-	snapshot, err := json.Marshal(botSnapshot{CollaborationInboxItem: &summary})
+	queue := &CollaborationQueueSnapshot{Total: 4, Pending: []store.InboxItem{{ID: "queued", Summary: "one pending"}}, Expired: []string{"expired"}, Superseded: []string{"old"}, Dropped: []string{"overflow"}}
+	snapshot, err := json.Marshal(botSnapshot{CollaborationInboxItem: &summary, Environment: &EnvironmentSnapshot{Revision: 12, CollaborationQueue: queue}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +243,19 @@ func TestBotDriverUsesOnlyCheckpointedCollaborationSummary(t *testing.T) {
 	if err := json.Unmarshal(snapshot, &b.snapshot); err != nil {
 		t.Fatal(err)
 	}
-	got := makeDriverInbox(b)
+	// A later arrival in the live queue must not leak into the frozen turn.
+	later := cloneEnvironment(*b.snapshot.Environment)
+	later.CollaborationQueue.Pending = append(later.CollaborationQueue.Pending, store.InboxItem{ID: "later"})
+	b.input.Inbox = makeDriverInbox(b)
+	input := b.driverInput()
+	if !reflect.DeepEqual(input.Environment.CollaborationQueue, queue) || reflect.DeepEqual(input.Environment.CollaborationQueue, later.CollaborationQueue) {
+		t.Fatalf("frozen queue drift: %+v", input.Environment.CollaborationQueue)
+	}
+	input.Environment.CollaborationQueue.Pending[0].ID = "mutated"
+	if b.snapshot.Environment.CollaborationQueue.Pending[0].ID != "queued" {
+		t.Fatal("driver modified frozen queue metadata")
+	}
+	got := input.Inbox
 	if !reflect.DeepEqual(got, []store.InboxItem{summary}) {
 		t.Fatalf("wrong collaboration envelope: %+v", got)
 	}
