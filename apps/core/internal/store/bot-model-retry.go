@@ -38,6 +38,7 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 	var f BotModelFailure
 	var state, reason, finished string
 	var retryAttempt int
+	var waiting bool
 	// Look at the latest claim, not the latest failure: an active or completed
 	// successor must hide the older failure, even though its event is retained.
 	err := q.QueryRowContext(ctx, `SELECT t.turn_no,t.state,t.reason,
@@ -50,6 +51,9 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 		 AND json_extract(e.payload,'$.conversation_id')=c.id AND json_extract(e.payload,'$.turn_no')=t.turn_no
 		 ORDER BY e.seq DESC LIMIT 1),'{}'),
 		COALESCE((SELECT json_extract(e.payload,'$.attempt') FROM events e WHERE `+botModelAutoRetryEvent+`
+		 ORDER BY e.seq DESC LIMIT 1),0),
+		COALESCE((SELECT NOT EXISTS(SELECT 1 FROM bot_turn_steps s WHERE s.conversation_id=c.id AND s.turn_no=t.turn_no
+		 AND s.ordinal=?+json_extract(e.payload,'$.after_request')) FROM events e WHERE `+botModelAutoRetryEvent+`
 		 ORDER BY e.seq DESC LIMIT 1),0)
 	 FROM conversations c JOIN bots b ON b.id=c.bot_id
 	 JOIN bot_messages m ON m.id=? AND m.conversation_id=c.id AND m.origin='user' AND m.sender='user'
@@ -60,8 +64,8 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 	 AND EXISTS(SELECT 1 FROM json_each(t.inputs) j WHERE j.type='object' AND json_extract(j.value,'$.id')=m.id
 		AND json_extract(j.value,'$.seq')=i.message_seq AND json_extract(j.value,'$.authority')='instruction'
 		AND COALESCE(json_extract(j.value,'$.signal'),0)=0 AND COALESCE(json_extract(j.value,'$.copy'),0)=0)
-	 ORDER BY t.turn_no DESC LIMIT 1`, messageID, conversationID).Scan(&f.TurnNo, &state, &reason, &f.Retryable, &f.requested, &finished, &retryAttempt)
-	if err == nil && state == "started" && retryAttempt > 0 {
+	 ORDER BY t.turn_no DESC LIMIT 1`, BotModelOrdinal, messageID, conversationID).Scan(&f.TurnNo, &state, &reason, &f.Retryable, &f.requested, &finished, &retryAttempt, &waiting)
+	if err == nil && state == "started" && waiting && retryAttempt > 0 {
 		return &BotModelFailure{TurnNo: f.TurnNo, RetryAttempt: retryAttempt}, nil
 	}
 	if err = botNotFound(err); errors.Is(err, ErrNotFound) || err == nil && (state != "blocked" || reason != "model_failed" && reason != "model_limit" && reason != "tool_arguments") {

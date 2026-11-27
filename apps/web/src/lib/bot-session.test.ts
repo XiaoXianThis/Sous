@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from './api'
 import { botApi, type Bot, type BotConversation, type BotMessage, type BotMessagesPage, type BotReceipt } from './bot-api'
-import { BotSession } from './bot-session'
+import { BotSession, isBotThinking } from './bot-session'
 import type { HubEvent } from './types'
 
 const lead: Bot = { id: 'lead', kind: 'lead', project_id: 'project', name: '官网', avatar: { kind: 'initial', value: '官' }, persona: '', profile_version: 7, perm_version: 7 }
@@ -145,6 +145,33 @@ describe('Bot model retry', () => {
   const original = msg('original', 8, 'user', [receipt('delivered')])
   const failed = (turn_no: number, retryable = true) => ({ ...original, model_failure: { turn_no, retryable } })
   const current = () => session.state.messages[id].messages.find((m) => m.id === original.id)!
+
+  it('shows only the receipt while its turn waits and restores thinking only for the live turn', async () => {
+    const waiting = { ...original, model_failure: { turn_no: 1, retryable: false, retry_attempt: 2 } }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original]))
+    await session.start(); session.watch(id)
+    await session.latest(id)
+    const transition = (seq: number, turn_no: number, state: string, conversation_id = id) =>
+      session.event(event('bot.turn.state', seq, { turn_no, state, conversation_id, reason_code: state === 'retrying' ? 'model_failed' : '' }))
+    const thinking = () => isBotThinking(session.state, id)
+    transition(8, 1, 'started')
+    transition(9, 1, 'started', 'other')
+    expect(thinking()).toBe(true)
+    messages.mockResolvedValue(page([waiting], undefined, 10))
+    transition(10, 1, 'retrying')
+    expect(thinking()).toBe(false)
+    expect(isBotThinking(session.state, 'other')).toBe(true)
+    await vi.waitFor(() => expect(current()).toEqual(waiting))
+    messages.mockResolvedValue(page([original], undefined, 11))
+    transition(11, 1, 'resumed')
+    expect(thinking()).toBe(false) // do not briefly show thinking beside the stale waiting receipt
+    await vi.waitFor(() => expect(thinking()).toBe(true))
+    messages.mockResolvedValue(page([waiting], undefined, 12))
+    transition(12, 2, 'started')
+    transition(13, 1, 'retrying') // a delayed transition cannot hide a newer turn
+    expect(thinking()).toBe(true)
+    expect(isBotThinking(session.state, 'other')).toBe(true)
+  })
 
   it.each(['model_failed', 'model_limit'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
     const later = msg('later', 9, 'user', [receipt('delivered')])

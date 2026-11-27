@@ -144,11 +144,21 @@ func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req prov
 		if err := s.waitForBotModel(ctx, due); err != nil {
 			return provider.Response{}, err
 		}
-		// Fence both the original send and every retry against control and
-		// authority changes after their admissions/waits.
-		_, _, err := s.opt.Log.Store.Write(ctx, func(w *store.Writer) error { return s.liveBotTurn(ctx, w, b) })
-		if err != nil {
-			return provider.Response{}, err
+		if retry.AfterRequest == n+1 {
+			// This admission is also the public transition out of the wait.
+			n, err = s.reserveProxyModelCall(ctx, b)
+			if err != nil {
+				return provider.Response{}, err
+			}
+			s.mu.Lock()
+			s.active[b.bot.ID].Step = n
+			s.mu.Unlock()
+		} else {
+			// The initial or recovered request already has an admission.
+			_, _, err := s.opt.Log.Store.Write(ctx, func(w *store.Writer) error { return s.liveBotTurn(ctx, w, b) })
+			if err != nil {
+				return provider.Response{}, err
+			}
 		}
 		// Never expose a discarded attempt to the driver. In particular a
 		// partial stream cannot become a reply or a tool call.
@@ -199,16 +209,6 @@ func (e *turnExecutor) streamWithModelRetry(ctx context.Context, n int, req prov
 			return resp, err
 		}
 		due = next
-		if err := s.waitForBotModel(ctx, due); err != nil {
-			return provider.Response{}, err
-		}
-		n, err = s.reserveProxyModelCall(ctx, b)
-		if err != nil {
-			return provider.Response{}, err
-		}
-		s.mu.Lock()
-		s.active[b.bot.ID].Step = n
-		s.mu.Unlock()
 	}
 }
 
