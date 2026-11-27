@@ -20,14 +20,18 @@ import (
 // production repository, ACP process or model is involved in this fixture.
 func seedAgentRework(t *testing.T, log *eventlog.Log) (agentReworkClaim, store.BotReworkIntent) {
 	t.Helper()
-	return seedAgentReworkSource(t, log, store.MergeCandidate{SourceBaseOID: "old-base", CandidateOID: "old-oid", SourceTreeOID: "old-tree", ManifestDigest: "old-manifest"}, "fixed-target", nil)
+	return seedAgentReworkSource(t, log, store.MergeCandidate{SourceBaseOID: "old-base", CandidateOID: "old-oid", SourceTreeOID: "old-tree", ManifestDigest: "old-manifest"}, "fixed-target", "", nil)
 }
 
-func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandidate, target string, ownerAdmission func(*store.Writer, store.BotReworkRequest, store.MergeCandidate, store.Conversation) (store.BotReworkIntent, error)) (agentReworkClaim, store.BotReworkIntent) {
+func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandidate, target, physicalKey string, ownerAdmission func(*store.Writer, store.BotReworkRequest, store.MergeCandidate, store.Conversation) (store.BotReworkIntent, error)) (agentReworkClaim, store.BotReworkIntent) {
 	t.Helper()
 	ctx := t.Context()
 	deadline := time.Now().Add(time.Hour)
 	now := time.Now().UnixMilli()
+	approvalFixture := physicalKey != ""
+	if !approvalFixture {
+		physicalKey = "repo"
+	}
 	pool := store.PoolState{Binding: store.PoolBinding{PoolID: "pool", Source: store.PoolProvider, SourceRef: "slot", BindingRevision: 1}, Label: "fixture", Configured: 2, Effective: 2}
 	a := store.AgentRef{ID: "agent", TaskID: "task", ProjectID: "proj", CopyID: "copy", ConversationID: "child", DelegationID: "grant", HelperID: "codex", AdapterVersion: "fixture", Pool: pool.Binding, ACPSessionID: "original-acp", RuntimeEpoch: 1, SessionIncarnation: 1, State: "ready"}
 	var i store.BotReworkIntent
@@ -67,10 +71,33 @@ func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandi
 		if err != nil {
 			return err
 		}
-		if err := appendEvent(event.New(event.BotDelegationPut, event.ActorSystem, main.ThreadID, event.BotDelegationPayload{DelegationID: a.DelegationID, MessageID: "delegated", Issuer: "bot:" + bot.ID, Assignee: "helper:codex", BotID: bot.ID, ProjectID: a.ProjectID, SourceKind: "user_grant", SourceSeq: root, Scope: json.RawMessage(`{"paths":["src"]}`), ExpiresAt: deadline.UnixMilli(), Revision: 1, State: "active"})); err != nil {
+		scope := json.RawMessage(`{"paths":["src"]}`)
+		policy := json.RawMessage(`{"auto_merge":false}`)
+		if approvalFixture {
+			objects := []botchat.ObjectRef{{Type: botchat.ObjectProject, ID: a.ProjectID}}
+			ops := []botchat.Operation{botchat.OpExecute, botchat.OpAutoMerge}
+			allowed := botchat.Scope{Objects: objects, Operations: ops}
+			project := botchat.ProjectScope{ProjectID: a.ProjectID, Scope: botchat.Scope{Objects: objects, Operations: append([]botchat.Operation{botchat.OpDelegate}, ops...)}}
+			epoch := autowork.BotDirectoryEpoch("dir-epoch")
+			scope, err = json.Marshal(allowed)
+			if err != nil {
+				return err
+			}
+			policy, err = json.Marshal(map[string]any{
+				"AutoMerge": true, "Targets": objects, "Scope": allowed,
+				"Turn": botchat.Turn{BotID: bot.ID, ProjectID: a.ProjectID, Mode: botchat.ModeChat, Generation: root, PermVersion: bot.PermVersion, DirectoryEpoch: epoch, InstructionIDs: []string{"root"}, GrantIDs: []string{"root"}},
+				"Root": botchat.Grant{ID: "root", Kind: botchat.GrantUserMessage, BotID: bot.ID, SourceSeq: root, ExpiresAt: deadline, Scope: project,
+					User: &botchat.UserMessageGrant{RootID: "root", DeliveryID: "root", Delivery: botchat.Delivery{Actor: botchat.Actor{Kind: botchat.ActorUser, ID: "user"}, Recipient: botchat.Actor{Kind: botchat.ActorBot, ID: bot.ID}, Route: botchat.RouteDirect, Kind: botchat.KindChat}}},
+				"Directory": botchat.DirectoryGrant{Epoch: epoch, Active: true, Scope: project},
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if err := appendEvent(event.New(event.BotDelegationPut, event.ActorSystem, main.ThreadID, event.BotDelegationPayload{DelegationID: a.DelegationID, MessageID: "delegated", Issuer: "bot:" + bot.ID, Assignee: "helper:codex", BotID: bot.ID, ProjectID: a.ProjectID, SourceKind: "user_grant", SourceSeq: root, Scope: scope, ExpiresAt: deadline.UnixMilli(), Revision: 1, State: "active"})); err != nil {
 			return err
 		}
-		if err := appendEvent(event.New(event.BotAutoWorkAssigned, event.ActorSystem, main.ThreadID, event.BotAutoWorkAssignedPayload{TaskID: a.TaskID, BotID: bot.ID, DelegationID: a.DelegationID, Policy: json.RawMessage(`{"auto_merge":false}`)})); err != nil {
+		if err := appendEvent(event.New(event.BotAutoWorkAssigned, event.ActorSystem, main.ThreadID, event.BotAutoWorkAssignedPayload{TaskID: a.TaskID, BotID: bot.ID, DelegationID: a.DelegationID, Policy: policy})); err != nil {
 			return err
 		}
 		if err := w.MarkBotAgentWork(a.TaskID); err != nil {
@@ -94,7 +121,7 @@ func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandi
 		if err := w.AcquireResourceLease(lease, lim); err != nil {
 			return err
 		}
-		cp := store.CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID, PhysicalKey: "repo", DirectoryEpoch: "dir-epoch", Mode: store.CopyIsolatedRW, State: "active", TargetRef: "refs/heads/main", SourceBaseOID: git.SourceBaseOID, BaseManifestDigest: "old-manifest", RuntimeEpoch: 1, CandidateRev: 1}
+		cp := store.CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID, PhysicalKey: physicalKey, DirectoryEpoch: "dir-epoch", Mode: store.CopyIsolatedRW, State: "active", TargetRef: "refs/heads/main", SourceBaseOID: git.SourceBaseOID, BaseManifestDigest: "old-manifest", RuntimeEpoch: 1, CandidateRev: 1}
 		if err := w.PutCopyLease(cp, 0); err != nil {
 			return err
 		}
@@ -148,6 +175,13 @@ func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandi
 		}
 		if _, err := w.Tx().Exec(`UPDATE auto_work SET state='done' WHERE id=?`, a.TaskID); err != nil {
 			return err
+		}
+		if approvalFixture {
+			done := event.New(event.TaskStatus, event.ActorSupervisor, main.ThreadID, event.TaskStatusPayload{From: event.TaskPlanned, To: event.TaskDone})
+			done.TaskID = a.TaskID
+			if err := appendEvent(done); err != nil {
+				return err
+			}
 		}
 		a, err = w.Agent(a.ID)
 		if err != nil {

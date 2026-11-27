@@ -148,14 +148,19 @@ func writeScriptedReworkArtifact(t *testing.T, home, name, role, lease, point, t
 
 func TestAgentReworkGitScriptedSettlement(t *testing.T) {
 	for _, mode := range []string{"applied", "unchanged", "conflict", "unknown-prompt", "no-exit"} {
-		t.Run(mode, func(t *testing.T) { testAgentReworkGitScriptedSettlement(t, mode) })
+		t.Run(mode, func(t *testing.T) { testAgentReworkGitScriptedSettlement(t, mode, nil) })
 	}
 }
 
-func testAgentReworkGitScriptedSettlement(t *testing.T, mode string) {
+type gitReworkAfterSettlement func(dir, home string) (physicalKey string, finish func(*eventlog.Log, store.BotReworkIntent))
+
+func testAgentReworkGitScriptedSettlement(t *testing.T, mode string, after gitReworkAfterSettlement) {
 	t.Helper()
 	ctx := t.Context()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	git := func(args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "git", args...)
@@ -215,7 +220,12 @@ func testAgentReworkGitScriptedSettlement(t *testing.T, mode string) {
 	}
 	open()
 	defer func() { _ = st.Close() }()
-	claim, intent := seedAgentReworkSource(t, log, store.MergeCandidate{SourceBaseOID: base, CandidateOID: oldOID, SourceTreeOID: oldTree, ManifestDigest: oldManifest}, base, submitTestReworkOwner)
+	var physicalKey string
+	var finish func(*eventlog.Log, store.BotReworkIntent)
+	if after != nil {
+		physicalKey, finish = after(dir, home)
+	}
+	claim, intent := seedAgentReworkSource(t, log, store.MergeCandidate{SourceBaseOID: base, CandidateOID: oldOID, SourceTreeOID: oldTree, ManifestDigest: oldManifest}, base, physicalKey, submitTestReworkOwner)
 	ledger := storeAgentReworkLedger{log: log, authorize: func(_ context.Context, w *store.Writer, i store.BotReworkIntent, _ botchat.Stage) (autowork.ReworkJobAuthority, error) {
 		digest, err := w.CheckBotReworkAuthority(i, time.Now().UnixMilli())
 		if err != nil || digest == ([32]byte{}) {
@@ -251,7 +261,7 @@ func testAgentReworkGitScriptedSettlement(t *testing.T, mode string) {
 		write(enable)
 		ledger.log, script.log = log, log
 	}
-	err := runAgentRework(ctx, claim, ledger, script, qualify)
+	err = runAgentRework(ctx, claim, ledger, script, qualify)
 	if mode == "unknown-prompt" {
 		if !errors.Is(err, errReworkPromptUnknown) {
 			t.Fatalf("unknown prompt: %v", err)
@@ -386,5 +396,9 @@ func testAgentReworkGitScriptedSettlement(t *testing.T, mode string) {
 	})
 	if got := git("rev-parse", ref); got != wantOID || git("rev-parse", "refs/heads/main") != base || git("rev-parse", archive) != oldOID {
 		t.Fatalf("observation wrote Git refs: candidate=%s want=%s", got, wantOID)
+	}
+	if finish != nil {
+		git("reset", "--hard", base) // discard the fixture's initial staged source bytes
+		finish(log, fromDisk)
 	}
 }
