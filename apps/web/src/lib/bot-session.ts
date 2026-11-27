@@ -331,7 +331,11 @@ export class BotSession {
       const currentRelay = previous.relay
       const relay = currentRelay?.state === 'replied' && currentRelay.reply_message_id &&
         (update?.relay?.state !== 'replied' || !update.relay.reply_message_id) ? currentRelay : update?.relay ?? currentRelay
-      return (update?.receipts ?? []).reduce(withReceipt, { ...row, receipts: previous.receipts, relay })
+      // The same message can be read by both the tail refresh and the targeted
+      // turn refresh. A newer snapshot with no failure clears the waiting state.
+      const model_failure = update && (!update.model_failure || update.model_failure.turn_no >= (previous.model_failure?.turn_no ?? 0))
+        ? update.model_failure : previous.model_failure
+      return (update?.receipts ?? []).reduce(withReceipt, { ...row, receipts: previous.receipts, relay, model_failure })
     })
     return { messages, receiptSeq }
   }
@@ -397,16 +401,9 @@ export class BotSession {
       const current = this.state.messages[id]
       const page = await botApi.messages(id, { around: anchor })
       const loaded = this.state.messages[id]
-      if (!alive() || !loaded || loaded.around !== current?.around || page.last_seq < loaded.last_seq) return
-      const messages = new Map(page.messages.map((m) => [m.id, m]))
-      const previous = new Map(current?.messages.map((m) => [m.id, m.model_failure?.turn_no]))
-      this.setPage(id, { ...loaded, messages: loaded.messages.map((m) => {
-        const update = (!onlyAnchor || m.id === anchor) ? messages.get(m.id) : undefined
-        if (!update) return m
-        const receipt = update.receipts.reduce(withReceipt, m)
-        return (m.model_failure?.turn_no ?? 0) <= (update.model_failure?.turn_no ?? previous.get(m.id) ?? 0)
-          ? { ...receipt, model_failure: update.model_failure } : receipt
-      }) })
+      if (!alive() || !loaded || loaded.around !== current?.around) return
+      const projection = onlyAnchor ? { ...page, messages: page.messages.filter((m) => m.id === anchor) } : page
+      this.setPage(id, { ...loaded, ...this.projectReceipts(loaded, loaded.messages, projection) })
     }, true)
   }
 

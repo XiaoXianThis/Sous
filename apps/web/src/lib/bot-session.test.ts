@@ -228,6 +228,31 @@ describe('Bot model retry', () => {
     expect(session.state.messages[id].messages).toEqual([{ ...original, model_failure }, later])
   })
 
+  it.each(['completed', 'exhausted'])('updates a parked retry to %s from a newer matching row, not a stale targeted page', async (outcome) => {
+    const anchor = msg('older-anchor', 2, 'bot:lead')
+    const waiting = { ...original, model_failure: { turn_no: 4, retryable: false, retry_attempt: 3 } }
+    const settled = outcome === 'completed' ? original : {
+      ...original, model_failure: { turn_no: 4, retryable: true, retry_exhausted: true },
+    }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([anchor, waiting], 'cursor', 9))
+    await session.start(); session.watch(id)
+    await session.page(id, 'around', anchor.id)
+
+    let release!: (value: BotMessagesPage) => void
+    messages.mockImplementation(async (_id, query) => query?.around
+      ? new Promise<BotMessagesPage>((resolve) => { release = resolve })
+      : page([settled, msg('tail-only', 12, 'bot:lead')], undefined, 12))
+    session.event(event('bot.turn.state', 10, { turn_no: 4, state: 'started' }))
+    await vi.waitFor(() => expect(release).toBeDefined())
+    session.event(event('bot.message.created', 12, { message_id: 'tail-only' }))
+    await vi.waitFor(() => expect(current().model_failure).toEqual(settled.model_failure))
+    const emitted = session.snapshot()
+    release(page([waiting], undefined, 10))
+    await vi.waitFor(() => expect(session.snapshot()).toBeGreaterThan(emitted))
+    expect(session.state.messages[id]).toMatchObject({ around: anchor.id, next_before: 'cursor', messages: [anchor, settled] })
+    expect(current().model_failure).toEqual(settled.model_failure)
+  })
+
   it('refreshes a stale conflict instead of retrying automatically', async () => {
     const request = vi.spyOn(botApi, 'retryMessage').mockRejectedValue(new ApiError(409, 'conflict', 'stale'))
     const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([failed(4)], undefined, 9))
@@ -323,6 +348,23 @@ describe('Supervisor relay invalidation', () => {
     session.event(event('bot.message.created', 11, { message_id: 'answer' }))
     await vi.waitFor(() => expect(session.state.messages[sup].messages[0].relay).toEqual(answered.relay))
     expect(messages).toHaveBeenCalledWith(sup, { around: request.id })
+    expect(session.state.messages[sup]).toMatchObject({ around: request.id, next_before: 'older' })
+  })
+
+  it('updates and clears an exhausted nested relay failure without inventing a reply', async () => {
+    const waiting = { ...request, relay: { ...request.relay, model_failure: { turn_no: 4, retryable: false, retry_attempt: 3 } } }
+    const exhausted = { ...request, relay: { ...request.relay, model_failure: { turn_no: 4, retryable: true, retry_exhausted: true } } }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([waiting], 'older', 9))
+    await session.start(); session.watch(sup)
+    await session.page(sup, 'around', request.id)
+    const relay = () => session.state.messages[sup].messages[0].relay
+
+    messages.mockResolvedValue(page([exhausted], undefined, 10))
+    session.event(event('bot.turn.state', 10, { turn_no: 4, state: 'blocked', reason_code: 'model_failed' }))
+    await vi.waitFor(() => expect(relay()).toEqual(exhausted.relay))
+    messages.mockResolvedValue(page([request], undefined, 11))
+    session.event(event('bot.turn.state', 11, { turn_no: 5, state: 'started' }))
+    await vi.waitFor(() => expect(relay()).toEqual(request.relay))
     expect(session.state.messages[sup]).toMatchObject({ around: request.id, next_before: 'older' })
   })
 
