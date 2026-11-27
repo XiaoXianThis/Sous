@@ -23,7 +23,11 @@ func newWriterAgentFixture(t *testing.T) *agentFixture {
 
 func newWriterAgentFixtureAt(t *testing.T, path string, sealLaunch bool) *agentFixture {
 	t.Helper()
-	f := newRouteFixture(t, path)
+	return seedWriterAgentFixture(t, newRouteFixture(t, path), sealLaunch)
+}
+
+func seedWriterAgentFixture(t *testing.T, f *routeFixture, sealLaunch bool) *agentFixture {
+	t.Helper()
 	main := f.project("p", "App")
 	root := f.post(main, UserMessage{Body: "work within src"})
 	rootSeq := f.message(main.ID, root.MessageID).Seq
