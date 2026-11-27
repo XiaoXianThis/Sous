@@ -347,3 +347,9 @@ func TestCollaborationUserStopAndHourlyPauseAreDistinct(t *testing.T) {
 		t.Fatalf("stop was not idempotent: %+v", evs)
 	}
 }
+
+func TestCollaborationSummaryCannotEchoWholeBody(t *testing.T) {
+	if got := collaborationSummary("Summary: THE   PRIVATE BODY", "The private body"); got != "有一条平级协作消息" {
+		t.Fatalf("forwarded original body as summary: %q", got)
+	}
+}

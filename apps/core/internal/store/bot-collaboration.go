@@ -260,7 +260,7 @@ func collaborationSummary(value, body string) string {
 			_, n := utf8.DecodeRuneInString(line[i:])
 			line = line[:i+n]
 		}
-		if collaborationDigest(line) == collaborationDigest(body) {
+		if normalizedBody := strings.Join(strings.Fields(body), " "); normalizedBody != "" && strings.Contains(strings.ToLower(line), strings.ToLower(normalizedBody)) {
 			break
 		}
 		r := []rune(line)
