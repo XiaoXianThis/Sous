@@ -49,7 +49,7 @@ func (f *fakeRework) RecordDrain(_ context.Context, _ agentReworkClaim, _ agentR
 func (f *fakeRework) Prepare(_ context.Context, c agentReworkClaim) (agentReworkPreparation, error) {
 	f.prepares++
 	p := agentReworkPreparation{IntentSeq: c.IntentSeq, NextRev: c.NextRev, Epoch: c.Epoch, Seq: 40, CopyID: c.Pin.CopyID, LeaseID: c.LeaseID,
-		DirectoryIdentity: c.DirectoryIdentity, DirectoryEpoch: c.DirectoryEpoch, ScopeDigest: c.ScopeDigest, BaseOID: c.Pin.TargetOID, RetainedOID: c.Pin.CandidateOID, RetainedManifest: c.Pin.ManifestDigest}
+		DirectoryIdentity: c.DirectoryIdentity, DirectoryEpoch: c.DirectoryEpoch, ScopeDigest: c.ScopeDigest, BaseOID: c.Pin.TargetOID, BaseManifest: "new-base", RetainedOID: c.Pin.CandidateOID, RetainedManifest: c.Pin.ManifestDigest}
 	if f.badPrep {
 		p.Seq = 0
 	}
@@ -102,7 +102,8 @@ func TestAgentReworkExecutionFences(t *testing.T) {
 		{"no prepare proof", fakeRework{badPrep: true}, true, botchat.ErrStaleVersion, [4]int{1, 0, 0, 0}},
 		{"wrong session", fakeRework{badSession: true}, true, botchat.ErrStaleVersion, [4]int{1, 1, 0, 0}},
 		{"revoked before load", fakeRework{deny: reworkLoad}, true, botchat.ErrDenied, [4]int{1, 0, 0, 0}},
-		{"revoked before send", fakeRework{deny: reworkSend}, true, botchat.ErrDenied, [4]int{1, 1, 0, 0}},
+		{"revoked before reservation", fakeRework{deny: reworkSend}, true, botchat.ErrDenied, [4]int{1, 1, 0, 0}},
+		{"revoked after reservation", fakeRework{deny: reworkDispatch}, true, errReworkPromptUnknown, [4]int{1, 1, 0, 0}},
 		{"revoked before collect", fakeRework{deny: reworkCollect}, true, botchat.ErrDenied, [4]int{1, 1, 1, 0}},
 		{"old result", fakeRework{staleDrain: true}, true, errReworkPromptUnknown, [4]int{1, 1, 1, 0}},
 		{"lost result", fakeRework{lost: true}, true, errReworkPromptUnknown, [4]int{1, 1, 1, 0}},

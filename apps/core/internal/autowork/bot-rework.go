@@ -1,6 +1,7 @@
 package autowork
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -9,6 +10,32 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
+
+const agentJobRework botchat.AgentAction = "same_task_rework"
+
+// ReworkAuthority rechecks the original job's full live authority, using the
+// same start/delivery policy as other P3 operations but not their lifecycle
+// or launch paths. Callers must also assert the exact rework journal state,
+// source pin, phase-specific generation and active lease in this writer.
+func (b *BotBridge) ReworkAuthority(ctx context.Context, w *store.Writer, i store.BotReworkIntent, stage botchat.Stage) (AgentJobAuthority, error) {
+	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() ||
+		(stage != botchat.StageStart && stage != botchat.StageDelivery) || i.IntentSeq <= 0 {
+		return AgentJobAuthority{}, botchat.ErrDenied
+	}
+	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, i.TaskID))
+	if err != nil || j.Protocol != store.BotAgentWorkProtocol || j.Kind != "dev" || j.Bot != i.LeadBotID ||
+		j.Project != i.ProjectID || j.Delegation != i.DelegationID || j.Epoch != i.DirectoryEpoch {
+		return AgentJobAuthority{}, botchat.ErrDenied
+	}
+	var out AgentJobAuthority
+	if err := b.authorizeJob(ctx, w, j, stage, botchat.OpExecute, false, agentJobRework, &out); err != nil {
+		return AgentJobAuthority{}, err
+	}
+	if out.Agent.ID != i.AgentID || out.Agent.CopyID != i.CopyID || out.Agent.SessionIncarnation != i.SessionIncarnation {
+		return AgentJobAuthority{}, botchat.ErrStaleVersion
+	}
+	return out, nil
+}
 
 // ReworkSourcePin identifies one immutable candidate and one host-observed
 // target. None of the observed fields are derived from a model reply.

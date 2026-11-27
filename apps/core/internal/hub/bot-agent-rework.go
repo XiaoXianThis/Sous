@@ -27,22 +27,23 @@ type agentReworkClaim struct {
 type agentReworkPreparation struct {
 	IntentSeq, NextRev, Epoch, Seq                                  int64
 	CopyID, LeaseID, DirectoryIdentity, DirectoryEpoch, ScopeDigest string
-	BaseOID, RetainedOID, RetainedManifest                          string
+	BaseOID, BaseManifest, RetainedOID, RetainedManifest            string
 }
 
 func (p agentReworkPreparation) matches(c agentReworkClaim) bool {
 	return p.Seq > 0 && p.IntentSeq == c.IntentSeq && p.NextRev == c.NextRev && p.Epoch == c.Epoch && p.CopyID == c.Pin.CopyID &&
 		p.LeaseID == c.LeaseID && p.DirectoryIdentity == c.DirectoryIdentity && p.DirectoryEpoch == c.DirectoryEpoch && p.ScopeDigest == c.ScopeDigest &&
-		p.BaseOID == c.Pin.TargetOID && p.RetainedOID == c.Pin.CandidateOID && p.RetainedManifest == c.Pin.ManifestDigest
+		p.BaseOID == c.Pin.TargetOID && p.BaseManifest != "" && p.RetainedOID == c.Pin.CandidateOID && p.RetainedManifest == c.Pin.ManifestDigest
 }
 
 type agentReworkStage string
 
 const (
-	reworkPrepare agentReworkStage = "prepare"
-	reworkLoad    agentReworkStage = "mount_load"
-	reworkSend    agentReworkStage = "send"
-	reworkCollect agentReworkStage = "collect"
+	reworkPrepare  agentReworkStage = "prepare"
+	reworkLoad     agentReworkStage = "mount_load"
+	reworkSend     agentReworkStage = "reserve_prompt"
+	reworkDispatch agentReworkStage = "dispatch_prompt"
+	reworkCollect  agentReworkStage = "collect"
 )
 
 type agentReworkDrain struct {
@@ -151,7 +152,7 @@ func runAgentRework(ctx context.Context, c agentReworkClaim, ledger agentReworkL
 	if !fresh {
 		return errReworkPromptUnknown
 	}
-	if err := ctx.Err(); err != nil {
+	if err := check(reworkDispatch); err != nil {
 		return errors.Join(errReworkPromptUnknown, err)
 	}
 	drain, err := session.Prompt(ctx, key, c.Instruction)

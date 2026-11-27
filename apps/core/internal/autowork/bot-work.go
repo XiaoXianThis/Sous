@@ -715,7 +715,7 @@ type AgentJobAuthority struct {
 // AuthorizeAgentJob resolves policy and directory authority for a P3 action
 // in the caller's writer. It never starts work, sends frames or opens a writer.
 func (b *BotBridge) AuthorizeAgentJob(ctx context.Context, w *store.Writer, taskID string, action botchat.AgentAction) (AgentJobAuthority, error) {
-	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || action == "" || action == agentJobPublish {
+	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || action == "" || action == agentJobPublish || action == agentJobRework {
 		return AgentJobAuthority{}, botchat.ErrDenied
 	}
 	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, taskID))
@@ -780,6 +780,10 @@ func agentJobState(w *store.Writer, j job, state, status string, action botchat.
 		allow = (queued || running || interrupted) && (a.State == "interrupted" || a.State == "recovering")
 	case agentJobPublish:
 		allow = bound && state == StateDone && status == event.TaskDone && a.State == "ended"
+	case agentJobRework:
+		// Only ReworkAuthority exposes this case, after checking a rework
+		// intent and its exact phase against the live execution generation.
+		allow = bound && state == StateDone && status == event.TaskDone && (a.State == "ended" || a.State == "running")
 	case botchat.AgentSend, botchat.AgentSteer, botchat.AgentStop:
 		allow = bound && (queued || running || interrupted) && slices.Contains([]string{"ready", "running", "idle", "waiting_quota", "waiting_answer", "recovering", "interrupted"}, a.State)
 	case botchat.AgentPrompt:
