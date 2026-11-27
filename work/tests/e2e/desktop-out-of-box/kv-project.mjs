@@ -143,17 +143,19 @@ export async function runKVProject(h) {
       const req = await sendChat(lead.id, `${marker(name)} 请只回答这条消息，不修改文件或派发任务。`)
       return { req, row: rowBy('locate', req.id) }
     }
-    model.hold('retry-second')
+    model.hold('retry-third')
     const { req, row } = await request('retry-recover', { failures: 2 })
     try {
       await record('06-auto-retrying', row.getByText('模型暂时没响应，正在重试（2/3）', { exact: true }))
       assert.equal(await row.getByRole('button', exact('重试')).count(), 0)
-    } finally { model.resume('retry-second') }
+    } finally { model.resume('retry-third') }
     const answer = '重试后已处理同一条 KV 消息。'
-    await page().getByText(answer, { exact: true }).waitFor()
+    const reply = await find('single linked reply', () => sqlite(`SELECT m.id FROM messages m JOIN bot_messages b ON b.id=m.id
+       WHERE b.conversation_id=${q(lead.id)} AND b.sender=${q(`bot:${lead.bot_id}`)} AND m.bot_reply_id=${q(req.id)} AND m.content=${q(answer)}`)[0])
+    await rowBy('locate', reply.id).getByText(answer, { exact: true }).waitFor()
     assert.equal(count('bot_messages', `id=${q(req.id)}`), 1)
-    assert.equal(count('messages', `content=${q(answer)}`), 1)
-    assert.equal(await page().getByText(answer, { exact: true }).count(), 1)
+    assert.equal(count('messages', `bot_reply_id=${q(req.id)} AND content=${q(answer)}`), 1)
+    assert.equal(await rowBy('locate', reply.id).count(), 1)
     assert.equal(model.retryRequests(), 3)
     await row.locator('.bc-model-failure').waitFor({ state: 'detached' })
     const sameTurn = chatEvidence(sqlite, req.id).filter(row => row.turn_no !== null)
@@ -169,7 +171,7 @@ export async function runKVProject(h) {
     const retry = exhausted.row.getByRole('button', exact('重试'))
     await record('06-retry-exhausted', retry)
     assert.equal(await retry.count(), 1)
-    assert.equal(model.retryRequests(), 3)
+    assert.equal(model.retryRequests(), 4, 'Initial call plus three automatic attempts')
     const [failure] = chatEvidence(sqlite, exhausted.req.id).filter(row => row.turn_no !== null)
     assert.equal(failure.turn_state, 'blocked')
     const retryPath = id => `/api/v1/conversations/${lead.id}/messages/${id}/retry`
@@ -205,7 +207,9 @@ export async function runKVProject(h) {
     stage('after a real send effect, model failure cannot replay automatically')
     const effect = 'KV 已提交一次可见告知。'
     const afterEffect = await request('retry-after-effect', { effect, failures: Infinity })
-    await page().getByText(effect, { exact: true }).waitFor()
+    const visibleEffect = await find('single durable send effect', () => sqlite(`SELECT m.id FROM messages m JOIN bot_messages b ON b.id=m.id
+      WHERE b.conversation_id=${q(lead.id)} AND b.sender=${q(`bot:${lead.bot_id}`)} AND m.content=${q(effect)}`)[0])
+    await rowBy('locate', visibleEffect.id).getByText(effect, { exact: true }).waitFor()
     await record('06-retry-after-effect', afterEffect.row.getByText(/未回复/u).first())
     assert.equal(model.retryRequests(), 2, 'Committed effect is followed by one failed call, not an automatic retry')
     assert.equal(count('messages', `content=${q(effect)}`), 1)
