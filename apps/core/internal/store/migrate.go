@@ -839,6 +839,8 @@ CREATE INDEX bot_agent_delivery_turn ON bot_agent_deliveries(agent_id,turn_no);`
 	botCollaborationSchema,
 	// 42: persisted runtime identity; profile writes leave it unchanged.
 	`ALTER TABLE bots ADD COLUMN driver TEXT NOT NULL DEFAULT 'builtin';`,
+	// 43: durable, source-revision-bound bot rework intents.
+	botReworkSchema,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never
