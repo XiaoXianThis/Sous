@@ -42,10 +42,30 @@ def check_install(directory, cfg):
 
 
 def check_version(directory, cfg):
-    package = cfg["Package"]
-    if not package:
-        return
-    manifest = directory / "lib" / "node_modules" / package / "package.json"
+    modules = directory / "lib" / "node_modules"
+    if cfg["Package"]:
+        check_manifest(modules, cfg["Package"], cfg["Version"])
+    if cfg["CLIPackage"]:
+        codex_launcher(directory, cfg)
+
+
+def codex_launcher(directory, cfg):
+    modules = directory / "lib" / "node_modules"
+    launcher = directory / "bin" / "codex"
+    if not launcher.exists() and not launcher.is_symlink():
+        # The already published helper image installed Codex as a nested npm
+        # dependency. Accept it only if that image actually has today's pin.
+        modules = modules / cfg["Package"] / "node_modules"
+        launcher = modules / ".bin" / "codex"
+    check_manifest(modules, cfg["CLIPackage"], cfg["CLIVersion"])
+    binary_size(directory, str(launcher.relative_to(directory)))
+    if launcher.resolve() != (modules / cfg["CLIPackage"] / "bin" / "codex.js").resolve(strict=True):
+        raise ValueError("Codex 启动路径不符")
+    return launcher
+
+
+def check_manifest(modules, package, version):
+    manifest = modules / package / "package.json"
     fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as saved:
         if not stat.S_ISREG(os.fstat(saved.fileno()).st_mode):
@@ -54,7 +74,7 @@ def check_version(directory, cfg):
     if len(contents) > 1024 * 1024:
         raise ValueError("助手安装清单过大")
     metadata = json.loads(contents)
-    if not isinstance(metadata, dict) or metadata.get("name") != package or metadata.get("version") != cfg["Version"]:
+    if not isinstance(metadata, dict) or metadata.get("name") != package or metadata.get("version") != version:
         raise ValueError("助手安装版本不符")
 
 
@@ -117,6 +137,14 @@ def probe(stage, scratch, cfg):
         identity = {"user": user.pw_uid, "group": user.pw_gid, "extra_groups": []}
     env = dict(kv.split("=", 1) for kv in cfg["Env"] or [])
     env.update(HOME=str(home), TMPDIR=str(home), PATH=f"{stage / 'bin'}:{tools}:/usr/bin:/bin", LANG="C.UTF-8", CI="1")
+    if cfg["CLIPackage"]:
+        cli = codex_launcher(stage, cfg)
+        version = subprocess.run([str(cli), "--version"], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=cfg["Timeout"],
+                                 check=True, **identity).stdout.strip()
+        if version != f"codex-cli {cfg['CLIVersion']}".encode():
+            raise ValueError("Codex CLI 版本不符")
+        env["CODEX_PATH"] = str(cli)
     request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "sous-install-probe", "version": "1"}}}
     argv = [str(stage / cfg["Check"])] + (cfg["Args"] or [])
     with subprocess.Popen(argv, cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

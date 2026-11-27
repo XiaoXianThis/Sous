@@ -51,6 +51,31 @@ func TestResponsesRoundTripsToolCalls(t *testing.T) {
 	}
 }
 
+func TestResponsesBotNamespaceKeepsReplayAndRejectsNativeTools(t *testing.T) {
+	p := &scripted{resp: []Message{
+		{Role: RoleAssistant, Parts: []Part{{ToolCall: &ToolCall{Name: "mcp__sous__reply", ID: "new", Args: json.RawMessage(`{}`)}}}},
+		{Role: RoleAssistant, Parts: []Part{{ToolCall: &ToolCall{Name: "native", ID: "bad", Args: json.RawMessage(`{}`)}}}},
+	}}
+	body := []byte(`{"stream":true,"input":[{"role":"user","content":"message"},
+		{"type":"function_call","namespace":"mcp__sous","name":"reply","call_id":"old","arguments":"{}"},
+		{"type":"function_call_output","call_id":"old","output":"receipt"}],
+		"tools":[{"type":"function","name":"native"},
+		{"type":"namespace","name":"mcp__other","tools":[{"type":"function","name":"reply"}]},
+		{"type":"namespace","name":"mcp__sous","tools":[{"type":"function","name":"reply","parameters":{"type":"object"}}]}]}`)
+	limits := ServeLimits{OnlyFunctionNamespace: "mcp__sous"}
+	out := ServeHTTPBody(t.Context(), p, "fixture", "", "/v1/responses", body, limits)
+	if out.Status != 200 || !strings.Contains(string(out.Body), `"namespace":"mcp__sous"`) || !strings.Contains(string(out.Body), `"name":"reply"`) {
+		t.Fatalf("namespaced call: %d %s", out.Status, out.Body)
+	}
+	req := p.got[0]
+	if len(req.Tools) != 1 || req.Tools[0].Name != "mcp__sous__reply" || req.Messages[1].ToolCalls()[0].Name != req.Tools[0].Name || req.Messages[2].Parts[0].ToolResult.CallID != "old" {
+		t.Fatalf("scoped catalog/history: %+v", req)
+	}
+	if bad := ServeHTTPBody(t.Context(), p, "fixture", "", "/v1/responses", body, limits); bad.Status != 502 || strings.Contains(string(bad.Body), `"call_id":"bad"`) {
+		t.Fatalf("native tool escaped adapter: %d %s", bad.Status, bad.Body)
+	}
+}
+
 func TestResponsesNativeCustomToolRoundTrip(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

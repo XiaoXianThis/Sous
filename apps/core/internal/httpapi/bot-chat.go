@@ -20,6 +20,7 @@ import (
 func (s *Server) botRoutes() {
 	for pattern, h := range map[string]http.HandlerFunc{
 		"GET /api/v1/bots":                                           s.listBots,
+		"GET /api/v1/bot-drivers":                                    s.listBotDrivers,
 		"GET /api/v1/bots/{id}":                                      s.getBot,
 		"PATCH /api/v1/bots/{id}":                                    s.patchBot,
 		"GET /api/v1/bots/{id}/permissions":                          s.getBotPermissions,

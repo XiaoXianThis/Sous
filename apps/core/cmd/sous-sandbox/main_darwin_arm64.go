@@ -46,6 +46,8 @@ func run(ctx context.Context, args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(struct {
 				Version int `json:"version"`
 			}{localrun.AgentQuotaProtocol})
+		case "bot-guest":
+			return runBotGuest(ctx, args[1:])
 		case "agent-verify":
 			return runAgentVerify(ctx, args[1:])
 		case "agent-verify-fence":

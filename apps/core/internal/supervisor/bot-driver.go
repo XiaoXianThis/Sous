@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botdriver"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
@@ -214,14 +215,44 @@ func (e *turnExecutor) StreamModel(ctx context.Context, n int, req provider.Requ
 }
 
 func (e *turnExecutor) ProxyModel(ctx context.Context, path string, body []byte) provider.Served {
-	if cause := context.Cause(e.ctx); cause != nil {
-		return stoppedBotProxy(cause)
+	if err := e.proxyFence(ctx); err != nil {
+		return stoppedBotProxy(err)
 	}
-	out := provider.ServeHTTPBody(ctx, leasedModel{e}, e.s.opt.Model, "", path, body, provider.ServeLimits{})
-	if cause := context.Cause(e.ctx); cause != nil {
-		return stoppedBotProxy(cause)
+	var limits provider.ServeLimits
+	if runtimeDriverID(e.work.bot.Driver) == botdriver.DriverCodex {
+		if path != "/v1/responses" && path != "/v1/models" {
+			return provider.Served{Status: 404, ContentType: "application/json", Body: []byte(`{"error":{"code":"not_found"}}`)}
+		}
+		limits.OnlyFunctionNamespace = "mcp__sous"
+	}
+	out := provider.ServeHTTPBody(ctx, leasedModel{e}, e.s.opt.Model, "", path, body, limits)
+	// ServeHTTPBody buffers the full body, including SSE. Never release a late
+	// result to the Guest, even if the stop listener has not delivered cancel.
+	if err := e.proxyFence(ctx); err != nil {
+		return stoppedBotProxy(err)
 	}
 	return out
+}
+
+func (e *turnExecutor) proxyFence(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cause := context.Cause(e.ctx); cause != nil {
+		return cause
+	}
+	if err := e.usable(ctx); err != nil {
+		return err
+	}
+	_, _, err := e.s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
+		return e.s.liveBotTurn(ctx, w, e.work)
+	})
+	if errors.Is(err, errBotStale) {
+		e.failure = err
+	}
+	if cause := context.Cause(e.ctx); cause != nil {
+		return cause
+	}
+	return err
 }
 
 type leasedModel struct{ e *turnExecutor }
@@ -325,7 +356,11 @@ func (s *Supervisor) botDriverAvailable(ctx context.Context, b store.Bot) bool {
 	if runtimeDriverID(b.Driver) == store.BuiltinBotDriver {
 		return provider.Usable(ctx, s.opt.Provider)
 	}
-	return s.opt.Bot.Drivers[b.Driver] != nil && provider.Usable(ctx, s.opt.Provider)
+	driver := s.opt.Bot.Drivers[b.Driver]
+	if gated, ok := driver.(interface{ available(botchat.Role) bool }); ok && !gated.available(botchat.Role(b.Kind)) {
+		return false
+	}
+	return driver != nil && provider.Usable(ctx, s.opt.Provider)
 }
 
 func (b botWork) driverInput() TurnInput {
