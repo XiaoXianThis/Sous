@@ -38,7 +38,15 @@ SOUS_TEST_BOT_CODEX=offline-stop go test -tags=sous_bot_live_test -count=1 -p 1 
 
 主管和负责人各用一台临时无挂载、无外网的 Guest 和一个独立内存 Hub。真实 Codex 发起 Responses 流后，测试在宿主合成模型中发出首个 delta 并阻塞，再经 `Router.PostUser` 发送绑定当轮代次的 `stop`。模型和驱动都须收到 Hub 的停止原因；即使模型随后返回文本和本可发布的 `reply`，租约代理也必须返回 `409 turn_closed`。测试核对旧输入未结算、无工具调用、无草稿或最终发言，并核对当轮只有一笔 `@model` 预留和一条带原代次及 token 数的 `usage.recorded`。测试在停止前查到自己的 VM，在整个 Guest 运行结束后核对其对账记录已清理、运行时查无此 VM；不会触碰用户已有的 VM。上游 HTTP 请求为零。
 
-这不是“效果已提交、回执尚未送达”时的实机异常退出测试。未经同步不能稳定命中这么短的窗口；若要补证，需要在测试侧等待 Hub `Execute` 提交、拦住回执、销毁本测试的 VM，再重开磁盘 Hub 核对回放。当前只有下表中的确定性合成回归，不把它计作实机崩溃通过。
+## 实际 Guest 的提交后回执丢失（离线）
+
+沿用上述本地运行时路径，在单独的测试进程运行：
+
+```sh
+SOUS_TEST_BOT_CODEX=offline-replay go test -tags=sous_bot_live_test -count=1 -p 1 -v ./internal/localrun -run '^TestBotCodexGuestReplaysCommittedReplyOffline$'
+```
+
+主管和负责人各用两台临时独立 Guest 和一个磁盘 SQLite Hub。本地合成模型让首台真实 Codex Guest 通过 MCP 发 `reply`。测试包装器等生产 `Execute` 提交并读到 `committed` 步骤与已链接回复，再扣住回执；只强制销毁该测试 VM，确认查无 VM 且 sideband 断开后，才停 Hub 并重开数据库。新 Guest 在原会话、轮号、代次和收件项上重发同一工具调用，随后在自己的模型请求中带回该工具结果。Hub 保留原 `EffectRef`、工具回执和回复链接，回复只发布一次，原收件项在续接完成后才结算。测试不加生产故障接口，不靠定时猜窗口，不触碰其他进程，不用真实上游。此证据覆盖已提交的 Hub 内回复，不代表其他副作用种类或中断窗口也已验证。
 
 ## ADR 0039 §7 / research §4：离线证据与缺口
 
@@ -49,8 +57,8 @@ SOUS_TEST_BOT_CODEX=offline-stop go test -tags=sous_bot_live_test -count=1 -p 1 
 | 遵守静默 | `TestBotDriverExecutorOwnsToolLimits` 验证 Hub 拒绝夹带正文的静默；`TestCodexTailProseDoesNotEnterConversation` 验证 Codex sideband 尾文不入会话。 | 真 Guest 上主动且正确选择 `stay_silent`。 |
 | 被拒不重复 | `TestCodexRefusedCallDoesNotReenterHub` 在合成 ACP peer 上发同义 JSON 重试：首个拒绝入真实执行账本，重试不进入 Hub、不占工具步，不执行副作用；改参仍由 Hub 裁决。 | 真实模型是否自行克制；新的 Guest 可重放旧拒绝回执，仍不能由重放变成已授权执行。 |
 | 取消及排空 | `TestBotCodexGuestStopsOffline` 验证两角色的真实 Guest 在 Responses 流进行时，经正常 Hub 停止入口退出并销毁；迟到文本及工具被拦，已发请求只计一次。`TestExternalDriverCancellationDrainsInflightTool` 合成验证在途工具的 sideband 排空。 | 实机在途工具取消，以及真实上游取消传播。 |
-| 续接与隔离 | `TestCodexCommittedEffectSurvivesLostReceiptAndReopen` 关闭并重开磁盘 Hub，启用新 sideband，从同一 claim 续接；实机 canary 为每角色建新 VM，无项目、只读或账户挂载，运行时禁外网并确认销毁。 | 非正常进程死亡后的实机恢复、主动越界探测、历史重写矩阵。 |
-| 已处理 ID 不重做 | 上述 Codex 恢复用例在效果提交后、回执返回前中断；重进返回原回执，执行及持久 intent 各一次。`TestBotDriverCheckpointOrderingAndTrailingText` 覆盖完成后重交同一 ID。 | 其余中断窗口及真实 Codex 的异常死亡恢复。 |
+| 续接与隔离 | `TestBotCodexGuestReplaysCommittedReplyOffline` 在强制销毁第一台真实 Guest 后重开磁盘 Hub；新 Guest 从同一 claim 续接。实机用例无项目、只读或账户挂载，运行时禁外网并确认销毁。 | 主动越界探测、历史重写矩阵。 |
+| 已处理 ID 不重做 | 上述实机恢复用例在回复提交后、回执返回前中断；新 Guest 收到原回执，链接回复只发布一次。`TestCodexCommittedEffectSurvivesLostReceiptAndReopen` 合成验证持久 intent 只执行一次；`TestBotDriverCheckpointOrderingAndTrailingText` 覆盖完成后重交同一 ID。 | 其他真实副作用种类及其余中断窗口。 |
 | P4 跨驱动领取与结算 | [TestCollaborationClaimAndFinishDriverParity](../../internal/supervisor/bot-collaboration-driver_test.go) 在真实 Hub 领取和结算路径上比较内置与合成外部驱动：冻结队列摘要、资料权威和顺序、相同工具裁决及持久效果、收件回执及结算一致；外部尾文不发，内置普通回复不变。 | 这项不是实际 Codex 的协作资格，不覆盖实机在途取消、异常死亡或真实模型。 |
 | 额度用尽停机 | `TestBotProxyLimitIsDurableAndLeavesInputUnprocessed` 验证轮级持久计量、拒绝第 51 次、其他 bot 不受影响；`TestBotDriverModelAndToolBudgetsAreIndependent` 验证两种额度互不占用。 | 真实服务商 402/429、pool 作用域和账单。 |
 

@@ -125,6 +125,8 @@ func (q qualificationExecutor) ProxyModel(ctx context.Context, path string, body
 	return q.ToolExecutor.ProxyModel(ctx, path, body)
 }
 
+const qualificationReceipt = "accepted; now end the turn"
+
 type qualificationReply struct {
 	router    *botchat.Router
 	messageID string
@@ -151,5 +153,5 @@ func (q qualificationReply) Execute(ctx context.Context, w *store.Writer, t BotT
 	out, err := q.router.AppendOutput(ctx, w, botchat.Output{ConversationID: t.Conversation.ID,
 		Actor: botchat.Actor{Kind: botchat.ActorBot, ID: t.Authorization.BotID}, To: "user",
 		Kind: botchat.KindChat, ReplyToID: q.messageID, Body: "qualification ok"})
-	return BotToolOutcome{Content: "accepted; now end the turn", EffectRef: out.MessageID}, err
+	return BotToolOutcome{Content: qualificationReceipt, EffectRef: out.MessageID}, err
 }
