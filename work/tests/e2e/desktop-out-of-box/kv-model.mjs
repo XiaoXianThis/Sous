@@ -105,7 +105,11 @@ export async function startKVModel(readers) {
         return [emit('retry-effect', 'send', { to: 'user', kind: 'info', body: active.effect })]
       }
       if (retryFailures === 1) await wait('retry-second')
-      if (retryFailures++ < (active.failures ?? 0)) return null
+      if (retryFailures++ < (active.failures ?? 0)) {
+        const code = active.rejection
+        return { rejection: code === 'auth' ? 401 : code === 'quota' ? 429 : 503,
+          cause: code === 'auth' ? 'invalid_api_key' : code === 'quota' ? 'insufficient_quota' : 'server_error' }
+      }
       return chat('重试后已处理同一条 KV 消息。')
     }
     if (key === 'relay') {
@@ -197,7 +201,8 @@ export async function startKVModel(readers) {
       requestCount++
       assert(body.model === model, 'unexpected_model')
       const out = await handle(body, io.signal)
-      if (out === null) return res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' }).end('{"error":{"message":"fixture transient failure"}}')
+      if (out.rejection) return res.writeHead(out.rejection, { 'content-type': 'application/json', 'retry-after': '1' })
+        .end(JSON.stringify({ error: { code: out.cause, message: 'Scripted model failure' } }))
       const id = `resp_${randomUUID()}`
       const response = { id, object: 'response', status: 'completed', output: out, usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } }
       if (!body.stream) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response))
