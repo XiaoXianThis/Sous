@@ -116,7 +116,7 @@ export async function startKVModel(readers) {
           brief: `${marker(kind)} ${brief} ${active.combined ?? ''}`.trim(), acceptance: brief,
           scope: { objects: [{ type: 'project', id: active.lead.project_id }], operations: ['execute'], paths },
           deadline: Date.now() + 3_600_000 }
-        if (kind !== 'question') data.verify = kind === 'skeleton' ? 'test -s main.go && test -s main_test.go' : 'go test ./...'
+        if (kind !== 'question') data.verify = 'go test ./...'
         return emit(key, 'delegate', data)
       })
     }

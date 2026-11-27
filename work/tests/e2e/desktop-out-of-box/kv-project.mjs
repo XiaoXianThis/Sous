@@ -114,6 +114,11 @@ export async function runKVProject(h) {
     stage('signature, isolated empty dev branch, real desktop login')
     verifySignature()
     assert.equal(git('ls-tree', '--name-only', 'dev').trim(), '')
+    step.empty_dev = head()
+    // The Guest is deliberately forbidden to add or alter a toolchain pin.
+    // Declare only that infrastructure pin as the owner; no Go source exists.
+    await h.prepareToolchain()
+    assert.equal(git('ls-tree', '-r', '--name-only', 'dev').trim(), '.sous/toolchains')
     await configureModel()
     step.initial_dev = head()
   })
@@ -173,13 +178,15 @@ export async function runKVProject(h) {
   await run('02-skeleton', async (stage, step) => {
     stage('dispatch from empty dev and wait for first candidate')
     const before = head()
-    const { tasks: [task] } = await dispatch(lead, 'skeleton', ['skeleton'], { prompt: '\n验收命令字段使用 test -s main.go && test -s main_test.go；当前复制起点没有工具链声明，代码合并后另跑 go test ./...。' })
+    const { tasks: [task] } = await dispatch(lead, 'skeleton', ['skeleton'], { prompt: '\n验收命令字段使用 go test ./...。' })
     skeletonTask = task
     stage('first independent review, owner approval, merge to dev')
     untouched(before)
     const approval = await approved(task)
     assert.equal(review(task).ok, 1)
     assert.equal(candidate(task).TargetRef, 'refs/heads/dev')
+    assert.deepEqual(sqlite(`SELECT verify, json_extract(result,'$.verify_exit') AS code FROM auto_work WHERE id=${q(task.task_id)}`),
+      [{ verify: 'go test ./...', code: 0 }])
     await record('02-approved', status(task, '等你处理 · 审查已通过'))
     step.merge = await merge(task, approval)
     await openConversation(lead.id)
