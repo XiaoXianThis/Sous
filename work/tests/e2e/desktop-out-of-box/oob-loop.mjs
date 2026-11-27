@@ -1732,7 +1732,9 @@ try {
         git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '-m', 'Declare fixture Go toolchain')
       },
       post: (path, data) => page.evaluate(async ({ path, data }) => {
-        const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const prefix = 'sous_csrf='
+        const csrf = document.cookie.split(/;\s*/u).find(cookie => cookie.startsWith(prefix))?.slice(prefix.length) ?? ''
+        const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
           body: JSON.stringify(data), redirect: 'error' })
         return response.status
       }, { path, data }),
