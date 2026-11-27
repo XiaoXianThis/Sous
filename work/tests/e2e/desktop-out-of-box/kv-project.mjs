@@ -312,7 +312,7 @@ export async function runKVProject(h) {
     const approval = await find('pinned first approval', () => {
       const delivery = latestDelivery(task)
       const state = sqlite(`SELECT state FROM auto_work WHERE id=${q(task.task_id)}`)[0]?.state
-      assert(!['failed','cancelled','dropped'].includes(state), 'Skeleton Guest task ended without a candidate')
+      assert(!(['failed','cancelled','dropped'].includes(state) || state === 'blocked' && !delivery), 'Skeleton Guest task ended without a candidate')
       assert(delivery?.state !== 'conflict', 'Initial candidate from empty dev unexpectedly conflicts')
       const t = deliveryTodo(task, 'needs_review')
       return t?.approved === 1 && t
