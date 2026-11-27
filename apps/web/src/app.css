@@ -751,7 +751,6 @@ button.bc-collab-event:hover { color: var(--text); }
 .bc-collab-summaries:not([hidden]) { display: grid; min-width: 0; gap: 8px; }
 .bc-collab-muted { color: var(--muted); }
 .bc-collab-footer { flex: none; margin: 12px 16px 16px; text-align: center; overflow-wrap: anywhere; }
-.bc-collab-footer a { text-decoration: underline; }
 .bc-user-message { width: fit-content; margin-left: auto; max-width: 72%; min-width: 0; }
 .bc-user-bubble { border-radius: var(--r-card); background: var(--user-bubble); color: var(--user-text); padding: 8px 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .bc-resend { opacity: 0; }

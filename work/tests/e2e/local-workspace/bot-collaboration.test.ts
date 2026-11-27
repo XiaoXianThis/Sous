@@ -93,8 +93,11 @@ try {
       const ordinary = { id: original.id, conversation_id: 'chat-a', from: 'agent:helper', to: stage === 'user' ? 'user' : stage === 'lead' ? 'a' : 'sup',
         holder_layer: stage, deadline: stage === 'user' ? null : Date.now() + (stage === 'lead' ? 460_000 : 100_000), status: 'open', summary: original.body,
         created_at: original.created_at, updated_at: now, ...(stage === 'user' ? { user_message_id: 'user-ask' } : {}) }
-      if (path.startsWith('bot/collaborations') && request.method() !== 'GET') {
-        collaborationWrites.push(request.method()); return route.fulfill({ status: 405 })
+      if (request.method() === 'POST' && (path.startsWith('bot/collaborations') || /^conversations\/[^/]+\/messages$/.test(path))) {
+        collaborationWrites.push(path)
+        if (path !== 'bot/collaborations/collab/stop' || request.postData() !== null) return route.fulfill({ status: 405 })
+        ended = true
+        return json({ collaboration: { ...collaboration, read_only: true, ended_at: now, stop_reason: 'user_stopped' } })
       }
       if (path === 'conversations') return json({ conversations, last_seq: 20 })
       if (path === 'bots') return json({ bots, last_seq: 20 })
@@ -149,7 +152,8 @@ try {
       const thread = page.getByRole('region', { name: '协作线程' })
       await thread.getByText('· 已被更新', { exact: true }).waitFor()
       await thread.getByText('· 已过期', { exact: true }).waitFor()
-      await thread.getByRole('link', { name: '官网 会话' }).waitFor()
+      const stop = thread.getByRole('button', { name: '叫停协作' })
+      await stop.waitFor()
       assert.equal(await thread.locator('form').count(), 0)
       await save('thread')
       paused = true
@@ -166,13 +170,17 @@ try {
       await thread.getByText(/本小时自动轮数已用完，已暂停/).waitFor()
       paused = false
       signal('bot.collaboration.changed', { collaboration_id: 'collab', bot_ids: ['a', 'b'], reason: 'resumed' })
-      await thread.getByRole('link', { name: '官网 会话' }).waitFor()
-      await thread.getByRole('link', { name: '官网 会话' }).click()
-      await active.getByRole('img', { name: '进行中' }).waitFor()
-      await active.click()
-      ended = true
-      signal('bot.collaboration.changed', { collaboration_id: 'collab', bot_ids: ['a', 'b'], reason: 'user_stopped' })
+      await thread.getByText(/本小时自动轮数已用完/).waitFor({ state: 'hidden' })
+      await stop.click()
+      const confirm = page.getByRole('dialog', { name: '叫停这条协作？' })
+      await confirm.getByText('其他协作和已派出的任务不会停止。').waitFor()
+      await confirm.getByRole('button', { name: '取消', exact: true }).click()
+      await confirm.waitFor({ state: 'hidden' })
+      assert.deepEqual(collaborationWrites, [])
+      await stop.click()
+      await confirm.getByRole('button', { name: '叫停', exact: true }).click()
       await thread.getByText(/协作已结束 · 已叫停/).waitFor()
+      assert.equal(await stop.count(), 0)
       await save('ended')
       await thread.getByRole('button', { name: '返回官网' }).click()
       await page.getByRole('button', { name: /与 设计系统 的协作已结束 · 已结束/ }).click()
@@ -257,7 +265,7 @@ try {
       signal('bot.collaboration.queue.changed', { collaboration_id: 'collab', bot_id: 'a', reason: 'claimed' })
       await pending.waitFor({ state: 'hidden' })
       for (const endpoint of ['bot/collaborations', 'bot/collaborations/collab', 'bot/collaborations/collab/questions', 'bot/collaborations/queue?bot_id=a', 'bot/questions?status=open']) assert(requested.has(endpoint), endpoint)
-      assert.deepEqual(collaborationWrites, [])
+      assert.deepEqual(collaborationWrites, ['bot/collaborations/collab/stop'])
       assert.deepEqual(external, [])
       console.log(`P4 fixture flow OK: ${screen.name} ${theme}`)
     } catch (error) {

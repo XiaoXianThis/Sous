@@ -2,10 +2,10 @@ import { useEffect, useId, useState } from 'react'
 import { api } from '../lib/api'
 import type { Bot, BotCollaboration, BotCollaborationDetail, BotCollaborationMessage, BotCollaborationQuestion } from '../lib/bot-api'
 import { collaborationEnded, collaborationMessageState, collaborationQuestionTime, collaborationStopReason, type collaborationSummaryGroups } from '../lib/bot-collaboration'
-import { routeHash } from '../lib/route'
 import type { Message } from '../lib/types'
 import { BotBubble, BotThreadHeading, EventLine, clock } from './BotParts'
 import ChatView from './ChatView'
+import { confirmAction } from './ConfirmAction'
 import Markdown from './Markdown'
 
 const meetingDate = (at: number, year = false) => new Date(at).toLocaleDateString('zh-CN', { year: year ? 'numeric' : undefined, month: 'long', day: 'numeric' })
@@ -71,21 +71,30 @@ export function CollaborationBubble({ sender, message }: { sender: { name: strin
 
 interface Owner { name: string; conversationId: string }
 
-export function CollaborationFooter({ item, owner, onOwner }: { item: BotCollaboration; owner: Owner; onOwner: () => void }) {
+export function CollaborationFooter({ item, onStop }: { item: BotCollaboration; onStop: (id: string) => Promise<void> }) {
+  const [stopping, setStopping] = useState(false)
+  const description = useId()
   const at = item.ended_at
-  return <p className="bc-fine bc-collab-footer">{collaborationEnded(item) ? <>
+  if (collaborationEnded(item)) return <p className="bc-fine bc-collab-footer">
     协作已结束 · {collaborationStopReason(item.stop_reason)}{at != null && <> · <time dateTime={new Date(at).toISOString()}>{new Date(at).toLocaleDateString('zh-CN')} {clock(at)}</time></>}
-  </> : item.paused_reason ? <>
-    本小时自动轮数已用完，已暂停{item.resume_at != null && <> · <time dateTime={new Date(item.resume_at).toISOString()}>{clock(item.resume_at)}</time> 后继续</>}
-  </> : !owner.conversationId ? 'bot 之间的协作' : <>bot 之间的协作，你可以在 <a href={routeHash({ view: 'conversation', id: owner.conversationId })} onClick={(event) => {
-    if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return
-    event.preventDefault(); onOwner()
-  }}>{owner.name} 会话</a>里叫停</>}</p>
+  </p>
+  return <div className="bc-fine bc-collab-footer">
+    {item.paused_reason && <p className="mb-2">本小时自动轮数已用完，已暂停{item.resume_at != null && <> · <time dateTime={new Date(item.resume_at).toISOString()}>{clock(item.resume_at)}</time> 后继续</>}</p>}
+    <div className="bc-inline flex-wrap justify-center">
+      <button type="button" className="bc-btn" aria-describedby={description} disabled={stopping} onClick={() => {
+        confirmAction('叫停这条协作？', '其他协作和已派出的任务不会停止。', '叫停', async () => {
+          setStopping(true)
+          try { await onStop(item.id) } finally { setStopping(false) }
+        })
+      }}>叫停协作</button>
+      <span id={description}>只叫停这条协作。</span>
+    </div>
+  </div>
 }
 
-export function CollaborationThread({ item, detail, owner, peer, bots, locate, backLabel, onBack, onOwner }: {
+export function CollaborationThread({ item, detail, owner, peer, bots, locate, backLabel, onBack, onOwner, onStop }: {
   item: BotCollaboration; detail?: BotCollaborationDetail; owner: Owner; peer?: string; bots: Record<string, Bot>
-  locate?: { id: string; nonce: number }; backLabel?: string; onBack: () => void; onOwner: () => void
+  locate?: { id: string; nonce: number }; backLabel?: string; onBack: () => void; onOwner: () => void; onStop: (id: string) => Promise<void>
 }) {
   const legacyId = item.legacy_thread_id
   const [history, setHistory] = useState<Message[]>([])
@@ -114,7 +123,7 @@ export function CollaborationThread({ item, detail, owner, peer, bots, locate, b
   const title = peer ? `与 ${peer} 协作` : `旧会议：${meetingTopic(item)}`
   return <ChatView threadId={`collaboration:${item.id}`} title={title} avatar={null} label="协作线程" placeholder="" disabled
     empty={<p className="bc-fine">{error ? '无法读取消息' : !legacyId && !detail ? '正在读取消息…' : '暂无消息'}</p>}
-    readOnlyFooter={<CollaborationFooter item={item} owner={owner} onOwner={onOwner} />}
+    readOnlyFooter={<CollaborationFooter item={item} onStop={onStop} />}
     bot={{ authoritative: true, header: <BotThreadHeading name={owner.name} title={title} separator="›" onBack={onBack} backLabel={backLabel} onCrumb={owner.conversationId ? onOwner : null}
       status={legacyId && peer && <span className="bc-fine shrink-0">旧会议</span>} />,
       recipient: null, mention: null, messages, threadIds: [], earlier, locate,

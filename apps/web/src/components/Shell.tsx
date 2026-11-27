@@ -489,7 +489,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
               setCollaboration(undefined)
               if (currentCollaboration.summaryId) setLocate({ id: collaborationSummaryAnchor(currentCollaboration.summaryId), nonce: Date.now(), highlightEvent: true })
               if (page === 'todo') setPhoneList(true)
-            }} onOwner={() => { if (collaborationOwner) showConversation(collaborationOwner.id) }} />
+            }} onOwner={() => { if (collaborationOwner) showConversation(collaborationOwner.id) }} onStop={(id) => botSession.stopCollaboration(id)} />
           : bot.enabled && (pendingConversation || !c.remote) ? <p className="bc-fine px-4 py-3">{botError ? '无法读取会话' : '正在读取会话…'}</p>
           : selectedHelper && !bot.enabled ? <BotThread key={selectedHelper.id} task={selectedHelper} name={c.name} supervisor={supervisor}
             onBack={() => setHelper('')} onTeam={showTeam} onResult={() => showResult(selectedHelper.id)} />
