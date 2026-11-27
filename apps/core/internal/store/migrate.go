@@ -835,6 +835,8 @@ CREATE INDEX bot_agent_delivery_turn ON bot_agent_deliveries(agent_id,turn_no);`
 	 WHERE type='bot.agent.merge.owner_action' AND actor='user' AND json_extract(payload,'$.action')='resolve_conflict';
 	 CREATE UNIQUE INDEX bot_conflict_followup_source ON events(task_id,json_extract(payload,'$.candidate_rev'))
 	 WHERE type='bot.agent.merge.owner_action' AND actor='user' AND json_extract(payload,'$.action')='resolve_conflict';`,
+	// 41: collaboration sessions and queues; legacy meetings remain intact.
+	botCollaborationSchema,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never
