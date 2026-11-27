@@ -148,6 +148,7 @@ export async function runKVProject(h) {
     try {
       await record('06-auto-retrying', row.getByText('模型暂时没响应，正在重试（2/3）', { exact: true }))
       assert.equal(await row.getByRole('button', exact('重试')).count(), 0)
+      await page().getByText('正在思考', { exact: true }).waitFor({ state: 'hidden', timeout: 1000 })
     } finally { model.resume('retry-third') }
     const answer = '重试后已处理同一条 KV 消息。'
     const reply = await find('single linked reply', () => sqlite(`SELECT m.id FROM messages m JOIN bot_messages b ON b.id=m.id
