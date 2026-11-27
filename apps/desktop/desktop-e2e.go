@@ -90,7 +90,7 @@ func serveDesktopE2E() error {
 	}
 	token := hex.EncodeToString(secret[:])
 	server := &http.Server{
-		Handler: e2eBridge(desktop, listener.Addr().String(), token),
+		Handler:     e2eBridge(desktop, listener.Addr().String(), token),
 		ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 5 * time.Second,
 	}
 	defer server.Close()
