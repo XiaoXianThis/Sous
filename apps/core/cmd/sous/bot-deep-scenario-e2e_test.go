@@ -521,8 +521,7 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 	t.Setenv("SOUS_HOME", home)
 	project := botAgentGitFixture(t)
 	entered := make(chan struct{}, 1)
-	var attempts atomic.Int32
-	var stopped atomic.Bool
+	var delegateRequests, followupRequests atomic.Int32
 	deadline := time.Now().Add(time.Minute).UnixMilli()
 	s := deepScript(func(ctx context.Context, r provider.Request) (provider.Response, error) {
 		body, id, _ := deepInput(r)
@@ -530,16 +529,16 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 			return deepTool("stay_silent", struct{}{})
 		}
 		if _, ok := deepResult(r, "delegate"); ok {
-			if stopped.CompareAndSwap(false, true) {
+			if followupRequests.Add(1) == 1 {
 				entered <- struct{}{}
 				<-ctx.Done()
 				return provider.Response{}, ctx.Err()
 			}
-			return deepText("重启后已处理。")
+			return deepText("重启后已处理。") // A replay would fabricate this linked reply.
 		}
-		attempts.Add(1)
+		delegateRequests.Add(1)
 		a := deepDelegate(id, botAgentCheck, "deep restart task")
-		a.Deadline = deadline // Same arguments on replay, not a fresh delegation.
+		a.Deadline = deadline // Keep the call identical if the Hub incorrectly replays it.
 		return deepTool("delegate", a)
 	})
 	work := botAgentAskRunner(t, home, project)
@@ -578,23 +577,91 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 	if !f.Store.BotAgentsEnabled() {
 		t.Fatal("P3 runner must attest before restart recovery")
 	}
-	defer func() {
-		if t.Failed() {
-			var state, reason string
-			err := f.Store.DB().QueryRowContext(f.ctx, `SELECT state,reason FROM bot_turns WHERE conversation_id=? AND turn_no=?`, f.lead.ID, turn.TurnNo).Scan(&state, &reason)
-			t.Logf("original turn after restart: state=%s reason=%s model attempts=%d (%v)", state, reason, attempts.Load(), err)
+	var state, reason string
+	deepWait(t, "original turn fenced as model_unconfirmed", func() bool {
+		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT state,reason FROM bot_turns WHERE conversation_id=? AND turn_no=?`, f.lead.ID, turn.TurnNo).Scan(&state, &reason)
+		if err == nil && state != "started" && (state != "blocked" || reason != "model_unconfirmed") {
+			t.Fatalf("original turn ended as %s/%s, want blocked/model_unconfirmed", state, reason)
 		}
-	}()
-	deepReply(t, f, f.lead, post.MessageID)
-	var replies, tasks int
+		return err == nil && state == "blocked" && reason == "model_unconfirmed"
+	})
+	var replies, tasks, delegations, admissions, claims int
 	var retainedTask string
-	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM messages WHERE bot_reply_id=?), count(*), COALESCE(min(id),'')
-		FROM auto_work WHERE bot_id=? AND title='deep restart task'`, post.MessageID, f.lead.BotID).Scan(&replies, &tasks, &retainedTask); err != nil {
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM messages WHERE bot_reply_id=?1),
+		(SELECT count(*) FROM bot_delegations WHERE bot_id=?2 AND source_seq=(SELECT message_seq FROM bot_messages WHERE id=?1)),
+		(SELECT count(*) FROM bot_turn_steps WHERE conversation_id=?3 AND turn_no=?4 AND tool='@model'),
+		(SELECT count(*) FROM bot_turns t,json_each(t.inputs) i WHERE t.conversation_id=?3 AND json_extract(i.value,'$.id')=?1),
+		count(*), COALESCE(min(id),'') FROM auto_work WHERE bot_id=?2 AND title='deep restart task'`,
+		post.MessageID, f.lead.BotID, f.lead.ID, turn.TurnNo).Scan(&replies, &delegations, &admissions, &claims, &tasks, &retainedTask); err != nil {
 		t.Fatal(err)
 	}
-	if attempts.Load() < 2 || replies != 1 || tasks != 1 || retainedTask != task {
-		t.Fatalf("restart attempts=%d replies=%d tasks=%d original=%q retained=%q", attempts.Load(), replies, tasks, task, retainedTask)
+	if delegateRequests.Load() != 1 || followupRequests.Load() != 1 || admissions != 2 || claims != 1 || replies != 0 || delegations != 1 || tasks != 1 || retainedTask != task {
+		t.Fatalf("restart delegate requests=%d follow-up requests=%d admissions=%d claims=%d replies=%d delegations=%d tasks=%d original=%q retained=%q",
+			delegateRequests.Load(), followupRequests.Load(), admissions, claims, replies, delegations, tasks, task, retainedTask)
 	}
+}
+
+// Gate the real lead reply until the test has checked that the child question
+// is still held by the lead and that an owner POST cannot jump the queue.
+func deepLeadAnswerScript() (provider.Provider, chan struct{}) {
+	base := &botWorkScript{p3: true}
+	allow := make(chan struct{})
+	var answered atomic.Bool
+	return deepScript(func(ctx context.Context, req provider.Request) (provider.Response, error) {
+		if !answered.Load() && slices.ContainsFunc(req.Tools, func(spec provider.ToolSpec) bool { return spec.Name == "reply" }) {
+			for _, m := range slices.Backward(req.Messages) {
+				if m.Role != provider.RoleUser || len(m.Parts) < 2 || m.Parts[0].Text != botchat.RenderData("system", botchat.AgentAskNoticeText) {
+					continue
+				}
+				_, ref, found := strings.Cut(m.Parts[1].Text, " · ")
+				ref, _, closed := strings.Cut(ref, "</data>")
+				if !found || !closed || ref == "" {
+					return provider.Response{}, fmt.Errorf("fixture lead cannot resolve the ask notice")
+				}
+				select {
+				case <-ctx.Done():
+					return provider.Response{}, ctx.Err()
+				case <-allow:
+				}
+				if answered.CompareAndSwap(false, true) {
+					return deepTool("reply", botchat.ReplyArgs{Ref: ref, Body: "fixture answer"})
+				}
+				break
+			}
+		}
+		return base.Stream(ctx, req, nil)
+	}), allow
+}
+
+func deepAnswerAsLead(t *testing.T, f botE2EHub, child, ask string, allow chan struct{}) {
+	t.Helper()
+	var holder, state, userMessage string
+	var todos int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT q.holder,q.state,COALESCE(q.user_message_id,''),
+		(SELECT count(*) FROM bot_todos WHERE kind='ask' AND source_id=q.source_id)
+		FROM bot_collaboration_questions q WHERE q.source_id=? AND q.conversation_id=?`, ask, child).Scan(&holder, &state, &userMessage, &todos); err != nil {
+		t.Fatal(err)
+	}
+	if holder != f.lead.BotID || state != "open" || userMessage != "" || todos != 0 {
+		t.Fatalf("child ask is not private to its lead: holder=%q state=%q user_message=%q todos=%d", holder, state, userMessage, todos)
+	}
+	raw, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "premature-owner-answer", Body: "premature owner answer", ReplyToID: ask})
+	f.call("POST", "/api/v1/conversations/"+child+"/messages", string(raw), http.StatusNotFound, nil)
+	close(allow)
+	deepWait(t, "child ask answered by its lead", func() bool {
+		var sender, body string
+		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT b.sender,m.content,
+			(SELECT count(*) FROM bot_todos WHERE kind='ask' AND source_id=q.source_id)
+			FROM bot_agent_asks a
+			JOIN bot_collaboration_questions q ON q.source_id=a.message_id
+			JOIN bot_messages b ON b.id=json_extract(a.record,'$.AnswerMessageID') AND b.conversation_id=q.conversation_id
+			JOIN messages m ON m.id=b.id
+			WHERE a.message_id=? AND a.state='answered' AND q.state='answered'`, ask).Scan(&sender, &body, &todos)
+		if err == nil && (sender != "bot:"+f.lead.BotID || body != "fixture answer" || todos != 0) {
+			t.Fatalf("unexpected child answer: sender=%q body=%q user todos=%d", sender, body, todos)
+		}
+		return err == nil
+	})
 }
 
 func TestDesktopAgentRestartsDuringLaunchTurn(t *testing.T) {
@@ -613,7 +680,7 @@ func testDesktopAgentRestartsDuringLaunchTurn(t *testing.T, fixture string) {
 	t.Setenv("SOUS_HOME", home)
 	project := botAgentGitFixture(t)
 	deepFile(t, filepath.Join(home, "restart-fixture"), "")
-	s := &botWorkScript{p3: true}
+	s, allowAnswer := deepLeadAnswerScript()
 	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: true, BotAgents: true, AutoWork: botAgentAskRunner(t, home, project),
 		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
 			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "deep-execution-restart-v1", Provider: s}})
@@ -666,8 +733,7 @@ func testDesktopAgentRestartsDuringLaunchTurn(t *testing.T, fixture string) {
 	if err != nil || recovered.ID != owner.ID || recovered.CopyID != owner.CopyID || recovered.RuntimeEpoch != owner.RuntimeEpoch+1 || recovered.SessionIncarnation != owner.SessionIncarnation+1 {
 		t.Fatalf("recovery did not retain the owner and copy under one new incarnation: %+v (%v)", recovered, err)
 	}
-	raw, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "restart-answer", Body: "fixture answer", ReplyToID: ask})
-	f.call("POST", "/api/v1/conversations/"+recovered.ConversationID+"/messages", string(raw), 202, nil)
+	deepAnswerAsLead(t, f, recovered.ConversationID, ask, allowAnswer)
 	deepWait(t, "recovered task completion", func() bool {
 		return f.Store.DB().QueryRowContext(f.ctx, `SELECT state FROM auto_work WHERE id=?`, taskID).Scan(&state) == nil && state == autowork.StateDone
 	})
@@ -757,15 +823,15 @@ func deepRestartHub(t *testing.T, home string, catalog hub.LocalAgents, setup fu
 }
 
 func TestBotDeepScenarioS7NoChangesWithoutVerify(t *testing.T) {
-	s := &botWorkScript{p3: true}
+	s, allowAnswer := deepLeadAnswerScript()
 	f := deepP3(t, s, func(home, project string) *autowork.Config { return botAgentAskRunner(t, home, project) }, nil)
+	head := p3MergeGit(t, f.project, "rev-parse", "HEAD")
 	deepPost(t, f.botE2EHub, f.lead, "deep-no-edits", botAgentCheck)
 	var task, child, ask string
 	deepWait(t, "fake ACP ask", func() bool {
 		return f.Store.DB().QueryRowContext(f.ctx, `SELECT a.id,s.conversation_id,k.message_id FROM auto_work a JOIN bot_agent_sessions s ON s.task_id=a.id JOIN bot_agent_asks k ON k.agent_id=s.id WHERE k.state='open'`).Scan(&task, &child, &ask) == nil
 	})
-	raw, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "deep-no-edits-answer", Body: "fixture answer", ReplyToID: ask})
-	f.call("POST", "/api/v1/conversations/"+child+"/messages", string(raw), 202, nil)
+	deepAnswerAsLead(t, f.botE2EHub, child, ask, allowAnswer)
 	var state, reason, verify string
 	deepWait(t, "zero-change terminal result", func() bool {
 		return f.Store.DB().QueryRowContext(f.ctx, `SELECT state,reason,verify FROM auto_work WHERE id=?`, task).Scan(&state, &reason, &verify) == nil && state != "running" && state != "queued"
@@ -782,6 +848,12 @@ func TestBotDeepScenarioS7NoChangesWithoutVerify(t *testing.T) {
 	}
 	if verify != "" || !noChange(reason) || !noChange(view.Work.Reason) || view.Work.State != state || view.Work.VerifyExit != nil {
 		t.Errorf("zero edits without verify presented as successful verification: DB=%s/%q verify=%q API=%+v", state, reason, verify, view.Work)
+	}
+	if got := p3MergeGit(t, f.project, "rev-parse", "HEAD"); got != head {
+		t.Errorf("zero edits moved the project head from %s to %s", head, got)
+	}
+	if status := p3MergeGit(t, f.project, "status", "--porcelain"); status != "" {
+		t.Errorf("zero edits changed the project checkout: %s", status)
 	}
 	var notice sql.NullString
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT m.content FROM messages m JOIN bot_messages b ON b.id=m.id WHERE b.conversation_id=? AND b.kind='report' AND EXISTS(SELECT 1 FROM json_each(b.about) x WHERE json_extract(x.value,'$.id')=?) ORDER BY b.message_seq DESC LIMIT 1`, f.lead.ID, task).Scan(&notice); err != nil || !noChange(notice.String) {
