@@ -3,8 +3,8 @@ export const baseUsage = 'usage: kv set/get/list/delete'
 export const combinedUsage = 'Usage: kv set|get|list|delete'
 export const question = 'KV-P4：删除不存在的键时，是否应另行提示？'
 export const relay = '请把这句原话转给 test-project 负责人：17 × 19 等于多少？请直接回答，不改文件。'
+export const toolchain = 'go 1.27.4\n'
 export const sources = {
-  '.sous/toolchains': 'go 1.27.4\n',
   'go.mod': 'module example.invalid/kv\n\ngo 1.23\n',
   'main.go': `package main
 
@@ -83,7 +83,7 @@ func TestPersistentKV(t *testing.T) {
 }
 
 export const jobs = {
-  skeleton: ['KV 骨架', '从空目录建立 Go CLI：set、get、list、delete，持久化 JSON。默认文件 kv.json；KV_FILE 可覆盖；list 按键排序输出 key=value；get 未找到非零退出。加覆盖四个命令的测试与 .sous/toolchains（go 1.27.4）。无参数输出 usage: kv set/get/list/delete。', Object.keys(sources)],
+  skeleton: ['KV 骨架', '从没有源码的目录建立 Go CLI：set、get、list、delete，持久化 JSON。默认文件 kv.json；KV_FILE 可覆盖；list 按键排序输出 key=value；get 未找到非零退出。加覆盖四个命令的测试。宿主已经声明 Go 工具链，不要改它。无参数输出 usage: kv set/get/list/delete。', Object.keys(sources)],
   separators: ['KV 分隔符', '只改 main.go 的 usage() 同一行：小写 usage 保留，把命令分隔符 / 改成 |；这一候选精确输出 usage: kv set|get|list|delete。', ['main.go']],
   case: ['KV 大写文案', '只改 main.go 的 usage() 同一行：usage 改 Usage，保留 /；这一候选精确输出 Usage: kv set/get/list/delete。', ['main.go']],
   rejected: ['KV 校验缺陷', '修改注释候选供独立审查；验收要求主文件说明持久化且不能含 TODO_UNSAFE 标记；如独立审查不通过，不得合并。', ['main.go']],
@@ -99,10 +99,10 @@ export function guestCommand(kind) {
   const write = (file, content) => `printf %s ${quote(content)} > ${quote(file)}`
   const swap = (from, to) => `grep -Fq ${quote(from)} main.go && sed ${quote(`s@${from.replaceAll('|', '[|]')}@${to}@`)} main.go > main.tmp && mv main.tmp main.go`
   const change = {
-    skeleton: () => ['mkdir -p .sous', ...Object.entries(sources).map(([file, bytes]) => write(file, bytes))].join(' && '),
+    skeleton: () => [...Object.entries(sources).map(([file, bytes]) => write(file, bytes)), 'gofmt -w main.go main_test.go'].join(' && '),
     separators: () => swap(baseUsage, 'usage: kv set|get|list|delete'),
     case: () => swap(baseUsage, 'Usage: kv set/get/list/delete'),
-    repair: () => `if grep -Fq '<<<<<<<' main.go; then ${write('main.go', sources['main.go'].replace(baseUsage, combinedUsage))}; else (${swap('usage: kv set|get|list|delete', combinedUsage)}) || (${swap('Usage: kv set/get/list/delete', combinedUsage)}); fi`,
+    repair: () => `if grep -Fq '<<<<<<<' main.go; then ${write('main.go', sources['main.go'].replace(baseUsage, combinedUsage))} && gofmt -w main.go; else (${swap('usage: kv set|get|list|delete', combinedUsage)}) || (${swap('Usage: kv set/get/list/delete', combinedUsage)}); fi`,
     rejected: () => "printf '\\n// TODO_UNSAFE\\n' >> main.go",
     corrected: () => `if grep -Fq '// TODO_UNSAFE' main.go; then ${swap('// TODO_UNSAFE', '// KV values are persisted as JSON.')}; else printf '\\n// KV values are persisted as JSON.\\n' >> main.go; fi`,
   }[kind]

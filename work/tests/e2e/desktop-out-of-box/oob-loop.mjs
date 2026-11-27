@@ -14,6 +14,7 @@ import { forwardUpstream } from './upstream-meter.mjs'
 import { honestUnverifiedRelay } from './relay-evidence.mjs'
 import { kvQueries, runKVProject, safeEvidenceText, verifyKVEvidence } from './kv-project.mjs'
 import { startKVModel } from './kv-model.mjs'
+import { toolchain as kvToolchain } from './kv-fixture.mjs'
 
 const recentResponseRequests = []
 
@@ -1724,6 +1725,12 @@ try {
       openConversation, sendChat, configureModel, openProject, literal, findHandoff, findLeadReply, chatEvidence,
       latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
       model: kvModel, report, page: () => page, peerGit: (...args) => gitAt(peerProject, ...args),
+      prepareToolchain: async () => {
+        await mkdir(join(project, '.sous'), { mode: 0o700 })
+        await writeFile(join(project, '.sous/toolchains'), kvToolchain, { mode: 0o600, flag: 'wx' })
+        git('add', '--', '.sous/toolchains')
+        git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '-m', 'Declare fixture Go toolchain')
+      },
       post: (path, data) => context.request.post(new URL(path, origin).href, { data, headers: { Origin: origin }, maxRedirects: 0 }),
     })
     if (kvLive) {
