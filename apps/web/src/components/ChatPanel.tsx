@@ -7,7 +7,7 @@ import { botApi, type BotAgent, type BotCandidate, type BotDelivery, type BotMes
 import { defaultDelivery, deliveryModes, runningRecipient, writableAgent } from '../lib/bot-work-view'
 import { TaskPhase, WorkWarning } from './BotWorkParts'
 import { botResultTaskId, latestTaskReport, linkedTaskCards, pendingTaskTodos, projectTaskFollowUps, taskAnchors, taskFollowUp, taskOf, withoutShownHandoffNotes } from '../lib/bot-result'
-import { botSession, useBotSession } from '../lib/bot-session'
+import { botSession, isBotThinking, useBotSession } from '../lib/bot-session'
 import { BotTimelineMessage, isBotTimelineRow, toTimelineMessage } from './BotTimelineMessage'
 import { firstText, latestReport } from '../lib/chat-view'
 import { useHelpers } from '../lib/helper-tasks'
@@ -414,7 +414,7 @@ export default function ChatPanel(props: Props) {
     bot={{ header: heading, recipient: remote ? agentThread ? <span className="bc-pill">对 {recipientName}</span>
       : <button type="button" className="bc-pill bc-ell" {...recipientTrigger}>对 {recipientName}</button> : targets(),
       mention: remote ? ((canRoute || agentRows.length > 0) && <button type="button" className="bc-icon-btn" aria-label="选择收件人" {...recipientTrigger}>@</button>) : targets(true),
-      resendDraft: props.resendDraft, messages, timelineEvents: visibleEvents, threadIds: c.threads.map((t) => t.id), locate: timelineLocate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
+      resendDraft: props.resendDraft, messages, timelineEvents: visibleEvents, threadIds: c.threads.map((t) => t.id), locate: timelineLocate, focusInput, authoritative: !!remote, answering: isBotThinking(bots, remoteId), agent: selectedAgent,
       recipients: remote && !agentThread ? { open: recipientOpen, setOpen: setRecipientOpen, ambiguous: candidates.length > 0,
         mentions: [...available.map(recipientDetails), ...agentRows],
         rows: [ ...(candidates.length ? [] : [{ id: remote.bot_id, name: c.name, avatar: c.bot?.avatar, supervisor, choose: () => { setRecipient(undefined); setAgentTarget(undefined) } }, ...agentRows]),

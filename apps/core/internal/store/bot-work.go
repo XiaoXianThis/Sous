@@ -303,7 +303,16 @@ func projectBotTurn(w *Writer, ev event.Event) error {
 		}
 		_, err = w.tx.ExecContext(w.ctx, `INSERT INTO bot_turn_steps(conversation_id,turn_no,ordinal,tool,args_hash,state,result,effect_ref,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			p.ConversationID, p.TurnNo, p.Ordinal, p.Tool, p.ArgsHash, p.State, null(p.Result), null(p.EffectRef), ev.TS, ev.TS)
-		return err
+		if err != nil || p.Tool != "@model" || p.Ordinal < BotModelOrdinal || p.State != "committed" {
+			return err
+		}
+		retry, err := w.LatestBotModelAutoRetry(p.ConversationID, p.TurnNo)
+		if err != nil || retry.Attempt == 0 || p.Ordinal != BotModelOrdinal+retry.AfterRequest {
+			return err
+		}
+		return w.queueBotPublic(event.BotTurnState, ev.ThreadID, ev.TS, event.BotTurnStatePayload{
+			BotID: retry.BotID, ConversationID: p.ConversationID, TurnNo: p.TurnNo, State: "resumed",
+		})
 	case event.BotInboxProcessed:
 		var p event.BotInboxProcessedPayload
 		if err := ev.Decode(&p); err != nil {

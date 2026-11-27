@@ -79,16 +79,28 @@ try {
         const turnEvent = (state, turn_no) => {
           assert(sockets.size > 0, 'expected the workbench WebSocket')
           const event = JSON.stringify({ seq: ++seq, type: 'bot.turn.state', ts: created + seq, actor: 'system',
-            payload: { conversation_id: 'main', bot_id: 'lead', state, turn_no, reason_code: 'model_failed' } })
+            payload: { conversation_id: 'main', bot_id: 'lead', state, turn_no, reason_code: state === 'retrying' || state === 'blocked' ? 'model_failed' : undefined } })
           for (const ws of sockets) ws.send(event)
         }
 
         await page.locator('[data-locate="message"]').getByText('已送达', { exact: true }).waitFor()
-        failure = progress
-        turnEvent('retrying', 1)
-        await receipt.getByText('模型暂时没响应，正在重试（2/3）', { exact: true }).waitFor()
-        assert.equal(await receipt.getByRole('button').count(), 0)
+        const thinking = page.getByLabel('正在思考', { exact: true })
+        const waitForRetry = async () => {
+          failure = progress
+          turnEvent('retrying', 1)
+          await receipt.getByText('模型暂时没响应，正在重试（2/3）', { exact: true }).waitFor()
+          await thinking.waitFor({ state: 'detached' })
+          assert.equal(await receipt.getByRole('button').count(), 0)
+        }
+        turnEvent('started', 1)
+        await thinking.waitFor()
+        await waitForRetry()
         await snapshot('retrying')
+        failure = undefined
+        turnEvent('resumed', 1)
+        await thinking.waitFor()
+        assert.equal(await receipt.count(), 0)
+        await waitForRetry()
         failure = exhausted
         turnEvent('blocked', 1)
         await receipt.getByText('未回复 · 模型调用失败', { exact: true }).waitFor()

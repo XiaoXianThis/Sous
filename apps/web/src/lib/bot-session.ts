@@ -22,6 +22,7 @@ const freshState = () => ({
   permissions: {} as Record<string, BotPermissions>,
   live: {} as Record<string, LiveReply>,
   turns: {} as Record<string, number>,
+  retryingTurns: {} as Record<string, number>,
   todos: undefined as BotTodoPage | undefined,
   stoppedAsks: {} as Record<string, Set<string>>,
   collaborations: [] as BotCollaboration[],
@@ -30,6 +31,12 @@ const freshState = () => ({
   collaborationQuestions: {} as Record<string, BotCollaborationQuestion[]>,
   openQuestions: undefined as BotCollaborationQuestion[] | undefined,
 })
+
+export function isBotThinking(state: ReturnType<typeof freshState>, conversationId: string): boolean {
+  const turn = state.turns[conversationId]
+  return !!turn && state.retryingTurns[conversationId] !== turn &&
+    !state.messages[conversationId]?.messages.some(({ model_failure }) => model_failure?.turn_no === turn && !!model_failure.retry_attempt)
+}
 
 const distinct = <T extends { id: string }>(items: T[]) => [...new Map(items.map((item) => [item.id, item])).values()]
 const receiptStates = ['sending', 'undelivered', 'delivered', 'read', 'replied']
@@ -587,14 +594,19 @@ export class BotSession {
         // the lead's reply or failure, not of the supervisor's own inbox.
         if (id) this.invalidateRelays(id)
         const page = this.state.messages[id]
-        if (this.watching.has(id) && (p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
+        if (this.watching.has(id) && (p.state === 'resumed' || p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
           page?.messages.some((m) => m.model_failure))) {
           if (page?.around) ignore(this.refreshModelFailure(id, page.around))
-          else if (p.state === 'started' || p.state === 'retrying') ignore(this.latest(id, true))
+          else if (p.state === 'started' || p.state === 'retrying' || p.state === 'resumed') ignore(this.latest(id, true))
         }
-        if (p.state === 'started' || p.state === 'retrying') this.state.turns[id] = p.turn_no
-        else if ((this.state.turns[id] ?? 0) <= p.turn_no) {
+        if ((this.state.turns[id] ?? 0) > p.turn_no) break
+        if (p.state === 'started' || p.state === 'retrying' || p.state === 'resumed') {
+          this.state.turns[id] = p.turn_no
+          if (p.state === 'retrying') this.state.retryingTurns[id] = p.turn_no
+          else delete this.state.retryingTurns[id]
+        } else {
           delete this.state.turns[id]
+          delete this.state.retryingTurns[id]
           const generation = this.generation
           const finish = () => {
             if (generation === this.generation && this.state.live[id]?.turn <= p.turn_no) {

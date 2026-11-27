@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
@@ -78,12 +79,15 @@ func TestBotModelRetrySameTurnRepliesOnce(t *testing.T) {
 	var calls int
 	var first provider.Request
 	var times []time.Time
-	opt := f.options(scriptedBot(func(_ context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+	opt := f.options(scriptedBot(func(ctx context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
 		calls++
 		times = append(times, f.now())
 		if calls == 1 {
 			first = req
 			return provider.Response{}, &provider.APIError{Status: 429, RetryAfter: "12", ResetAt: f.now().Add(14 * time.Second)}
+		}
+		if failure, err := f.st.BotModelFailure(ctx, f.pm.ID, id); err != nil || failure != nil {
+			t.Fatalf("waiting receipt remained during provider attempt %d: %+v (%v)", calls, failure, err)
 		}
 		if !reflect.DeepEqual(first, req) {
 			t.Fatal("automatic retry changed the exact provider request")
@@ -130,6 +134,20 @@ func TestBotModelRetrySameTurnRepliesOnce(t *testing.T) {
 		if err != nil || step.State != "committed" || step.Tool != "@model" {
 			t.Errorf("attempt %d has no ledger admission: %+v (%v)", n+1, step, err)
 		}
+	}
+	evs, err := f.st.AuditEventsSince(f.ctx, 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var transitions []string
+	for _, ev := range evs {
+		var state event.BotTurnStatePayload
+		if ev.Type == event.BotTurnState && ev.Decode(&state) == nil && state.ConversationID == f.pm.ID && state.TurnNo == 1 {
+			transitions = append(transitions, state.State)
+		}
+	}
+	if want := []string{"started", "retrying", "resumed", "retrying", "resumed", "done"}; !reflect.DeepEqual(transitions, want) {
+		t.Fatalf("public turn transitions = %v, want %v", transitions, want)
 	}
 	var usage int
 	if err := f.st.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM events WHERE type='usage.recorded' AND json_extract(payload,'$.conversation_id')=? AND json_extract(payload,'$.turn_no')=1`, f.pm.ID).Scan(&usage); err != nil || usage != 3 {
