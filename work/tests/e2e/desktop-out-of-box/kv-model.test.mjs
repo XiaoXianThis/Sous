@@ -84,6 +84,16 @@ test('exact fixture command output works from a fresh directory', async t => {
   execute('corrected')
   assert(!(await main()).includes('// TODO_UNSAFE'))
   assert((await main()).includes('// KV values are persisted as JSON.'))
+  const go = (...args) => execFileSync('go', args, { cwd: dir, encoding: 'utf8',
+    env: { ...process.env, GOENV: 'off', GOTOOLCHAIN: 'local', GOPROXY: 'off', GOSUMDB: 'off', KV_FILE: join(dir, 'fixture.json') } })
+  go('test', '-count=1', './...')
+  assert.equal(go('run', '.'), `${combinedUsage}\n`)
+  assert.equal(go('run', '.', 'set', 'key', '值'), '')
+  assert.equal(go('run', '.', 'get', 'key'), '值\n')
+  assert.equal(go('run', '.', 'list'), 'key=值\n')
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'fixture.json'), 'utf8')), { key: '值' })
+  assert.equal(go('run', '.', 'delete', 'key'), '')
+  assert.equal(go('run', '.', 'list'), '')
 })
 
 test('evidence denies credential patterns, actual addresses and known values', () => {
