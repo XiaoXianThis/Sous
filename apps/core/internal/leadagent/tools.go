@@ -227,6 +227,7 @@ func NewBotTools(d hub.AgentDeps, opts BotToolOptions) supervisor.BotTools {
 		spec := t.Spec()
 		b.retained[spec.Name] = spec
 	}
+	b.retained[botchat.ToolMergeStatus] = mergeStatusSpec
 	b.retained[ToolProjectList] = provider.ToolSpec{Name: ToolProjectList, Description: "列出有权查看的项目和团队状态；主管可用 lead_to 作为 handoff 的 to。", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 	if d.Plans != nil {
 		for _, spec := range d.Plans.BotToolSpecs(opts.Plan) {
@@ -348,6 +349,8 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 			if execute {
 				res.Content, err = botProjectMetadata(ctx, w, p)
 			}
+		case botchat.ToolMergeStatus:
+			res.Content, err = botMergeStatus(w, bt.Perms, c.Args, execute)
 		case "current_time":
 			if execute {
 				res.Content = b.opt.Now().Format(time.RFC3339)
