@@ -21,11 +21,12 @@ import (
 
 // Served is a complete HTTP answer for a translated request.
 type Served struct {
-	Status      int
-	ContentType string
-	Body        []byte
-	Usage       Usage
-	Upstream    *UpstreamError `json:"-"` // host-side metadata, not part of the wire response
+	Status              int
+	ContentType         string
+	Body                []byte
+	Usage               Usage
+	Upstream            *UpstreamError `json:"-"` // host-side metadata, not part of the wire response
+	OnlyToolWithoutText string         `json:"-"` // unqualified name for scoped Responses
 }
 
 // ServeLimits bound a translated request.
@@ -390,12 +391,18 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	}
 	usage := map[string]any{"input_tokens": res.Usage.InputTokens, "output_tokens": res.Usage.OutputTokens, "total_tokens": res.Usage.InputTokens + res.Usage.OutputTokens, "input_tokens_details": map[string]any{"cached_tokens": res.Usage.CachedTokens}, "output_tokens_details": map[string]any{"reasoning_tokens": 0}}
 	done := map[string]any{"id": id, "object": "response", "model": model, "status": "completed", "output": output, "usage": usage}
+	served := Served{Status: 200, Usage: res.Usage}
+	if calls := res.Message.ToolCalls(); aliases != nil && text == "" && len(calls) == 1 {
+		served.OnlyToolWithoutText = aliases[calls[0].Name]
+	}
 	if in.Stream {
 		s.event("response.completed", map[string]any{"type": "response.completed", "response": done})
-		return Served{Status: 200, ContentType: "text/event-stream", Body: s.b.Bytes(), Usage: res.Usage}
+		served.ContentType, served.Body = "text/event-stream", s.b.Bytes()
+	} else {
+		served.ContentType = "application/json"
+		served.Body, _ = json.Marshal(done)
 	}
-	b, _ := json.Marshal(done)
-	return Served{Status: 200, ContentType: "application/json", Body: b, Usage: res.Usage}
+	return served
 }
 
 func upstreamError(err error) Served {

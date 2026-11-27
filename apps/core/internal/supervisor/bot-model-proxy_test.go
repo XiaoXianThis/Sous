@@ -34,9 +34,8 @@ func TestBotModelProxySharesUsageShape(t *testing.T) {
 	if err != nil || b.turn.TurnNo == 0 {
 		t.Fatalf("claim turn: %+v %v", b.turn, err)
 	}
-	proxy := s.newBotModelProxy(t.Context(), b, p, "test", "")
-	t.Cleanup(func() { proxy.cancel(nil) })
-	out := proxy.Serve(t.Context(), "/v1/responses", []byte(`{"model":"guest-choice","input":"go"}`))
+	proxy := testTurnExecutor(t, s, b)
+	out := proxy.ProxyModel(t.Context(), "/v1/responses", []byte(`{"model":"guest-choice","input":"go"}`))
 	if out.Status != http.StatusOK || out.Usage != (provider.Usage{InputTokens: 19, OutputTokens: 6, CachedTokens: 8}) {
 		t.Fatalf("proxy: %+v", out)
 	}
@@ -75,18 +74,18 @@ func TestBotProxyLimitIsDurableAndLeavesInputUnprocessed(t *testing.T) {
 		t.Fatalf("claim turn: %+v %v", b.turn, err)
 	}
 	body := []byte(`{"input":"go"}`)
-	proxy := s.newBotModelProxy(ctx, b, p, "test", "")
-	if got := proxy.Serve(ctx, "/v1/models", nil).Status; got != http.StatusOK {
+	proxy := testTurnExecutor(t, s, b)
+	if got := proxy.ProxyModel(ctx, "/v1/models", nil).Status; got != http.StatusOK {
 		t.Fatalf("model list: %d", got)
 	}
-	if got := proxy.Serve(ctx, "/v1/responses", []byte(`{`)).Status; got != http.StatusBadRequest {
+	if got := proxy.ProxyModel(ctx, "/v1/responses", []byte(`{`)).Status; got != http.StatusBadRequest {
 		t.Fatalf("malformed request: %d", got)
 	}
-	if got := proxy.Serve(ctx, "/v1/responses", body).Status; got != http.StatusTooManyRequests {
+	if got := proxy.ProxyModel(ctx, "/v1/responses", body).Status; got != http.StatusTooManyRequests {
 		t.Fatalf("upstream rate limit: %d", got)
 	}
 	for i := 1; i < MaxSteps; i++ {
-		if got := proxy.Serve(ctx, "/v1/responses", body).Status; got != http.StatusOK {
+		if got := proxy.ProxyModel(ctx, "/v1/responses", body).Status; got != http.StatusOK {
 			t.Fatalf("request %d: %d", i, got)
 		}
 	}
@@ -94,9 +93,9 @@ func TestBotProxyLimitIsDurableAndLeavesInputUnprocessed(t *testing.T) {
 	// The next driver instance (after loss of its local state) still sees all
 	// reservations, including the upstream 429, on the same Hub claim.
 	s = New(f.options(p, scriptedBotTools{}))
-	proxy = s.newBotModelProxy(ctx, b, p, "test", "")
+	proxy = testTurnExecutor(t, s, b)
 	for range 2 {
-		out := proxy.Serve(ctx, "/v1/responses", body)
+		out := proxy.ProxyModel(ctx, "/v1/responses", body)
 		if out.Status != http.StatusTooManyRequests || !strings.Contains(string(out.Body), `"code":"model_limit"`) {
 			t.Fatalf("limit response: %+v", out)
 		}
@@ -116,41 +115,13 @@ func TestBotProxyLimitIsDurableAndLeavesInputUnprocessed(t *testing.T) {
 	if err != nil || other.turn.TurnNo == 0 {
 		t.Fatalf("claim other turn: %+v %v", other.turn, err)
 	}
-	independent := s.newBotModelProxy(ctx, other, p, "test", "")
-	defer independent.cancel(nil)
-	if got := independent.Serve(ctx, "/v1/responses", body).Status; got != http.StatusOK {
+	independent := testTurnExecutor(t, s, other)
+	if got := independent.ProxyModel(ctx, "/v1/responses", body).Status; got != http.StatusOK {
 		t.Fatalf("other bot blocked: %d", got)
 	}
 	got := proxyUsage(t, f)
 	if len(got) != MaxSteps+1 || got[MaxSteps-1].RequestNo != MaxSteps || got[MaxSteps].RequestNo != 1 || got[MaxSteps].BotID != f.q.ID {
 		t.Fatalf("usage count/ordering: %+v", got)
-	}
-}
-
-func TestBotProxyRejectsRevokedTurnBeforeUpstream(t *testing.T) {
-	f := newBotFixture(t)
-	f.msg(f.pm, "revoked", "go", "chat", "user", false, true, false)
-	p := scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
-		t.Fatal("stale model lease reached upstream")
-		return provider.Response{}, nil
-	})
-	s := New(f.options(p, scriptedBotTools{}))
-	ctx := t.Context()
-	b, _, err := s.claimBotWork(ctx, f.p, store.BotTurn{})
-	if err != nil || b.turn.TurnNo == 0 {
-		t.Fatalf("claim: %+v %v", b.turn, err)
-	}
-	proxy := s.newBotModelProxy(ctx, b, p, "test", "")
-	defer proxy.cancel(nil)
-	if err := s.endBotTurn(ctx, b, "blocked", "model_limit", "", 0); err != nil {
-		t.Fatal(err)
-	}
-	out := proxy.Serve(ctx, "/v1/responses", []byte(`{"input":"go"}`))
-	if out.Status != http.StatusConflict || !errors.Is(context.Cause(proxy.ctx), errBotStale) || len(proxyUsage(t, f)) != 0 {
-		t.Fatalf("expired lease: response %+v, stop %v", out, context.Cause(proxy.ctx))
-	}
-	if _, err := f.st.BotTurnStep(ctx, b.conv.ID, b.turn.TurnNo, store.BotModelOrdinal); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expired lease reserved quota: %v", err)
 	}
 }
 

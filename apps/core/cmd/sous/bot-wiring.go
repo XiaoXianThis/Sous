@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/botdriver"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
@@ -61,8 +62,12 @@ func desktopLead(d hub.AgentDeps, options leadagent.Options, slots ...store.Pool
 	if len(slots) > 0 {
 		summaryLoop = d.AgentSummaryLoop(slots[0])
 	}
+	drivers := make(map[string]supervisor.TurnDriver)
+	if d.AutoWork != nil {
+		drivers[botdriver.DriverCodex] = supervisor.CodexDriver{Guest: d.AutoWork.BotGuest}
+	}
 	m, err := leadagent.NewBot(d, options, supervisor.BotOptions{
-		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions,
+		Tools: tools, AgentTools: d.AgentTools, AgentSummaries: summaryLoop, Permissions: d.BotPermissions, Drivers: drivers,
 		Roots: func(ctx context.Context, t supervisor.BotTurnContext) (supervisor.BotRoots, error) {
 			var roots supervisor.BotRoots
 			if d.BotBridge != nil && t.Authorization.ProjectID != "" {

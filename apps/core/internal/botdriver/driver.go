@@ -47,6 +47,8 @@ var qualifiedProfiles = []Profile{}
 
 func Qualified() []Profile { return slices.Clone(qualifiedProfiles) }
 
+func (p Profile) IsQualified() bool { return slices.Contains(qualifiedProfiles, p) }
+
 // Probe runs one externally supplied qualification case, without modifying the
 // production allowlist. Only the isolated qualification harness uses Probe.
 func Probe(ctx context.Context, guest Guest, profile Profile, turn Turn, svc Services) error {
@@ -119,7 +121,7 @@ var (
 // Run is the production gate. Qualification must never be enabled by a setting
 // sent from the Web or Guest; a passing run does not write this allowlist.
 func Run(ctx context.Context, guest Guest, profile Profile, turn Turn, svc Services) error {
-	if !slices.Contains(qualifiedProfiles, profile) {
+	if !profile.IsQualified() {
 		return ErrNotQualified
 	}
 	return drive(ctx, guest, profile, turn, svc)
