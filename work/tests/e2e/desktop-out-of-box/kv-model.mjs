@@ -104,7 +104,7 @@ export async function startKVModel(readers) {
       if (active.effect && !isFinished(input, 'retry-effect')) {
         return [emit('retry-effect', 'send', { to: 'user', kind: 'info', body: active.effect })]
       }
-      if (retryFailures === 1) await wait('retry-second')
+      if (retryFailures === 2) await wait('retry-third')
       if (retryFailures++ < (active.failures ?? 0)) {
         const code = active.rejection
         return { rejection: code === 'auth' ? 401 : code === 'quota' ? 429 : 503,
