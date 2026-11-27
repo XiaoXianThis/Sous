@@ -11,12 +11,9 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 - 可以切换到传统的目录树 + 文件查看。
 - 待定：文件内容从哪台机器读（Hub 不碰仓库，见 0002，需要走 Node 的只读请求）；模块结构怎么得到（静态分析还是让 agent 生成并缓存）。
 
-## brain 故障转移测试在高负载下不稳定
+## brain 密钥轮换的独立回归
 
-`internal/brain` 的 `TestZeroTrustEndToEnd` 在全库 `go test -race ./...` 下偶发失败（`trust: epoch 1 is unknown`，随后 `e2e_test.go:340 timed out waiting for the standby leads`），单独跑稳定通过。HEAD `e3a96f6` 上就能复现，与 bot-chat P3 无关。
-
-- 原因：测试加备用节点时，`tunneltest.World.PutDomain` 生成了新的数据密钥，只发布 epoch 2；测试固定等 1 秒就停主节点。中继上最新快照如果还是 epoch 1，备用节点解不开，按设计拒绝接管。
-- 修法：这个用例只测加备用和接管，应把现有 epoch 1 的密钥也封装给备用，并等备用确认能解开最新快照后再停主节点。真正的密钥轮换另写用例：新 epoch 快照发布且可恢复后，才移除旧 epoch。不要只加长 `Sleep`。
+真正的密钥轮换另写用例（F 道）：新 epoch 快照发布且可恢复后，才移除旧 epoch。
 
 ## supervisor TestLongThread 在共享树全量 race 下失败过一次
 
@@ -36,7 +33,6 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 
 ## 桌面开箱即用验收后续
 
-- 审批前重启后，负责人会话首次审查该候选却提示「交付需要重新审查」。应区分首次审查和重新审查；界面文案由协调者决定。
 - Codex ACP 2.10.0（`source=sous`）尚未验收 `FreshRecovery`。原 ACP 会话 load 和桌面审批／合并状态恢复通过，不能代替新建 ACP 会话续接的资格验收。
 
 ## 让主管和负责人学会协调子 agent
@@ -62,13 +58,3 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 - 短期：在用户的代理里把 `registry.npmjs.org` 排除出 fake-IP，也就是 Clash 的 `fake-ip-filter`，或 Surge 的 `always-real-ip`。
 - 产品：安装前先检测宿主解析结果是否落在 `198.18.0.0/15`。如果是，生成受阻待办，用一句话告诉用户哪里要改，不要只报 `ENOTFOUND`。是否给 DNS 代理另配一个经批准的上游 resolver，以后再定。防重绑定、默认拒绝和现有的域名、端口规则都不放宽。
 - 安装失败时，ACP 握手探测会丢掉 stderr（`internal/guestwork/agent-install.py:98-101`），一起改掉。
-
-## Guest 工具链按项目按需提供（方案 B）
-
-2026-11-26 先按方案 A 在 helper 镜像里预装 Go 1.27.4（固定 SHA-256，镜像约 472 MB），让 `go test ./...` 这类验收命令能在 Guest 里跑。其他语言（Rust、Java、新版 Go 等）仍会以 exit 127 受阻。
-
-- 安全边界已确认：首版只支持 Go、Node、Python，各固定一个 Linux arm64 版本。宿主下载对应归档，用代码内固定的 SHA-256 校验；校验失败删除归档并明确报错，不改用其他来源。
-- 宿主不在 APFS 上解压。用固定工具确定地生成 ext4 或 squashfs 镜像 `SOUS_HOME/toolchains/<名字>-<版本>-<归档 SHA 前 12 位>.img`，记录镜像 SHA-256，每次挂载前复验，缓存命中不再下载。Python 使用 CPython Linux aarch64 固定归档。生成不能使用 Guest 网络；若需要安装新的宿主工具或扩大权限，先确认。
-- 只有声明工具链的项目使用独立 Guest，持久绑定配置摘要与真实 Guest 身份。恢复找不到原 Guest 时停止，不以新 Guest 替代。仅将所声明的镜像挂在独立的 `/sous/toolchains/<名字>-<版本>`，只读且 `nosuid,nodev`，不与项目副本、HOME 或 `/sous/readonly` 共用目录。
-- 项目用 `.sous/toolchains` 或已有的等价项目配置声明名称与版本；没有声明时保留镜像内的 Go，不猜测。只在验收或执行命令的环境里前置工具链路径，不开放 Guest 下载、宿主命令或新增可写挂载。
-- 验收：归档校验失败明确拒绝；镜像哈希被改动后拒绝挂载；Guest 无法写入工具链；不挂载未声明工具；缓存命中不再下载。

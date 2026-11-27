@@ -43,7 +43,7 @@ Commands run in `apps/desktop/`. Leave a command empty to use what `wok` detects
 
 ```sh
 base=../../build/desktop/sous.app
-out=../../build/desktop-e2e/sous.app
+out=../../build/desktop/e2e/sous.app
 (
   set -eu
   test "$(uname -m)" = arm64

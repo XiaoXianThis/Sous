@@ -1,7 +1,7 @@
 # 0039 Bot 运行时可替换：Hub 持有契约，驱动只做一轮决策
 
-- Status: Proposed
-- Date: 2026-11-26
+- Status: Accepted
+- Date: 2026-11-27
 
 ## Context
 
@@ -26,11 +26,7 @@
 5. **外部驱动的模型调用必须经过 Sous 的模型代理。** 代理按 bot、按轮计请求数和 token，写进与内置相同的用量记录；超过每轮上限就截断这一轮。做不到的驱动不开放。
 6. **上下文以 Hub 为准。** 外部 session 在会话分段边界（0020）和 P4 改写历史时轮换；去重只看 Hub 的持久 claim、receipt 和 effect，不看 CLI 是否记得。
 7. **只开放通过资格测试的精确组合。** 组合是（驱动、版本、模型来源、角色）。资格清单按 research §4：读懂收件箱契约、只通过 MCP 调 Sous 工具、遵守沉默、被拒不重试、能被取消、续接和隔离、已处理 ID 不重做、额度用尽停机。没通过的组合不出现在选项里。
-8. **接入顺序。**
-   - 第一个外部驱动：Codex ACP。可复用现有 ACP 登记和 Guest pin，许可可分发。先把 Codex CLI 版本精确 pin 住。
-   - 第二个：goose（Apache-2.0）。必须用 `_meta.enabledExtensions` 加 `envKeys` 注入 Sous MCP，不准把 shim token 写成内联 env（会落进它的会话库）。
-   - Claude Code：不随 Sous 分发；只在用户自己安装、用自己的凭据时作为外部驱动，并且先确认许可和订阅凭据的使用条款。确认前不做。
-   - Pi（MIT）：模型工具层能只留 MCP，但没有第一方 ACP，Node 版本高于 Guest，MCP 结果丢 `_meta` 会破坏回执匹配。三点有解再评估，不在本期。
+8. **本期：** Codex ACP 完整接入并开放；Claude Code 只做适配器，仅在用户本机自装、用其自己凭据、通过资格测试后出现在选项里，不随 Sous 分发；goose、Pi 不在本期。
 9. **先修与驱动无关的缺口。** steer/stop 要真正取消正在跑的模型流；P3 送达三档要么接上生产调用，要么在界面和文档里如实标出未支持的档。这两项在抽契约之前做完。
 
 ## Alternatives
