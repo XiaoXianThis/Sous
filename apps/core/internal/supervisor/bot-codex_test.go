@@ -32,7 +32,7 @@ func (g codexTestGuest) Run(ctx context.Context, use func(io.ReadWriter) error) 
 	ready := make(chan *acp.Conn, 1)
 	c := acp.NewRequestConn(guest, guest, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		var p botdriver.Prompt
-		if method != botdriver.MethodPrompt || json.Unmarshal(raw, &p) != nil || p.Profile != botdriver.Codex(botdriver.RoleLead) {
+		if method != botdriver.MethodPrompt || json.Unmarshal(raw, &p) != nil || p.Profile != botdriver.Codex(p.Profile.Role) {
 			return nil, errors.New("wrong Codex prompt")
 		}
 		return g(ctx, <-ready, p)

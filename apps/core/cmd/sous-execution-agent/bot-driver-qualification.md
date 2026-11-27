@@ -26,4 +26,14 @@ SOUS_TEST_BOT_CODEX=offline go test -count=1 -p 1 -v ./internal/localrun -run '^
 
 该测试为主管和负责人各建一台无挂载、无外网的 Guest。在固定的 ACP/CLI 组合上，由本地脚本模型驱动真实 MCP 工具调用、核对当轮 ID 及回复计数。每一轮 Guest 会被销毁；续接由 Hub checkpoint 表达，不复用 CLI 会话。因此该 canary 没有用旧会话补做工具的路径。测试不挂载真实项目，不读取用户工作区或账号，不消耗上游请求。
 
-桌面通过 `codex` 键注册，私有 `sous-sandbox bot-guest` 负责启动与销毁，每轮只接收 Hub checkpoint、当轮收件箱、环境及工具清单。Sideband 的模型与工具请求分别交给同轮租约的 `ProxyModel` 与 `Execute`；过期与迟到结果通过持久栅栏拒绝。合成测试并不替代完整资格：仍需在桌面隔离环境中验证真实效果及崩溃窗口去重、拒绝不重试、静默及尾文、在途取消和账本、硬隔离及额度。真实模型由协调者计量，两角色合计最多 60 次上游请求。`GET /api/v1/bot-drivers` 只返回经审查后明确登记的精确组合，不列候选。
+桌面通过 `codex` 键注册，私有 `sous-sandbox bot-guest` 负责启动与销毁，每轮只接收 Hub checkpoint、当轮收件箱、环境及工具清单。Sideband 的模型与工具请求分别交给同轮租约的 `ProxyModel` 与 `Execute`；过期与迟到结果通过持久栅栏拒绝。合成测试并不替代完整资格：仍需在桌面隔离环境中验证真实效果及崩溃窗口去重、拒绝不重试、静默及尾文、在途取消和账本、硬隔离及额度。`GET /api/v1/bot-drivers` 只返回经审查后明确登记的精确组合，不列候选。
+
+## 真实模型单次资格检查（有费用，需事先批准）
+
+沿用上述三个运行时路径，在受控宿主环境注入 `SOUS_TEST_BOT_MODEL_API_KEY`，并设置 `SOUS_TEST_BOT_MODEL_PROVIDER`（`openai-responses`、`openai-chat` 或 `anthropic-messages`）、`SOUS_TEST_BOT_MODEL_BASE_URL`（HTTPS API 根地址，例如带 `/v1`）和 `SOUS_TEST_BOT_MODEL`。不要把密钥写入命令行、文件或日志；测试在启动任何子进程前从环境清空该变量，仅宿主侧 Hub 代理持有其值。只发送合成的收件箱和工具数据；不挂载项目或账号。
+
+```sh
+SOUS_TEST_BOT_CODEX=live go test -tags=sous_bot_live_test -count=1 -p 1 -v ./internal/localrun -run '^TestLiveBotCodexGuest$'
+```
+
+主管、负责人各只调用一次 Hub 单轮入口；失败即停，不重跑。两个角色共享 10 次上游请求硬上限：第 11 次在入账和转发前拒绝并判失败，HTTP 层另有相同硬闸。真实调用按服务商价格计费，10 次不是金额或 token 上限；运行前应确认模型费率及账户限额。测试输出各角色的账本前后值、实际请求数及输入／输出／缓存 token，要求相互吻合。本检查不会把任何组合加入白名单。

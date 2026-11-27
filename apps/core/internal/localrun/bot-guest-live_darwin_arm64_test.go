@@ -22,9 +22,26 @@ import (
 // TestLiveBotCodexGuest is a transport/isolation canary, not registration
 // evidence by itself: it does not stand in for Hub DB replay assertions.
 func TestLiveBotCodexGuest(t *testing.T) {
-	if os.Getenv("SOUS_TEST_BOT_CODEX") != "offline" {
+	switch os.Getenv("SOUS_TEST_BOT_CODEX") {
+	case "offline":
+		w := prepareBotCodexGuest(t)
+		for _, role := range []string{botdriver.RoleHead, botdriver.RoleLead} {
+			t.Run(role, func(t *testing.T) { probeBotRole(t, w, role) })
+		}
+	case "live":
+		if runLiveCodexQualification == nil {
+			t.Fatal("live qualification requires -tags=sous_bot_live_test")
+		}
+		runLiveCodexQualification(t)
+	default:
 		t.Skip("set SOUS_TEST_BOT_CODEX=offline for the real Guest with a scripted provider")
 	}
+}
+
+var runLiveCodexQualification func(*testing.T)
+
+func prepareBotCodexGuest(t *testing.T) Workstation {
+	t.Helper()
 	w := Workstation{RuntimePath: os.Getenv("MSB_PATH"), FirmwarePath: os.Getenv("MSB_LIBKRUNFW_PATH"), ImageArchive: os.Getenv("SOUS_TEST_HELPER_IMAGE")}
 	for _, p := range []string{w.RuntimePath, w.FirmwarePath, w.ImageArchive} {
 		if !filepath.IsAbs(p) {
@@ -51,9 +68,7 @@ func TestLiveBotCodexGuest(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build test Guest binary: %v (%s)", err, out)
 	}
-	for _, role := range []string{botdriver.RoleHead, botdriver.RoleLead} {
-		t.Run(role, func(t *testing.T) { probeBotRole(t, w, role) })
-	}
+	return w
 }
 
 func probeBotRole(t *testing.T, w Workstation, role string) {
