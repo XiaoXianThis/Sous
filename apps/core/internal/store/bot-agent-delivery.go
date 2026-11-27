@@ -48,10 +48,20 @@ func (w *Writer) PendingAgentDeliveries(agentID string, mode DeliveryMode, limit
 	if err != nil {
 		return nil, err
 	}
-	return w.pendingAgentDeliveries(a, mode, time.Now().UnixMilli(), limit)
+	return w.pendingAgentDeliveries(a, mode, time.Now().UnixMilli(), limit, false)
 }
 
-func (w *Writer) pendingAgentDeliveries(a AgentRef, mode DeliveryMode, at int64, limit int) ([]AgentDelivery, error) {
+// PendingAgentPromptDeliveries excludes merge status hints from standalone
+// prompts. They are opportunistic MCP data, not an instruction to start work.
+func (w *Writer) PendingAgentPromptDeliveries(agentID string, limit int) ([]AgentDelivery, error) {
+	a, err := w.Agent(agentID)
+	if err != nil {
+		return nil, err
+	}
+	return w.pendingAgentDeliveries(a, "", time.Now().UnixMilli(), limit, true)
+}
+
+func (w *Writer) pendingAgentDeliveries(a AgentRef, mode DeliveryMode, at int64, limit int, standalone bool) ([]AgentDelivery, error) {
 	if !w.botAgents {
 		return nil, ErrBotAgentsDisabled
 	}
@@ -66,8 +76,9 @@ func (w *Writer) pendingAgentDeliveries(a AgentRef, mode DeliveryMode, at int64,
  AND (d.request_id<>'' OR NOT EXISTS (SELECT 1 FROM bot_agent_turns t WHERE t.agent_id=d.agent_id AND t.turn_no=d.turn_no AND t.`+activeAgentPrompt+`))))
  AND (d.request_id IS NULL OR d.request_id='' OR d.claim_state<>'released' OR NOT EXISTS (`+agentMCPReturnEvidence+` AND e.agent_id=d.agent_id AND e.message_id=d.message_id))
  AND (?='' OR COALESCE(b.delivery,'piggyback')=?) AND NOT EXISTS (`+agentAskReservation+`)
+ AND (NOT ? OR NOT EXISTS(SELECT 1 FROM bot_merge_agent_notices n WHERE n.message_id=b.id AND n.agent_id=?))
  ORDER BY i.message_seq,b.id LIMIT ?`, "agent:"+a.ID, a.ConversationID, at, mode, mode,
-		a.ID, a.RuntimeEpoch, a.SessionIncarnation, agentLimit(limit))
+		a.ID, a.RuntimeEpoch, a.SessionIncarnation, standalone, a.ID, agentLimit(limit))
 	if err != nil {
 		return nil, err
 	}

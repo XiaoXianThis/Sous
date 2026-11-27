@@ -1165,6 +1165,10 @@ func (d fakeAgentLedger) ClaimAgentDeliveries(c store.DeliveryClaim) error {
 	return nil
 }
 
+func (d fakeAgentLedger) PendingAgentPromptDeliveries(id string, limit int) ([]AgentDelivery, error) {
+	return d.PendingAgentDeliveries(id, "", limit)
+}
+
 func (d fakeAgentLedger) PendingAgentDeliveries(id string, mode store.DeliveryMode, limit int) ([]AgentDelivery, error) {
 	if id != d.agent.ID {
 		return nil, store.ErrNotFound

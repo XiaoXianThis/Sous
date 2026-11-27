@@ -18,6 +18,11 @@ func (w writerAgentLedger) PendingAgentDeliveries(id string, mode store.Delivery
 	return agentDeliveryView(rows), err
 }
 
+func (w writerAgentLedger) PendingAgentPromptDeliveries(id string, limit int) ([]AgentDelivery, error) {
+	rows, err := w.Writer.PendingAgentPromptDeliveries(id, limit)
+	return agentDeliveryView(rows), err
+}
+
 func (w writerAgentLedger) AgentTurnDeliveries(turn store.PromptIntent) ([]AgentDelivery, error) {
 	rows, err := w.Writer.AgentTurnDeliveries(turn)
 	return agentDeliveryView(rows), err

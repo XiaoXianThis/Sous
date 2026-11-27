@@ -260,6 +260,12 @@ func TestBotDeliveryTreeProofAndNoticesAreAtomic(t *testing.T) {
 		if got != id || created || err != nil {
 			return fmt.Errorf("notice replay: %q %v %v", got, created, err)
 		}
+		if rows, err := w.PendingAgentDeliveries(b.ID, DeliveryPiggyback, 10); err != nil || !slices.ContainsFunc(rows, func(d AgentDelivery) bool { return d.MessageID == id }) {
+			return fmt.Errorf("notice missing from piggyback: %+v %v", rows, err)
+		}
+		if rows, err := w.PendingAgentPromptDeliveries(b.ID, 10); err != nil || slices.ContainsFunc(rows, func(d AgentDelivery) bool { return d.MessageID == id }) {
+			return fmt.Errorf("notice may start a standalone prompt: %+v %v", rows, err)
+		}
 		return nil
 	}); len(evs) != 0 {
 		t.Fatalf("notice replay appended events: %+v", evs)

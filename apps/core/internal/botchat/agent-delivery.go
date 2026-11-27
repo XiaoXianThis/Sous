@@ -282,7 +282,12 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		}
 		// No active prompt: all three modes are eligible, including fallback
 		// after a turn that used no Sous tools. The original mode is untouched.
-		entries, err := db.PendingAgentDeliveries(a.ID, "", maxAgentBatch)
+		var entries []AgentDelivery
+		if launch {
+			entries, err = db.PendingAgentDeliveries(a.ID, "", maxAgentBatch)
+		} else {
+			entries, err = db.PendingAgentPromptDeliveries(a.ID, maxAgentBatch)
+		}
 		if err != nil || !launch && len(entries) == 0 {
 			return err
 		}
