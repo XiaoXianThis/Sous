@@ -16,6 +16,20 @@ interface ReviewRequest {
 function useReviewRequests() {
   const current = useRef<Record<string, ReviewRequest>>({})
   const [requests, setRequests] = useState(current.current)
+  const active = useRef(new Set<string>())
+  const [inFlight, setInFlight] = useState<ReadonlySet<string>>(active.current)
+  function acquire(id: string, revision: number) {
+    const key = candidateKey(id, revision)
+    if (active.current.has(key)) return
+    active.current = new Set(active.current).add(key)
+    setInFlight(active.current)
+    return () => {
+      const next = new Set(active.current)
+      next.delete(key)
+      active.current = next
+      setInFlight(next)
+    }
+  }
   function update(id: string, request: ReviewRequest) {
     current.current = { ...current.current, [id]: request }
     setRequests(current.current)
@@ -23,6 +37,8 @@ function useReviewRequests() {
   async function submit(id: string, pin: ReviewRetryPin) {
     const existing = current.current[id]
     if (existing && samePin(existing.pin, pin) && existing.state !== 'error') return
+    const release = acquire(id, pin.candidate_rev)
+    if (!release) return
     const pending: ReviewRequest = { pin, state: 'pending' }
     update(id, pending)
     try {
@@ -36,18 +52,36 @@ function useReviewRequests() {
           return
         }
       }
-    }
+    } finally { release() }
     // Keep the selected view. HTTP and WS only invalidate authoritative data.
     await Promise.allSettled([botSession.todos(false, true), refreshHelper(id)])
   }
-  return { requests, submit }
+  return { requests, submit, inFlight, acquire }
 }
+
+const candidateKey = (id: string, revision: number) => JSON.stringify([id, revision])
 
 const ReviewRequests = createContext<ReturnType<typeof useReviewRequests> | null>(null)
 
 export function RetryReviewScope({ children }: { children: ReactNode }) {
   const value = useReviewRequests()
   return <ReviewRequests.Provider value={value}>{children}</ReviewRequests.Provider>
+}
+
+// Only the POST lifetime is shared; a 202 still leaves its specific review
+// pin disabled while awaiting the authoritative view, not other actions.
+export function useCandidateMutation(id: string, revision: number) {
+  const requests = useContext(ReviewRequests)
+  const standalone = useRef(false)
+  return {
+    inFlight: requests?.inFlight.has(candidateKey(id, revision)) ?? standalone.current,
+    acquire: () => {
+      if (requests) return requests.acquire(id, revision)
+      if (standalone.current) return
+      standalone.current = true
+      return () => { standalone.current = false }
+    },
+  }
 }
 
 // The backend uses the same queue phases for ordinary delivery and re-review.
@@ -69,7 +103,7 @@ function retryPin(candidate?: BotMergeTodo): ReviewRetryPin | undefined {
   return { candidate_rev, candidate_oid, failure_generation }
 }
 
-export default function RetryReviewAction({ candidate, row = false, disabled = false }: { candidate?: BotMergeTodo; row?: boolean; disabled?: boolean }) {
+export default function RetryReviewAction({ candidate, row = false }: { candidate?: BotMergeTodo; row?: boolean }) {
   const requests = useContext(ReviewRequests)
   const pin = retryPin(candidate)
   if (!candidate || !pin || !requests) return null
@@ -77,7 +111,7 @@ export default function RetryReviewAction({ candidate, row = false, disabled = f
   const entry = requests.requests[id]
   const state = entry && samePin(entry.pin, pin) ? entry : undefined
   return <>
-    <button type="button" className={`bc-btn${row ? ' bc-todo-action' : ''}`} disabled={disabled || state?.state === 'pending' || state?.state === 'stale'}
+    <button type="button" className={`bc-btn${row ? ' bc-todo-action' : ''}`} disabled={requests.inFlight.has(candidateKey(id, pin.candidate_rev)) || state?.state === 'pending' || state?.state === 'stale'}
       onClick={() => void requests.submit(id, pin)}>{state?.state === 'pending' ? '正在重新审查…' : '重新审查'}</button>
     {state?.message && <p className="bc-fine" role="alert">{state.message}</p>}
   </>

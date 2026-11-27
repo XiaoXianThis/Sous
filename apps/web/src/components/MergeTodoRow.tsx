@@ -5,24 +5,29 @@ import { helperApi, type DeliveryAction } from '../lib/helper-tasks'
 import { mergeReason } from '../lib/bot-work-view'
 import { Ring } from './BotParts'
 import { PathListPopup } from './BotWorkParts'
-import RetryReviewAction, { useReviewRetryRequested } from './RetryReviewAction'
+import RetryReviewAction, { useCandidateMutation, useReviewRetryRequested } from './RetryReviewAction'
 import { confirmAction } from './ConfirmAction'
 
 export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   todo: BotTodo; candidate: BotMergeTodo; children: ReactNode; onDetails: (review?: boolean) => Promise<unknown>;
 }) {
-  const active = useRef(false)
+  const reading = useRef(false)
+  const [pendingDetail, setPendingDetail] = useState('')
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
   const { reason, revision, task_id: id, approval, approval_pin: pin } = candidate
+  const mutation = useCandidateMutation(id, revision)
   const approved = reason === 'needs_review' && approval && pin?.candidate_rev === revision
   const mergeLabel = useReviewRetryRequested(id) ? '确认合并' : '合并'
   const review = reason === 'needs_review'
   const reviewFailed = reason === 'review_failed'
   const refresh = () => { void botSession.todos(false, true).catch(() => {}) }
-  async function run(label: string, apply: () => Promise<unknown>, confirmed = false) {
-    if (active.current) return
-    active.current = true
+  async function modify(label: string, apply: () => Promise<unknown>, confirmed = false) {
+    const release = mutation.acquire()
+    if (!release) {
+      if (confirmed) throw new Error('候选操作正在提交，请稍后再试。')
+      return
+    }
     setPending(label); setError('')
     try { await apply() }
     catch (e) {
@@ -30,34 +35,37 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
       setError(message)
       if (confirmed) throw new Error(message)
     }
-    finally { active.current = false; setPending('') }
+    finally { release(); setPending(''); refresh() }
   }
-  const mutate = (label: string, action: DeliveryAction) => run(label, async () => {
-    try { await helperApi.deliveryAction(id, action, revision) }
-    finally { refresh() }
-  }, action === 'discard')
-  const button = (label: string, action?: () => void, primary = false) => <button type="button"
-    className={`bc-btn bc-todo-action${primary ? ' bc-primary' : ''}`} disabled={!!pending} onClick={action}>
-    {pending === label && <Ring />}{label}
+  const mutate = (label: string, action: DeliveryAction) =>
+    modify(label, () => helperApi.deliveryAction(id, action, revision), action === 'discard')
+  const button = (label: string, action?: () => void, primary = false, changesCandidate = false) => <button type="button"
+    className={`bc-btn bc-todo-action${primary ? ' bc-primary' : ''}`} disabled={changesCandidate ? mutation.inFlight : pendingDetail === label} onClick={action}>
+    {(pending === label || pendingDetail === label) && <Ring />}{label}
   </button>
+  async function read(label: string, review?: boolean) {
+    if (reading.current) return
+    reading.current = true
+    setPendingDetail(label); setError('')
+    try { await onDetails(review) }
+    catch (e) { setError((e as Error).message || '操作未完成，请重试。') }
+    finally { reading.current = false; setPendingDetail('') }
+  }
   const detail = review ? '查看改动' : '查看详情'
-  return <div className="bc-merge-todo" data-bot-row={todo.id} data-candidate-rev={revision} aria-busy={!!pending}>
+  return <div className="bc-merge-todo" data-bot-row={todo.id} data-candidate-rev={revision} aria-busy={!!(pending || pendingDetail || mutation.inFlight)}>
     {children}
     {!review && reason && <p className="bc-fine bc-todo-reason">{mergeReason(reason)}{candidate.path_count > 0 && ` · ${candidate.path_count} 个文件`}</p>}
     <div className="bc-todo-actions">
-      <RetryReviewAction candidate={candidate} row disabled={!!pending} />
+      <RetryReviewAction candidate={candidate} row />
       {reason === 'conflict' ? <>
-        {button('交给负责人解决', () => void mutate('交给负责人解决', 'resolve_conflict'), true)}
+        {button('交给负责人解决', () => void mutate('交给负责人解决', 'resolve_conflict'), true, true)}
         <PathListPopup data={{ paths: candidate.paths ?? [], path_count: candidate.path_count }}
-          trigger={button('查看冲突', candidate.paths?.length ? undefined : () => void run('查看冲突', () => onDetails()))} />
-      </> : reason === 'ref_moved' ? button('重排', () => void mutate('重排', 'requeue'), true) : <>
-        {approved && button(mergeLabel, () => void run(mergeLabel, async () => {
-          try { await helperApi.approveMerge(id, pin) }
-          finally { refresh() }
-        }), true)}
-        {button(detail, () => void run(detail, () => onDetails(review || reviewFailed)), review && !approved)}
+          trigger={button('查看冲突', candidate.paths?.length ? undefined : () => void read('查看冲突'))} />
+      </> : reason === 'ref_moved' ? button('重排', () => void mutate('重排', 'requeue'), true, true) : <>
+        {approved && button(mergeLabel, () => void modify(mergeLabel, () => helperApi.approveMerge(id, pin)), true, true)}
+        {button(detail, () => void read(detail, review || reviewFailed), review && !approved)}
       </>}
-      {button('丢弃', () => confirmAction('丢弃这次成果？', '这次成果不会合并，候选分支会保留。', '丢弃', () => mutate('丢弃', 'discard')))}
+      {button('丢弃', () => confirmAction('丢弃这次成果？', '这次成果不会合并，候选分支会保留。', '丢弃', () => mutate('丢弃', 'discard')), false, true)}
     </div>
     {error && <p className="bc-fine bc-todo-error" role="alert">{error}</p>}
   </div>
