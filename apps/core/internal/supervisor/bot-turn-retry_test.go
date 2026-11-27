@@ -22,6 +22,7 @@ func TestBotModelRetryPolicy(t *testing.T) {
 	}{
 		{"429", &provider.APIError{Status: 429}, true},
 		{"502", &provider.APIError{Status: 502}, true},
+		{"deterministic schema error wrapped in 502", &provider.APIError{Status: 502, Body: `{"error":{"type":"invalid_request_error"}}`}, false},
 		{"504", &provider.APIError{Status: 504}, true},
 		{"network", &net.OpError{Op: "dial", Err: io.EOF}, true},
 		{"before headers", context.DeadlineExceeded, true},
