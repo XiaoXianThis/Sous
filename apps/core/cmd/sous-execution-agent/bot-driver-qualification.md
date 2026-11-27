@@ -62,7 +62,9 @@ SOUS_TEST_BOT_CODEX=offline-replay go test -tags=sous_bot_live_test -count=1 -p 
 | P4 跨驱动领取与结算 | [TestCollaborationClaimAndFinishDriverParity](../../internal/supervisor/bot-collaboration-driver_test.go) 在真实 Hub 领取和结算路径上比较内置与合成外部驱动：冻结队列摘要、资料权威和顺序、相同工具裁决及持久效果、收件回执及结算一致；外部尾文不发，内置普通回复不变。 | 这项不是实际 Codex 的协作资格，不覆盖实机在途取消、异常死亡或真实模型。 |
 | 额度用尽停机 | `TestBotProxyLimitIsDurableAndLeavesInputUnprocessed` 验证轮级持久计量、拒绝第 51 次、其他 bot 不受影响；`TestBotDriverModelAndToolBudgetsAreIndependent` 验证两种额度互不占用。 | 真实服务商 402/429、pool 作用域和账单。 |
 
-模型重试边界：429 可能延长当前 Hub 进程中各 bot 共享的冷却；该进程内状态不跨重启。`TestBotModelRetryWaitSurvivesWorkerRestart` 只验证已持久化重试时间、且下一次请求尚未记账时，恢复会等待剩余时间并继续原轮。已有持久重试计划的恢复路径会阻止重发已占用的下一次请求；不能推及所有中断窗口。独立审查发现首次请求已记账、尚无重试计划且结果不明时仍可能重发，也发现 `Retry-After` 超过 Guest 寿命时，Guest 到期可能丢失原 429。两项都不算资格通过；Core 重启用例与离线 canary 不替代实机验证。
+模型重试边界：429 可延长当前 Hub 进程内各 bot 共享的冷却，该状态不跨重启；已持久化的轮内等待跨重启，下一次请求未记账时先等剩余时间。`TestBotModelRetryRecoveryDoesNotReplayUnconfirmedFirstAdmission` 用内置及合成外部驱动验证：首次请求已记账但无结果确认时，重开磁盘库后原轮以 `model_unconfirmed` 停止，不再调用驱动或重发，也不能手动重试。这不是已结算模型请求之后丢失工具回执：`TestBotCodexGuestReplaysCommittedReplyOffline` 在合入栅栏后，仍用真实 Guest 和合成模型验证主管、负责人可重放已提交的 MCP `reply` 回执，且只发布一次。
+
+`TestBotModelRetryGuestDeadlinePreservesObserved429` 用合成 Guest 寿命和 10 分钟 `Retry-After` 验证：到期保留已观察到的 429，不发下一次请求；用户停止和授权变更优先。未在真实 Codex Guest 上让 `Retry-After` 超过实际 5 分钟寿命，也未向真实模型验证这些重试路径。
 
 这里的实机、合成模型、持久 Hub 分层证据不能相互替代，不登记任何组合。
 
