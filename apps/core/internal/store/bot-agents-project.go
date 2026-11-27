@@ -96,6 +96,10 @@ func projectBotAgents(w *Writer, ev event.Event) error {
 		return ErrBotConflict
 	}
 	switch ev.Type {
+	case botReworkAccepted:
+		return applyAgentFact(w, ev, projectBotReworkAccept)
+	case botReworkAdvanced:
+		return applyAgentFact(w, ev, projectBotReworkAdvance)
 	case event.BotAgentWorkMarked:
 		return applyAgentFact(w, ev, projectAgentWorkMark)
 	case event.BotAgentCopyPut:
