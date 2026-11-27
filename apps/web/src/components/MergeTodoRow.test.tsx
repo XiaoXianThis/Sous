@@ -23,12 +23,12 @@ const click = (b: HTMLButtonElement) => act(async () => b.click())
 const rowError = () => el.querySelector('.bc-todo-error')?.textContent
 const confirmation = () => document.querySelector<HTMLElement>('.bc-confirm')!
 
-async function render(candidate: Partial<BotMergeTodo>, twin = false, other = false) {
+async function render(candidate: Partial<BotMergeTodo>, twin = false, other = false, show = true) {
   const current = { task_id: 'task', revision: 2, path_count: 0, ...candidate }
   await act(async () => root.render(<RetryReviewScope>
-    <MergeTodoRow todo={todo} candidate={current} onDetails={details}>
+    {show && <MergeTodoRow todo={todo} candidate={current} onDetails={details}>
       <button type="button">定位</button>
-    </MergeTodoRow>
+    </MergeTodoRow>}
     {twin && <aside><RetryReviewAction candidate={current} /></aside>}
     {other && <MergeTodoRow todo={{ ...todo, id: 'other' }} candidate={{ ...current, task_id: 'other' }} onDetails={details}>其他候选</MergeTodoRow>}
     <ConfirmAction />
@@ -39,7 +39,8 @@ beforeEach(() => {
   el = document.createElement('div'); document.body.append(el)
   root = createRoot(el)
   details.mockClear()
-  vi.mocked(botSession.todos).mockClear()
+  vi.mocked(botSession.todos).mockReset().mockResolvedValue(undefined)
+  vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture has no extra task data'))
 })
 afterEach(() => {
   act(() => root.unmount()); el.remove()
@@ -107,7 +108,7 @@ describe('merge todo actions', () => {
     expect(button('正在重新审查…', row).disabled).toBe(true)
   })
 
-  it('blocks an already-open discard confirmation only while the same candidate retry POST is in flight', async () => {
+  it('blocks an already-open discard confirmation until the same candidate refresh settles', async () => {
     let accept!: (result: { seq: number }) => void
     const submit = vi.spyOn(helperApi, 'retryReview').mockReturnValue(new Promise(resolve => { accept = resolve }))
     const discard = vi.spyOn(helperApi, 'deliveryAction').mockResolvedValue({ seq: 8 })
@@ -130,20 +131,56 @@ describe('merge todo actions', () => {
     expect(discard).not.toHaveBeenCalled()
     expect(confirmation().querySelector('[role=alert]')?.textContent).toBe('候选操作正在提交，请稍后再试。')
     await act(async () => accept({ seq: 7 }))
-    // Authority refresh is still pending, but the POST mutex has released.
     expect(refresh).toHaveBeenCalled()
+    expect(button('丢弃', row).disabled).toBe(true)
+    expect(button('丢弃', other).disabled).toBe(false)
+    await click(button('丢弃', confirmation()))
+    expect(discard).not.toHaveBeenCalled()
+    await act(async () => finishRefresh())
     expect(button('丢弃', row).disabled).toBe(false)
     expect(button('正在重新审查…', row).disabled).toBe(true)
     await click(button('丢弃', confirmation()))
     await act(async () => { await vi.waitFor(() => expect(confirmation()).toBeNull()) })
     expect(discard).toHaveBeenCalledExactlyOnceWith('task', 'discard', 2)
-    await act(async () => finishRefresh())
+  })
+
+  it.each([
+    ['needs_review', '确认合并'], ['ref_moved', '重排'],
+  ] as const)('blocks %s for the same revision across authoritative row changes, but not another candidate', async (reason, action) => {
+    let finish!: (result: { seq: number }) => void
+    const submit = vi.spyOn(helperApi, 'retryReview').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const requeue = vi.spyOn(helperApi, 'deliveryAction').mockResolvedValue({ seq: 8 })
+    const approve = vi.spyOn(helperApi, 'approveMerge').mockResolvedValue({ seq: 8, approval_id: 'next' })
+    const readTask = vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture has no additional task data'))
+    await render(failed)
+    await click(button('重新审查'))
+    expect(submit).toHaveBeenCalledTimes(1)
+    // Simulate WS arriving before the POST response. The current candidate
+    // revision is the same, even if the todo now advertises a different action.
+    await render({ reason, approval: true, approval_pin: selection }, false, true)
+    const row = el.querySelector('[data-bot-row="todo"]')!
+    const other = el.querySelector('[data-bot-row="other"]')!
+    const sameAction = button(action, row)
+    expect(sameAction.disabled).toBe(true)
+    await click(sameAction)
+    expect(requeue).not.toHaveBeenCalled()
+    expect(approve).not.toHaveBeenCalled()
+    const otherAction = button(reason === 'needs_review' ? '合并' : '重排', other)
+    expect(otherAction.disabled).toBe(false)
+    await click(otherAction)
+    if (reason === 'needs_review') expect(approve).toHaveBeenCalledExactlyOnceWith('other', selection)
+    else expect(requeue).toHaveBeenCalledExactlyOnceWith('other', 'requeue', 2)
+    await act(async () => finish({ seq: 9 }))
+    expect(readTask).toHaveBeenCalledExactlyOnceWith('task')
+    expect(button(action, row).disabled).toBe(false)
   })
 
   it('also blocks re-review during an in-flight discard and releases the lock on failure', async () => {
     let fail!: (error: Error) => void
     const discard = vi.spyOn(helperApi, 'deliveryAction').mockReturnValue(new Promise((_, reject) => { fail = reject }))
     const submit = vi.spyOn(helperApi, 'retryReview').mockRejectedValue(new Error('fixture stopped'))
+    let finishRefresh!: () => void
+    vi.mocked(botSession.todos).mockReturnValueOnce(new Promise<void>(resolve => { finishRefresh = resolve }))
     await render(failed, true)
     const row = el.querySelector('[data-bot-row="todo"]')!, detail = el.querySelector('aside')!
     await click(button('丢弃', row))
@@ -154,6 +191,12 @@ describe('merge todo actions', () => {
     await click(button('重新审查', detail))
     expect(submit).not.toHaveBeenCalled()
     await act(async () => fail(new Error('请求失败')))
+    expect(botSession.todos).toHaveBeenCalledExactlyOnceWith(false, true)
+    expect(el.querySelector('[data-bot-row="todo"]')).toBe(row)
+    expect(button('合并', row)).toBeUndefined()
+    expect(button('确认合并', row)).toBeUndefined()
+    expect(button('重新审查', detail).disabled).toBe(true)
+    await act(async () => finishRefresh())
     expect(button('重新审查', detail).disabled).toBe(false)
     await click(button('取消', confirmation()))
     await act(async () => { await vi.waitFor(() => expect(confirmation()).toBeNull()) })
@@ -168,12 +211,60 @@ describe('merge todo actions', () => {
     await render(failed)
     await click(button('重新审查'))
     expect(button('定位')).toBeDefined()
+    expect(button('丢弃').disabled).toBe(false)
+    expect(button('合并')).toBeUndefined()
+    expect(button('确认合并')).toBeUndefined()
     expect(button('重新审查').disabled).toBe(true)
     expect(el.querySelector('[role=alert]')?.textContent).toBe('候选已更新')
     expect(botSession.todos).toHaveBeenCalledExactlyOnceWith(false, true)
     await render({ ...failed, failure_generation: 44 })
     await click(button('重新审查'))
     expect(submit).toHaveBeenLastCalledWith('task', { candidate_rev: 2, candidate_oid: 'b'.repeat(40), failure_generation: 44 })
+  })
+
+  it.each(['removed', 'replaced'] as const)('reconciles a timed-out POST which Hub processed: old candidate %s', async outcome => {
+    const retry = vi.spyOn(helperApi, 'retryReview').mockRejectedValue(new Error('请求超时'))
+    const readTask = vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture has no extra task data'))
+    const refresh = vi.mocked(botSession.todos)
+    let complete!: () => void
+    refresh.mockReturnValueOnce(new Promise<void>(resolve => { complete = resolve }))
+    await render({ ...failed, approval: true, approval_pin: selection })
+    await click(button('重新审查'))
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(false, true)
+    expect(readTask).toHaveBeenCalledExactlyOnceWith('task')
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(button('丢弃').disabled).toBe(true)
+    expect(button('合并')).toBeUndefined()
+    expect(button('确认合并')).toBeUndefined()
+    expect(el.querySelector('[data-bot-row="todo"]')).not.toBeNull()
+    // Only the completed authoritative read changes the visible projection.
+    await render({ ...failed, failure_generation: 43 }, false, false, outcome === 'replaced')
+    await act(async () => complete())
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(el.textContent).not.toContain('请求超时')
+    if (outcome === 'removed') expect(el.querySelector('[data-bot-row="todo"]')).toBeNull()
+    else expect(button('重新审查').disabled).toBe(false)
+  })
+
+  it('retains the original candidate and unlocks after an explicit 503 even if the authority read fails', async () => {
+    const retry = vi.spyOn(helperApi, 'retryReview').mockRejectedValue(new ApiError(503, 'unavailable', '服务暂不可用'))
+    vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('task read unavailable'))
+    const refresh = vi.mocked(botSession.todos)
+    let failRead!: (error: Error) => void
+    refresh.mockReturnValueOnce(new Promise<void>((_, reject) => { failRead = reject }))
+    await render({ ...failed, approval: true, approval_pin: selection })
+    const row = el.querySelector('[data-bot-row="todo"]')!
+    await click(button('重新审查'))
+    expect(button('丢弃').disabled).toBe(true)
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(false, true)
+    await act(async () => failRead(new Error('todo read unavailable')))
+    expect(el.querySelector('[data-bot-row="todo"]')).toBe(row)
+    expect(row.querySelector('[role=alert]')?.textContent).toBe('服务暂不可用')
+    expect(button('重新审查').disabled).toBe(false)
+    expect(button('丢弃').disabled).toBe(false)
+    expect(button('合并')).toBeUndefined()
+    expect(button('确认合并')).toBeUndefined()
+    expect(retry).toHaveBeenCalledTimes(1)
   })
 
   it('opens the shared conflict path popover', async () => {

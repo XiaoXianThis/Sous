@@ -42,19 +42,19 @@ function useReviewRequests() {
     const pending: ReviewRequest = { pin, state: 'pending' }
     update(id, pending)
     try {
-      await helperApi.retryReview(id, pin)
-    } catch (e) {
-      if (current.current[id] === pending) {
-        if (e instanceof ApiError && e.status === 409) {
-          update(id, { pin, state: 'stale', message: e.message })
-        } else {
-          update(id, { pin, state: 'error', message: (e as Error).message || '重新审查未受理，请重试。' })
-          return
-        }
+      let failure: ReviewRequest | undefined
+      try {
+        await helperApi.retryReview(id, pin)
+      } catch (e) {
+        failure = e instanceof ApiError && e.status === 409
+          ? { pin, state: 'stale', message: e.message }
+          : { pin, state: 'error', message: e instanceof Error && e.message ? e.message : '重新审查请求未确认，请重试。' }
       }
+      // A missing response does not prove the Hub rejected the request.
+      // Only an authoritative read can replace or remove the existing todo.
+      await Promise.allSettled([botSession.todos(false, true), refreshHelper(id)])
+      if (failure && current.current[id] === pending) update(id, failure)
     } finally { release() }
-    // Keep the selected view. HTTP and WS only invalidate authoritative data.
-    await Promise.allSettled([botSession.todos(false, true), refreshHelper(id)])
   }
   return { requests, submit, inFlight, acquire }
 }
@@ -68,8 +68,8 @@ export function RetryReviewScope({ children }: { children: ReactNode }) {
   return <ReviewRequests.Provider value={value}>{children}</ReviewRequests.Provider>
 }
 
-// Only the POST lifetime is shared; a 202 still leaves its specific review
-// pin disabled while awaiting the authoritative view, not other actions.
+// Serialize candidate mutations through their first authoritative refresh.
+// A 202 also keeps its exact retry pin disabled until the projection changes.
 export function useCandidateMutation(id: string, revision: number) {
   const requests = useContext(ReviewRequests)
   const standalone = useRef(false)

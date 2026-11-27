@@ -348,8 +348,7 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
     setBusy(true)
     try {
       // request() uses the existing recent-auth challenge and retries the same body.
-      try { await helperApi.approveMerge(task.id, approval) }
-      finally { release() }
+      await helperApi.approveMerge(task.id, approval)
       setMergeFeedback({ kind: 'queued', pin })
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.code === 'stale_version') {
@@ -361,7 +360,10 @@ export function ResultDialog({ task, botId, initialReview, onClose }: { task: He
       } else {
         setMergeFeedback({ kind: 'error', message: (e as Error).message })
       }
-    } finally { committing.current = false; setBusy(false) }
+    } finally {
+      try { if (botChat) await botSession.todos(false, true).catch(() => {}) }
+      finally { release(); committing.current = false; setBusy(false) }
+    }
   }
   const queued = !!approval && mergeFeedback.kind === 'queued' && mergeFeedback.pin === pin
   const canApprove = !!approval && !queued && mergeFeedback.kind !== 'review' && !(mergeFeedback.kind === 'stale' && mergeFeedback.pin === pin)

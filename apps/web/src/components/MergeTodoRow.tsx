@@ -21,7 +21,6 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   const mergeLabel = useReviewRetryRequested(id) ? '确认合并' : '合并'
   const review = reason === 'needs_review'
   const reviewFailed = reason === 'review_failed'
-  const refresh = () => { void botSession.todos(false, true).catch(() => {}) }
   async function modify(label: string, apply: () => Promise<unknown>, confirmed = false) {
     const release = mutation.acquire()
     if (!release) {
@@ -35,7 +34,10 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
       setError(message)
       if (confirmed) throw new Error(message)
     }
-    finally { release(); setPending(''); refresh() }
+    finally {
+      try { await botSession.todos(false, true).catch(() => {}) }
+      finally { release(); setPending('') }
+    }
   }
   const mutate = (label: string, action: DeliveryAction) =>
     modify(label, () => helperApi.deliveryAction(id, action, revision), action === 'discard')
