@@ -9,7 +9,9 @@ import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay 
 export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
 const live = process.env.OOB_KV_LIVE === '1'
 const p4Only = process.env.OOB_KV_P4_ONLY === '1'
-assert(!(p4Only && (live || kvRetryEnabled)), 'P4 diagnostic is independent and offline-only')
+const mobileOnly = process.env.OOB_KV_MOBILE_ONLY === '1'
+assert([p4Only, mobileOnly, kvRetryEnabled].filter(Boolean).length < 2 && !(live && (p4Only || mobileOnly)),
+  'Diagnostic modes are independent and offline-only')
 const hour = 3_600_000
 const match = (actual, regex, message) => assert.match(actual, regex, message)
 const exact = name => ({ name, exact: true })
@@ -231,6 +233,32 @@ export async function runKVProject(h) {
     Object.assign(step, relayProof)
     if (step.failed_checks) await shot('kv-01-relay-ui-mismatch')
   })
+
+  if (mobileOnly) {
+    await run('08-mobile-relay', async (stage, step) => {
+      const before = head(), tasks = count('auto_work')
+      for (const theme of ['light', 'dark']) {
+        stage(`390×844 ${theme} relay and lead navigation`)
+        await page().setViewportSize({ width: 1440, height: 900 })
+        await setAppearance(theme)
+        await page().setViewportSize({ width: 390, height: 844 })
+        await openConversation(supervisor.id)
+        const receipt = rowBy('locate', relayProof.original).locator('[data-receipt-state="replied"]')
+        const button = receipt.getByRole('button', { name: /已回复/u })
+        await record(`08-mobile-relay-${theme}`, button)
+        await button.click()
+        await rowBy('locate', relayProof.reply).waitFor()
+        assert(await page().evaluate(() => innerWidth === 390 && innerHeight === 844 && document.documentElement.scrollWidth <= innerWidth))
+        await todoRail()
+        await page().getByRole('complementary', { name: '待办' }).waitFor()
+      }
+      untouched(before)
+      assert.equal(count('auto_work'), tasks)
+      step.coverage = 'relay-only'
+    })
+    assert(!failedChecks.length, 'Required relay checks failed')
+    return
+  }
 
   await run('02-skeleton', async (stage, step) => {
     stage('dispatch from empty dev and wait for first candidate')
