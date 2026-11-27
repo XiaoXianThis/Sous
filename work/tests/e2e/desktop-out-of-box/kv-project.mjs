@@ -169,6 +169,7 @@ export async function runKVProject(h) {
       await rowBy('locate', answer.reply_id).and(page().locator('.bc-located')).waitFor()
     }, step)
     assert.equal(count('auto_work'), taskCount)
+    assert.equal(count('bot_messages', `conversation_id=${q(supervisor.id)} AND sender='bot:sup' AND kind='chat' AND message_seq>${request.message_seq}`), 0)
     untouched(before)
     relayProof = { original: request.id, copy: copy.id, reply: answer.reply_id }
     Object.assign(step, relayProof)
@@ -182,7 +183,14 @@ export async function runKVProject(h) {
     skeletonTask = task
     stage('first independent review, owner approval, merge to dev')
     untouched(before)
-    const approval = await approved(task)
+    const approval = await find('pinned first approval', () => {
+      const delivery = latestDelivery(task)
+      const state = sqlite(`SELECT state FROM auto_work WHERE id=${q(task.task_id)}`)[0]?.state
+      assert(!['failed','cancelled','dropped'].includes(state), 'Skeleton Guest task ended without a candidate')
+      assert(delivery?.state !== 'conflict', 'Initial candidate from empty dev unexpectedly conflicts')
+      const t = deliveryTodo(task, 'needs_review')
+      return t?.approved === 1 && t
+    })
     assert.equal(review(task).ok, 1)
     assert.equal(candidate(task).TargetRef, 'refs/heads/dev')
     assert.deepEqual(sqlite(`SELECT verify, json_extract(result,'$.verify_exit') AS code FROM auto_work WHERE id=${q(task.task_id)}`),
