@@ -463,6 +463,16 @@ export class BotSession {
     }, invalidate)
   }
 
+  async stopCollaboration(id: string) {
+    const generation = this.generation
+    await botApi.stopCollaboration(id)
+    if (generation !== this.generation) return
+    // Reread even if the WS invalidation is delayed or missed. The thread
+    // stays active until its authoritative detail snapshot reports otherwise.
+    void this.collaborations(true).catch(() => {})
+    await this.collaboration(id, true)
+  }
+
   collaborationQuestions(id: string, invalidate = false) {
     return this.refresh(`collaboration-questions:${id}`, async (alive) => {
       const { items } = await botApi.collaborationQuestions(id)

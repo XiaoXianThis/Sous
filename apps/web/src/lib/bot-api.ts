@@ -352,6 +352,7 @@ const collaborationPath = (id: string) => `${collaborationsPath}/${encodeURIComp
 export const botApi = {
   collaborations: (bot_id?: string) => request<{ items: BotCollaboration[] }>('GET', path(collaborationsPath, { bot_id })),
   collaboration: (id: string) => request<BotCollaborationDetail>('GET', path(collaborationPath(id))),
+  stopCollaboration: (id: string) => request<{ collaboration: BotCollaboration }>('POST', path(`${collaborationPath(id)}/stop`)),
   collaborationQueue: (bot_id: string) => request<{ total: number }>('GET', path(`${collaborationsPath}/queue`, { bot_id })),
   collaborationQuestions: (id: string) => request<{ items: BotCollaborationQuestion[] }>('GET', path(`${collaborationPath(id)}/questions`)),
   openQuestions: () => request<{ items: BotCollaborationQuestion[] }>('GET', path('bot/questions', { status: 'open' })),
