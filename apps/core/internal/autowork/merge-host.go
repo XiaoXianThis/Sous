@@ -179,6 +179,54 @@ func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 	return err
 }
 
+// ObserveAgentGitRework is the read-only Git path after an attempted CAS.
+// Settlement runs inside the same writer and physical lock as observation.
+func (b *BotBridge) ObserveAgentGitRework(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, intent store.BotReworkIntent, settle func(*store.Writer, GitBranchObservation) error) error {
+	if !b.enabled() || settle == nil || intent.State != store.BotReworkPublishPending || intent.BranchAttemptSeq <= intent.BranchIntentSeq ||
+		e.TaskID != intent.TaskID || e.Revision != intent.NextRev || e.RuntimeEpoch != intent.RuntimeEpoch || e.Version != intent.BranchIntentSeq {
+		return botchat.ErrDenied
+	}
+	h := storeMergeHost{bridge: b, opts: opts}
+	unlock, err := h.LockDelivery(ctx, e)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = b.s.log.Write(ctx, func(w *store.Writer) error {
+		c, err := w.MergeCandidate(intent.TaskID, intent.NextRev)
+		if err != nil || c.State != "branch_intended" || c.Version != e.Version || c.ProjectID != intent.ProjectID ||
+			c.CopyID != intent.CopyID || c.RuntimeEpoch != intent.RuntimeEpoch || c.TargetRef != intent.TargetRef || c.BranchRef != intent.BranchRef ||
+			c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.ManifestDigest != e.ManifestDigest ||
+			c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.SourceBaseOID != intent.TargetOID {
+			return errors.Join(store.ErrBotConflict, err)
+		}
+		a, err := b.ReworkAuthority(ctx, w, intent, botchat.StageDelivery)
+		if err != nil {
+			return err
+		}
+		copy, err := w.CopyLease(c.CopyID)
+		if err != nil || copy.ID != intent.CopyID || copy.AgentID != intent.AgentID || copy.ProjectID != intent.ProjectID || copy.TaskID != intent.TaskID ||
+			copy.State != "retained" || copy.Mode != store.CopyIsolatedRW || copy.RuntimeEpoch != intent.RuntimeEpoch || copy.CandidateRev != intent.NextRev ||
+			copy.SourceBaseOID != intent.TargetOID || copy.TargetRef != intent.TargetRef || copy.CheckpointSeq != c.SourceCheckpointSeq ||
+			copy.PhysicalKey != e.PhysicalKey || copy.DirectoryEpoch != e.DirectoryEpoch || copy.DirectoryEpoch != a.Epoch {
+			return errors.Join(store.ErrBotConflict, err)
+		}
+		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		effect, cancel := context.WithDeadline(bounded, a.ExpiresAt)
+		defer cancel()
+		if err := b.s.checkBranchRepository(effect, a.AgentJobAuthority, copy.PhysicalKey); err != nil {
+			return err
+		}
+		observed, err := ObserveGitBranchIntent(effect, a.Directory, c, intent.SourceOID)
+		if err != nil {
+			return err
+		}
+		return settle(w, observed)
+	})
+	return err
+}
+
 // ReworkGitPrepareAdmission revalidates the exact preparing ledger row and
 // resolves live execution authority in the effect writer. No preparation is
 // allowed merely because a source candidate was published.

@@ -20,6 +20,11 @@ import (
 // production repository, ACP process or model is involved in this fixture.
 func seedAgentRework(t *testing.T, log *eventlog.Log) (agentReworkClaim, store.BotReworkIntent) {
 	t.Helper()
+	return seedAgentReworkSource(t, log, store.MergeCandidate{SourceBaseOID: "old-base", CandidateOID: "old-oid", SourceTreeOID: "old-tree", ManifestDigest: "old-manifest"}, "fixed-target", nil)
+}
+
+func seedAgentReworkSource(t *testing.T, log *eventlog.Log, git store.MergeCandidate, target string, ownerAdmission func(*store.Writer, store.BotReworkRequest, store.MergeCandidate, store.Conversation) (store.BotReworkIntent, error)) (agentReworkClaim, store.BotReworkIntent) {
+	t.Helper()
 	ctx := t.Context()
 	deadline := time.Now().Add(time.Hour)
 	now := time.Now().UnixMilli()
@@ -89,18 +94,18 @@ func seedAgentRework(t *testing.T, log *eventlog.Log) (agentReworkClaim, store.B
 		if err := w.AcquireResourceLease(lease, lim); err != nil {
 			return err
 		}
-		cp := store.CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID, PhysicalKey: "repo", DirectoryEpoch: "dir-epoch", Mode: store.CopyIsolatedRW, State: "active", TargetRef: "refs/heads/main", SourceBaseOID: "old-base", BaseManifestDigest: "old-manifest", RuntimeEpoch: 1, CandidateRev: 1}
+		cp := store.CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID, PhysicalKey: "repo", DirectoryEpoch: "dir-epoch", Mode: store.CopyIsolatedRW, State: "active", TargetRef: "refs/heads/main", SourceBaseOID: git.SourceBaseOID, BaseManifestDigest: "old-manifest", RuntimeEpoch: 1, CandidateRev: 1}
 		if err := w.PutCopyLease(cp, 0); err != nil {
 			return err
 		}
 		if err := w.PutAgent(a, 0); err != nil {
 			return err
 		}
-		ck, err := w.RecordCheckpoint(store.Checkpoint{CopyID: cp.ID, RuntimeEpoch: 1, CandidateRev: 1, ManifestDigest: "old-checkpoint", Paths: []string{"src/file.go"}, ObservedAt: now})
+		ck, err := w.RecordCheckpoint(store.Checkpoint{CopyID: cp.ID, RuntimeEpoch: 1, CandidateRev: 1, ManifestDigest: "old-checkpoint", Paths: []string{"result.txt"}, ObservedAt: now})
 		if err != nil {
 			return err
 		}
-		c := store.MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: cp.ID, Revision: 1, RuntimeEpoch: 1, TargetRef: cp.TargetRef, BranchRef: "refs/heads/sous/task", SourceBaseOID: cp.SourceBaseOID, CandidateOID: "old-oid", SourceTreeOID: "old-tree", ManifestDigest: "old-manifest", SourceCheckpointSeq: ck, State: "branch_intended"}
+		c := store.MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: cp.ID, Revision: 1, RuntimeEpoch: 1, TargetRef: cp.TargetRef, BranchRef: "refs/heads/sous/task", SourceBaseOID: cp.SourceBaseOID, CandidateOID: git.CandidateOID, SourceTreeOID: git.SourceTreeOID, ManifestDigest: git.ManifestDigest, SourceCheckpointSeq: ck, State: "branch_intended"}
 		change := func(extra store.MergeQueueChange) error {
 			q, err := w.MergeQueue(c.ProjectID)
 			if err != nil {
@@ -129,23 +134,16 @@ func seedAgentRework(t *testing.T, log *eventlog.Log) (agentReworkClaim, store.B
 		if err := change(store.MergeQueueChange{Todo: &store.MergeTodo{TaskID: c.TaskID, Revision: 1, Code: "review_failed"}}); err != nil {
 			return err
 		}
-		if err := w.ReleaseResourceLease(store.LeaseRelease{LeaseID: lease.ID, RuntimeEpoch: 1, Kind: "exited", EvidenceID: "old-exit"}); err != nil {
-			return err
-		}
-		cp, err = w.CopyLease(cp.ID)
-		if err != nil {
-			return err
-		}
-		cp.State = "retained"
-		if err := w.PutCopyLease(cp, cp.Version); err != nil {
-			return err
-		}
 		a, err = w.Agent(a.ID)
 		if err != nil {
 			return err
 		}
 		a.State = "ended"
 		if err := w.PutAgent(a, a.Version); err != nil {
+			return err
+		}
+		oldExit := fmt.Sprintf("vm-fence:%s:%d:%s", a.ID, a.RuntimeEpoch, lease.ID)
+		if err := w.ReleaseResourceLease(store.LeaseRelease{LeaseID: lease.ID, RuntimeEpoch: 1, Kind: "exited", EvidenceID: oldExit}); err != nil {
 			return err
 		}
 		if _, err := w.Tx().Exec(`UPDATE auto_work SET state='done' WHERE id=?`, a.TaskID); err != nil {
@@ -159,8 +157,20 @@ func seedAgentRework(t *testing.T, log *eventlog.Log) (agentReworkClaim, store.B
 		if err != nil {
 			return err
 		}
-		r := store.BotReworkRequest{TaskID: a.TaskID, LeadBotID: bot.ID, SourceRev: 1, SourceVersion: c.Version, TurnNo: 1, ToolStepKey: "step", RequestHash: "request-hash", TargetOID: "fixed-target", Instruction: "fix this candidate", SourceSeq: c.Version, PriorLeaseID: lease.ID, DrainEvidenceID: "old-exit", ExpectedAgentVersion: a.Version, ExpectedCopyVersion: cp.Version}
-		i, _, err = w.AcceptBotRework(r, now)
+		cp.State = "retained"
+		if err := w.PutCopyLease(cp, cp.Version); err != nil {
+			return err
+		}
+		cp, err = w.CopyLease(cp.ID)
+		if err != nil {
+			return err
+		}
+		r := store.BotReworkRequest{TaskID: a.TaskID, LeadBotID: bot.ID, SourceRev: 1, SourceVersion: c.Version, TurnNo: 1, ToolStepKey: "step", RequestHash: "request-hash", TargetOID: target, Instruction: "fix this candidate", SourceSeq: c.Version, PriorLeaseID: lease.ID, DrainEvidenceID: oldExit, ExpectedAgentVersion: a.Version, ExpectedCopyVersion: cp.Version}
+		if ownerAdmission != nil {
+			i, err = ownerAdmission(w, r, c, main)
+		} else {
+			i, _, err = w.AcceptBotRework(r, now)
+		}
 		if err != nil {
 			return err
 		}
