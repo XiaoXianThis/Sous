@@ -2,6 +2,9 @@ package autowork
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -13,28 +16,43 @@ import (
 
 const agentJobRework botchat.AgentAction = "same_task_rework"
 
+type ReworkJobAuthority struct {
+	AgentJobAuthority
+	ScopeDigest string
+}
+
 // ReworkAuthority rechecks the original job's full live authority, using the
 // same start/delivery policy as other P3 operations but not their lifecycle
 // or launch paths. Callers must also assert the exact rework journal state,
 // source pin, phase-specific generation and active lease in this writer.
-func (b *BotBridge) ReworkAuthority(ctx context.Context, w *store.Writer, i store.BotReworkIntent, stage botchat.Stage) (AgentJobAuthority, error) {
+func (b *BotBridge) ReworkAuthority(ctx context.Context, w *store.Writer, i store.BotReworkIntent, stage botchat.Stage) (ReworkJobAuthority, error) {
 	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() ||
 		(stage != botchat.StageStart && stage != botchat.StageDelivery) || i.IntentSeq <= 0 {
-		return AgentJobAuthority{}, botchat.ErrDenied
+		return ReworkJobAuthority{}, botchat.ErrDenied
 	}
 	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, i.TaskID))
 	if err != nil || j.Protocol != store.BotAgentWorkProtocol || j.Kind != "dev" || j.Bot != i.LeadBotID ||
 		j.Project != i.ProjectID || j.Delegation != i.DelegationID || j.Epoch != i.DirectoryEpoch {
-		return AgentJobAuthority{}, botchat.ErrDenied
+		return ReworkJobAuthority{}, botchat.ErrDenied
 	}
 	var out AgentJobAuthority
 	if err := b.authorizeJob(ctx, w, j, stage, botchat.OpExecute, false, agentJobRework, &out); err != nil {
-		return AgentJobAuthority{}, err
+		return ReworkJobAuthority{}, err
 	}
 	if out.Agent.ID != i.AgentID || out.Agent.CopyID != i.CopyID || out.Agent.SessionIncarnation != i.SessionIncarnation {
-		return AgentJobAuthority{}, botchat.ErrStaleVersion
+		return ReworkJobAuthority{}, botchat.ErrStaleVersion
 	}
-	return out, nil
+	// Bind the live leaf, including scope and absolute expiry, to the claim
+	// in addition to revalidating the policy chain above.
+	leaf, err := w.BotDelegation(j.Delegation)
+	if err != nil {
+		return ReworkJobAuthority{}, err
+	}
+	raw, err := json.Marshal(leaf)
+	if err != nil {
+		return ReworkJobAuthority{}, err
+	}
+	return ReworkJobAuthority{AgentJobAuthority: out, ScopeDigest: fmt.Sprintf("%x", sha256.Sum256(raw))}, nil
 }
 
 // ReworkSourcePin identifies one immutable candidate and one host-observed
@@ -124,7 +142,8 @@ func CheckReworkAdmission(now time.Time, expected ReworkSourcePin, f ReworkAdmis
 			return botchat.ErrDenied
 		}
 	case "owner_instruction":
-		if c.State != MergeBlocked && c.State != MergeQueued {
+		// A1 only journals blocked source candidates with an open change todo.
+		if c.State != MergeBlocked {
 			return botchat.ErrDenied
 		}
 	default:

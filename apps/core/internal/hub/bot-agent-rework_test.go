@@ -8,6 +8,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 )
 
 type fakeRework struct {
@@ -34,8 +35,8 @@ func (f *fakeRework) PromptState(_ context.Context, _ agentReworkClaim, key stri
 	}
 	return reworkPromptAbsent, nil
 }
-func (f *fakeRework) ReservePrompt(ctx context.Context, c agentReworkClaim, key string) (bool, error) {
-	state, err := f.PromptState(ctx, c, key)
+func (f *fakeRework) ReservePrompt(ctx context.Context, c agentReworkClaim, _ agentReworkLoadProof) (bool, error) {
+	state, err := f.PromptState(ctx, c, "rework:12")
 	if state != reworkPromptAbsent || err != nil {
 		return false, err
 	}
@@ -55,21 +56,23 @@ func (f *fakeRework) Prepare(_ context.Context, c agentReworkClaim) (agentRework
 	}
 	return p, nil
 }
-func (f *fakeRework) Load(_ context.Context, c agentReworkClaim, _ agentReworkPreparation) (agentReworkSession, error) {
+func (f *fakeRework) Load(_ context.Context, c agentReworkClaim, prep agentReworkPreparation) (agentReworkSession, error) {
 	f.loads++
-	return fakeReworkSession{f, c}, nil
+	return fakeReworkSession{f, c, prep}, nil
 }
 
 type fakeReworkSession struct {
-	f *fakeRework
-	c agentReworkClaim
+	f    *fakeRework
+	c    agentReworkClaim
+	prep agentReworkPreparation
 }
 
-func (s fakeReworkSession) Identity() string {
+func (s fakeReworkSession) LoadProof() agentReworkLoadProof {
+	id := s.c.SessionID
 	if s.f.badSession {
-		return "other"
+		id = "other"
 	}
-	return s.c.SessionID
+	return agentReworkLoadProof{Preparation: s.prep, Ready: guestwork.ReadySession{SessionID: id, Loaded: true}, BaseManifestDigest: s.prep.BaseManifest, EvidenceID: "load-proof"}
 }
 func (s fakeReworkSession) Close() error { return nil }
 func (s fakeReworkSession) Prompt(_ context.Context, key, text string) (agentReworkDrain, error) {

@@ -67,12 +67,12 @@ const (
 type agentReworkLedger interface {
 	Check(context.Context, agentReworkClaim, agentReworkStage) error
 	PromptState(context.Context, agentReworkClaim, string) (agentReworkPromptState, error)
-	ReservePrompt(context.Context, agentReworkClaim, string) (fresh bool, err error)
+	ReservePrompt(context.Context, agentReworkClaim, agentReworkLoadProof) (fresh bool, err error)
 	RecordDrain(context.Context, agentReworkClaim, agentReworkDrain) error
 }
 
 type agentReworkSession interface {
-	Identity() string
+	LoadProof() agentReworkLoadProof
 	Prompt(context.Context, string, string) (agentReworkDrain, error)
 	Close() error
 }
@@ -106,9 +106,6 @@ func runAgentRework(ctx context.Context, c agentReworkClaim, ledger agentReworkL
 		return ledger.Check(ctx, c, stage)
 	}
 	key := fmt.Sprintf("rework:%d", c.IntentSeq)
-	if err := check(reworkPrepare); err != nil {
-		return err
-	}
 	state, err := ledger.PromptState(ctx, c, key)
 	if err != nil {
 		return err
@@ -120,6 +117,9 @@ func runAgentRework(ctx context.Context, c agentReworkClaim, ledger agentReworkL
 		// Only an absent prompt can proceed to preparation and reservation.
 	default:
 		return errReworkPromptUnknown
+	}
+	if err := check(reworkPrepare); err != nil {
+		return err
 	}
 	prep, err := runner.Prepare(ctx, c)
 	if err != nil {
@@ -139,13 +139,14 @@ func runAgentRework(ctx context.Context, c agentReworkClaim, ledger agentReworkL
 		return botchat.ErrDenied
 	}
 	defer session.Close()
-	if session.Identity() != c.SessionID {
+	proof := session.LoadProof()
+	if proof.Preparation != prep || !proof.matches(c) {
 		return botchat.ErrStaleVersion
 	}
 	if err := check(reworkSend); err != nil {
 		return err
 	}
-	fresh, err := ledger.ReservePrompt(ctx, c, key)
+	fresh, err := ledger.ReservePrompt(ctx, c, proof)
 	if err != nil {
 		return err
 	}

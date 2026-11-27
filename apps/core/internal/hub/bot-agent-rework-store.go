@@ -9,6 +9,9 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
@@ -16,8 +19,14 @@ import (
 // self-attestation. The adapter matches mount evidence to the exact prepared
 // tree/work identity and independently checks the original ACP load response.
 type agentReworkLoadProof struct {
-	Preparation                               agentReworkPreparation
-	SessionID, BaseManifestDigest, EvidenceID string
+	Preparation                    agentReworkPreparation
+	Ready                          guestwork.ReadySession
+	BaseManifestDigest, EvidenceID string
+}
+
+func (p agentReworkLoadProof) matches(c agentReworkClaim) bool {
+	return p.Preparation.matches(c) && p.EvidenceID != "" && p.BaseManifestDigest == p.Preparation.BaseManifest &&
+		autowork.CheckRecoveryLoadReady(c.SessionID, p.Ready) == nil
 }
 
 func readAgentReworkClaim(w *store.Writer, c agentReworkClaim) (store.BotReworkIntent, store.ResourceLease, error) {
@@ -42,22 +51,180 @@ func readAgentReworkClaim(w *store.Writer, c agentReworkClaim) (store.BotReworkI
 	return i, l, nil
 }
 
+// storeAgentReworkLedger connects the runner contract to the real event writer.
+// It does not select a runner, register product eligibility or publish a branch.
+type storeAgentReworkLedger struct {
+	log       *eventlog.Log
+	authorize func(context.Context, *store.Writer, store.BotReworkIntent, botchat.Stage) (autowork.ReworkJobAuthority, error) // BotBridge.ReworkAuthority in the Hub
+}
+
+func reworkPrompt(w *store.Writer, c agentReworkClaim, key string) (store.PromptIntent, error) {
+	if key != fmt.Sprintf("rework:%d", c.IntentSeq) {
+		return store.PromptIntent{}, botchat.ErrStaleVersion
+	}
+	p, err := w.AgentPromptByKey(c.AgentID, key)
+	if err != nil {
+		return p, err
+	}
+	if p.Kind != "rework" || p.RuntimeEpoch != c.Epoch || p.CreatedEpoch != c.Epoch || p.SessionIncarnation != c.Incarnation ||
+		p.IntentHash != fmt.Sprintf("%x", sha256.Sum256([]byte(c.Instruction))) || p.Version <= c.IntentSeq {
+		return store.PromptIntent{}, botchat.ErrStaleVersion
+	}
+	return p, nil
+}
+
+func reworkPromptProcessed(ctx context.Context, w *store.Writer, p store.PromptIntent) (bool, error) {
+	if p.State != "done" {
+		return false, nil
+	}
+	var processed bool
+	err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE seq=? AND type=?
+	 AND json_extract(payload,'$.Processed')=1 AND json_extract(payload,'$.AgentID')=?
+	 AND json_extract(payload,'$.TurnNo')=? AND json_extract(payload,'$.RuntimeEpoch')=?)`,
+		p.Version, event.BotAgentPromptState, p.AgentID, p.TurnNo, p.RuntimeEpoch).Scan(&processed)
+	return processed, err
+}
+
+func (l storeAgentReworkLedger) PromptState(ctx context.Context, c agentReworkClaim, key string) (out agentReworkPromptState, err error) {
+	_, err = l.log.Write(ctx, func(w *store.Writer) error {
+		p, err := reworkPrompt(w, c, key)
+		if errors.Is(err, store.ErrNotFound) {
+			out = reworkPromptAbsent
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out = reworkPromptReserved
+		if done, err := reworkPromptProcessed(ctx, w, p); err != nil {
+			return err
+		} else if done {
+			out = reworkPromptDrained
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (l storeAgentReworkLedger) Check(ctx context.Context, c agentReworkClaim, stage agentReworkStage) error {
+	_, err := l.log.Write(ctx, func(w *store.Writer) error { return l.check(ctx, w, c, stage) })
+	return err
+}
+
+func (l storeAgentReworkLedger) check(ctx context.Context, w *store.Writer, c agentReworkClaim, stage agentReworkStage) error {
+	i, lease, err := readAgentReworkClaim(w, c)
+	if err != nil {
+		return err
+	}
+	want, epoch, agentState, copyState, rev, policy := store.BotReworkPreparing, c.PreviousEpoch, "ended", "retained", c.Pin.Revision, botchat.StageStart
+	switch stage {
+	case reworkPrepare, reworkLoad, reworkSend:
+	case reworkDispatch, reworkCollect:
+		want, epoch, agentState, copyState, rev = store.BotReworkRunning, c.Epoch, "running", "active", c.NextRev
+	default:
+		return botchat.ErrDenied
+	}
+	if stage == reworkCollect {
+		policy = botchat.StageDelivery
+	}
+	if l.authorize == nil {
+		return botchat.ErrDenied
+	}
+	auth, err := l.authorize(ctx, w, i, policy)
+	if err != nil {
+		return err
+	}
+	a := auth.Agent
+	cp, err := w.CopyLease(i.CopyID)
+	if err != nil {
+		return err
+	}
+	if i.State != want || a.State != agentState || a.RuntimeEpoch != epoch || !matchReworkAuthority(auth, i, c, lease, time.Now()) ||
+		cp.State != copyState || cp.RuntimeEpoch != epoch || cp.CandidateRev != rev || cp.Mode != store.CopyIsolatedRW || cp.DirectoryEpoch != c.DirectoryEpoch || cp.AgentID != a.ID ||
+		cp.TaskID != i.TaskID || cp.ProjectID != i.ProjectID || cp.TargetRef != i.TargetRef || (want == store.BotReworkRunning && cp.SourceBaseOID != i.TargetOID) {
+		return botchat.ErrStaleVersion
+	}
+	src, err := w.MergeCandidate(i.TaskID, i.SourceRev)
+	if err != nil {
+		return err
+	}
+	if src.Version != c.Pin.Version || src.CandidateOID != c.Pin.CandidateOID || src.ManifestDigest != c.Pin.ManifestDigest || src.SourceCheckpointSeq != c.Pin.CheckpointSeq ||
+		src.ProjectID != i.ProjectID || src.CopyID != i.CopyID || src.RuntimeEpoch != i.SourceEpoch || src.BranchRef != i.BranchRef || src.TargetRef != i.TargetRef {
+		return botchat.ErrStaleVersion
+	}
+	if want == store.BotReworkPreparing && (a.Version != i.ExpectedAgentVersion || cp.Version != i.ExpectedCopyVersion || cp.CheckpointSeq != i.SourceCheckpointSeq) {
+		return botchat.ErrStaleVersion
+	}
+	if stage == reworkDispatch {
+		p, err := reworkPrompt(w, c, fmt.Sprintf("rework:%d", c.IntentSeq))
+		if err != nil {
+			return err
+		}
+		if p.State != "intended" || p.Version <= i.Version {
+			return botchat.ErrStaleVersion
+		}
+	}
+	return nil
+}
+
+func matchReworkAuthority(auth autowork.ReworkJobAuthority, i store.BotReworkIntent, c agentReworkClaim, lease store.ResourceLease, now time.Time) bool {
+	a := auth.Agent
+	return auth.Identity == c.DirectoryIdentity && auth.Epoch == c.DirectoryEpoch && auth.ScopeDigest == c.ScopeDigest &&
+		auth.ExpiresAt.Equal(c.Deadline) && c.Deadline.After(now) && a.Pool == lease.Pool &&
+		a.ID == i.AgentID && a.TaskID == i.TaskID && a.CopyID == i.CopyID && a.ProjectID == i.ProjectID && a.BotID == i.LeadBotID && a.DelegationID == i.DelegationID &&
+		a.ACPSessionID == c.SessionID && a.SessionIncarnation == c.Incarnation && a.HelperID == c.Combination.Helper && a.AdapterVersion == c.Combination.Adapter
+}
+
+func (l storeAgentReworkLedger) ReservePrompt(ctx context.Context, c agentReworkClaim, proof agentReworkLoadProof) (bool, error) {
+	var fresh bool
+	_, err := l.log.Write(ctx, func(w *store.Writer) error {
+		_, ok, err := l.activateAgentReworkPrompt(ctx, w, c, proof)
+		fresh = ok
+		return err // Never commit part of an activation without its prompt.
+	})
+	return err == nil && fresh, err
+}
+
+// RecordDrain reads the committed, correlated ACP end. It does not declare
+// host/lease release or publish eligibility from an ACP turn ending.
+func (l storeAgentReworkLedger) RecordDrain(ctx context.Context, c agentReworkClaim, d agentReworkDrain) error {
+	_, err := l.log.Write(ctx, func(w *store.Writer) error {
+		if err := l.check(ctx, w, c, reworkCollect); err != nil {
+			return err
+		}
+		p, err := reworkPrompt(w, c, fmt.Sprintf("rework:%d", c.IntentSeq))
+		if err != nil {
+			return err
+		}
+		if d.IntentSeq != c.IntentSeq || d.Epoch != c.Epoch || d.Incarnation != c.Incarnation || d.AgentID != c.AgentID ||
+			d.SessionID != c.SessionID || d.LeaseID != c.LeaseID || d.DrainSeq != p.Version {
+			return botchat.ErrStaleVersion
+		}
+		done, err := reworkPromptProcessed(ctx, w, p)
+		if err != nil {
+			return err
+		}
+		if !done {
+			return errReworkPromptUnknown
+		}
+		return nil
+	})
+	return err
+}
+
 // activateAgentReworkPrompt is called from the ReservePrompt writer AFTER a
 // verified original session/load. The writer must roll back on any error. An
 // already reserved prompt must be observed rather than dispatched by a retry.
-func activateAgentReworkPrompt(ctx context.Context, w *store.Writer, bridge *autowork.BotBridge, c agentReworkClaim, proof agentReworkLoadProof) (store.PromptIntent, bool, error) {
-	if !proof.Preparation.matches(c) || proof.SessionID != c.SessionID || proof.EvidenceID == "" || proof.BaseManifestDigest != proof.Preparation.BaseManifest {
+func (l storeAgentReworkLedger) activateAgentReworkPrompt(ctx context.Context, w *store.Writer, c agentReworkClaim, proof agentReworkLoadProof) (store.PromptIntent, bool, error) {
+	if !proof.matches(c) {
 		return store.PromptIntent{}, false, botchat.ErrStaleVersion
 	}
-	i, l, err := readAgentReworkClaim(w, c)
+	i, lease, err := readAgentReworkClaim(w, c)
 	if err != nil {
 		return store.PromptIntent{}, false, err
 	}
 	key := fmt.Sprintf("rework:%d", i.IntentSeq)
-	if prior, err := w.AgentPromptByKey(i.AgentID, key); err == nil {
-		if prior.RuntimeEpoch != i.RuntimeEpoch || prior.SessionIncarnation != i.SessionIncarnation || prior.Kind != "rework" {
-			return store.PromptIntent{}, false, botchat.ErrStaleVersion
-		}
+	if prior, err := reworkPrompt(w, c, key); err == nil {
 		return prior, false, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return store.PromptIntent{}, false, err
@@ -65,14 +232,16 @@ func activateAgentReworkPrompt(ctx context.Context, w *store.Writer, bridge *aut
 	if i.State != store.BotReworkPreparing {
 		return store.PromptIntent{}, false, botchat.ErrStaleVersion
 	}
-	auth, err := bridge.ReworkAuthority(ctx, w, i, botchat.StageStart)
+	if l.authorize == nil {
+		return store.PromptIntent{}, false, botchat.ErrDenied
+	}
+	auth, err := l.authorize(ctx, w, i, botchat.StageStart)
 	if err != nil {
 		return store.PromptIntent{}, false, err
 	}
 	a := auth.Agent
 	now := time.Now()
-	if auth.Identity != c.DirectoryIdentity || auth.Epoch != c.DirectoryEpoch || !auth.ExpiresAt.Equal(c.Deadline) || !c.Deadline.After(now) ||
-		a.State != "ended" || a.ACPSessionID != c.SessionID || a.RuntimeEpoch != c.PreviousEpoch || a.Version != i.ExpectedAgentVersion || a.Pool != l.Pool {
+	if !matchReworkAuthority(auth, i, c, lease, now) || a.State != "ended" || a.RuntimeEpoch != c.PreviousEpoch || a.Version != i.ExpectedAgentVersion {
 		return store.PromptIntent{}, false, botchat.ErrStaleVersion
 	}
 	cp, err := w.CopyLease(i.CopyID)
