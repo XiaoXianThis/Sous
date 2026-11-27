@@ -18,6 +18,12 @@ M5 之后再做。前提：M5 已经记下项目是不是 wokspace（`projects.l
 - 原因：测试加备用节点时，`tunneltest.World.PutDomain` 生成了新的数据密钥，只发布 epoch 2；测试固定等 1 秒就停主节点。中继上最新快照如果还是 epoch 1，备用节点解不开，按设计拒绝接管。
 - 修法：这个用例只测加备用和接管，应把现有 epoch 1 的密钥也封装给备用，并等备用确认能解开最新快照后再停主节点。真正的密钥轮换另写用例：新 epoch 快照发布且可恢复后，才移除旧 epoch。不要只加长 `Sleep`。
 
+## P4R 全量 race 的三个待查超时
+
+- `internal/brain` 的 `TestZeroTrustEndToEnd` 在等主节点接任时超时（`timed out waiting for the brain machine leads`），基线 `13e885a` 同样复现。这不是上面已登记的 `trust: epoch 1 is unknown` 后备用节点接任超时。停掉并行全量后，基线和 `55e9d94` 各串行跑五次，均通过。
+- `cmd/sous` 的 `TestDesktopAgentAskAndStopE2E/stop_with_host_fence` 偶发等待团队状态 HTTP 请求超时；单独用 race 复跑通过，尚未定位原因。
+- `cmd/sous` 的整包 race 耗时可能超过 10 分钟；协调者记录在独占、`-p 1` 时也遇到整包超时。超时时正在运行 `TestDesktopBotDelegateRefusalE2E/valid_delegate`，这不等于该子用例自身超时。
+
 ## supervisor TestLongThread 在共享树全量 race 下失败过一次
 
 `internal/supervisor` 的 `TestLongThread` 在 P3 开发中的共享树上跑两包全量 race 时失败过一次，第 235 轮没等到回复：用例本身耗时 174.40s，整个包 378.228s。干净 HEAD 跑同一条命令通过，当前树单独跑 12/12 通过。
