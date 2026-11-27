@@ -41,7 +41,7 @@ func (m *botModelProxy) Serve(ctx context.Context, path string, body []byte) pro
 	defer cancel()
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer stop()
-	out := provider.ServeHTTPBody(ctx, m, m.model, m.effort, path, body, provider.ServeLimits{})
+	out := provider.ServeHTTPBody(ctx, m, m.model, m.effort, path, body, provider.ServeLimits{OnlyFunctionNamespace: "mcp__sous"})
 	if cause := context.Cause(m.ctx); cause != nil {
 		return stoppedBotProxy(cause)
 	}
@@ -65,10 +65,9 @@ func (m *botModelProxy) Stream(ctx context.Context, req provider.Request, onDelt
 	}
 	n, err := m.s.reserveProxyModelCall(ctx, m.work)
 	if err != nil {
-		if errors.Is(err, errBotBudget) {
-			// Cancel the prompt too: a CLI may retry errors, return end_turn,
-			// or try another tool. The Hub driver must use this context/cause
-			// instead of trusting the CLI stop reason.
+		if errors.Is(err, errBotBudget) || errors.Is(err, errBotStale) {
+			// A CLI may retry errors, return end_turn, or try another tool.
+			// The Hub must use the proxy's cause, not the CLI stop reason.
 			m.cancel(err)
 		}
 		return provider.Response{}, err

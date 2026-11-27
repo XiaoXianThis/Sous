@@ -58,8 +58,9 @@ type Handler func(ctx context.Context, method string, params json.RawMessage) (a
 
 // Conn is one JSON-RPC connection.
 type Conn struct {
-	w       io.Writer
-	handler Handler
+	w            io.Writer
+	handler      Handler
+	requestsOnly bool
 
 	wmu     sync.Mutex
 	mu      sync.Mutex
@@ -72,7 +73,17 @@ type Conn struct {
 // NewConn starts reading from r. Incoming requests are answered by handler,
 // each in its own goroutine.
 func NewConn(r io.Reader, w io.Writer, handler Handler) *Conn {
-	c := &Conn{w: w, handler: handler, pending: map[int64]chan message{}, closed: make(chan struct{})}
+	return newConn(r, w, handler, false)
+}
+
+// NewRequestConn is for a private sideband that has only request/response
+// methods. In particular notifications never dispatch an effectful handler.
+func NewRequestConn(r io.Reader, w io.Writer, handler Handler) *Conn {
+	return newConn(r, w, handler, true)
+}
+
+func newConn(r io.Reader, w io.Writer, handler Handler, requestsOnly bool) *Conn {
+	c := &Conn{w: w, handler: handler, requestsOnly: requestsOnly, pending: map[int64]chan message{}, closed: make(chan struct{})}
 	go c.read(r)
 	return c
 }
@@ -98,10 +109,13 @@ func (c *Conn) read(r io.Reader) {
 		if err := json.Unmarshal(line, &m); err != nil {
 			continue // agents sometimes log to stdout; skip non-JSON lines
 		}
+		if c.requestsOnly && m.JSONRPC != "2.0" {
+			continue
+		}
 		switch {
 		case m.Method != "" && m.ID != nil:
 			go c.answer(m)
-		case m.Method != "":
+		case m.Method != "" && !c.requestsOnly:
 			// Notifications are handled in order, on this goroutine: message
 			// chunks must not be reordered, and the updates an agent replays
 			// before answering session/load must be seen before the answer.

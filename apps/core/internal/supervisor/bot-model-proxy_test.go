@@ -127,6 +127,33 @@ func TestBotProxyLimitIsDurableAndLeavesInputUnprocessed(t *testing.T) {
 	}
 }
 
+func TestBotProxyRejectsRevokedTurnBeforeUpstream(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "revoked", "go", "chat", "user", false, true, false)
+	p := scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+		t.Fatal("stale model lease reached upstream")
+		return provider.Response{}, nil
+	})
+	s := New(f.options(p, scriptedBotTools{}))
+	ctx := t.Context()
+	b, _, err := s.claimBotWork(ctx, f.p, store.BotTurn{})
+	if err != nil || b.turn.TurnNo == 0 {
+		t.Fatalf("claim: %+v %v", b.turn, err)
+	}
+	proxy := s.newBotModelProxy(ctx, b, p, "test", "")
+	defer proxy.cancel(nil)
+	if err := s.endBotTurn(ctx, b, "blocked", "model_limit", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	out := proxy.Serve(ctx, "/v1/responses", []byte(`{"input":"go"}`))
+	if out.Status != http.StatusConflict || !errors.Is(context.Cause(proxy.ctx), errBotStale) || len(proxyUsage(t, f)) != 0 {
+		t.Fatalf("expired lease: response %+v, stop %v", out, context.Cause(proxy.ctx))
+	}
+	if _, err := f.st.BotTurnStep(ctx, b.conv.ID, b.turn.TurnNo, store.BotModelOrdinal); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired lease reserved quota: %v", err)
+	}
+}
+
 func proxyUsage(t *testing.T, f *botFixture) []event.UsagePayload {
 	t.Helper()
 	evs, err := f.st.AuditEventsSince(t.Context(), 0, 1000)

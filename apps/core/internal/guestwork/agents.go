@@ -66,12 +66,16 @@ const (
 )
 
 const (
-	codexPackage     = "@agentclientprotocol/codex-acp"
-	codexVersion     = "2.10.0"
-	claudeVersion    = "0.110.1"
-	opencodeVersion  = "1.19.6"
-	qoderVersion     = "1.1.96"
-	codebuddyVersion = "2.185.0"
+	codexPackage        = "@agentclientprotocol/codex-acp"
+	codexCLIPackage     = "@openai/codex"
+	CodexAdapterVersion = "2.10.0"
+	CodexCLIVersion     = "0.171.0"
+	CodexCLI            = AgentRoot + "/codex/bin/codex"
+	CodexLegacyCLI      = AgentRoot + "/codex/lib/node_modules/" + codexPackage + "/node_modules/.bin/codex"
+	claudeVersion       = "0.110.1"
+	opencodeVersion     = "1.19.6"
+	qoderVersion        = "1.1.96"
+	codebuddyVersion    = "2.185.0"
 )
 
 //go:embed agent-install.py
@@ -80,9 +84,10 @@ var agentInstallScript string
 const installProbeTimeout = 30 * time.Second
 
 type agentInstallCheck struct {
-	ID, Dir, Check   string
-	Managed          bool
-	Package, Version string
+	ID, Dir, Check         string
+	Managed                bool
+	Package, Version       string
+	CLIPackage, CLIVersion string
 }
 
 type npmAgentInstall struct {
@@ -100,10 +105,14 @@ type InstallStatus struct {
 
 func (a Agent) installCheck(root string) agentInstallCheck {
 	dir := path.Join(AgentRoot, a.ID)
-	return agentInstallCheck{
+	check := agentInstallCheck{
 		ID: a.ID, Dir: path.Join(root, a.ID), Check: strings.TrimPrefix(a.Check, dir+"/"),
 		Managed: len(a.npmPackages) != 0, Package: a.verifiedPackage, Version: a.Version,
 	}
+	if a.ID == "codex" && a.verifiedPackage == codexPackage {
+		check.CLIPackage, check.CLIVersion = codexCLIPackage, CodexCLIVersion
+	}
+	return check
 }
 
 func shellWord(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -151,11 +160,11 @@ func remove(id string) string {
 // Agents is the first set of supported agents (decision 0037).
 var Agents = []Agent{
 	{
-		ID: "codex", Name: "Codex", Version: codexVersion,
-		npmPackages: []string{codexPackage + "@" + codexVersion}, verifiedPackage: codexPackage, Uninstall: remove("codex"),
+		ID: "codex", Name: "Codex", Version: CodexAdapterVersion,
+		npmPackages: []string{codexPackage + "@" + CodexAdapterVersion, codexCLIPackage + "@" + CodexCLIVersion}, verifiedPackage: codexPackage, Uninstall: remove("codex"),
 		Check: AgentRoot + "/codex/bin/codex-acp", ACP: []string{AgentRoot + "/codex/bin/codex-acp"},
 		Wire: "responses", KeyEnv: "OPENAI_API_KEY",
-		Login: []string{AgentRoot + "/codex/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/.bin/codex", "login", "--device-auth"},
+		Login: []string{"/bin/sh", "-c", `if [ -x "$1" ]; then exec "$1" login --device-auth; fi; exec "$2" login --device-auth`, "sh", CodexCLI, CodexLegacyCLI},
 		Modes: []string{"full-access", "auto"},
 	},
 	{

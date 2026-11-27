@@ -31,6 +31,11 @@ type Served struct {
 // ServeLimits bound a translated request.
 type ServeLimits struct {
 	MaxTokens int // per answer; 0 means 16384
+
+	// OnlyFunctionNamespace is used by a bot Guest. Bridge functions from
+	// its private MCP namespace to providers without namespace support; do
+	// not expose the Guest CLI's other/native tools to the upstream model.
+	OnlyFunctionNamespace string
 }
 
 // ServeHTTPBody answers one request for path ("/v1/responses" or
@@ -78,6 +83,7 @@ type respItem struct {
 	Content   json.RawMessage `json:"content"`
 	CallID    string          `json:"call_id"`
 	Name      string          `json:"name"`
+	Namespace string          `json:"namespace"`
 	Arguments string          `json:"arguments"`
 	Input     string          `json:"input"`
 	Output    json.RawMessage `json:"output"`
@@ -173,7 +179,39 @@ func parseRespTools(raw []json.RawMessage) ([]ToolSpec, map[string]toolKind, map
 	return specs, kinds, custom
 }
 
-func parseRespInput(raw json.RawMessage) ([]Message, string, error) {
+func namespaceAlias(namespace, name string) string { return namespace + "__" + name }
+
+func namespaceFunctions(raw []json.RawMessage, want string) ([]json.RawMessage, map[string]string) {
+	var functions []json.RawMessage
+	aliases := make(map[string]string)
+	for _, r := range raw {
+		var namespace struct {
+			Type  string                       `json:"type"`
+			Name  string                       `json:"name"`
+			Tools []map[string]json.RawMessage `json:"tools"`
+		}
+		if json.Unmarshal(r, &namespace) != nil || namespace.Type != "namespace" || namespace.Name != want {
+			continue
+		}
+		for _, tool := range namespace.Tools {
+			var name, kind string
+			if json.Unmarshal(tool["type"], &kind) != nil || kind != "function" || json.Unmarshal(tool["name"], &name) != nil || name == "" {
+				continue
+			}
+			alias := namespaceAlias(want, name)
+			if _, exists := aliases[alias]; exists {
+				continue
+			}
+			aliases[alias] = name
+			tool["name"], _ = json.Marshal(alias)
+			item, _ := json.Marshal(tool)
+			functions = append(functions, item)
+		}
+	}
+	return functions, aliases
+}
+
+func parseRespInput(raw json.RawMessage, namespace string) ([]Message, string, error) {
 	var system []string
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
@@ -219,7 +257,11 @@ func parseRespInput(raw json.RawMessage) ([]Message, string, error) {
 			if !json.Valid([]byte(args)) {
 				args = "{}"
 			}
-			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: it.Name, Args: json.RawMessage(args)}})
+			name := it.Name
+			if namespace != "" && it.Namespace == namespace {
+				name = namespaceAlias(it.Namespace, it.Name)
+			}
+			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: name, Args: json.RawMessage(args)}})
 		case "custom_tool_call":
 			args, _ := json.Marshal(map[string]string{"input": it.Input})
 			push(RoleAssistant, Part{ToolCall: &ToolCall{ID: it.CallID, Name: it.Name, Args: args, responsesCustom: true}})
@@ -252,12 +294,16 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	if err := json.Unmarshal(body, &in); err != nil {
 		return errorServed(400, "invalid_request_error", "invalid JSON")
 	}
-	msgs, sys, err := parseRespInput(in.Input)
+	msgs, sys, err := parseRespInput(in.Input, lim.OnlyFunctionNamespace)
 	if err != nil {
 		return errorServed(400, "invalid_request_error", err.Error())
 	}
 	if len(msgs) == 0 {
 		return errorServed(400, "invalid_request_error", "empty input")
+	}
+	var aliases map[string]string
+	if lim.OnlyFunctionNamespace != "" {
+		in.Tools, aliases = namespaceFunctions(in.Tools, lim.OnlyFunctionNamespace)
 	}
 	tools, kinds, custom := parseRespTools(in.Tools)
 	system := strings.TrimSpace(strings.Join([]string{in.Instructions, sys}, "\n\n"))
@@ -290,6 +336,9 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 		output = append(output, item)
 	}
 	for _, call := range res.Message.ToolCalls() {
+		if aliases != nil && aliases[call.Name] == "" {
+			return errorServed(502, "upstream_error", "model requested a tool outside the bot MCP catalog")
+		}
 		idx := len(output)
 		callID := call.ID
 		if callID == "" {
@@ -324,10 +373,14 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 			item = map[string]any{"type": "local_shell_call", "id": "lsh_" + ids.New(), "call_id": callID, "status": "completed", "action": action}
 		default:
 			fid := "fc_" + ids.New()
-			s.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": map[string]any{"type": "function_call", "id": fid, "call_id": callID, "name": call.Name, "arguments": "", "status": "in_progress"}})
+			item = map[string]any{"type": "function_call", "id": fid, "call_id": callID, "name": call.Name, "arguments": "", "status": "in_progress"}
+			if aliases != nil {
+				item["namespace"], item["name"] = lim.OnlyFunctionNamespace, aliases[call.Name]
+			}
+			s.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": item})
 			s.event("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": fid, "output_index": idx, "delta": args})
 			s.event("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": fid, "output_index": idx, "arguments": args})
-			item = map[string]any{"type": "function_call", "id": fid, "call_id": callID, "name": call.Name, "arguments": args, "status": "completed"}
+			item["arguments"], item["status"] = args, "completed"
 		}
 		if kinds[call.Name] != kindFunction {
 			s.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": item})

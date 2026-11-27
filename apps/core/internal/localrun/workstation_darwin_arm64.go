@@ -343,6 +343,10 @@ func (s *Session) setup(ctx context.Context, driver string) error {
 	if code, out, err := s.Run(ctx, "root", "/", nil, wsSetup, nil); err != nil || code != 0 {
 		return fmt.Errorf("无法初始化工作机：%v %s", err, clip(out))
 	}
+	return s.installDriver(ctx, driver)
+}
+
+func (s *Session) installDriver(ctx context.Context, driver string) error {
 	if driver == "" {
 		return nil
 	}
