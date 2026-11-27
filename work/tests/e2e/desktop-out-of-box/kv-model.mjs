@@ -14,7 +14,8 @@ const call = (id, name, args) => ({ id: `fc_${id}`, type: 'function_call', statu
 // Only this listener can answer offline. No proxy, upstream base URL, or model credentials
 // are read here. Both bot models and the bundled ACP Guest hit this same Responses wire.
 export async function startKVModel(readers) {
-  let active, requestCount = 0, failures = 0, fault, failed, summaryChecked = false
+  let active, requestCount = 0, failures = 0, summaryChecked = false
+  let retryFailures = 0, retryRequests = 0
   const mismatch = Object.create(null)
   const release = new Map()
   const counts = () => ({ scripted_requests: requestCount, upstream_requests: 0, unexpected_requests: failures, mismatches: { ...mismatch } })
@@ -30,7 +31,7 @@ export async function startKVModel(readers) {
     const gate = release.get(key)
     if (gate) { gate.paused = false; gate.resume() }
   }
-  const phase = (key, data = {}) => { active = { ...data, key } }
+  const phase = (key, data = {}) => { active = { ...data, key }; retryFailures = retryRequests = 0 }
   const isFinished = (input, key) => input.some(i => i.type === 'function_call_output' && i.call_id?.startsWith(`kv_${key}_`))
   const issue = (key, tools, name, args) => {
     assert(tools.has(name), 'missing_tool')
@@ -87,9 +88,14 @@ export async function startKVModel(readers) {
       summaryChecked = true
       return silent()
     }
-    if (key === 'retry' && text.includes(marker(key)) && !failed && fault) {
-      failed = true
-      return null
+    if (key === 'retry' && text.includes(marker(active.case ?? key))) {
+      retryRequests++
+      if (active.effect && !isFinished(input, 'retry-effect')) {
+        return [emit('retry-effect', 'send', { to: 'user', kind: 'info', body: active.effect })]
+      }
+      if (retryFailures === 1) await wait('retry-second')
+      if (retryFailures++ < (active.failures ?? 0)) return null
+      return chat('重试后已处理同一条 KV 消息。')
     }
     if (key === 'relay') {
       if (tools.has('handoff')) {
@@ -159,10 +165,6 @@ export async function startKVModel(readers) {
       }
       return silent()
     }
-    if (key === 'retry' && text.includes(marker(key))) {
-      await wait('retry-success')
-      return chat('重试后已处理同一条 KV 消息。')
-    }
     return silent()
   }
   const server = createServer(async (req, res) => {
@@ -209,5 +211,5 @@ export async function startKVModel(readers) {
   })
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
   return { server, config: { model, url: `http://127.0.0.1:${server.address().port}/v1` }, phase, hold, resume, counts,
-    injectTransient: () => { fault = true }, summaryReceived }
+    retryRequests: () => retryRequests, summaryReceived }
 }

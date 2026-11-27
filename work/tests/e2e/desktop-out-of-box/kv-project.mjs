@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay } from './kv-fixture.mjs'
@@ -24,7 +24,7 @@ export const kvQueries = (sqlite, sql) => ({
 export async function runKVProject(h) {
   const { sqlite, git, env, project, peerProject, poll, rowBy, todoRail, openDialog,
     openConversation, sendChat, configureModel, openProject, literal: q, findHandoff, findLeadReply,
-    chatEvidence, latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage, model, report } = h
+    latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage, model, report } = h
   const long = 240_000
   const steps = report.steps.kv = {}
   const failedChecks = []
@@ -44,7 +44,7 @@ export async function runKVProject(h) {
   const run = async (name, fn) => {
     const step = steps[name] = { status: 'running' }
     const stage = label => { step.last_check = label; setStage(`KV ${name}: ${label}`) }
-    try { const value = await fn(stage, step); step.status = step.failed_checks ? 'fail' : 'pass'; delete step.last_check; return value }
+    try { const value = await fn(stage, step); step.status = step.failed_checks ? 'fail' : step.deferred_checks ? 'partial' : 'pass'; delete step.last_check; return value }
     catch (error) { step.status = 'fail'; throw error }
   }
   const find = (label, fn, timeout = long) => poll(label, fn, timeout, undefined, timeout > long ? 2000 : 200)
@@ -125,6 +125,52 @@ export async function runKVProject(h) {
   const lead = await openProject(project, 'test-project')
   const supervisor = sqlite("SELECT id FROM conversations WHERE bot_id='sup' AND kind='main'")[0]
   assert(supervisor)
+
+  steps['06-retry'] = { status: 'disabled' }
+  if (kvRetryEnabled) return run('06-retry', async (stage, step) => {
+    stage('two transient failures then one reply at the original message')
+    assert(model, 'Do not inject failures in live mode')
+    const before = head(), tasks = count('auto_work')
+    await openConversation(lead.id)
+    const request = async (name, options) => {
+      model.phase('retry', { case: name, ...options })
+      const req = await sendChat(lead.id, `${marker(name)} 请只回答这条消息，不修改文件或派发任务。`)
+      return { req, row: rowBy('locate', req.id) }
+    }
+    model.hold('retry-second')
+    const { req, row } = await request('retry-recover', { failures: 2 })
+    try {
+      await record('06-auto-retrying', row.getByText(/模型暂时没响应，正在重试/u))
+      assert.equal(await row.getByRole('button', exact('重试')).count(), 0)
+    } finally { model.resume('retry-second') }
+    const answer = '重试后已处理同一条 KV 消息。'
+    await page().getByText(answer, { exact: true }).waitFor()
+    assert.equal(count('bot_messages', `id=${q(req.id)}`), 1)
+    assert.equal(count('messages', `content=${q(answer)}`), 1)
+    assert.equal(await page().getByText(answer, { exact: true }).count(), 1)
+    assert.equal(model.retryRequests(), 3)
+    assert.equal(await row.locator('.bc-model-failure').count(), 0)
+    step.recovered = req.id
+
+    stage('only after exhaustion does the original receipt have a manual retry')
+    const exhausted = await request('retry-exhaustion', { failures: Infinity })
+    await record('06-retry-exhausted', exhausted.row.getByRole('button', exact('重试')))
+    assert.equal(await exhausted.row.getByRole('button', exact('重试')).count(), 1)
+    assert(model.retryRequests() > 1)
+    step.exhausted = exhausted.req.id
+
+    stage('after a real send effect, model failure cannot replay automatically')
+    const effect = 'KV 已提交一次可见告知。'
+    const afterEffect = await request('retry-after-effect', { effect, failures: Infinity })
+    await page().getByText(effect, { exact: true }).waitFor()
+    await record('06-retry-after-effect', afterEffect.row.getByText(/未回复/u).first())
+    assert.equal(model.retryRequests(), 2, 'Committed effect is followed by one failed call, not an automatic retry')
+    assert.equal(count('messages', `content=${q(effect)}`), 1)
+    assert.equal(await afterEffect.row.getByRole('button', exact('重试')).count(), 0)
+    assert.equal(count('auto_work'), tasks)
+    untouched(before)
+    step.effect = afterEffect.req.id
+  })
 
   let relayProof, skeletonTask
   await run('01-relay', async (stage, step) => {
@@ -338,36 +384,6 @@ export async function runKVProject(h) {
     step.discard_seq = result.seq
   })
 
-  steps['06-retry'] = { status: 'disabled' }
-  if (kvRetryEnabled) await run('06-retry', async (stage, step) => {
-    stage('one transient upstream failure; retry same original message without UI action')
-    assert(model, 'Do not inject failures in live mode')
-    const before = head(), tasks = count('auto_work')
-    model.phase('retry', { lead })
-    model.injectTransient()
-    model.hold('retry-success')
-    await openConversation(lead.id)
-    const req = await sendChat(lead.id, `${marker('retry')} 请只回答这条消息，不修改任何文件。`)
-    const original = rowBy('locate', req.id)
-    const retrying = original.getByText('模型暂时没响应，正在重试（2/3）', { exact: true })
-    try { await record('06-auto-retrying', retrying) }
-    finally { model.resume('retry-success') }
-    const attempts = await find('automatic model retry settles', () => {
-      const rows = chatEvidence(sqlite, req.id).filter(r => r.kind === 'request' && r.turn_no != null)
-      return rows.at(-1)?.turn_state === 'done' && rows
-    })
-    assert.equal(attempts.length, 1, 'Automatic retry must remain inside the original turn')
-    assert.equal(attempts[0].model_attempts, 2)
-    assert.equal(attempts[0].tool_steps, 0)
-    assert.equal(count('events', `type='bot.turn.model_retry' AND json_extract(payload,'$.conversation_id')=${q(lead.id)}
-      AND json_extract(payload,'$.turn_no')=${attempts[0].turn_no}`), 1)
-    assert.equal(count('events', "type='bot.turn.retry_requested' AND actor='user'"), 0)
-    assert.equal(count('auto_work'), tasks)
-    await record('06-auto-retry', rowBy('locate', req.id).locator('[data-receipt-state="read"]'))
-    untouched(before)
-    step.message = req.id
-  })
-
   await run('08-mobile', async (stage, step) => {
     stage('real project timeline, task detail and To-do at 390×844 in both themes')
     const before = head(), taskCount = count('auto_work')
@@ -399,11 +415,20 @@ export async function runKVProject(h) {
     const before = head()
     const peerHead = h.peerGit('rev-parse', 'dev').trim()
     stage('second project via the same signed bridge and a controlled restart')
+    const binding = id => sqlite(`SELECT directory FROM auto_work_grants WHERE project_id=${q(id)}`)
+    const primaryBinding = [{ directory: await realpath(project) }]
+    assert.deepEqual(binding(lead.project_id), primaryBinding)
     await stop()
     await start(peerProject)
     const peer = await openProject(peerProject, 'test-peer')
     assert.notEqual(peer.bot_id, lead.bot_id)
     assert.notEqual(peer.project_id, lead.project_id)
+    assert.deepEqual(binding(lead.project_id), primaryBinding)
+    assert.deepEqual(binding(peer.project_id), [{ directory: await realpath(peerProject) }])
+    const participants = sqlite(`SELECT b.project_id,b.id AS bot_id,c.id AS conversation_id FROM bots b
+      JOIN conversations c ON c.bot_id=b.id AND c.kind='main' WHERE b.kind='lead' ORDER BY b.project_id`)
+    assert.deepEqual(participants, [lead, peer].map(x => ({ project_id: x.project_id, bot_id: x.bot_id, conversation_id: x.id }))
+      .sort((a, b) => a.project_id.localeCompare(b.project_id)))
     const p4 = kvQueries(sqlite, q)
     const collab = async (key, mode, prompt, hold = false) => {
       const topic = `KV 协作 ${key}`
@@ -515,35 +540,59 @@ export async function runKVProject(h) {
     await record('07-hourly-resume-time')
     step.pause = { id: paused.id, resume_at: paused.pause_until }
 
-    stage('natural two-hop timeouts create exactly one user to-do')
-    const escalation = () => sqlite(`SELECT json_extract(payload,'$.from_layer') AS from_layer,
-      json_extract(payload,'$.to_layer') AS to_layer,json_extract(payload,'$.waited_minutes') AS waited,
-      json_extract(payload,'$.automatic') AS automatic FROM events WHERE type='bot.collaboration.question.escalated'
-      AND json_extract(payload,'$.question_id')=${q(initial.source_id)} ORDER BY seq`)
-    const atSupervisor = await find('question reaches supervisor first', () => { const r = questionRow(); return r?.holder === 'sup' && r },
-      Math.max(60_000, initial.deadline + 90_000 - Date.now()))
-    assert.equal(atSupervisor.user_message_id, null)
-    await todoRail()
-    await record('07-question-supervisor', page().getByRole('complementary', { name: '待办' }).getByText(/在主管 · 剩 \d+ 分钟/u).first())
-    const user = await find('question reaches user', () => { const r = questionRow(); return r?.holder === 'user' && r.user_message_id && r },
-      Math.max(60_000, atSupervisor.deadline + 90_000 - Date.now()))
-    const hops = escalation()
-    assert.deepEqual(hops.map(x => [x.from_layer, x.to_layer, x.automatic]), [['lead','supervisor',1],['supervisor','user',1]])
-    assert(hops[0].waited >= 10 && hops[1].waited >= 30)
-    assert.equal(user.deadline, null)
-    const list = sqlite(`SELECT id FROM bot_todos WHERE kind='ask' AND closed_at=0 AND message_id=${q(user.user_message_id)}`)
-    assert.equal(list.length, 1)
-    await todoRail()
-    await record('07-question-user', rowBy('bot-row', list[0].id).getByText(question, { exact: true }))
-    step.escalation = hops
+    // Until a signed test-only clock is available, stop at the real observable
+    // states; never wait an hour or relabel these boundary checks as passed.
+    if (!h.advanceClock) {
+      step.deferred_checks = ['question_lead_to_supervisor_to_user', 'hourly_quota_resume']
+      report.coverage_complete = false
+    } else {
+      stage('cross each question deadline in the isolated Hub create exactly one user to-do')
+      const escalation = () => sqlite(`SELECT json_extract(payload,'$.from_layer') AS from_layer,
+        json_extract(payload,'$.to_layer') AS to_layer,json_extract(payload,'$.waited_minutes') AS waited,
+        json_extract(payload,'$.automatic') AS automatic FROM events WHERE type='bot.collaboration.question.escalated'
+        AND json_extract(payload,'$.question_id')=${q(initial.source_id)} ORDER BY seq`)
+      await h.advanceClock(initial.deadline - 1)
+      assert.equal(questionRow().holder, lead.bot_id)
+      assert.equal(questionRow().user_message_id, null)
+      assert.deepEqual(escalation(), [])
+      await h.advanceClock(initial.deadline + 1)
+      const atSupervisor = await find('question reaches supervisor first', () => { const r = questionRow(); return r?.holder === 'sup' && r },
+        15_000)
+      assert.equal(atSupervisor.user_message_id, null)
+      assert.equal(escalation().length, 1)
+      await todoRail()
+      await record('07-question-supervisor', page().getByRole('complementary', { name: '待办' }).getByText(/在主管 · 剩 \d+ 分钟/u).first())
+      await h.advanceClock(atSupervisor.deadline - 1)
+      assert.equal(questionRow().holder, 'sup')
+      assert.equal(questionRow().user_message_id, null)
+      await h.advanceClock(atSupervisor.deadline + 1)
+      const user = await find('question reaches user', () => { const r = questionRow(); return r?.holder === 'user' && r.user_message_id && r },
+        15_000)
+      const hops = escalation()
+      assert.deepEqual(hops.map(x => [x.from_layer, x.to_layer, x.automatic]), [['lead','supervisor',1],['supervisor','user',1]])
+      assert(hops[0].waited >= 10 && hops[1].waited >= 30)
+      assert.equal(user.deadline, null)
+      const list = sqlite(`SELECT id FROM bot_todos WHERE kind='ask' AND closed_at=0 AND message_id=${q(user.user_message_id)}`)
+      assert.equal(list.length, 1)
+      await todoRail()
+      await record('07-question-user', rowBy('bot-row', list[0].id).getByText(question, { exact: true }))
+      step.escalation = hops
 
-    stage('rolling hour expires; durable pause and visible badge are cleared')
-    model?.phase('idle') // let the next claimed turn settle without sending another item
-    await find('paused session resumes', () => p4.collaboration(paused.topic).pause_until === null, Math.max(60_000, paused.pause_until + 90_000 - Date.now()))
-    await openConversation(lead.id)
-    await detail(paused)
-    await page().getByText(/本小时自动轮数已用完，已暂停/u).waitFor({ state: 'detached' })
-    await record('07-hourly-resumed', page().locator('.bc-collab-footer').getByText(/bot 之间的协作/u))
+      stage('rolling hour expires; durable pause and visible badge are cleared')
+      const priorRounds = p4.collaboration(paused.topic).rounds
+      await h.advanceClock(paused.pause_until - 1)
+      assert.equal(p4.collaboration(paused.topic).pause_until, paused.pause_until)
+      assert.equal(p4.collaboration(paused.topic).rounds, priorRounds)
+      await h.advanceClock(paused.pause_until + 1)
+      model?.phase('idle') // let the next claimed turn settle without sending another item
+      await find('paused session resumes', () => p4.collaboration(paused.topic).pause_until === null, 15_000)
+      await find('queued collaboration resumes processing', () => p4.collaboration(paused.topic).rounds > priorRounds)
+      assert.equal(escalation().length, 2)
+      await openConversation(lead.id)
+      await detail(paused)
+      await page().getByText(/本小时自动轮数已用完，已暂停/u).waitFor({ state: 'detached' })
+      await record('07-hourly-resumed', page().locator('.bc-collab-footer').getByText(/bot 之间的协作/u))
+    }
     untouched(before)
     assert.equal(h.peerGit('rev-parse', 'dev').trim(), peerHead)
     assert.equal(h.peerGit('status', '--porcelain').trim(), '')
@@ -569,6 +618,7 @@ export async function runKVProject(h) {
     assert(count('bot_merge_entries', "state='merged'") >= 3)
     step.dev = before
   })
+  if (report.coverage_complete === false) failedChecks.push('desktop_time_boundaries_not_run')
   if (failedChecks.length) {
     setStage('KV: one or more required acceptance checks failed')
     assert.fail(failedChecks.join(', '))
