@@ -17,7 +17,7 @@ func project(w *Writer, ev event.Event) error {
 	}
 	switch ev.Type {
 	case event.BotBackfilled, event.BotPut, event.BotConversationPut, event.BotMessageRouted,
-		event.BotDelegationPut, event.BotTurnStarted, event.BotTurnFinished, event.BotTurnStep,
+		event.BotDelegationPut, event.BotTurnStarted, event.BotTurnFinished, event.BotTurnModelRetry, event.BotTurnStep,
 		event.BotInboxProcessed, event.BotAutoWorkAssigned, event.BotMessageReceipt, event.BotConversationRead, event.BotTodoChanged:
 		return projectBotChat(w, ev)
 	case event.MeetingClosed, event.MeetingReopened, event.MeetingHostSet, event.MinutesDrafted, event.MinutesPosted:

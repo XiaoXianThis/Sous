@@ -144,6 +144,7 @@ type Request struct {
 	responsesCustomTools   map[string]responsesCustomTool
 	responsesNonStrictTool string
 	toolArgumentErrors     bool
+	requireCompleteStream  bool
 }
 
 // WithToolArgumentErrors opts a trusted in-process tool loop into receiving
@@ -151,6 +152,13 @@ type Request struct {
 // and return matching error results; never enable this on a forwarding path.
 func (r Request) WithToolArgumentErrors() Request {
 	r.toolArgumentErrors = true
+	return r
+}
+
+// WithCompleteStream makes a retry-capable caller reject a clean EOF without
+// a protocol completion marker rather than accepting partial text or tools.
+func (r Request) WithCompleteStream() Request {
+	r.requireCompleteStream = true
 	return r
 }
 

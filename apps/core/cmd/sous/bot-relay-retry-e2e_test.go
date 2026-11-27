@@ -34,9 +34,12 @@ func TestSupervisorRelayLeadFailureRetries(t *testing.T) {
 			return provider.Response{}, fmt.Errorf("unexpected input %q", body)
 		}
 		if moved {
-			leadInputs <- r
-			if leadCalls.Add(1) <= 2 {
-				return provider.Response{}, &provider.APIError{Status: 400, Body: "private provider diagnostic"}
+			n := leadCalls.Add(1)
+			if n == 1 || n == 5 || n == 9 {
+				leadInputs <- r
+			}
+			if n <= 8 {
+				return provider.Response{}, &provider.APIError{Status: 502, RetryAfter: "0", Body: "private provider diagnostic"}
 			}
 			return deepText(relayAnswer)
 		}
@@ -90,7 +93,7 @@ func TestSupervisorRelayLeadFailureRetries(t *testing.T) {
 				}
 			}
 			r, _ := f.Store.BotHandoffRelay(f.ctx, posted.MessageID)
-			return got != nil && r != nil && r.ModelFailure != nil && r.ModelFailure.TurnNo == turn
+			return got != nil && r != nil && r.ModelFailure != nil && r.ModelFailure.TurnNo == turn && r.ModelFailure.RetryExhausted
 		})
 		return got
 	}
@@ -103,12 +106,12 @@ func TestSupervisorRelayLeadFailureRetries(t *testing.T) {
 		t.Fatalf("relay failure not retryable on the lead copy: %+v (%v)", relay, err)
 	}
 	// The copy's failure carries the same structural cause as an original's.
-	if c := relay.ModelFailure; c.Cause != provider.CauseBadRequest || c.HTTPStatus != 400 {
+	if c := relay.ModelFailure; c.Cause != provider.CauseUpstream || c.HTTPStatus != 502 {
 		t.Fatalf("relay failure lacks its cause: %+v", c)
 	}
 	var raw json.RawMessage
 	f.call("GET", "/api/v1/conversations/"+sup.ID+"/messages", "", http.StatusOK, &raw)
-	if !strings.Contains(string(raw), `"cause":"bad_request"`) || strings.Contains(string(raw), "private provider diagnostic") {
+	if !strings.Contains(string(raw), `"cause":"upstream_error"`) || strings.Contains(string(raw), "private provider diagnostic") {
 		t.Fatalf("supervisor page lacks the relay cause or leaks the provider body: %s", raw)
 	}
 
@@ -132,7 +135,7 @@ func TestSupervisorRelayLeadFailureRetries(t *testing.T) {
 		(SELECT count(*) FROM tasks)`, posted.MessageID).Scan(&retries, &aliases, &delegations, &tasks); err != nil {
 		t.Fatal(err)
 	}
-	if retries != 2 || aliases != 1 || delegations != 0 || tasks != 0 || leadCalls.Load() != 3 {
+	if retries != 2 || aliases != 1 || delegations != 0 || tasks != 0 || leadCalls.Load() != 9 {
 		t.Fatalf("retry was not idempotent or relay dispatched work: retries=%d aliases=%d delegations=%d tasks=%d calls=%d",
 			retries, aliases, delegations, tasks, leadCalls.Load())
 	}

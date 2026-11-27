@@ -60,6 +60,8 @@ type BotOptions struct {
 	// chat info uses the delivery route's durable ReadyAt. Negative Gather
 	// disables signal batching.
 	Gather, Sweep, RetryDelay time.Duration
+	// retryWait is a fake-clock seam for retry tests.
+	retryWait func(context.Context, time.Time) error
 }
 
 type BotRoots struct {
@@ -865,13 +867,26 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 	if err != nil {
 		return false, 0, err
 	}
+	if b.restored {
+		retry, spent, err := s.resumeBotModelRetry(turnCtx, b)
+		if errors.Is(context.Cause(turnCtx), errBotStopped) {
+			return true, 0, nil
+		}
+		if err != nil {
+			return false, 0, err
+		}
+		if spent {
+			b.cause, b.httpStatus = retry.Cause, retry.HTTPStatus
+			return true, 0, s.endBotTurn(ctx, b, "blocked", "model_failed", "", 0)
+		}
+	}
 	driverCtx, cancelDriver := context.WithCancelCause(turnCtx)
 	defer cancelDriver(nil)
 	executor := &turnExecutor{s: s, work: b, ctx: driverCtx, cancel: cancelDriver, seen: make(map[string]int), admitted: make(map[int]bool)}
 	driver := s.opt.Bot.Drivers[runtimeDriverID(b.bot.Driver)]
 	builtin := runtimeDriverID(b.bot.Driver) == store.BuiltinBotDriver
 	if builtin {
-		driver = builtinTurnDriver{req: b.req, head: b.head, protected: b.protected, softWindow: int(SoftRatio * float64(s.window(ctx))), retryDelay: s.opt.Bot.RetryDelay}
+		driver = builtinTurnDriver{req: b.req}
 	}
 	if driver == nil {
 		return false, 0, errBotStale
@@ -907,7 +922,7 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 		// structural diagnostics; never put them in the conversation or logs.
 		b.cause, b.httpStatus = provider.FailureCause(modelErr.cause)
 		slog.Warn("supervisor: bot model response failed", "bot", b.bot.ID, "turn", b.turn.TurnNo,
-			"model_calls", modelErr.attempts, "http_status", b.httpStatus, "cause", b.cause, "transient", provider.Transient(modelErr.cause))
+			"model_calls", modelErr.attempts, "http_status", b.httpStatus, "cause", b.cause, "transient", recoverableBotModelError(modelErr.cause))
 	}
 	if builtin && !silent && state == "done" && strings.TrimSpace(text) == "" && b.hasUserInput() {
 		// Tool-only turns (steer, delegate) still acknowledge each human input.
@@ -945,7 +960,8 @@ type botModelError struct {
 	attempts int
 }
 
-func (*botModelError) Error() string { return "bot model response failed" }
+func (*botModelError) Error() string   { return "bot model response failed" }
+func (e *botModelError) Unwrap() error { return e.cause }
 
 func botEndState(err error) (state, reason string) {
 	var modelErr *botModelError

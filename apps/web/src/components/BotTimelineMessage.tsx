@@ -23,7 +23,7 @@ export function toTimelineMessage(m: BotMessage): Message {
 
 const receiptUI = { sending: ['hourglass', '发送中'], delivered: ['check', '已送达'], read: ['read', '已读'], replied: ['reply', '已回复'] } as const
 
-type ModelFailureLine = { recipient: string; turnNo: number; retryable: boolean; reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; onRetry?: () => Promise<void>; onTeam?: () => void }
+type ModelFailureLine = { recipient: string; turnNo: number; retryable: boolean; reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; retryAttempt?: number; retryExhausted?: boolean; onModelSettings?: () => void; onRetry?: () => Promise<void>; onTeam?: () => void }
 
 // Short label for the receipt line, and a longer explanation behind 详情.
 // Only Core's closed cause codes and the HTTP status reach this; never a body.
@@ -57,8 +57,20 @@ function ModelFailureReceipt({ failure, name, at, ordinary }: { failure: ModelFa
       setState('failed')
     }
   }
+  if (failure.retryAttempt) return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_retrying" role="status">
+    {name}<span>模型暂时没响应，正在重试（{failure.retryAttempt}/3）</span><time>{clock(at)}</time>
+  </div>
   if (state === 'accepted' && failure.retryable) return ordinary
   const cause = !failure.reason && failure.cause ? causeUI[failure.cause]?.(failure.httpStatus) : undefined
+  const rejected = !failure.reason && (failure.cause === 'auth_failed' || failure.cause === 'quota_exhausted')
+  if (rejected || failure.retryExhausted) return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_failed" data-cause={failure.cause} aria-busy={state === 'pending'}>
+    {name}<span>未回复 · {rejected ? '模型拒绝了请求' : '模型调用失败'}</span>
+    {rejected ? failure.onModelSettings && <button type="button" onClick={failure.onModelSettings}>打开模型设置</button>
+      : failure.onRetry && <button type="button" disabled={state === 'pending'} onClick={() => void retry()}>{state === 'pending' ? '正在重试…' : '重试'}</button>}
+    {state === 'failed' && <span role="status">重试未完成，请稍后再试</span>}
+    <time>{clock(at)}</time>
+    {cause && <p className="bc-model-failure-detail">{cause[0]}。</p>}
+  </div>
   const label = failure.reason === 'tool_arguments' ? '工具参数无效'
     : failure.reason === 'model_limit' ? '本轮模型调用达到上限' : cause ? `模型调用失败 · ${cause[0]}` : '模型调用失败'
   return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_failed" data-cause={cause ? failure.cause : undefined} aria-busy={state === 'pending'}>
@@ -93,8 +105,8 @@ function Receipt({ receipt, names, many, at, resendRows, onLocate, failure }: { 
 }
 
 /** A message the supervisor moved: replied only once the lead itself answers the copy. */
-function RelayReceipt({ relay, names, at, onJump, onRetry }: { relay: BotRelay; names?: Record<string, Bot>; at: number;
-  onJump?: (conversation: string, message: string) => void; onRetry?: (relay: BotRelay, turnNo: number) => Promise<void> }) {
+function RelayReceipt({ relay, names, at, onJump, onRetry, onModelSettings }: { relay: BotRelay; names?: Record<string, Bot>; at: number;
+  onJump?: (conversation: string, message: string) => void; onModelSettings?: () => void; onRetry?: (relay: BotRelay, turnNo: number) => Promise<void> }) {
   const lead = names?.[relay.recipient.slice(4)]?.name ?? '负责人'
   if (relay.state === 'replied' && relay.reply_message_id) {
     const target = relay.reply_message_id
@@ -110,7 +122,7 @@ function RelayReceipt({ relay, names, at, onJump, onRetry }: { relay: BotRelay; 
   const f = relay.model_failure
   if (!f || (relay.state !== 'delivered' && relay.state !== 'read')) return ordinary
   const failure: ModelFailureLine = { recipient: relay.recipient, turnNo: f.turn_no, retryable: f.retryable === true, reason: f.reason,
-    cause: f.cause, httpStatus: f.http_status,
+    cause: f.cause, httpStatus: f.http_status, retryAttempt: f.retry_attempt, retryExhausted: f.retry_exhausted, onModelSettings,
     onRetry: onRetry && f.retryable === true ? () => onRetry(relay, f.turn_no) : undefined }
   return <ModelFailureReceipt key={f.turn_no} failure={failure} name={lead} at={at} ordinary={ordinary} />
 }
@@ -217,10 +229,11 @@ export function isBotTimelineRow(message: BotMessage, todo?: BotTodo, followUp?:
   return !followUp && kind !== 'user' && kind !== 'handoff' && kind !== 'event' && kind !== 'run_log'
 }
 
-export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, cardTaskId, currentTaskId, grouped, answer, readOnly, todo, taskTodo, stopped, warnings = [], task, report, followUp, note, onLocate, onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess, resendRows, modelFailure, onRetryRelay }: {
+export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, cardTaskId, currentTaskId, grouped, answer, readOnly, todo, taskTodo, stopped, warnings = [], task, report, followUp, note, onLocate, onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess, resendRows, modelFailure, onRetryRelay, onModelSettings }: {
   message: Message; remote?: BotMessage; sender?: Bot; names?: Record<string, Bot>; teamItem?: TeamTask; result?: BotTeamItem; warnings?: BotWorkWarning[];
   resendRows?: RecipientRow[]; modelFailure?: ModelFailureLine;
   /** Retries the lead's failed turn on the moved copy, in the lead's conversation. */
+  onModelSettings?: () => void;
   onRetryRelay?: (relay: BotRelay, turnNo: number) => Promise<void>;
   cardTaskId?: string; currentTaskId?: string;
   grouped: boolean; answer?: string; readOnly: boolean; todo?: BotTodo; stopped?: boolean;
@@ -295,7 +308,7 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   } else if (kind === 'user') {
     content = <article className="bc-user-message"><div className="bc-user-bubble selectable">{message.content}
       {!!message.attachments?.length && <Attachments list={message.attachments} />}</div>
-      {remote?.relay ? <RelayReceipt relay={remote.relay} names={names} at={message.created_at} onJump={onJump} onRetry={onRetryRelay} />
+      {remote?.relay ? <RelayReceipt relay={remote.relay} names={names} at={message.created_at} onJump={onJump} onRetry={onRetryRelay} onModelSettings={onModelSettings} />
         : receipts.map((receipt) => <Receipt key={receipt.recipient} receipt={receipt} names={names} many={receipts.length > 1} at={message.created_at} resendRows={resendRows} onLocate={onLocate} failure={modelFailure} />)}
       {remote?.to.some((id) => id.startsWith('agent:')) && remote.copies.flatMap((id) => {
         const copy = id.startsWith('bot:') ? names?.[id.slice(4)] : undefined

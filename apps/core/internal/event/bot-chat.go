@@ -13,6 +13,7 @@ const (
 	BotMessageRouted       Type = "bot.message.routed"
 	BotDelegationPut       Type = "bot.delegation.put"
 	BotTurnStarted         Type = "bot.turn.started"
+	BotTurnModelRetry      Type = "bot.turn.model_retry"
 	BotTurnRetryRequested  Type = "bot.turn.retry_requested"
 	BotTurnFinished        Type = "bot.turn.finished"
 	BotTurnStep            Type = "bot.turn.step"
@@ -226,6 +227,18 @@ type BotTurnRetryPayload struct {
 	ConversationID string `json:"conversation_id"`
 	MessageID      string `json:"message_id"`
 	TurnNo         int64  `json:"turn_no"`
+}
+
+// BotTurnModelRetryPayload is a Hub-owned retry schedule, not a new turn claim.
+type BotTurnModelRetryPayload struct {
+	BotID          string `json:"bot_id"`
+	ConversationID string `json:"conversation_id"`
+	TurnNo         int64  `json:"turn_no"`
+	Attempt        int    `json:"attempt"`
+	AfterRequest   int    `json:"after_request"`
+	At             int64  `json:"at"`
+	Cause          string `json:"cause"`
+	HTTPStatus     int    `json:"http_status,omitempty"`
 }
 
 type BotTurnStatePayload struct {

@@ -251,6 +251,14 @@ func projectBotTurn(w *Writer, ev event.Event) error {
 			return err
 		}
 		return w.queueBotPublic(event.BotTurnState, ev.ThreadID, ev.TS, event.BotTurnStatePayload{BotID: p.BotID, ConversationID: p.ConversationID, TurnNo: p.TurnNo, State: "started"})
+	case event.BotTurnModelRetry:
+		var p event.BotTurnModelRetryPayload
+		if err := ev.Decode(&p); err != nil {
+			return err
+		}
+		return w.queueBotPublic(event.BotTurnState, ev.ThreadID, ev.TS, event.BotTurnStatePayload{
+			BotID: p.BotID, ConversationID: p.ConversationID, TurnNo: p.TurnNo, State: "retrying", ReasonCode: "model_failed",
+		})
 	case event.BotTurnFinished:
 		var p event.BotTurnStatePayload
 		if err := ev.Decode(&p); err != nil {

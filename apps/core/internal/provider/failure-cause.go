@@ -26,6 +26,35 @@ const (
 	CauseStream           = "stream_error"
 )
 
+// modelStreamError reports structured errors inside a successful HTTP stream.
+type modelStreamError struct {
+	Message string `json:"message"`
+	Code    string `json:"code"`
+	Type    string `json:"type"`
+}
+
+func (e *modelStreamError) Error() string { return e.Message }
+
+func codedModelCause(code string) string {
+	switch code {
+	case "insufficient_quota", "billing_hard_limit_reached":
+		return CauseQuota
+	case "authentication_error", "permission_error", "invalid_api_key":
+		return CauseAuth
+	case "context_length_exceeded":
+		return CauseContextLength
+	case "model_not_found", "not_found_error":
+		return CauseModelUnavailable
+	case "invalid_request_error", "invalid_prompt", "invalid_parameter", "invalid_arguments":
+		return CauseBadRequest
+	case "rate_limit_error", "rate_limit_exceeded":
+		return CauseRateLimited
+	case "overloaded_error", "server_error":
+		return CauseUpstream
+	}
+	return ""
+}
+
 // FailureCause classifies a failed model call. status is the upstream HTTP
 // status when the provider answered, else 0.
 func FailureCause(err error) (cause string, status int) {
@@ -33,7 +62,9 @@ func FailureCause(err error) (cause string, status int) {
 	if errors.As(err, &apiErr) {
 		code := apiErrorCode(apiErr.Body)
 		switch {
-		case code == "insufficient_quota" || code == "billing_hard_limit_reached" || apiErr.Status == 402:
+		case apiErr.Status == 401 || apiErr.Status == 403:
+			return CauseAuth, apiErr.Status
+		case codedModelCause(code) == CauseQuota || apiErr.Status == 402:
 			return CauseQuota, apiErr.Status
 		case code == "context_length_exceeded" || apiErr.Status == 413:
 			return CauseContextLength, apiErr.Status
@@ -41,14 +72,24 @@ func FailureCause(err error) (cause string, status int) {
 			return CauseModelUnavailable, apiErr.Status
 		case apiErr.Status == 429:
 			return CauseRateLimited, apiErr.Status
-		case apiErr.Status == 401 || apiErr.Status == 403:
-			return CauseAuth, apiErr.Status
 		case apiErr.Status == 408 || apiErr.Status == 504:
 			return CauseTimeout, apiErr.Status
 		case apiErr.Status >= 500:
 			return CauseUpstream, apiErr.Status
 		default:
 			return CauseBadRequest, apiErr.Status
+		}
+	}
+	if errors.Is(err, errResponsesToolArguments) {
+		return CauseBadRequest, 0
+	}
+	var streamErr *modelStreamError
+	if errors.As(err, &streamErr) {
+		if cause := codedModelCause(streamErr.Code); cause != "" {
+			return cause, 0
+		}
+		if cause := codedModelCause(streamErr.Type); cause != "" {
+			return cause, 0
 		}
 	}
 	var netErr net.Error

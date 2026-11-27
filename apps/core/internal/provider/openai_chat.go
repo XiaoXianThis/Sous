@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"sort"
 )
 
@@ -120,10 +121,13 @@ func (p *openaiChat) Stream(ctx context.Context, req Request, onDelta func(Delta
 	var text string
 	calls := map[int]*ToolCall{}
 	var out Response
-	err = readSSE(resp.Body, func(ev sseEvent) error {
+	finished := false
+	done, err := readSSE(resp.Body, func(ev sseEvent) error {
 		var chunk struct {
+			Error   *modelStreamError `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
 					Content          string       `json:"content"`
 					ReasoningContent string       `json:"reasoning_content"`
 					ToolCalls        []ocToolCall `json:"tool_calls"`
@@ -141,11 +145,15 @@ func (p *openaiChat) Stream(ctx context.Context, req Request, onDelta func(Delta
 		if err := json.Unmarshal([]byte(ev.Data), &chunk); err != nil {
 			return err
 		}
+		if chunk.Error != nil {
+			return chunk.Error
+		}
 		if u := chunk.Usage; u != nil {
 			out.Usage = Usage{InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens,
 				CachedTokens: max(u.PromptCacheHitTokens, u.PromptTokensDetails.CachedTokens)}
 		}
 		for _, c := range chunk.Choices {
+			finished = finished || c.FinishReason != ""
 			d := c.Delta
 			if d.ReasoningContent != "" && onDelta != nil {
 				onDelta(Delta{Thinking: d.ReasoningContent})
@@ -178,7 +186,10 @@ func (p *openaiChat) Stream(ctx context.Context, req Request, onDelta func(Delta
 		return nil
 	})
 	if err != nil {
-		return Response{}, err
+		return out, err
+	}
+	if req.requireCompleteStream && !done && !finished {
+		return out, io.ErrUnexpectedEOF
 	}
 	out.Message = Message{Role: RoleAssistant}
 	if text != "" {

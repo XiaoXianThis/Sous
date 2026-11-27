@@ -81,9 +81,6 @@ func TestBotProxyLimitIsDurableAndLeavesInputUnprocessed(t *testing.T) {
 	if got := proxy.ProxyModel(ctx, "/v1/responses", []byte(`{`)).Status; got != http.StatusBadRequest {
 		t.Fatalf("malformed request: %d", got)
 	}
-	if got := proxy.ProxyModel(ctx, "/v1/responses", body).Status; got != http.StatusTooManyRequests {
-		t.Fatalf("upstream rate limit: %d", got)
-	}
 	for i := 1; i < MaxSteps; i++ {
 		if got := proxy.ProxyModel(ctx, "/v1/responses", body).Status; got != http.StatusOK {
 			t.Fatalf("request %d: %d", i, got)

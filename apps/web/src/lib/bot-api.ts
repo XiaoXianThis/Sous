@@ -82,7 +82,7 @@ export interface BotMessage {
   note_id?: string
   legacy: boolean
   receipts: BotReceipt[]
-  model_failure?: { turn_no: number; retryable: boolean; reason?: 'tool_arguments' | 'model_limit'; cause?: ModelFailureCause; http_status?: number }
+  model_failure?: { turn_no: number; retryable: boolean; reason?: 'tool_arguments' | 'model_limit'; cause?: ModelFailureCause; http_status?: number; retry_attempt?: number; retry_exhausted?: boolean }
   /** On a user message the supervisor moved: the lead's copy, its receipt and its actual reply. */
   relay?: BotRelay
   created_at: number

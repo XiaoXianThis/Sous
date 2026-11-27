@@ -109,18 +109,19 @@ func testDesktopBotModelRetry(t *testing.T, supervisor bool) {
 	t.Helper()
 	const body, attachmentText = "answer this request", "original attachment contents"
 	var calls atomic.Int32
-	requests := make(chan provider.Request, 4)
+	requests := make(chan provider.Request, 3)
 	f := newBotE2EHub(t, deepScript(func(_ context.Context, r provider.Request) (provider.Response, error) {
 		if r.System == "Connection check." {
 			return deepText("OK")
 		}
-		requests <- r
-		switch calls.Add(1) {
-		case 1, 2:
-			return provider.Response{}, &provider.APIError{Status: 400, Body: "private provider diagnostic"}
-		default:
-			return deepText("answer on explicit retry")
+		n := calls.Add(1)
+		if n == 1 || n == 5 || n == 9 {
+			requests <- r
 		}
+		if n <= 8 {
+			return provider.Response{}, &provider.APIError{Status: 502, RetryAfter: "0", Body: "private provider diagnostic"}
+		}
+		return deepText("answer on explicit retry")
 	}), nil, nil)
 	if supervisor {
 		c, err := f.Store.BotMainConversation(f.ctx, event.BotSupervisorID)
@@ -143,7 +144,7 @@ func testDesktopBotModelRetry(t *testing.T, supervisor bool) {
 		deepWait(t, "persisted failure metadata", func() bool {
 			var err error
 			ret, err = f.Store.BotModelFailure(f.ctx, f.lead.ID, posted.MessageID)
-			return err == nil && ret != nil && ret.TurnNo == turn
+			return err == nil && ret != nil && ret.TurnNo == turn && ret.RetryExhausted
 		})
 		return ret
 	}
@@ -164,7 +165,7 @@ func testDesktopBotModelRetry(t *testing.T, supervisor bool) {
 		!page.Messages[0].ModelFailure.Retryable || len(page.Messages[0].Receipts) != 1 || page.Messages[0].Receipts[0].State != "delivered" {
 		t.Fatalf("failure was not exposed on the original unreplied message: %+v", page.Messages)
 	}
-	if got := page.Messages[0].ModelFailure; got.Cause != provider.CauseBadRequest || got.HTTPStatus != 400 {
+	if got := page.Messages[0].ModelFailure; got.Cause != provider.CauseUpstream || got.HTTPStatus != 502 {
 		t.Fatalf("failure cause not exposed: %+v", got)
 	}
 	var raw json.RawMessage
@@ -219,7 +220,7 @@ func testDesktopBotModelRetry(t *testing.T, supervisor bool) {
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT
 		(SELECT count(*) FROM events WHERE thread_id=(SELECT thread_id FROM conversations WHERE id=?) AND type='bot.turn.retry_requested'),
 		(SELECT count(*) FROM bot_messages WHERE conversation_id=? AND origin='user')`, f.lead.ID, f.lead.ID).Scan(&retryEvents, &userMessages); err != nil ||
-		retryEvents != 2 || userMessages != 1 || calls.Load() != 3 {
+		retryEvents != 2 || userMessages != 1 || calls.Load() != 9 {
 		t.Fatalf("retry replayed or posted duplicate inputs: events=%d messages=%d calls=%d (%v)", retryEvents, userMessages, calls.Load(), err)
 	}
 	if failure, err := f.Store.BotModelFailure(f.ctx, f.lead.ID, posted.MessageID); err != nil || failure != nil {

@@ -60,5 +60,8 @@ func (s *Supervisor) streamBotModel(ctx context.Context, b botWork, n int, p pro
 		// Fail closed instead of returning an unmetered result to the driver.
 		return provider.Response{}, err
 	}
-	return resp, streamErr
+	if streamErr != nil {
+		return resp, &botModelError{cause: streamErr, attempts: n + 1}
+	}
+	return resp, nil
 }
