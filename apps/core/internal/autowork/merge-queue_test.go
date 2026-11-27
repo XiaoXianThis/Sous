@@ -580,6 +580,21 @@ func TestMergeQueueGatesRequireIntersection(t *testing.T) {
 	}
 }
 
+func TestMergeQueueRetryReviewIsManualOnlyEvenWithAutomaticAuthority(t *testing.T) {
+	e := fakeDeliveryEntry("a", 2)
+	e.Version, e.ManualReviewAfter, e.RetryReviewAfter = 2, 2, 2
+	db := &fakeDeliveryQueue{v: DeliveryQueueView{Version: 2, Entries: []DeliveryEntry{e}}}
+	host := &fakeDeliveryHost{authorization: true, hard: true, verified: true, independent: true}
+	if ran, err := NewMergeQueue(db, host).RunNext(t.Context(), "proj"); !ran || err != nil {
+		t.Fatalf("queue run = %v, %v", ran, err)
+	}
+	got := db.v.Entries[0]
+	if host.apply != 0 || got.State != MergeBlocked || got.BlockedCode != "review_required" ||
+		got.ExpectedTargetOID == "" || got.CandidateTreeOID == "" || got.CandidateOID != e.CandidateOID || got.Revision != e.Revision {
+		t.Fatalf("retry must only present a fresh approval pin: %+v, apply=%d", got, host.apply)
+	}
+}
+
 func TestMergeQueuePinsVerifiedProspectiveTreeForUserReview(t *testing.T) {
 	e := fakeDeliveryEntry("a", 1)
 	e.SourceTreeOID = strings.Repeat("d", 40)
