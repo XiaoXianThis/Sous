@@ -38,7 +38,8 @@ SOUS_TEST_BOT_CODEX=offline go test -count=1 -p 1 -v ./internal/localrun -run '^
 | 被拒不重复 | `TestCodexRefusedCallDoesNotReenterHub` 在合成 ACP peer 上发同义 JSON 重试：首个拒绝入真实执行账本，重试不进入 Hub、不占工具步，不执行副作用；改参仍由 Hub 裁决。 | 真实模型是否自行克制；新的 Guest 可重放旧拒绝回执，仍不能由重放变成已授权执行。 |
 | 取消及排空 | `TestExternalDriverCancellationDrainsInflightTool` 验证 sideband 排空，`TestBotDriverStopFencesLeasedProxyAndDiscardedResult` 和 Codex lease 回归验证生产栅栏拒绝迟到结果。 | 真实 Codex 在途取消时的进程排空矩阵。 |
 | 续接与隔离 | `TestCodexCommittedEffectSurvivesLostReceiptAndReopen` 关闭并重开磁盘 Hub，启用新 sideband，从同一 claim 续接；实机 canary 为每角色建新 VM，无项目、只读或账户挂载，运行时禁外网并确认销毁。 | 非正常进程死亡后的实机恢复、主动越界探测、历史重写矩阵。 |
-| 已处理 ID 不重做 | 上述 Codex 恢复用例在效果提交后、回执返回前中断；重进返回原回执，执行及持久 intent 各一次。`TestBotDriverCheckpointOrderingAndTrailingText` 覆盖完成后重交同一 ID。 | 其余中断窗口和跨驱动领取/结算的整合。 |
+| 已处理 ID 不重做 | 上述 Codex 恢复用例在效果提交后、回执返回前中断；重进返回原回执，执行及持久 intent 各一次。`TestBotDriverCheckpointOrderingAndTrailingText` 覆盖完成后重交同一 ID。 | 其余中断窗口及真实 Codex 的异常死亡恢复。 |
+| P4 跨驱动领取与结算 | [TestCollaborationClaimAndFinishDriverParity](../../internal/supervisor/bot-collaboration-driver_test.go) 在真实 Hub 领取和结算路径上比较内置与合成外部驱动：冻结队列摘要、资料权威和顺序、相同工具裁决及持久效果、收件回执及结算一致；外部尾文不发，内置普通回复不变。 | 这项不是实际 Codex 的协作资格，不覆盖实机在途取消、异常死亡或真实模型。 |
 | 额度用尽停机 | `TestBotProxyLimitIsDurableAndLeavesInputUnprocessed` 验证轮级持久计量、拒绝第 51 次、其他 bot 不受影响；`TestBotDriverModelAndToolBudgetsAreIndependent` 验证两种额度互不占用。 | 真实服务商 402/429、pool 作用域和账单。 |
 
 这里的实机、合成模型、持久 Hub 分层证据不能相互替代，不登记任何组合。
