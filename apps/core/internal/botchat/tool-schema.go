@@ -24,6 +24,8 @@ const (
 	maxUnixMilli = 253402300799999 // 9999-12-31T23:59:59.999Z
 )
 
+const ToolMergeStatus = "merge_status"
+
 type TurnMode string
 
 const (
@@ -40,7 +42,7 @@ var (
 	supervisorTools = []string{"steer", "stop", "handoff"}
 	leadTools       = []string{
 		"topic_create", "topic_update", "topic_link", "topic_merge", "topic_close", "topic_post",
-		"plan_draft", "plan_revise", "plan_submit", "plan_start",
+		"plan_draft", "plan_revise", "plan_submit", "plan_start", ToolMergeStatus,
 	}
 	triageTools = []string{"inbox_list", "signal_triage", "stay_silent"}
 )
