@@ -35,7 +35,16 @@ func (s *reworkReviewScript) Stream(context.Context, provider.Request, func(prov
 }
 
 func TestAgentReworkGitApproval(t *testing.T) {
-	for _, name := range []string{"exact-owner-approval", "target-moves-under-lock", "rerun-independent-review-rejects"} {
+	runAgentReworkGitApprovalCases(t, "exact-owner-approval", "target-moves-under-lock", "rerun-independent-review-rejects")
+}
+
+func TestAgentReworkGitWritebackRecovery(t *testing.T) {
+	runAgentReworkGitApprovalCases(t, "spent-before-git", "git-before-receipt")
+}
+
+func runAgentReworkGitApprovalCases(t *testing.T, modes ...string) {
+	t.Helper()
+	for _, name := range modes {
 		t.Run(name, func(t *testing.T) {
 			testAgentReworkGitScriptedSettlement(t, "applied", func(dir, home string) (string, func(*eventlog.Log, store.BotReworkIntent)) {
 				identity, err := localrun.IdentifySource(dir)
@@ -89,48 +98,51 @@ func testSettledReworkApproval(t *testing.T, log *eventlog.Log, i store.BotRewor
 		_, err := w.Tx().Exec(`INSERT INTO auto_work_grants(project_id,directory,identity,model,epoch,since_seq) VALUES(?,?,?,'fixture',?,0)`, i.ProjectID, dir, identity, i.DirectoryEpoch)
 		return err
 	})
-	service := autowork.New(log, autowork.Config{Home: home, Runner: runner})
 	reviewer := &reworkReviewScript{}
-	service.Model = func() (autowork.Model, bool) { return autowork.Model{ID: "fixture", Provider: reviewer}, true }
-	bridge := autowork.NewBotBridge(service, autowork.BotBridgeOptions{
-		Permissions: func(_ context.Context, b store.Bot) (botchat.BotPerms, error) {
-			return botchat.BotPerms{BotID: b.ID, ProjectID: b.ProjectID, Version: b.PermVersion, Active: true, AutoMerge: true,
-				Projects: []string{i.ProjectID}, Operations: []botchat.Operation{botchat.OpAutoMerge, botchat.OpExecute}, Helpers: []string{"codex"}, MaxParallel: 2}, nil
-		},
-		Rules: func(context.Context, *store.Writer, autowork.BotRuleRequest) (botchat.ExecutionRules, error) {
-			return botchat.ExecutionRules{Allowed: []botchat.Operation{botchat.OpAutoMerge, botchat.OpExecute}, BudgetOK: true, StateOK: true, ScopeOK: true, MergeGateOK: true}, nil
-		},
-	})
-	if !service.Settings(ctx).AutoMerge {
-		t.Fatal("fixture global policy must allow auto-merge")
-	}
 	locks, unlocks := 0, 0
 	drift := mode == "target-moves-under-lock"
 	moved := ""
-	host := autowork.NewStoreMergeHost(bridge, autowork.StoreMergeHostOptions{
-		RuntimeHome: home,
-		Artifacts: func(_ context.Context, e autowork.DeliveryEntry) (guestwork.Result, error) {
-			if e.TaskID != i.TaskID || e.Revision != i.NextRev {
-				return guestwork.Result{}, store.ErrBotConflict
-			}
-			return guestwork.Result{Directory: "sous-result-bbbbbbbbbbbb", Changes: 1}, nil
-		},
-		LockDelivery: func(ctx context.Context, home, gotKey string, plain bool) (func(), error) {
-			if gotKey != key || plain {
-				return nil, store.ErrBotConflict
-			}
-			unlock, err := nativeAgentDeliveryLock(ctx, home, gotKey, plain)
-			if err != nil {
-				return nil, err
-			}
-			locks++
-			if drift {
-				moved = git("commit-tree", git("rev-parse", i.TargetOID+"^{tree}"), "-p", i.TargetOID, "-m", "external target movement")
-				git("update-ref", i.TargetRef, moved, i.TargetOID)
-			}
-			return func() { unlocks++; unlock() }, nil
-		},
-	})
+	newHost := func(log *eventlog.Log) autowork.DeliveryBackend {
+		service := autowork.New(log, autowork.Config{Home: home, Runner: runner})
+		service.Model = func() (autowork.Model, bool) { return autowork.Model{ID: "fixture", Provider: reviewer}, true }
+		bridge := autowork.NewBotBridge(service, autowork.BotBridgeOptions{
+			Permissions: func(_ context.Context, b store.Bot) (botchat.BotPerms, error) {
+				return botchat.BotPerms{BotID: b.ID, ProjectID: b.ProjectID, Version: b.PermVersion, Active: true, AutoMerge: true,
+					Projects: []string{i.ProjectID}, Operations: []botchat.Operation{botchat.OpAutoMerge, botchat.OpExecute}, Helpers: []string{"codex"}, MaxParallel: 2}, nil
+			},
+			Rules: func(context.Context, *store.Writer, autowork.BotRuleRequest) (botchat.ExecutionRules, error) {
+				return botchat.ExecutionRules{Allowed: []botchat.Operation{botchat.OpAutoMerge, botchat.OpExecute}, BudgetOK: true, StateOK: true, ScopeOK: true, MergeGateOK: true}, nil
+			},
+		})
+		if !service.Settings(ctx).AutoMerge {
+			t.Fatal("fixture global policy must allow auto-merge")
+		}
+		return autowork.NewStoreMergeHost(bridge, autowork.StoreMergeHostOptions{
+			RuntimeHome: home,
+			Artifacts: func(_ context.Context, e autowork.DeliveryEntry) (guestwork.Result, error) {
+				if e.TaskID != i.TaskID || e.Revision != i.NextRev {
+					return guestwork.Result{}, store.ErrBotConflict
+				}
+				return guestwork.Result{Directory: "sous-result-bbbbbbbbbbbb", Changes: 1}, nil
+			},
+			LockDelivery: func(ctx context.Context, home, gotKey string, plain bool) (func(), error) {
+				if gotKey != key || plain {
+					return nil, store.ErrBotConflict
+				}
+				unlock, err := nativeAgentDeliveryLock(ctx, home, gotKey, plain)
+				if err != nil {
+					return nil, err
+				}
+				locks++
+				if drift {
+					moved = git("commit-tree", git("rev-parse", i.TargetOID+"^{tree}"), "-p", i.TargetOID, "-m", "external target movement")
+					git("update-ref", i.TargetRef, moved, i.TargetOID)
+				}
+				return func() { unlocks++; unlock() }, nil
+			},
+		})
+	}
+	host := newHost(log)
 	db := agentMergeStore{log: log}
 	queue := autowork.NewMergeQueue(db, host)
 	run := func() (autowork.DeliveryEntry, int64) {
@@ -189,6 +201,13 @@ func testSettledReworkApproval(t *testing.T, log *eventlog.Log, i store.BotRewor
 		_, err = w.EnqueueManualMerge(store.ManualMergeIntent{ID: a.ID, ProjectID: i.ProjectID, TaskID: i.TaskID, Revision: i.NextRev, RuntimeEpoch: pin.RuntimeEpoch}, pin.QueueVersion)
 		return err
 	})
+	if mode == "spent-before-git" || mode == "git-before-receipt" {
+		assertReworkWritebackRecovery(t, log, i, a, home, before, git, newHost, host, mode == "git-before-receipt")
+		if locks != 2 || unlocks != 2 || reviewer.calls != 2 {
+			t.Fatalf("expected one physical lock for writeback and one for recovery, without another review: locks=%d/%d reviews=%d", locks, unlocks, reviewer.calls)
+		}
+		return
+	}
 	reviewer.reject = mode == "rerun-independent-review-rejects"
 	settled, _ := run()
 	wantLocks := 1
