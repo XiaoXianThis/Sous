@@ -4,6 +4,7 @@ import { go, followHash, loadInbox, loadOverview, loadThread, ui, useChat, useSe
 import { botConversation, botTodos, conversations, isSupervisor, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
 import { botApi, type BotConversation, type BotMachine, type BotQuotaPool } from '../lib/bot-api'
 import { QuotaTable } from './BotWorkParts'
+import { highestTaskCategory, statusCategory } from '../lib/bot-work-view'
 import { botSession, useBotSession } from '../lib/bot-session'
 import { firstText } from '../lib/chat-view'
 import { setBadge } from '../lib/desktop-bridge'
@@ -21,6 +22,7 @@ import BotTeam, { QuotaRows } from './BotTeam'
 import BotThread from './BotThread'
 import ChatPanel from './ChatPanel'
 import Icon from './Icon'
+import MergeTodoRow from './MergeTodoRow'
 import ProjectEditor from './ProjectEditor'
 import RunSheet from './RunSheet'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
@@ -33,7 +35,7 @@ const TaskView = lazy(() => import('./TaskView'))
 const tabs = [['chat', 'chat', '消息'], ['todo', 'todo', '待办'], ['scene', 'scene', '现场']] as const
 type Page = (typeof tabs)[number][0]
 type Modal = { kind: 'profile'; project: string; bot?: string; tab: ProfileTab; topic?: string } | { kind: 'plan'; id: string }
-  | { kind: 'result'; id: string; botId?: string; pending?: boolean } | { kind: 'new' }
+  | { kind: 'result'; id: string; botId?: string; pending?: boolean; review?: boolean } | { kind: 'new' }
 
 function useWide() {
   const [wide, setWide] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(min-width: 1100px)').matches)
@@ -282,7 +284,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     setLocate({ id: remoteTodo?.message_id ?? (item.plan ? `plan-${item.plan.id}` : item.id), nonce: Date.now() })
     if (item.thread) void loadThread(item.thread).catch(() => {})
   }
-  const completedTasks = extendedTeam ? (bot.teamsWithResults[botId]?.items ?? []).filter((t) => t.state === 'merged').map(botTeamTask) : []
+  const completedTasks = extendedTeam ? (bot.teamsWithResults[botId]?.items ?? []).filter((t) => statusCategory(t.state, t.phase, t.has_todo) === '完成').map(botTeamTask) : []
   function showHelper(id: string, items: TeamTask[] = [...teamTasks, ...completedTasks]) {
     if (bot.enabled) {
       const child = items.find((t) => t.id === id)?.conversationId
@@ -307,6 +309,10 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
       () => setModal((current) => current === target ? { ...target, pending: false } : current),
       (e: Error) => { setModal((current) => current === target ? null : current); setBotError(e.message) },
     )
+  }
+  async function reviewTodo(candidateId: string, owner: string, review = false) {
+    await refreshHelper(candidateId)
+    setModal({ kind: 'result', id: candidateId, botId: owner, review })
   }
   function showAccess(id: string) {
     void Promise.all([api.approvals(), loadHelper(id)]).then(([{ approvals }]) => {
@@ -374,15 +380,20 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
           <ReorderRows>
             {page === 'chat' ? rows.map((row) => {
               const pinned = isSupervisor(row)
+              const category = row.remote?.project_id ? highestTaskCategory(row.remote.task_states) : undefined
+              const taskRow = !!row.remote?.project_id
               const pending = row.remote ? row.remote.needs_user_count > 0 : todos.some((t) => t.project === row.id)
               const summary = row.last && firstText(row.last.content)
               return <div key={row.id} data-bot-row={row.id}>
                 <button type="button" className="bc-row" aria-current={!phone && row.id === c.id} onClick={() => showConversation(row.id)}>
-                  <BotAvatar name={row.name} avatar={row.bot?.avatar} size="list-size" supervisor={pinned} running={row.running > 0} waiting={pending} />
+                  <BotAvatar name={row.name} avatar={row.bot?.avatar} size="list-size" supervisor={pinned} running={!taskRow && row.running > 0} waiting={!taskRow && pending} />
                   <span className="bc-row-copy"><span className="bc-row-line"><span className="bc-ell"><strong>{row.name}</strong>{pinned && <> <small className="bc-fine">{row.remote ? '主管' : 'Sous'}</small></>}</span><time className="bc-fine">{clock(row.time, true)}</time></span>
                     <span className="bc-row-line"><span className="bc-aux bc-ell">{row.last?.kind === 'ask' && pending && <span className="bc-list-prefix"><Icon name="ask" size={12} /></span>}{row.remote?.archived ? '已归档' : summary ?? '暂无消息'}</span>
+                      {category && category !== '完成' && <span className="bc-list-task-status" role="img" aria-label={category} data-tip={category} data-task-category={category}>
+                        {category === '进行中' ? <span className="bc-ring" /> : category === '失败' ? <Icon name="failure" size={12} /> : <span className="size-2 rounded-full bg-[var(--accent)]" />}
+                      </span>}
                       {row.unread > 0 ? <span className="bc-unread bc-pill" data-tip={`未读 ${row.unread}`}>{row.unread}</span>
-                        : row.running > 0 && <small className="bc-inline bc-fine" data-tip={`运行中 ${row.running}`}><Ring />{row.running}</small>}
+                        : !taskRow && row.running > 0 && <small className="bc-inline bc-fine" data-tip={`运行中 ${row.running}`}><Ring />{row.running}</small>}
                     </span>
                   </span>
                 </button>
@@ -391,11 +402,17 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
             }) : TODO_GROUPS.map((group) => {
               const items = todos.filter((t) => t.group === group)
               return items.length > 0 && <section key={group}><h3 className="bc-todo-group bc-aux">{group}</h3>
-                {items.map((item) => <button type="button" className="bc-row" key={item.id} data-bot-row={item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (item.remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
-                  <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
-                    <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
-                  </span>
-                </button>)}
+                {items.map((item) => {
+                  const remote = item.remote
+                  const candidate = remote?.merge_todo
+                  const button = <button type="button" className="bc-row" key={item.id} data-bot-row={candidate ? undefined : item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
+                    <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
+                      <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
+                    </span>
+                  </button>
+                  return candidate && remote ? <MergeTodoRow key={item.id} todo={remote} candidate={candidate}
+                    onDetails={(review) => reviewTodo(candidate.task_id, remote.bot_id, review)}>{button}</MergeTodoRow> : button
+                })}
               </section>
             })}
             {page === 'chat' && archivedMatches.map((p) => <button type="button" key={p.id} className="bc-row" data-bot-row={p.id}
@@ -439,7 +456,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     {modal?.kind === 'profile' && <ProfileDialog key={`${modal.bot ?? modal.project}:${modal.tab}:${modal.topic ?? ''}`} bot={bot.bots[modal.bot ?? '']} project={wb.data?.projects.find((p) => p.id === modal.project)} initial={modal.tab} initialTopic={modal.topic} onClose={close} onPlan={showPlan}
       onConversation={(id) => { close(); showConversation(id) }} />}
     {modal?.kind === 'plan' && <PlanDialog key={modal.id} id={modal.id} onClose={close} />}
-    {modal?.kind === 'result' && modalTask && <ResultDialog key={modal.id} task={modalTask} botId={modal.botId} onClose={close} />}
+    {modal?.kind === 'result' && modalTask && <ResultDialog key={modal.id} task={modalTask} botId={modal.botId} initialReview={modal.review} onClose={close} />}
     {route.view === 'task' && route.id !== taskClosed && <BotDialog icon="todo" title={wb.data?.tasks.find((t) => t.id === route.id)?.title ?? '任务'} size="detail" onClose={() => setTaskClosed(route.id)}>
       <div className="bc-body"><Suspense fallback={null}><TaskView id={route.id} /></Suspense></div>
     </BotDialog>}

@@ -2,7 +2,8 @@ import { useRef, type ReactNode } from 'react'
 import { isActive } from '../lib/runs'
 import type { Overview } from '../lib/types'
 import type { Bot, BotMachine, BotQuotaPool, BotTodo } from '../lib/bot-api'
-import { workStatus, workStatusOrder } from '../lib/bot-work-view'
+import { pendingTaskTodos } from '../lib/bot-result'
+import { statusCategory, statusCategoryOrder, workStatusOrder } from '../lib/bot-work-view'
 import Icon from './Icon'
 import { freeTeamSlots, helperLabel, type TeamTask } from '../lib/bot-scene'
 import { BotAvatar, HelperAvatar, HelperStatus, IconButton } from './BotParts'
@@ -80,18 +81,20 @@ export default function BotTeam({ phone, ...props }: TeamProps & { phone?: boole
   const count = leadList || noExecution ? '' : limit === undefined ? used || '' : `${used}/${limit}`
   const title = phone ? <DialogTitle>团队</DialogTitle> : <h2>团队</h2>
   const askFor = (t: TeamTask) => props.todos?.find((todo) => todo.kind === 'ask' && todo.conversation_id === t.conversationId)
-  const waitingForUser = (t: TeamTask) => !!askFor(t) && workStatus(t) === 'answer'
-  const sorted = [...tasks].sort((a, b) => workStatusOrder(a, waitingForUser(a)) - workStatusOrder(b, waitingForUser(b)))
-  const parked = props.remote ? sorted.filter((t) => workStatus(t) === 'parked') : []
-  const finished = props.finished?.filter((t) => t.state === 'merged' && t.conversationId) ?? []
-  const working = sorted.filter((t) => !parked.includes(t) && !(props.remote && t.state === 'merged'))
+  const taskTodos = pendingTaskTodos(props.todos ?? [])
+  const category = (t: TeamTask) => statusCategory(t.state, t.phase, t.hasTodo || taskTodos.has(t.id))
+  const waitingForUser = (t: TeamTask) => category(t) === '等你处理'
+  const sorted = [...tasks].sort((a, b) => statusCategoryOrder(category(a)) - statusCategoryOrder(category(b)) ||
+    workStatusOrder(a, taskTodos.has(a.id) || !!a.hasTodo) - workStatusOrder(b, taskTodos.has(b.id) || !!b.hasTodo))
+  const finished = props.finished?.filter((t) => category(t) === '完成' && t.conversationId) ?? []
+  const working = sorted.filter((t) => category(t) !== '完成')
   const freeSlots = freeTeamSlots(limit, props.remote ? Math.max(used, working.length) : used)
   const newSlot = (n: number) => <button key={`empty-${n}`} type="button" className="bc-slot bc-empty" disabled={!onNew} onClick={onNew} aria-label={onNew ? '新建任务' : '空闲并发位'} data-tip={onNew ? '新建任务' : '空闲并发位'}><Icon name="plus" size={16} /></button>
-  const taskSlot = (t: TeamTask) => <button type="button" key={t.id} className="bc-slot bc-card" aria-label={helperLabel(t)}
-    data-tip={props.remote ? workTip(t, props.pools?.find((p) => p.id === t.poolId)) : helperLabel(t)}
-    data-waiting={waitingForUser(t) ? '' : undefined} disabled={props.remote && !t.conversationId} onClick={() => onTask(t.id)}>
+  const taskSlot = (t: TeamTask) => <button type="button" key={t.id} className="bc-slot bc-card" aria-label={helperLabel(t)} data-task-slot={t.id}
+    data-tip={props.remote ? workTip(t, props.pools?.find((p) => p.id === t.poolId), taskTodos.get(t.id)) : helperLabel(t)}
+    data-waiting={props.remote && waitingForUser(t) ? '' : undefined} disabled={props.remote && !t.conversationId} onClick={() => onTask(t.id)}>
     <HelperAvatar name={t.helper} /><span className="bc-aux bc-ell">{helperLabel(t)}</span><small className="bc-fine bc-ell">
-      {props.remote && (t.deliveryModes || t.agentId || t.phase || props.machine) ? <TaskPhase task={t} deadline={askFor(t)?.deadline} /> : <HelperStatus task={t} short />}
+      {props.remote && (t.deliveryModes || t.agentId || t.phase || props.machine) ? <TaskPhase task={t} deadline={askFor(t)?.deadline} todo={taskTodos.get(t.id)} /> : <HelperStatus task={t} short />}
     </small>
   </button>
   const content: ReactNode = <>
@@ -113,12 +116,11 @@ export default function BotTeam({ phone, ...props }: TeamProps & { phone?: boole
         {Array.from({ length: freeSlots }, (_, i) => newSlot(i))}
         {!props.remote && tasks.filter((t) => t.state !== 'running').map(taskSlot)}
       </div>}
-      {!leadList && parked.length > 0 && <div className="bc-slots">{parked.map(taskSlot)}</div>}
       {!leadList && finished.length > 0 && <Popover>
         <PopoverTrigger asChild><button ref={finishedTrigger} type="button" className="bc-inline bc-fine self-start"><Icon name="report-solid" size={12} />已完成 {finished.length}</button></PopoverTrigger>
         <PopoverContent align="start" className="bc-popup bc-scroll" aria-label="已完成"
           onOpenAutoFocus={(e) => { if (!finishedTrigger.current?.matches(':focus-visible')) e.preventDefault() }}>
-          {finished.map((t) => <button type="button" key={t.id} className="bc-aux bc-ell" onClick={() => onTask(t.id)}>{helperLabel(t)}</button>)}
+          {finished.map(taskSlot)}
         </PopoverContent>
       </Popover>}
       {props.remote ? <QuotaTable pools={props.pools ?? []} machine={props.machine} />

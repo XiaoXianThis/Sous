@@ -29,8 +29,10 @@ export interface HelperTask {
   title: string
   state: HelperState | string
   phase?: string
-  merge?: { state: string; candidate_rev: number; target_branch?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection }
+  follows?: string
+  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection }
   summary?: string
+  transcript_tail?: string
   branch?: string
   changes: number
   verify_exit: number
@@ -39,6 +41,8 @@ export interface HelperTask {
   created_at: number
   updated_at: number
 }
+
+export type DeliveryAction = 'resolve_conflict' | 'requeue' | 'discard'
 
 export type HelperAction = 'confirm' | 'cancel' | 'merge' | 'discard' | 'undo'
 
@@ -138,6 +142,8 @@ export const helperApi = {
     request<{ tasks: HelperTask[] }>('GET', `/api/v1/auto-tasks?${new URLSearchParams({ ...(projectId && { project: projectId }), active: '1' })}`),
   get: (id: string) => request<HelperTask>('GET', `/api/v1/auto-tasks/${encodeURIComponent(id)}`),
   act: (id: string, action: HelperAction) => request<{ task: HelperTask }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/${action}`, {}),
+  deliveryAction: (id: string, action: DeliveryAction, candidate_rev: number) =>
+    request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action, candidate_rev }),
   approveMerge: (id: string, approval: MergeSelection) =>
     request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }

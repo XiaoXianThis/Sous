@@ -1,7 +1,7 @@
 // Public Bot chat transport; see docs/api/core-bot-chat.md.
 import { request } from './api'
 import type { Attachment, Memory } from './types'
-import type { HelperState } from './helper-tasks'
+import type { HelperState, MergeSelection } from './helper-tasks'
 
 export interface Bot {
   id: string
@@ -15,7 +15,10 @@ export interface Bot {
   archived_at?: number
 }
 
+export interface BotTaskStatus { state: string; phase?: string; has_todo?: boolean }
+
 export interface BotConversation {
+  task_states?: BotTaskStatus[]
   id: string
   kind: 'main' | 'topic' | 'agent'
   bot_id: string
@@ -72,13 +75,35 @@ export interface BotMessage {
   run_log?: string
   /** One-line summary written by Core; older messages don't have it. */
   summary?: string
+  result_summary?: string
+  report_kind?: 'result' | 'status' | 'approval' | 'delivery'
+  report_state?: string
   /** On a moved message: the supervisor's separate note, already shown as its summary. */
   note_id?: string
   legacy: boolean
   receipts: BotReceipt[]
+  model_failure?: { turn_no: number; retryable: boolean; reason?: 'tool_arguments' | 'model_limit'; cause?: ModelFailureCause; http_status?: number }
+  /** On a user message the supervisor moved: the lead's copy, its receipt and its actual reply. */
+  relay?: BotRelay
   created_at: number
   client_message_id?: string
 }
+
+export interface BotRelay {
+  conversation_id: string
+  message_id: string
+  recipient: string
+  state: BotReceipt['state']
+  reply_message_id?: string
+  reply?: string
+  replied_at?: number
+  /** The lead's failed turn on the copy, with the same cause fields as the original's. */
+  model_failure?: BotMessage['model_failure']
+}
+
+/** Core's closed set of model-call failure causes (provider.Cause*). */
+export type ModelFailureCause = 'rate_limited' | 'quota_exhausted' | 'auth_failed' | 'model_unavailable' | 'bad_request'
+  | 'context_too_long' | 'upstream_error' | 'timeout' | 'network' | 'stream_error'
 
 export interface BotPart {
   id: string
@@ -115,6 +140,7 @@ export interface BotAgent {
   task_id: string
   state: string
   phase?: string
+  has_todo?: boolean
   idle_since?: number
   delivery_modes?: BotDelivery[]
   default_delivery?: BotDelivery
@@ -157,6 +183,7 @@ export interface BotWorkWarning {
 export interface BotTeamItem {
   id: string
   task_id: string
+  follows?: string
   helper_id: string
   agent_id?: string
   delegation_id?: string
@@ -164,6 +191,7 @@ export interface BotTeamItem {
   title: string
   state: HelperState
   phase?: string
+  has_todo?: boolean
   reason_code?: string
   pool_id?: string
   retry_at?: number
@@ -174,6 +202,8 @@ export interface BotTeamItem {
   updated_at: number
   delivery_modes?: BotDelivery[]
   file_count?: number
+  lines_added?: number
+  lines_removed?: number
 }
 
 export interface BotTeamState {
@@ -189,6 +219,16 @@ export interface BotTeamState {
 
 export type BotExpiredOutcome = 'reminded' | 'closed'
 export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'blocked_work' | 'access'
+export interface BotMergeTodo {
+  task_id: string
+  revision: number
+  reason?: string
+  paths?: string[]
+  path_count: number
+  approval?: boolean
+  review_status?: 'pending' | 'changed'
+  approval_pin?: MergeSelection
+}
 export interface BotTodo {
   id: string
   kind: BotTodoKind
@@ -200,6 +240,7 @@ export interface BotTodo {
   created_at: number
   deadline?: number
   expired_outcome?: BotExpiredOutcome
+  merge_todo?: BotMergeTodo
   revision?: number
   reason_code?: string
   action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task'; object_id: string }
@@ -252,6 +293,8 @@ export const botApi = {
   conversation: (id: string) => request<BotConversationDetail>('GET', path(conversationPath(id))),
   messages: (id: string, params?: { before?: string; around?: string; q?: string }) => request<BotMessagesPage>('GET', path(`${conversationPath(id)}/messages`, params)),
   send: (id: string, body: BotSend) => request<BotAccepted>('POST', path(`${conversationPath(id)}/messages`), body),
+  retryMessage: (id: string, message: string, turn_no: number) => request<{ turn_no: number }>('POST',
+    path(`${conversationPath(id)}/messages/${encodeURIComponent(message)}/retry`), { turn_no }),
   read: (id: string, through_seq: number) => request<Watermark & { conversation_id: string; read_seq: number; unread_count: number }>('POST', path(`${conversationPath(id)}/read`), { through_seq }),
   bots: (includeArchived = false) => request<Watermark & { bots: Bot[] }>('GET', path('bots', { include_archived: includeArchived ? '1' : undefined })),
   bot: (id: string) => request<Watermark & { bot: Bot }>('GET', path(botPath(id))),

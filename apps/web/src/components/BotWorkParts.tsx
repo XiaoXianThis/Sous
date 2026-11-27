@@ -1,8 +1,9 @@
 import { useEffect, useState, type ReactElement } from 'react'
-import type { BotDelivery, BotMachine, BotQuotaPool, BotWorkWarning } from '../lib/bot-api'
+import type { BotDelivery, BotMachine, BotQuotaPool, BotTodo, BotWorkWarning } from '../lib/bot-api'
 import { minutesLeft, queuePosition, quotaValue, timestamp, warningPaths, workStatus } from '../lib/bot-work-view'
+import { taskTimelineStatus } from '../lib/bot-result'
 import type { TeamTask } from '../lib/bot-scene'
-import { clock, EventLine, Ring } from './BotParts'
+import { clock, EventLine } from './BotParts'
 import Icon from './Icon'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 
@@ -44,42 +45,36 @@ export function useDeadline(at?: number) {
   return { left: expired ? undefined : minutesLeft(at, now), expired }
 }
 
-const statuses = {
-  running: ['ring', '运行中'], machine: ['hourglass', '等机器'], quota: ['hourglass', '等额度'], answer: ['ask', '在等回答'],
-  mergeQueue: ['hourglass', '排队合并'], merging: ['ring', '合并中'], conflict: ['alert', '冲突'], blocked: ['failure', '受阻'],
-  failed: ['failure', '失败'], parked: ['stop', '已停放'], merged: ['report-solid', '已合并'],
-  preparing: ['ring', '准备中'], verifying: ['ring', '检查中'], recovering: ['ring', '恢复中'], draining: ['ring', '正在停下'],
-  idle: ['circle', '空闲'], unknown: ['circle', '需要处理'],
-  stopped: ['stop', '完成 · 已叫停'], discarded: ['stop', '完成 · 已丢弃'], done: ['report-solid', '完成'],
-} as const
-
-type PhaseTask = Pick<TeamTask, 'state' | 'phase' | 'startedAt' | 'retryAt' | 'idleSince' | 'machineQueuePos' | 'mergeQueuePos'>
+type PhaseTask = Pick<TeamTask, 'state' | 'phase' | 'startedAt' | 'retryAt' | 'idleSince' | 'machineQueuePos' | 'mergeQueuePos' | 'hasTodo' | 'reasonCode'>
+const phaseView = (task: PhaseTask, todo?: BotTodo) => taskTimelineStatus({ ...task, has_todo: task.hasTodo, reason_code: task.reasonCode }, todo, false)
 const elapsed = (at: number | undefined, now: number) => timestamp(at) && at <= now ? Math.floor((now - at) / 60_000) : undefined
 
-export function TaskPhase({ task, deadline, hideUnknown }: { task: PhaseTask; deadline?: number; hideUnknown?: boolean }) {
+export function TaskPhase({ task, deadline, todo, hideUnknown, dot }: { task: PhaseTask; deadline?: number; todo?: BotTodo; hideUnknown?: boolean; dot?: boolean }) {
   const status = workStatus(task)
   const now = useNow(!!(task.startedAt || task.retryAt || deadline || task.idleSince))
-  if (!status || (hideUnknown && status === 'unknown')) return null
-  const [icon, label] = statuses[status]
+  const view = phaseView(task, todo)
+  if (!view || (!todo && !task.hasTodo && (!status || hideUnknown && status === 'unknown'))) return null
+  const { category, detail, icon, tip } = view
   const remaining = minutesLeft(status === 'answer' ? deadline : task.retryAt, now)
   const spent = elapsed(status === 'idle' ? task.idleSince : task.startedAt, now)
   const rank = status === 'machine' ? queuePosition(task.machineQueuePos) : status === 'mergeQueue' ? queuePosition(task.mergeQueuePos) : undefined
-  const text = status === 'quota' && remaining ? `${label} · ${remaining} 分后` : status === 'answer' && remaining ? `${label} · ${remaining} 分`
-    : status === 'running' && spent !== undefined ? `${spent} 分` : status === 'idle' && spent !== undefined ? `${label} · ${spent} 分`
-      : rank ? `${label} · ${status === 'machine' ? '排' : '第'} ${rank}` : label
-  return <span className={`bc-inline bc-work-status ${['conflict', 'blocked', 'failed'].includes(status) ? 'bc-work-attention' : ''}`}
-    data-tip={status === 'unknown' ? task.phase || task.state : undefined} aria-label={status === 'running' && text !== label ? `${label} · ${text}` : undefined}>
-    {icon === 'ring' ? <Ring /> : <Icon name={icon} size={12} />}{text}
+  const suffix = !todo && !task.hasTodo && (status === 'quota' && remaining ? `${remaining} 分后` : status === 'answer' && remaining ? `${remaining} 分`
+    : (status === 'running' || status === 'idle') && spent !== undefined ? `${spent} 分`
+      : rank ? `${status === 'machine' ? '排' : '第'} ${rank}` : '')
+  const text = [category, detail !== category && detail, suffix].filter(Boolean).join(' · ')
+  return <span className={`bc-inline bc-work-status${icon === 'failure' || icon === 'alert' ? ' bc-work-attention' : ''}`}
+    data-task-category={category} data-tip={tip}>
+    {icon === 'ring' ? <span className="bc-ring shrink-0" aria-hidden="true" /> : <Icon name={icon} size={12} />}
+    <span className="bc-ell">{text}</span>
+    {dot && category === '等你处理' && <span className="size-2 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />}
   </span>
 }
 
-export function workTip(task: TeamTask, pool?: BotQuotaPool) {
-  const status = workStatus(task)
+export function workTip(task: TeamTask, pool?: BotQuotaPool, todo?: BotTodo) {
+  const view = phaseView(task, todo)
   const name = task.helper ? `${task.helper} · ${task.title}` : task.title
-  if (!status) return name
-  if (status === 'unknown') return task.phase || task.state
-  const label = statuses[status][1]
-  return `${name} · ${label}${status === 'quota' && pool && timestamp(task.retryAt) ? `：${pool.label}冷却到 ${clock(task.retryAt)}` : ''}`
+  if (!view) return name
+  return `${name} · ${view.tip}${workStatus(task) === 'quota' && pool && timestamp(task.retryAt) ? `：${pool.label}冷却到 ${clock(task.retryAt)}` : ''}`
 }
 
 export function QuotaTable({ pools, machine }: { pools: BotQuotaPool[]; machine?: BotMachine }) {

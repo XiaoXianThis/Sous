@@ -1,9 +1,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import type { Bot, BotMessage, BotReceipt, BotTeamItem, BotTodo, BotWorkWarning } from '../lib/bot-api'
+import type { Bot, BotMessage, BotReceipt, BotRelay, BotTeamItem, BotTodo, BotWorkWarning, ModelFailureCause } from '../lib/bot-api'
 import { helperApi, type HelperTask } from '../lib/helper-tasks'
-import { mergeReason, statusCategory, workStatus } from '../lib/bot-work-view'
-import { PathListPopup, TaskPhase, useDeadline } from './BotWorkParts'
-import { botResultTaskId, taskOf } from '../lib/bot-result'
+import { PathListPopup, useDeadline } from './BotWorkParts'
+import { botResultTaskId, taskOf, taskResultSummary, taskTimelineStatus, type TaskFollowUpRow } from '../lib/bot-result'
 import type { TeamTask } from '../lib/bot-scene'
 import { topicsApi, type Plan } from '../lib/topics-plans'
 import type { Message } from '../lib/types'
@@ -24,16 +23,96 @@ export function toTimelineMessage(m: BotMessage): Message {
 
 const receiptUI = { sending: ['hourglass', '发送中'], delivered: ['check', '已送达'], read: ['read', '已读'], replied: ['reply', '已回复'] } as const
 
-function Receipt({ receipt, names, many, at, resendRows }: { receipt: BotReceipt; names?: Record<string, Bot>; many: boolean; at: number; resendRows?: RecipientRow[] }) {
+type ModelFailureLine = { recipient: string; turnNo: number; retryable: boolean; reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; onRetry?: () => Promise<void>; onTeam?: () => void }
+
+// Short label for the receipt line, and a longer explanation behind 详情.
+// Only Core's closed cause codes and the HTTP status reach this; never a body.
+const causeUI: Record<ModelFailureCause, (status?: number) => [string, string]> = {
+  upstream_error: (s) => [s ? `上游返回 ${s}` : '上游服务出错', '模型服务暂时出错，已自动重试仍未成功。通常稍后重试即可。'],
+  timeout: (s) => [s ? `请求超时（${s}）` : '请求超时', '模型服务在规定时间内没有返回，已自动重试仍未成功。'],
+  rate_limited: () => ['请求过于频繁', '模型服务限制了请求速度，已自动重试仍未成功。稍等片刻再重试。'],
+  quota_exhausted: () => ['额度已用完', '模型账号的额度或余额已用完，充值或更换模型后再重试。'],
+  auth_failed: (s) => [`鉴权失败${s ? `（${s}）` : ''}`, '模型服务拒绝了凭据。检查模型设置里的密钥是否有效。'],
+  model_unavailable: () => ['模型不可用', '所选模型不存在或当前账号无权使用。检查模型设置。'],
+  context_too_long: () => ['内容超出模型上限', '这轮对话的内容超出了模型能处理的长度。'],
+  bad_request: (s) => [`请求被拒绝${s ? `（${s}）` : ''}`, '模型服务认为这次请求无效。若重试仍失败，检查模型设置。'],
+  network: () => ['网络连接失败', '无法连接到模型服务，或连接中途断开。检查网络后重试。'],
+  stream_error: () => ['返回中断', '模型服务在返回过程中报错。'],
+}
+
+function ModelFailureReceipt({ failure, name, at, ordinary }: { failure: ModelFailureLine; name?: string; at: number; ordinary: ReactNode }) {
+  const starting = useRef(false)
+  const [state, setState] = useState<'idle' | 'pending' | 'accepted' | 'failed'>('idle')
+  const [detail, setDetail] = useState(false)
+  const detailId = useId()
+  async function retry() {
+    if (!failure.onRetry || starting.current) return
+    starting.current = true
+    setState('pending')
+    try {
+      await failure.onRetry()
+      setState('accepted')
+    } catch {
+      starting.current = false
+      setState('failed')
+    }
+  }
+  if (state === 'accepted' && failure.retryable) return ordinary
+  const cause = !failure.reason && failure.cause ? causeUI[failure.cause]?.(failure.httpStatus) : undefined
+  const label = failure.reason === 'tool_arguments' ? '工具参数无效'
+    : failure.reason === 'model_limit' ? '本轮模型调用达到上限' : cause ? `模型调用失败 · ${cause[0]}` : '模型调用失败'
+  return <div className="bc-receipt bc-fine bc-model-failure" data-receipt-state="model_failed" data-cause={cause ? failure.cause : undefined} aria-busy={state === 'pending'}>
+    {name}<span>未回复 · {label}{!failure.retryable && ' · 可能已部分执行'}</span>
+    {failure.reason === 'tool_arguments' && <span>模型生成的操作参数不符合要求</span>}
+    {!cause && failure.retryable && failure.onRetry && <span>重试会继续处理原消息，不用再发一遍</span>}
+    {cause && <button type="button" className="bc-model-failure-toggle" aria-expanded={detail} aria-controls={detailId} onClick={() => setDetail(!detail)}>详情</button>}
+    {failure.retryable ? failure.onRetry && <button type="button" disabled={state === 'pending'} onClick={() => void retry()}>{state === 'pending' ? '正在重试…' : '重试'}</button>
+      : failure.onTeam && <button type="button" onClick={failure.onTeam}>查看团队</button>}
+    {state === 'failed' && <span role="status">重试未完成，请稍后再试</span>}
+    <time>{clock(at)}</time>
+    {cause && detail && <p id={detailId} className="bc-model-failure-detail">{cause[1]}{failure.retryable && failure.onRetry && '重试会继续处理原消息，不用再发一遍。'}</p>}
+  </div>
+}
+
+function Receipt({ receipt, names, many, at, resendRows, onLocate, failure }: { receipt: BotReceipt; names?: Record<string, Bot>; many: boolean; at: number; resendRows?: RecipientRow[]; onLocate?: (id: string) => void; failure?: ModelFailureLine }) {
   const undelivered = receipt.state === 'undelivered'
   const stopped = undelivered && receipt.reason === 'stopped'
   const [icon, text] = undelivered ? ['stop', stopped ? '已叫停 · 未送达' : receipt.reason === 'expired' ? '已过期 · 未送达' : '会话已丢失 · 未送达'] : receiptUI[receipt.state as keyof typeof receiptUI]
-  return <div className="bc-receipt bc-aux" data-receipt-state={receipt.state}>
-    {many && names?.[receipt.recipient.slice(4)]?.name}
-    <span className={`bc-inline${undelivered ? ' bc-faint' : ''}`} data-tip={stopped ? '叫停时未确认送达' : undefined}><Icon name={icon} size={12} />{text}{!undelivered && receipt.session_lost && ' · 会话已丢失'}</span>
+  const name = many ? names?.[receipt.recipient.slice(4)]?.name : undefined
+  const receivedAt = receipt.replied_at ?? receipt.read_at ?? receipt.delivered_at ?? at
+  const ordinary = <div className="bc-receipt bc-aux" data-receipt-state={receipt.state}>
+    {name}
+    {receipt.state === 'replied' && receipt.reply_message_id && onLocate
+      ? <button type="button" className="bc-inline" onClick={() => onLocate(receipt.reply_message_id!)}><Icon name={icon} size={12} />{text}</button>
+      : <span className={`bc-inline${undelivered ? ' bc-faint' : ''}`} data-tip={stopped ? '叫停时未确认送达' : undefined}><Icon name={icon} size={12} />{text}{!undelivered && receipt.session_lost && ' · 会话已丢失'}</span>}
     {stopped && !!resendRows?.length && <ResendPicker rows={resendRows} />}
-    <time>{clock(receipt.replied_at ?? receipt.read_at ?? receipt.delivered_at ?? at)}</time>
+    <time>{clock(receivedAt)}</time>
   </div>
+  return failure?.recipient === receipt.recipient && (receipt.state === 'delivered' || receipt.state === 'read')
+    ? <ModelFailureReceipt key={failure.turnNo} failure={failure} name={name} at={receivedAt} ordinary={ordinary} /> : ordinary
+}
+
+/** A message the supervisor moved: replied only once the lead itself answers the copy. */
+function RelayReceipt({ relay, names, at, onJump, onRetry }: { relay: BotRelay; names?: Record<string, Bot>; at: number;
+  onJump?: (conversation: string, message: string) => void; onRetry?: (relay: BotRelay, turnNo: number) => Promise<void> }) {
+  const lead = names?.[relay.recipient.slice(4)]?.name ?? '负责人'
+  if (relay.state === 'replied' && relay.reply_message_id) {
+    const target = relay.reply_message_id
+    return <div className="bc-receipt bc-aux bc-relay" data-receipt-state="replied">
+      {onJump ? <button type="button" className="bc-inline min-w-0" onClick={() => onJump(relay.conversation_id, target)}>
+        <Icon name="reply" size={12} />{lead} 已回复</button> : <span className="bc-inline"><Icon name="reply" size={12} />{lead} 已回复</span>}
+      {relay.reply && <span className="bc-ell bc-relay-reply selectable">{relay.reply}</span>}
+      <time>{clock(relay.replied_at ?? at)}</time>
+    </div>
+  }
+  const ordinary = <div className="bc-receipt bc-aux bc-relay" data-receipt-state="relayed">
+    <span className="bc-inline"><Icon name="forward" size={12} />已转给 {lead}</span><time>{clock(at)}</time></div>
+  const f = relay.model_failure
+  if (!f || (relay.state !== 'delivered' && relay.state !== 'read')) return ordinary
+  const failure: ModelFailureLine = { recipient: relay.recipient, turnNo: f.turn_no, retryable: f.retryable === true, reason: f.reason,
+    cause: f.cause, httpStatus: f.http_status,
+    onRetry: onRetry && f.retryable === true ? () => onRetry(relay, f.turn_no) : undefined }
+  return <ModelFailureReceipt key={f.turn_no} failure={failure} name={lead} at={at} ordinary={ordinary} />
 }
 
 function ResendPicker({ rows }: { rows: RecipientRow[] }) {
@@ -75,7 +154,7 @@ function LinkedPlan({ id, title, pending, onPlan, onApprove }: { id: string; tit
   return <BotPlanCard id={id} title={plan?.title ?? title} plan={pending ? plan : undefined} onPlan={onPlan} onApprove={onApprove} />
 }
 
-function LinkedResult({ id, body, result, todo, warnings, onResult }: { id: string; body: string; result?: BotTeamItem; todo?: BotTodo; warnings: BotWorkWarning[]; onResult: (id: string) => void }) {
+function LinkedResult({ id, summary, result, todo, warnings, status, onResult }: { id: string; summary?: string; result?: BotTeamItem; todo?: BotTodo; warnings: BotWorkWarning[]; status?: ReturnType<typeof taskTimelineStatus>; onResult: (id: string) => void }) {
   const [merge, setMerge] = useState<HelperTask['merge']>()
   const pending = todo?.kind === 'blocked_change'
   const warningRevision = warnings.map((item) => `${item.id}:${item.revision}`).join(',')
@@ -85,26 +164,32 @@ function LinkedResult({ id, body, result, todo, warnings, onResult }: { id: stri
     void helperApi.get(id).then((task) => { if (live) setMerge(task.merge) }, () => { if (live) setMerge(undefined) })
     return () => { live = false }
   }, [id, pending, result?.updated_at, warningRevision])
-  const code = pending ? merge?.blocked_code : undefined
-  const warning = merge?.warning_id ? warnings.find((item) => item.id === merge.warning_id) : undefined
-  const text = code ? `${mergeReason(code)}${warning ? ` · ${warning.path_count} 个文件` : ''}` : ''
+  const warning = pending && merge?.warning_id ? warnings.find((item) => item.id === merge.warning_id) : undefined
   return <article className="bc-card bc-message-card">
     <strong className="bc-inline"><Icon name="report-solid" size={16} />{result?.title || todo?.title || '成果'}</strong>
-    {result?.file_count !== undefined && <ResultFileCount count={result.file_count} />}
-    {text && (warning?.paths.length ? <PathListPopup data={warning} trigger={<button type="button" className="bc-fine bc-work-warning text-left">{text}</button>} />
-      : <p className="bc-fine bc-work-warning">{text}</p>)}
-    {body && <Fold text={body} />}
-    {result && <div className="bc-actions"><span className="bc-grow">{result.state === 'merged' && <span className="bc-pill">已合并</span>}</span>
+    {status ? (warning?.paths.length ? <PathListPopup data={warning} trigger={<button type="button" className="bc-fine bc-work-warning text-left"><TimelineStatus status={status} summary={summary} /> · {warning.path_count} 个文件</button>} />
+      : <p className="bc-fine"><TimelineStatus status={status} summary={summary} /></p>) : summary && <p className="bc-fine bc-ell">{summary}</p>}
+    {result?.file_count !== undefined && <ResultFileCount count={result.file_count} added={result.lines_added} removed={result.lines_removed} />}
+    {(result || pending) && <div className="bc-actions"><span className="bc-grow" />
       <button type="button" className="bc-btn" onClick={() => onResult(id)}>详情</button></div>}
   </article>
 }
 
-/** The finished part of an anchored task card: change count, summary and details. */
-function TaskDone({ id, report, result, onResult }: { id: string; report: BotMessage; result?: BotTeamItem; onResult: (id: string) => void }) {
+function TimelineStatus({ status, summary }: { status: NonNullable<ReturnType<typeof taskTimelineStatus>>; summary?: string }) {
+  const { category, detail, icon, tip } = status
+  const text = [category, detail !== category && detail, summary].filter(Boolean).join(' · ')
+  return <span className={`bc-inline bc-work-status min-w-0${icon === 'failure' || detail === '冲突' ? ' bc-work-attention' : ''}`} data-task-category={category} data-tip={tip}>
+    {icon === 'ring' ? <span className="bc-ring" aria-hidden="true" /> : <Icon name={icon} size={12} />}
+    <span className="bc-ell">{text}</span>
+    {category === '等你处理' && <span className="size-2 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />}
+  </span>
+}
+
+/** The finished part of an anchored task card: change count and details. */
+function TaskDone({ id, result, onResult }: { id: string; result?: BotTeamItem; onResult: (id: string) => void }) {
   return <div className="bc-task-done">
-    {result?.file_count !== undefined && <ResultFileCount count={result.file_count} />}
-    {report.summary && <p className="bc-ell">{report.summary}</p>}
-    <div className="bc-actions"><span className="bc-grow">{result?.state === 'merged' && <span className="bc-pill">已合并</span>}</span>
+    {result?.file_count !== undefined && <ResultFileCount count={result.file_count} added={result.lines_added} removed={result.lines_removed} />}
+    <div className="bc-actions"><span className="bc-grow" />
       <button type="button" className="bc-btn" onClick={() => onResult(id)}>详情</button></div>
   </div>
 }
@@ -132,16 +217,16 @@ export function isBotTimelineRow(message: BotMessage, todo?: BotTodo, followUp?:
   return !followUp && kind !== 'user' && kind !== 'handoff' && kind !== 'event' && kind !== 'run_log'
 }
 
-export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, grouped, answer, readOnly, todo, stopped, warnings = [], task, report, followUp, followUpTask, followUpTodo, note, onLocate, onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess, resendRows }: {
+export function BotTimelineMessage({ message, remote, sender, names, teamItem, result, cardTaskId, currentTaskId, grouped, answer, readOnly, todo, taskTodo, stopped, warnings = [], task, report, followUp, note, onLocate, onReply, onPlan, onApprove, onJump, supervisorMain, onResult, onAccess, resendRows, modelFailure, onRetryRelay }: {
   message: Message; remote?: BotMessage; sender?: Bot; names?: Record<string, Bot>; teamItem?: TeamTask; result?: BotTeamItem; warnings?: BotWorkWarning[];
-  resendRows?: RecipientRow[]
+  resendRows?: RecipientRow[]; modelFailure?: ModelFailureLine;
+  /** Retries the lead's failed turn on the moved copy, in the lead's conversation. */
+  onRetryRelay?: (relay: BotRelay, turnNo: number) => Promise<void>;
+  cardTaskId?: string; currentTaskId?: string;
   grouped: boolean; answer?: string; readOnly: boolean; todo?: BotTodo; stopped?: boolean;
   /** Live status and latest report for the task this delegate anchors. */
-  task?: TeamTask; report?: BotMessage;
-  /** Set on a later card about an already anchored task: the anchor message id. */
-  followUp?: string; onLocate?: (id: string) => void;
-  /** Live state of the follow-up's task, and whether an open blocked-work todo shows its reason. */
-  followUpTask?: Pick<TeamTask, 'state' | 'phase'>; followUpTodo?: BotTodo;
+  task?: TeamTask; report?: BotMessage; taskTodo?: BotTodo;
+  followUp?: TaskFollowUpRow; onLocate?: (id: string) => void;
   /** The supervisor's full handoff note, hidden as its own message; the row shows its summary. */
   note?: string;
   onReply?: (text: string) => Promise<unknown>; onPlan: (id: string) => void; onApprove: (plan: Plan) => Promise<void>;
@@ -151,7 +236,12 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   const row = { name, avatar: sender?.avatar, supervisor: sender?.kind === 'supervisor', grouped,
     agent: remote?.from.startsWith('agent:') ? teamItem?.helper ?? '' : undefined }
   const planId = todo?.action?.type === 'review_plan' ? todo.action.object_id : remote?.about.find((a) => a.type === 'plan')?.id
-  const taskId = botResultTaskId(remote, todo)
+  const taskId = currentTaskId ?? botResultTaskId(remote, todo)
+  const current = result ?? task
+  const pendingTask = taskTodo ?? (!currentTaskId && (todo?.kind === 'blocked_change' || todo?.kind === 'blocked_work') ? todo : undefined)
+  const repair = !!cardTaskId && !!currentTaskId && cardTaskId !== currentTaskId
+  const cardStatus = taskTimelineStatus(current, pendingTask, repair)
+  const resultSummary = taskResultSummary(report ?? remote, cardStatus, pendingTask)
   const kind = followUp ? 'followup' : remote ? timelineKind(remote, todo) : message.role === 'user' ? 'user' : 'bubble'
   const recordedOutcome = remote?.expired_outcome
   const explicitlyStopped = stopped || remote?.closed_reason === 'stopped'
@@ -160,16 +250,21 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   const receipts = remote?.receipts ?? []
   const eventRow = kind === 'event' || kind === 'handoff' || kind === 'followup'
   const summary = remote?.summary
+  const incomingHandoff = !eventRow && !!jump?.by && !!jump.original_message_id
   let content: ReactNode
-  if (kind === 'followup' && followUp) {
-    const current = followUpTask ?? result
-    const label = statusCategory(current?.state ?? '', current?.phase, !!followUpTodo)
-    const status = current && workStatus(current)
-    const repeated = label === '等你处理' && summary === followUpTodo?.title
-    const text = repeated || !summary ? label : `${label} · ${summary}`
-    const icon = label === '完成' ? (status === 'stopped' || status === 'discarded' ? 'stop' : 'report-solid') : undefined
-    content = <EventLine><button type="button" className="bc-inline min-w-0" onClick={() => onLocate?.(followUp)}>
-      {icon && <Icon name={icon} size={12} />}<span className="bc-ell">{text}</span>
+  if (incomingHandoff) {
+    const original = jump.original_message_id!
+    const label = <>↪ 主管 移交了你的原话{summary && <span className="bc-faint"> · {summary}</span>}</>
+    content = <>
+      {supervisorMain && onJump ? <Handoff jump={() => onJump(supervisorMain, original)}>{label}</Handoff> : <span className="bc-handoff bc-pill bc-ell">{label}</span>}
+      <details className="bc-brief bc-fine"><summary>原话</summary><Markdown text={message.content} />
+        {!!message.attachments?.length && <Attachments list={message.attachments} />}</details>
+      {note && note !== summary && <details className="bc-tool-fold bc-fine"><summary>主管备注</summary><Fold text={note} /></details>}
+      {receipts.map((receipt) => <Receipt key={receipt.recipient} receipt={receipt} names={names} many={receipts.length > 1} at={message.created_at} onLocate={onLocate} failure={modelFailure} />)}
+    </>
+  } else if (kind === 'followup' && followUp) {
+    content = <EventLine><button type="button" className="bc-inline min-w-0" onClick={() => onLocate?.(followUp.anchor)}>
+      <TimelineStatus status={followUp} summary={followUp.summary} />
     </button></EventLine>
   } else if (kind === 'handoff' && jump?.target_conversation_id && jump.target_message_id && onJump) {
     const { target_conversation_id, target_message_id } = jump
@@ -186,7 +281,7 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   } else if (kind === 'plan' && planId) {
     content = <BotMessageRow {...row}><LinkedPlan key={planId} id={planId} title={todo?.title ?? message.content} pending={!readOnly && todo?.kind === 'plan'} onPlan={onPlan} onApprove={onApprove} /></BotMessageRow>
   } else if (kind === 'result' && taskId) {
-    content = <BotMessageRow {...row}><LinkedResult key={taskId} id={taskId} body={message.content} result={result} todo={todo} warnings={warnings} onResult={onResult} /></BotMessageRow>
+    content = <BotMessageRow {...row}><LinkedResult key={taskId} id={taskId} summary={resultSummary} result={result} todo={pendingTask} warnings={warnings} status={cardStatus} onResult={onResult} /></BotMessageRow>
   } else if (todo?.kind === 'access' && todo.action?.type === 'open_access' && onAccess && !readOnly) {
     const accessId = todo.action.object_id
     content = <BotMessageRow {...row}><article className="bc-card bc-message-card"><strong className="bc-inline"><Icon name="shield" size={16} />{todo.title}</strong>
@@ -200,7 +295,8 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   } else if (kind === 'user') {
     content = <article className="bc-user-message"><div className="bc-user-bubble selectable">{message.content}
       {!!message.attachments?.length && <Attachments list={message.attachments} />}</div>
-      {receipts.map((receipt) => <Receipt key={receipt.recipient} receipt={receipt} names={names} many={receipts.length > 1} at={message.created_at} resendRows={resendRows} />)}
+      {remote?.relay ? <RelayReceipt relay={remote.relay} names={names} at={message.created_at} onJump={onJump} onRetry={onRetryRelay} />
+        : receipts.map((receipt) => <Receipt key={receipt.recipient} receipt={receipt} names={names} many={receipts.length > 1} at={message.created_at} resendRows={resendRows} onLocate={onLocate} failure={modelFailure} />)}
       {remote?.to.some((id) => id.startsWith('agent:')) && remote.copies.flatMap((id) => {
         const copy = id.startsWith('bot:') ? names?.[id.slice(4)] : undefined
         return copy ? [<div key={id} className="bc-receipt bc-fine">已抄送 {copy.name}</div>] : []
@@ -209,18 +305,23 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
   } else {
     const type = kind === 'delegate' ? { icon: 'forward', label: '委派' } : remote?.kind === 'report' ? { icon: 'report', label: '汇报' } : remote?.kind === 'info' ? { icon: 'info', label: '告知' } : undefined
     const target = remote?.to.find((id) => id.startsWith('agent:') || id.startsWith('bot:') || id.startsWith('helper:'))
+    const recipient = target?.startsWith('bot:') ? names?.[target.slice(4)]?.name ?? target.slice(4)
+      : target?.startsWith('helper:') ? target.slice(7) : task?.helper || result?.helper_id || target?.split(':')[1]
     const delegateTask = kind === 'delegate' ? taskOf(remote) : undefined
+    const detailTask = taskId ?? delegateTask
+    const delegateSummary = summary || result?.title || task?.title
     const brief = <><Markdown text={message.content} streaming={message.streaming} />
       {!!message.attachments?.length && <Attachments list={message.attachments} />}</>
     content = <BotBubble {...row} type={type} instruction={remote?.authority === 'instruction' ? clock(message.created_at) : undefined}>
       {kind === 'delegate' ? <div className="bc-delegate" data-task={delegateTask}>
-        {target && <strong className="bc-inline bc-aux"><Icon name="forward" size={14} /><span className="bc-ell">{names?.[target.slice(4)]?.name ?? target.split(':')[1]}
-          {summary && <span className="bc-faint"> · {summary}</span>}</span></strong>}
+        {(recipient || delegateSummary) && <strong className="bc-inline bc-aux"><Icon name="forward" size={14} /><span className="bc-ell">{recipient}
+          {delegateSummary && <span className="bc-faint">{recipient && ' · '}{delegateSummary}</span>}</span></strong>}
+        {cardStatus ? <p className="bc-fine"><TimelineStatus status={cardStatus} summary={resultSummary} /></p>
+          : resultSummary && <p className="bc-fine bc-ell">{resultSummary}</p>}
         {remote?.quote && <blockquote><span className="bc-pill">原话</span><Markdown text={remote.quote.body} />
           {!!remote.quote.attachments.length && <Attachments list={remote.quote.attachments} />}</blockquote>}
         {summary ? <details className="bc-brief"><summary>说明</summary>{brief}</details> : brief}
-        {task && !report && <p className="bc-fine"><TaskPhase task={task} hideUnknown={!task.agentId && !task.deliveryModes && !task.phase} /></p>}
-        {report && delegateTask && <TaskDone id={delegateTask} report={report} result={result} onResult={onResult} />}
+        {(report || pendingTask || repair || cardStatus?.category === '完成') && detailTask && <TaskDone id={detailTask} result={result} onResult={onResult} />}
       </div> : <>
         {remote?.handoff?.original_message_id && remote.quote && <details className="bc-tool-fold bc-fine"><summary>原话</summary><Markdown text={remote.quote.body} />
           {!!remote.quote.attachments.length && <Attachments list={remote.quote.attachments} />}</details>}
@@ -229,10 +330,8 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
     </BotBubble>
   }
   return <Appear fresh={!message.streaming && message.created_at > Date.now() - 1500}>
-    {!eventRow && jump?.by && jump.original_message_id && supervisorMain && onJump &&
-      <Handoff jump={() => onJump(supervisorMain, jump.original_message_id!)}>↪ 主管 移交了你的原话{summary && <span className="bc-faint"> · {summary}</span>}</Handoff>}
-    {!eventRow && jump?.by && note && note !== summary && <details className="bc-tool-fold bc-fine"><summary>主管备注</summary><Fold text={note} /></details>}
-    <div className={`bc-message-wrap bc-location-${eventRow ? 'event' : kind === 'user' ? 'user' : 'bot'}`} data-locate={message.id}
+    <div className={`bc-message-wrap bc-location-${eventRow || incomingHandoff ? 'event' : kind === 'user' ? 'user' : 'bot'}`} data-locate={message.id}
+      data-task-card={kind === 'result' || kind === 'delegate' ? cardTaskId ?? taskId ?? taskOf(remote) : undefined}
       data-seq={message.seq || undefined} data-streaming={message.streaming ? '' : undefined} tabIndex={-1}>{content}</div>
   </Appear>
 }

@@ -606,6 +606,18 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
 
   const dot = uiState.status === 'online' ? 'bg-ok' : uiState.status === 'offline' ? 'bg-danger' : 'bg-faint'
 
+  const composeNotices = <>
+    {(unbound || missingModel) && supervisor?.notice && <p className="text-muted text-[12.5px] m-0 ml-2">{supervisor.notice}</p>}
+    {unbound && !acpSelected && <p className="text-muted text-[12.5px] m-0 ml-2" role="status">Sous 还没开始工作。消息会保存，暂时不会收到回复；</p>}
+    {(missingModel || (unbound && acpSelected)) && <p className="text-muted text-[12.5px] m-0 ml-2" role="status">
+      {missingModel ? '还没选模型。' : 'Sous 还没连上模型。'}消息会保存，暂时不会收到回复。
+      {supervisor?.choices && <> <button type="button" className="link accent" onClick={onConfigureSupervisor}>选模型</button></>}
+    </p>}
+    {footerNotice}
+    {stopError && <p role="alert" className="text-danger text-[12.5px] m-0 px-2">{stopError}</p>}
+    {sendError && !recipients?.ambiguous && <p className="text-danger text-[12.5px] m-0 px-2 flex items-center gap-1" role="alert"><Icon name="alert" size={13} />{sendError}</p>}
+  </>
+
   return (
     <section ref={section} className={`flex flex-col min-h-0 h-full min-w-0 ${bot ? 'bc-chat' : phone ? 'chat-phone' : ''}`} aria-label={label} data-typing={phone && typing ? '' : undefined}>
       {bot ? bot.header : <header className="chat-head flex items-center gap-1 pt-[calc(10px+var(--safe-t))] pr-2.5 pb-2 pl-3 border-b border-line">
@@ -683,15 +695,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
       {!disabled && <form ref={composer} className={bot ? "bc-compose" : "chat-composer px-3 pt-1 pb-[calc(12px+var(--safe-b))] grid gap-1.5 mx-auto w-full max-w-[852px]"} onSubmit={(e) => { e.preventDefault(); void submit() }}>
         {!bot && phone && typing && <button type="button" className="kb-hide glass-btn glass" aria-label="收起键盘"
           onPointerDown={(e) => e.preventDefault()} onClick={() => input.current?.blur()}><Icon name="chevron" size={18} /></button>}
-        {(unbound || missingModel) && supervisor?.notice && <p className="text-muted text-[12.5px] m-0 ml-2">{supervisor.notice}</p>}
-        {unbound && !acpSelected && <p className="text-muted text-[12.5px] m-0 ml-2" role="status">Sous 还没开始工作。消息会保存，暂时不会收到回复；</p>}
-        {(missingModel || (unbound && acpSelected)) && <p className="text-muted text-[12.5px] m-0 ml-2" role="status">
-          {missingModel ? '还没选模型。' : 'Sous 还没连上模型。'}消息会保存，暂时不会收到回复。
-          {supervisor?.choices && <> <button type="button" className="link accent" onClick={onConfigureSupervisor}>选模型</button></>}
-        </p>}
-        {footerNotice}
-        {stopError && <p role="alert" className="text-danger text-[12.5px] m-0 px-2">{stopError}</p>}
-        {sendError && !recipients?.ambiguous && <p className="text-danger text-[12.5px] m-0 ml-2 flex items-center gap-1" role="alert"><Icon name="alert" size={13} />{sendError}</p>}
+        {!bot && composeNotices}
         <Popover open={pickingRecipient || mentionOpen} onOpenChange={(o) => {
           if (!o && mq) setDismissed(mq.start)
           recipients?.setOpen(o)
@@ -903,6 +907,7 @@ export default function ChatView({ threadId, title, avatar, onSend, onSendIn, in
         </div>
         </PopoverAnchor>
         </Popover>
+        {bot && composeNotices}
       </form>}
     </section>
   )

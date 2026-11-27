@@ -57,8 +57,9 @@ export function EventLine({ children }: { children: ReactNode }) {
   return <div className="bc-event bc-fine">{children}</div>
 }
 
-export function ResultFileCount({ count }: { count: number }) {
-  return <span className="bc-file-count"><span className="bc-mono">{count}</span> 文件</span>
+export function ResultFileCount({ count, added, removed }: { count: number; added?: number; removed?: number }) {
+  return <span className="bc-file-count"><span className="bc-mono">{count}</span> 文件{added !== undefined && removed !== undefined &&
+    <span className="bc-mono"> +{added} −{removed}</span>}</span>
 }
 
 interface BotSender {

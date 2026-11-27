@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BotQuotaPool } from './bot-api'
-import { deliveryModes, mergeReason, queuePosition, quotaPools, quotaValue, statusCategory, warningPaths, workStatus, workStatusOrder, writableAgent } from './bot-work-view'
+import { deliveryModes, highestTaskCategory, mergeReason, queuePosition, quotaPools, quotaValue, statusCategory, warningPaths, workStatus, workStatusOrder, writableAgent } from './bot-work-view'
 
 const pool: BotQuotaPool = { id: 'shared', label: '共享池', source: 'provider', state: 'normal', config_version: 1,
   active_leases: 1, configured_limit: 2, effective_limit: 2, waiting_count: 0 }
@@ -25,6 +25,10 @@ describe('work projections', () => {
   })
 
   it.each([
+    ['queued', undefined, false, '进行中'],
+    ['waiting_deps', undefined, false, '进行中'],
+    ['awaiting_confirm', undefined, false, '等你处理'],
+    ['done', 'delivery_blocked', false, '等你处理'],
     ['running', 'prompting', false, '进行中'],
     ['running', 'waiting_machine', false, '进行中'],
     ['running', 'waiting_quota', false, '进行中'],
@@ -47,12 +51,24 @@ describe('work projections', () => {
     ['done', undefined, false, '完成'],
     ['done', undefined, true, '等你处理'],
     ['running', 'idle', true, '等你处理'],
-    ['merged', undefined, true, '完成'],
-    ['stopped', undefined, true, '完成'],
-    ['cancelled', 'draining', true, '完成'],
-    ['discarded', undefined, true, '完成'],
+    ['merged', undefined, true, '等你处理'],
+    ['stopped', undefined, false, '完成'],
+    ['cancelled', 'draining', false, '完成'],
+    ['discarded', undefined, false, '完成'],
+    ['stopped', undefined, true, '等你处理'],
+    ['cancelled', 'draining', true, '等你处理'],
+    ['discarded', undefined, true, '等你处理'],
   ] as const)('classifies %s / %s with an open todo=%s as %s', (state, phase, hasTodo, category) => {
     expect(statusCategory(state, phase, hasTodo)).toBe(category)
+  })
+
+  it('takes the highest task category regardless of order and ignores absent tasks', () => {
+    const complete = { state: 'merged' }, running = { state: 'running', phase: 'prompting' }, failed = { state: 'failed' }
+    expect(highestTaskCategory()).toBeUndefined()
+    expect(highestTaskCategory([complete])).toBe('完成')
+    expect(highestTaskCategory([running, complete])).toBe('进行中')
+    expect(highestTaskCategory([running, complete, failed])).toBe('失败')
+    expect(highestTaskCategory([failed, { ...complete, has_todo: true }, running])).toBe('等你处理')
   })
 
   it('accepts only positive integer queue positions', () => {

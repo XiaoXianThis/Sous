@@ -5,12 +5,12 @@ import type { Project } from './types'
 
 export type TeamTask = Pick<HelperTask, 'id' | 'helper' | 'title' | 'state' | 'updated_at' | 'phase'> & {
   created_at?: number; conversationId?: string; agentId?: string; startedAt?: number; retryAt?: number; poolId?: string; deliveryModes?: BotDelivery[]
-  idleSince?: number; machineQueuePos?: number; mergeQueuePos?: number
+  hasTodo?: boolean; reasonCode?: string; idleSince?: number; machineQueuePos?: number; mergeQueuePos?: number
 }
 
 export const botTeamTask = (item: BotTeamItem): TeamTask => ({ id: item.task_id, helper: item.helper_id, title: item.title, state: item.state, updated_at: item.updated_at,
   conversationId: item.conversation_id, agentId: item.agent_id, phase: item.phase, startedAt: item.started_at, retryAt: item.retry_at, poolId: item.pool_id,
-  idleSince: item.idle_since, machineQueuePos: item.machine_queue_pos, mergeQueuePos: item.merge_queue_pos,
+  hasTodo: item.has_todo, reasonCode: item.reason_code, idleSince: item.idle_since, machineQueuePos: item.machine_queue_pos, mergeQueuePos: item.merge_queue_pos,
   deliveryModes: Array.isArray(item.delivery_modes) ? deliveryModes(item.delivery_modes) : undefined,
 })
 

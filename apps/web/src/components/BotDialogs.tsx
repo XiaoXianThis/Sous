@@ -259,8 +259,32 @@ type MergeFeedback =
   | { kind: 'review' }
   | { kind: 'error'; message: string }
 
-export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId?: string; onClose: () => void }) {
-  const botChat = useBotSession().enabled
+function ConflictTasks({ task }: { task: HelperTask }) {
+  const linkedId = task.follows ?? task.merge?.continuation_task_id
+  const [linked, setLinked] = useState<HelperTask>()
+  useEffect(() => {
+    if (!linkedId) return
+    let live = true
+    void helperApi.get(linkedId).then((details) => { if (live) setLinked(details) }, () => { if (live) setLinked(undefined) })
+    return () => { live = false }
+  }, [linkedId, task.updated_at])
+  if (!linkedId) return null
+  const related = linked?.id === linkedId ? linked : undefined
+  const original = task.follows ? related : task
+  const continuation = task.follows ? task : related
+  const candidate = original?.merge
+  return <section className="bc-fine shrink-0 break-words px-4 py-2" aria-label="冲突处理关联任务">
+    <p>原任务：{original?.title ? `${original.title} · ` : ''}<span className="bc-mono selectable">{original?.id ?? linkedId}</span></p>
+    <p>跟进任务：{continuation?.title ? `${continuation.title} · ` : ''}<span className="bc-mono selectable">{continuation?.id ?? linkedId}</span></p>
+    {candidate && <p>原候选：第 {candidate.candidate_rev} 版{candidate.branch_ref && <> · <bdi className="bc-mono selectable">{candidate.branch_ref}</bdi></>}
+      {candidate.state === 'superseded' && ' · 已被取代'}</p>}
+  </section>
+}
+
+export function ResultDialog({ task, botId, initialReview, onClose }: { task: HelperTask; botId?: string; initialReview?: boolean; onClose: () => void }) {
+  const bots = useBotSession()
+  const botChat = bots.enabled
+  const reviewTitle = bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' && todo.source_id === task.id && todo.reason_code === 'needs_review')?.title
   const [mergeFeedback, setMergeFeedback] = useState<MergeFeedback>({ kind: 'idle' })
   const [missingProjection, setMissingProjection] = useState(false)
   const [initiallyP3] = useState(() => !!task.merge)
@@ -272,7 +296,7 @@ export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId
   const { work } = useAutoWork(task.id, true, previewRevision)
   const files = work?.changes ?? []
   const [selected, setSelected] = useState(0)
-  const [tab, setTab] = useState<'files' | 'review'>('files')
+  const [tab, setTab] = useState<'files' | 'review'>(initialReview ? 'review' : 'files')
   const [file, setFile] = useState<AutoFile | null>(null)
   const [fileError, setFileError] = useState('')
   const [error, setError] = useState('')
@@ -331,10 +355,13 @@ export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId
       : mergeFeedback.kind === 'stale' ? '主干刚变了，请重新确认'
       : mergeFeedback.kind === 'review' ? '还没有可确认的结果'
       : mergeFeedback.kind === 'error' ? `没合上：${mergeFeedback.message}`
-      : merge?.target_branch ? `等你确认 · 合并到 ${merge.target_branch}` : '等你确认合并'
-    : stateStatus?.text
+      : '审查已通过，等你确认合并'
+    : merge?.blocked_code === 'needs_review' ? reviewTitle || stateStatus?.text : stateStatus?.text
   const actions = actionsFor(task)
   const previewable = file && !file.before.binary && !file.after.binary
+  const transcript = task.transcript_tail?.trim() ? <details className="bc-tool-fold bc-run-log bc-fine ml-0">
+    <summary>执行过程</summary><pre className="bc-mono whitespace-pre-wrap break-all selectable">{task.transcript_tail}</pre>
+  </details> : null
   return <BotDialog icon="report" title={task.title} size="detail" onClose={onClose}
     tabs={<div className="bc-segmented bc-detail-tab" role="group" aria-label="成果详情">
       <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
@@ -351,6 +378,7 @@ export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId
       {actions.includes('discard') && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('丢弃这次成果？', '丢弃后这次成果就没有了。', '丢弃', () => actOnHelper(task.id, 'discard'))}>丢弃</button>}
       {actions.includes('merge') && <button className="bc-btn bc-primary" disabled={busy} onClick={() => void act('merge')}>合并到项目</button>}
     </div></>}>
+    <ConflictTasks task={task} />
     {tab === 'files' && files.length > 0 ? <div className="bc-body bc-result-body bc-split">
       <nav className="bc-file-list bc-scroll" aria-label="改动文件">{files.map(({ path }, index) => {
         const slash = path.lastIndexOf('/') + 1
@@ -367,10 +395,11 @@ export function ResultDialog({ task, botId, onClose }: { task: HelperTask; botId
               <span key={i} className={`bc-${kind}`}>{kind === 'added' ? '+ ' : kind === 'removed' ? '− ' : '  '}{text}</span>)}</pre>
           </>}
         </>}
+        {transcript}
       </section>
     </div> : <div className="bc-body bc-result-body bc-plan-text">
       {tab === 'files' && <p className="bc-fine">暂无改动文件</p>}
-      {task.summary && <p className="whitespace-pre-wrap selectable">{task.summary}</p>}
+      {transcript}
       {work?.reason && <p>{work.reason}</p>}
       {tab === 'review' && work?.verify_exit !== undefined && <p>验证退出码：{work.verify_exit}</p>}
     </div>}

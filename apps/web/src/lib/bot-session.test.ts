@@ -59,6 +59,19 @@ describe('Bot result teams', () => {
     await vi.waitFor(() => expect(session.state.teamsWithResults[lead.id].items[0].file_count).toBe(0))
     expect(team.mock.calls.slice(2)).toEqual([[lead.id, false], [lead.id, true]])
   })
+
+  it('refreshes a cached child capsule on a merge event without a conversation ID', async () => {
+    const child: BotConversation = { ...row, id: 'child', kind: 'agent', subject_id: 'work' }
+    const agent = { id: 'agent', task_id: 'work', state: 'done', phase: 'merging' }
+    const detail = vi.spyOn(botApi, 'conversation')
+      .mockResolvedValueOnce({ conversation: { ...child, agent }, bot: lead, children: [], last_seq: 7 })
+      .mockResolvedValueOnce({ conversation: { ...child, agent: { ...agent, state: 'merged', phase: undefined } }, bot: lead, children: [], last_seq: 8 })
+    await session.start()
+    await session.detail(child.id)
+    session.event(event('bot.team.changed', 8, { conversation_id: undefined, task_id: 'work', reason: 'merge' }))
+    await vi.waitFor(() => expect(session.state.details[child.id].conversation.agent?.state).toBe('merged'))
+    expect(detail.mock.calls).toEqual([[child.id], [child.id]])
+  })
 })
 
 describe('Bot work snapshots', () => {
@@ -125,6 +138,107 @@ describe('Bot todo invalidation', () => {
     await vi.waitFor(() => expect(session.state.messages[id]).toMatchObject({
       around: first.id, next_before: 'before', messages: [first, { ...second, ...outcome }],
     }))
+  })
+})
+
+describe('Bot model retry', () => {
+  const original = msg('original', 8, 'user', [receipt('delivered')])
+  const failed = (turn_no: number, retryable = true) => ({ ...original, model_failure: { turn_no, retryable } })
+  const current = () => session.state.messages[id].messages.find((m) => m.id === original.id)!
+
+  it.each(['model_failed', 'model_limit'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
+    const later = msg('later', 9, 'user', [receipt('delivered')])
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original, later], undefined, 9))
+    await session.start(); session.watch(id)
+    await session.latest(id)
+    messages.mockResolvedValue(page([failed(4, false), later], undefined, 11))
+    session.event(event('bot.turn.state', 11, { turn_no: 4, state: 'blocked', reason_code }))
+    await vi.waitFor(() => expect(current().model_failure).toEqual({ turn_no: 4, retryable: false }))
+    expect(session.state.messages[id].messages[1]).toEqual(later)
+  })
+
+  it('retries the exact original turn, keeps the delivered receipt, and refreshes the anchored history in place', async () => {
+    const request = vi.spyOn(botApi, 'retryMessage').mockResolvedValue({ turn_no: 4 })
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original], 'cursor', 9))
+    await session.start(); session.watch(id)
+    await session.page(id, 'around', original.id)
+    const model_failure = { turn_no: 4, retryable: true, reason: 'tool_arguments' } as const
+    messages.mockResolvedValue(page([{ ...original, model_failure }], 'cursor', 10))
+    session.event(event('bot.turn.state', 10, { turn_no: 4, state: 'blocked', reason_code: 'tool_arguments' }))
+    await vi.waitFor(() => expect(current().model_failure).toEqual(model_failure))
+    messages.mockClear()
+    // Even a response that still includes the accepted turn cannot re-enable retry.
+    await session.retryMessage(id, original.id, 4)
+    expect(request).toHaveBeenCalledExactlyOnceWith(id, original.id, 4)
+    await vi.waitFor(() => expect(messages).toHaveBeenLastCalledWith(id, { around: original.id }))
+    expect(current().model_failure).toBeUndefined()
+    expect(current().receipts).toEqual(original.receipts)
+    expect(session.state.messages[id]).toMatchObject({ around: original.id, next_before: 'cursor' })
+    session.event(event('bot.message.receipt', 11, { message_id: original.id, receipt: receipt('replied') }))
+    expect(current().receipts[0].state).toBe('replied')
+  })
+
+  it('keeps the reason on the exact refreshed turn despite an earlier retry acknowledgement', async () => {
+    let finish!: (ack: { turn_no: number }) => void
+    vi.spyOn(botApi, 'retryMessage').mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const later = msg('later', 9, 'user', [receipt('delivered')])
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([failed(4), later], 'cursor', 9))
+    await session.start(); session.watch(id)
+    await session.page(id, 'around', original.id)
+    const retry = session.retryMessage(id, original.id, 4)
+    const model_failure = { turn_no: 5, retryable: true, reason: 'tool_arguments' } as const
+    messages.mockResolvedValue(page([{ ...original, model_failure }, later], 'cursor', 11))
+    session.event(event('bot.turn.state', 11, { turn_no: 5, state: 'blocked', reason_code: 'tool_arguments' }))
+    await vi.waitFor(() => expect(current().model_failure).toEqual(model_failure))
+    finish({ turn_no: 4 })
+    await retry
+    expect(session.state.messages[id]).toMatchObject({ around: original.id, next_before: 'cursor' })
+    expect(session.state.messages[id].messages).toEqual([{ ...original, model_failure }, later])
+  })
+
+  it('refreshes a stale conflict instead of retrying automatically', async () => {
+    const request = vi.spyOn(botApi, 'retryMessage').mockRejectedValue(new ApiError(409, 'conflict', 'stale'))
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([failed(4)], undefined, 9))
+    await session.start()
+    await session.latest(id)
+    messages.mockResolvedValue(page([failed(4, false)], undefined, 10))
+    await expect(session.retryMessage(id, original.id, 4)).rejects.toMatchObject({ status: 409 })
+    await vi.waitFor(() => expect(current().model_failure?.retryable).toBe(false))
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Supervisor relay invalidation', () => {
+  const sup = 'supervisor'
+  const request = { ...msg('root', 8, 'user'), conversation_id: sup, relay: {
+    conversation_id: id, message_id: 'copy', recipient: 'bot:lead', state: 'read' as const,
+  } }
+
+  it('refreshes a parked supervisor message when its lead actually replies', async () => {
+    const answered = { ...request, relay: { ...request.relay, state: 'replied' as const, reply_message_id: 'answer', reply: '未核实' } }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([request], 'older', 9))
+    await session.start()
+    session.watch(sup)
+    await session.page(sup, 'around', request.id)
+    messages.mockClear()
+    session.event(event('bot.message.created', 10, { conversation_id: 'other-lead', message_id: 'unrelated' }))
+    expect(messages).not.toHaveBeenCalled()
+    messages.mockResolvedValue(page([answered], undefined, 11))
+    session.event(event('bot.message.created', 11, { message_id: 'answer' }))
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[0].relay).toEqual(answered.relay))
+    expect(messages).toHaveBeenCalledWith(sup, { around: request.id })
+    expect(session.state.messages[sup]).toMatchObject({ around: request.id, next_before: 'older' })
+  })
+
+  it('reloads the lead failure without inferring a reply from a turn change', async () => {
+    const failed = { ...request, relay: { ...request.relay, model_failure: { turn_no: 2, retryable: true, cause: 'auth_failed' as const } } }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([request], undefined, 9))
+    await session.start()
+    session.watch(sup)
+    await session.latest(sup)
+    messages.mockResolvedValue(page([failed], undefined, 10))
+    session.event(event('bot.turn.state', 10, { turn_no: 2, state: 'blocked', reason_code: 'model_failed' }))
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[0].relay).toEqual(failed.relay))
   })
 })
 

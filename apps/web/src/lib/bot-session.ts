@@ -43,6 +43,7 @@ export class BotSession {
   private listeners = new Set<() => void>()
   private jobs = new Map<string, { again: boolean; promise: Promise<void> }>()
   private receipts = new Map<string, Map<string, BotReceipt>>()
+  private acceptedRetries = new Map<string, number>()
   private reading = new Map<string, number>()
   private readThrough = new Map<string, number>()
   private timelineRequest = new Map<string, number>()
@@ -59,7 +60,7 @@ export class BotSession {
     this.generation++
     this.state = freshState()
     this.seq = 0
-    this.jobs.clear(); this.receipts.clear(); this.reading.clear(); this.readThrough.clear(); this.timelineRequest.clear(); this.watching.clear()
+    this.jobs.clear(); this.receipts.clear(); this.acceptedRetries.clear(); this.reading.clear(); this.readThrough.clear(); this.timelineRequest.clear(); this.watching.clear()
     this.emit()
   }
 
@@ -290,11 +291,35 @@ export class BotSession {
     }, true)
   }
 
+  private refreshRelay(id: string, message: string) {
+    return this.refresh(`relay:${id}:${message}`, async (alive) => {
+      const page = await botApi.messages(id, { around: message })
+      const current = this.state.messages[id]
+      const relay = page.messages.find((m) => m.id === message)?.relay
+      if (!alive() || !current || !relay || page.last_seq < current.last_seq) return
+      this.setPage(id, { ...current, messages: current.messages.map((m) => m.id === message ? { ...m, relay } : m) })
+    }, true)
+  }
+
+  private invalidateRelays(lead?: string) {
+    for (const id of this.watching) {
+      if (id === lead) continue
+      for (const m of this.state.messages[id]?.messages ?? []) {
+        if (m.relay && m.relay.state !== 'replied' && (!lead || m.relay.conversation_id === lead)) {
+          void this.refreshRelay(id, m.id).catch(() => {})
+        }
+      }
+    }
+  }
+
   private setPage(id: string, page: Timeline) {
     this.state.messages[id] = { ...page, messages: page.messages.map((message) => {
       if (this.state.live[id]?.id === message.id) delete this.state.live[id]
       const receipts = this.receipts.get(message.id)
       for (const receipt of receipts?.values() ?? []) message = withReceipt(message, receipt)
+      if (message.model_failure?.retryable && this.acceptedRetries.get(message.id) === message.model_failure.turn_no) {
+        return { ...message, model_failure: undefined }
+      }
       return message
     }) }
   }
@@ -320,6 +345,39 @@ export class BotSession {
     }
     if (this.watching.has(target)) void this.latest(target, true).catch(() => {})
     return accepted
+  }
+
+  private refreshModelFailure(id: string, anchor: string, onlyAnchor = false) {
+    return this.refresh(`model-failure:${id}:${anchor}`, async (alive) => {
+      const current = this.state.messages[id]
+      const page = await botApi.messages(id, { around: anchor })
+      const loaded = this.state.messages[id]
+      if (!alive() || !loaded || loaded.around !== current?.around || page.last_seq < loaded.last_seq) return
+      const messages = new Map(page.messages.map((m) => [m.id, m]))
+      const previous = new Map(current?.messages.map((m) => [m.id, m.model_failure?.turn_no]))
+      this.setPage(id, { ...loaded, messages: loaded.messages.map((m) => {
+        const update = (!onlyAnchor || m.id === anchor) ? messages.get(m.id) : undefined
+        if (!update) return m
+        const receipt = update.receipts.reduce(withReceipt, m)
+        return (m.model_failure?.turn_no ?? 0) <= (update.model_failure?.turn_no ?? previous.get(m.id) ?? 0)
+          ? { ...receipt, model_failure: update.model_failure } : receipt
+      }) })
+    }, true)
+  }
+
+  async retryMessage(id: string, message: string, turnNo: number) {
+    const generation = this.generation
+    try {
+      const accepted = await botApi.retryMessage(id, message, turnNo)
+      if (accepted.turn_no !== turnNo) throw new Error('重试未确认')
+      if (generation !== this.generation) return
+      this.acceptedRetries.set(message, Math.max(this.acceptedRetries.get(message) ?? 0, turnNo))
+      if (this.acceptedRetries.size > 1000) this.acceptedRetries.delete(this.acceptedRetries.keys().next().value!)
+      const page = this.state.messages[id]
+      if (page) { this.setPage(id, page); this.emit() }
+    } finally {
+      if (generation === this.generation) void this.refreshModelFailure(id, message, true).catch(() => {})
+    }
   }
 
   async markRead(id: string, seq: number) {
@@ -350,6 +408,7 @@ export class BotSession {
       ...Object.keys(this.state.bots).map((id) => this.profile(id, true)),
       ...[...this.watching].flatMap((id) => [this.latest(id, true), this.detail(id, true)])]
     void Promise.allSettled(pending)
+    this.invalidateRelays()
   }
 
   private invalidateTeams(id: string, load: (promise: Promise<void>) => void) {
@@ -381,6 +440,7 @@ export class BotSession {
       case 'bot.message.created':
         ignore(this.list(true))
         if (this.watching.has(id)) ignore(this.latest(id, true))
+        if (id) this.invalidateRelays(id)
         break
       case 'bot.message.receipt': {
         const page = this.state.messages[id]
@@ -414,6 +474,14 @@ export class BotSession {
         const change = p as BotTeamChange
         this.invalidateTeams(change.bot_id, ignore)
         if (id && (this.watching.has(id) || this.state.details[id] || this.jobs.has(`detail:${id}`))) ignore(this.detail(id, true))
+        // Delivery transitions may identify the task rather than its thread.
+        if (change.task_id) {
+          for (const [conversationId, detail] of Object.entries(this.state.details)) {
+            if (conversationId !== id && (detail.agent ?? detail.conversation.agent)?.task_id === change.task_id) {
+              ignore(this.detail(conversationId, true))
+            }
+          }
+        }
         ignore(this.list(true))
         break
       }
@@ -438,9 +506,23 @@ export class BotSession {
           this.emit()
         }
         ignore(this.todos(false, true))
+        if (change.kind === 'blocked_work' || change.kind === 'blocked_change') {
+          ignore(this.list(true))
+          const botId = this.state.conversations.find((row) => row.id === id)?.bot_id ?? this.state.details[id]?.conversation.bot_id
+          if (botId) this.invalidateTeams(botId, ignore)
+        }
         break
       }
       case 'bot.turn.state': {
+        // The relay receipt on the supervisor's message is a projection of
+        // the lead's reply or failure, not of the supervisor's own inbox.
+        if (id) this.invalidateRelays(id)
+        const page = this.state.messages[id]
+        if (this.watching.has(id) && (p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
+          page?.messages.some((m) => m.model_failure))) {
+          if (page?.around) ignore(this.refreshModelFailure(id, page.around))
+          else if (p.state === 'started') ignore(this.latest(id, true))
+        }
         if (p.state === 'started') this.state.turns[id] = p.turn_no
         else if ((this.state.turns[id] ?? 0) <= p.turn_no) {
           delete this.state.turns[id]

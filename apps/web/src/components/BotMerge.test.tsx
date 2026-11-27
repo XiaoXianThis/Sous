@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { refreshHelper, resetHelpers, useHelpers, type HelperTask, type MergeSelection } from '../lib/helper-tasks'
+import { helperApi, refreshHelper, resetHelpers, useHelpers, type HelperTask, type MergeSelection } from '../lib/helper-tasks'
 import { ResultDialog } from './BotDialogs'
 
 const verify = vi.hoisted(() => vi.fn())
@@ -55,6 +55,22 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('folds the authorized transcript as literal text without substituting the legacy summary', async () => {
+  const transcript_tail = '过程 **原文**\n<img src=x onerror=alert(1)>\n最后一行'
+  const get = hub(vi.fn(), () => ({ ...task(), transcript_tail, summary: '旧过程摘要' }))
+  await act(async () => { await refreshHelper('task') })
+  await render(task())
+  expect(get.mock.calls.some(([url, init]) => new URL(String(url), location.origin).pathname === '/api/v1/auto-tasks/task' && init?.method === 'GET')).toBe(true)
+  const fold = document.querySelector<HTMLDetailsElement>('.bc-result-body details.bc-tool-fold')!
+  expect(fold.open).toBe(false)
+  expect(fold.querySelector('summary')?.textContent).toBe('执行过程')
+  expect(fold.querySelector('pre')?.textContent).toBe(transcript_tail)
+  expect(fold.querySelector('img,strong')).toBeNull()
+  expect(document.querySelector('.bc-result-body')?.textContent).not.toContain('旧过程摘要')
+  act(() => { fold.open = true })
+  expect(fold.open).toBe(true)
+})
+
 describe('merge.state display', () => {
   it.each([
     ['branch_intended', '排队合并'], ['queued', '排队合并'], ['reviewing', '合并前检查中'],
@@ -82,6 +98,18 @@ describe('merge.state display', () => {
   })
 })
 
+it('lists the original task, conflict follow-up, and retained candidate in details', async () => {
+  hub(vi.fn())
+  const original = task(undefined, { state: 'superseded', branch_ref: 'refs/heads/sous/old', continuation_task_id: 'task' })
+  const get = vi.spyOn(helperApi, 'get').mockResolvedValue({ ...original, id: 'original', title: '原始改动' })
+  await render({ ...task(undefined, { state: 'merged' }), follows: 'original', title: '解决冲突' })
+  expect(get).toHaveBeenCalledExactlyOnceWith('original')
+  const details = document.querySelector('[aria-label="冲突处理关联任务"]')
+  expect(details?.textContent).toContain('原任务：原始改动 · original')
+  expect(details?.textContent).toContain('跟进任务：解决冲突 · task')
+  expect(details?.textContent).toContain('原候选：第 2 版 · refs/heads/sous/old · 已被取代')
+})
+
 describe('P3 result approval', () => {
   it.each([
     ['Git with three OIDs', git],
@@ -95,7 +123,7 @@ describe('P3 result approval', () => {
     hub(post)
     const target_branch = selection.target_oid ? 'main' : undefined
     await render(task(selection, { target_branch }))
-    expect(status()).toBe(target_branch ? '等你确认 · 合并到 main' : '等你确认合并')
+    expect(status()).toBe('审查已通过，等你确认合并')
     await merge()
     expect(post.mock.calls).toEqual([[selection], [selection]])
     expect(button('已排队')?.disabled).toBe(true)

@@ -4,10 +4,9 @@ import { api, ApiError } from '../lib/api'
 import { chat, loadThread, markSeen, sendToProject, useChat, useUi, useWb, withMentions } from '../lib/app'
 import { inThread, isSupervisor, useConversationSeen, type Conversation, type Todo } from '../lib/bot-chat'
 import { botApi, type BotAgent, type BotCandidate, type BotDelivery, type BotMessage as RemoteMessage } from '../lib/bot-api'
-import { defaultDelivery, deliveryModes, runningRecipient, workStatus, writableAgent } from '../lib/bot-work-view'
+import { defaultDelivery, deliveryModes, runningRecipient, writableAgent } from '../lib/bot-work-view'
 import { TaskPhase, WorkWarning } from './BotWorkParts'
-import { botResultTaskId, latestTaskReport, taskAnchors, taskFollowUp, taskOf, withoutShownHandoffNotes, withoutShownReviewReports } from '../lib/bot-result'
-import Fold from './Fold'
+import { botResultTaskId, latestTaskReport, linkedTaskCards, pendingTaskTodos, projectTaskFollowUps, taskAnchors, taskFollowUp, taskOf, withoutShownHandoffNotes } from '../lib/bot-result'
 import { botSession, useBotSession } from '../lib/bot-session'
 import { BotTimelineMessage, isBotTimelineRow, toTimelineMessage } from './BotTimelineMessage'
 import { firstText, latestReport } from '../lib/chat-view'
@@ -83,12 +82,29 @@ export default function ChatPanel(props: Props) {
   const remoteId = remote?.id ?? ''
   const page = bots.messages[remoteId]
   const live = bots.live[remoteId]
-  const todoByMessage = new Map(todos.flatMap(({ remote: todo }) => todo?.message_id ? [[todo.message_id, todo] as const] : []))
-  const stored = withoutShownReviewReports(withoutShownHandoffNotes(page?.messages ?? []), [...todoByMessage.values()])
+  const openTodos = todos.flatMap(({ remote: todo }) => todo && todo.bot_id === remote?.bot_id ? [todo] : [])
+  const todoByMessage = new Map(openTodos.flatMap((todo) => todo.message_id ? [[todo.message_id, todo] as const] : []))
+  const stored = withoutShownHandoffNotes(page?.messages ?? [])
   const notes = new Map((page?.messages ?? []).map((m) => [m.id, m.body]))
-  const resultsBot = remote && stored.some((m) => botResultTaskId(m, todoByMessage.get(m.id))) ? remote.bot_id : undefined
+  const resultsBot = remote && stored.some((m) => botResultTaskId(m, todoByMessage.get(m.id)) || (m.kind === 'delegate' && taskOf(m))) ? remote.bot_id : undefined
   const resultItems = resultsBot ? bots.teamsWithResults[resultsBot]?.items ?? [] : []
-  const timelineItems = stored.map(toTimelineMessage)
+  const warnings = remote?.project_id ? bots.warnings[remote.bot_id] ?? [] : []
+  const chains = linkedTaskCards(resultItems)
+  const anchors = taskAnchors(stored, chains.root, todoByMessage)
+  const taskTodos = pendingTaskTodos(openTodos)
+  const partMarkers = new Map<number, string[]>()
+  for (const part of page?.parts ?? []) {
+    const seq = part.kind === 'compacted' ? part.covers_up_to : part.first_seq
+    if (!seq) continue
+    const label = part.kind === 'compacted' ? '已整理 · 更早的在搜索里' : part.kind === 'meeting' ? '历史会议 · 只读' : '历史消息 · 只读'
+    partMarkers.set(seq, [...(partMarkers.get(seq) ?? []), label])
+  }
+  const firstLegacy = stored.find((m) => m.legacy)?.seq
+  if (firstLegacy && !partMarkers.has(firstLegacy)) partMarkers.set(firstLegacy, ['历史消息 · 只读'])
+  const separators = new Set(warnings.flatMap((warning) => warning.anchor_message_id ? [warning.anchor_message_id] : []))
+  const followUps = projectTaskFollowUps(stored, anchors, chains, resultItems, taskTodos, todoByMessage, separators, partMarkers)
+  const followUpAnchor = (m?: RemoteMessage) => taskFollowUp(m, anchors, chains.root, m && todoByMessage.get(m.id))
+  const timelineItems = stored.filter((m) => !followUpAnchor(m) || followUps.rows.has(m.id) || separators.has(m.id) || partMarkers.has(m.seq)).map(toTimelineMessage)
   if (live && !page?.around) timelineItems.push({ id: live.id, thread_id: remoteId, role: 'assistant', seq: 0, created_at: live.at, content: live.text, streaming: true })
   const messages = remote ? timelineItems : inThread(state.messages, c.threads)
   const mayHaveEarlier = remote ? !!page?.next_before : c.threads.some((t) => !exhausted[t.id] && (state.messages[t.id]?.filter((m) => !m.streaming).length ?? 0) >= initialPage)
@@ -112,7 +128,6 @@ export default function ChatPanel(props: Props) {
   const selectedAgent = threadAgent ?? (agentTarget && (agentChoices.find(({ agent }) => agent.id === agentTarget.id)?.agent ?? {
     id: agentTarget.id, state: '', task_id: '', delivery_modes: [],
   }))
-  const warnings = remote?.project_id ? bots.warnings[remote.bot_id] ?? [] : []
   const retry = useRef(new Map<string, string>())
   const targetFound = !!locate && stored.some((m) => m.id === locate.id)
   const lastJump = useRef<number | undefined>(undefined)
@@ -248,14 +263,15 @@ export default function ChatPanel(props: Props) {
     : limit === undefined ? c.running || '' : `${c.running}/${limit}`
   const unread = remote?.unread_count ?? 0
   const teamItem = remote?.kind === 'agent' ? tasks.find((t) => t.conversationId === remote.id || t.id === remote.subject_id) : undefined
-  const threadStatus = threadAgent ? { ...teamItem, state: threadAgent.state, phase: threadAgent.phase ?? teamItem?.phase, idleSince: threadAgent.idle_since ?? teamItem?.idleSince } : teamItem
+  const threadStatus = threadAgent ? { ...teamItem, state: threadAgent.state, phase: threadAgent.phase, hasTodo: threadAgent.has_todo, idleSince: threadAgent.idle_since } : teamItem
+  const threadTodo = taskTodos.get(threadAgent?.task_id ?? teamItem?.id ?? '')
   const askDeadline = [...todoByMessage.values()].find((t) => t.kind === 'ask' && t.conversation_id === remoteId)?.deadline
   const resultId = threadAgent?.result_task_id
   const heading = agentThread ? <header className="bc-bar bc-chat-header">
     <IconButton icon="previous" label={`返回${c.bot?.name ?? '主线'}`} data-back onClick={onBack} />
     <div className="bc-crumbs bc-grow"><button type="button" className="bc-crumb bc-ell" onClick={onBack}>{c.bot?.name ?? '主线'}</button><span className="bc-fine">/</span>
-      <strong className="bc-ell">{teamItem ? helperLabel(teamItem) : c.name}</strong>{threadStatus && workStatus(threadStatus) &&
-        <span className="bc-pill"><TaskPhase task={threadStatus} deadline={askDeadline} /></span>}
+      <strong className="bc-ell">{teamItem ? helperLabel(teamItem) : c.name}</strong>{threadStatus &&
+        <span className="bc-pill bc-thread-phase"><TaskPhase dot task={threadStatus} deadline={askDeadline} todo={threadTodo} /></span>}
     </div>
     <div className="bc-chat-actions"><IconButton icon="panel" label="团队栏" className="bc-phone-only" onClick={onTeam} />
       {resultId && <IconButton icon="file" label="文件" onClick={() => onResult(resultId)} />}
@@ -344,16 +360,9 @@ export default function ChatPanel(props: Props) {
   </>
   if (!remote && ui.meeting) return <div className="bc-chat"><MeetingView /></div>
   const source = new Map(stored.map((m) => [m.id, m]))
-  const anchors = taskAnchors(stored)
-  const partMarkers = new Map<number, string[]>()
-  for (const part of page?.parts ?? []) {
-    const seq = part.kind === 'compacted' ? part.covers_up_to : part.first_seq
-    if (!seq) continue
-    const label = part.kind === 'compacted' ? '已整理 · 更早的在搜索里' : part.kind === 'meeting' ? '历史会议 · 只读' : '历史消息 · 只读'
-    partMarkers.set(seq, [...(partMarkers.get(seq) ?? []), label])
-  }
-  const firstLegacy = stored.find((m) => m.legacy)?.seq
-  if (firstLegacy && !partMarkers.has(firstLegacy)) partMarkers.set(firstLegacy, ['历史消息 · 只读'])
+  const locatedTask = locate && botResultTaskId(undefined, todoByMessage.get(locate.id))
+  const locatedAnchor = locate && (followUpAnchor(source.get(locate.id)) || (locatedTask ? anchors.get(chains.root(locatedTask)) : undefined))
+  const timelineLocate = locate && locatedAnchor ? { ...locate, id: locatedAnchor } : locate
   return <ChatView threadId={remoteId || threadId} title={c.name} avatar={null} label={agentThread ? '子 agent 线程' : `${c.name}会话`}
     placeholder={focusInput ? `说说要做什么，${c.bot?.name ?? c.name} 会派给新的助手` : !remote || agentRows.length ? '发消息；@ 子 agent 可以直接对它说' : '发消息'}
     disabled={readOnly || (agentThread && !writableAgent(threadAgent))}
@@ -369,7 +378,7 @@ export default function ChatPanel(props: Props) {
     bot={{ header: heading, recipient: remote ? agentThread ? <span className="bc-pill">对 {recipientName}</span>
       : <button type="button" className="bc-pill bc-ell" {...recipientTrigger}>对 {recipientName}</button> : targets(),
       mention: remote ? ((canRoute || agentRows.length > 0) && <button type="button" className="bc-icon-btn" aria-label="选择收件人" {...recipientTrigger}>@</button>) : targets(true),
-      resendDraft: props.resendDraft, messages, threadIds: c.threads.map((t) => t.id), locate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
+      resendDraft: props.resendDraft, messages, threadIds: c.threads.map((t) => t.id), locate: timelineLocate, focusInput, authoritative: !!remote, answering: !!bots.turns[remoteId], agent: selectedAgent,
       recipients: remote && !agentThread ? { open: recipientOpen, setOpen: setRecipientOpen, ambiguous: candidates.length > 0,
         mentions: [...available.map(recipientDetails), ...agentRows],
         rows: [ ...(candidates.length ? [] : [{ id: remote.bot_id, name: c.name, avatar: c.bot?.avatar, supervisor, choose: () => { setRecipient(undefined); setAgentTarget(undefined) } }, ...agentRows]),
@@ -388,7 +397,7 @@ export default function ChatPanel(props: Props) {
         {(readOnly || agentThread) && error && <p className="bc-fine" role="alert">{error}</p>}
         {!page?.around && remote.kind === 'main' && warnings.filter((warning) => !warning.anchor_message_id).map((warning) =>
           <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}
-        {!page?.around && remote.kind === 'main' && tasks.filter((task) => !anchors.has(task.id)).map((task) =>
+        {!page?.around && remote.kind === 'main' && tasks.filter((task) => !anchors.has(chains.root(task.id))).map((task) =>
           <HelperStrip key={task.id} task={task} onTask={onTask} disabled={!task.conversationId} remote
             deadline={todos.find((t) => t.remote?.kind === 'ask' && t.remote.conversation_id === task.conversationId)?.remote?.deadline} />)}
       </> : extras,
@@ -397,32 +406,38 @@ export default function ChatPanel(props: Props) {
           const m = source.get(item.message.id)
           const prior = previous?.kind === 'message' ? source.get(previous.message.id) : undefined
           const todo = m && todoByMessage.get(m.id)
-          const followUp = taskFollowUp(m, anchors)
+          const followUp = followUpAnchor(m)
+          const followUpRow = m && followUps.rows.get(m.id)
           const anchoredTask = m?.kind === 'delegate' && !followUp ? taskOf(m) : undefined
-          const followUpTaskId = followUp ? taskOf(m) : undefined
-          const taskId = botResultTaskId(m, todo) ?? anchoredTask ?? followUpTaskId
-          const followUpTodo = followUpTaskId ? todos.find(({ remote: t }) =>
-            (t?.kind === 'blocked_work' && t.source_id === followUpTaskId) ||
-            (t?.kind === 'blocked_change' && t.action?.type === 'review_change' && t.action.object_id === followUpTaskId),
-          )?.remote : undefined
+          const represented = botResultTaskId(m, todo) ?? anchoredTask
+          const taskId = represented && chains.current(represented)
+          const rootTaskId = represented && chains.root(represented)
+          const taskTodo = taskId ? taskTodos.get(taskId) : undefined
+          const failure = m?.from === 'user' ? m.model_failure : undefined
+          const modelFailure = m && failure ? {
+            recipient: `bot:${remote.bot_id}`, turnNo: failure.turn_no, retryable: failure.retryable === true, reason: failure.reason,
+            cause: failure.cause, httpStatus: failure.http_status,
+            onRetry: !readOnly && failure.retryable === true ? () => botSession.retryMessage(remote.id, m.id, failure.turn_no) : undefined,
+            onTeam: () => { if (!teamOpen) onTeam() },
+          } : undefined
           const grouped = !!prior && prior.from === (m?.from ?? live?.from) && prior.legacy === (m?.legacy ?? false) &&
-            isBotTimelineRow(prior, todoByMessage.get(prior.id), taskFollowUp(prior, anchors)) && (!m || (isBotTimelineRow(m, todo, followUp) && !partMarkers.has(m.seq) && !m.handoff?.by))
+            isBotTimelineRow(prior, todoByMessage.get(prior.id), followUpAnchor(prior)) && (!m || (isBotTimelineRow(m, todo, followUp) && !partMarkers.has(m.seq) && !m.handoff?.by))
           return <>
             {m && partMarkers.get(m.seq)?.map((label) => <EventLine key={label}>{label}</EventLine>)}
-            <BotTimelineMessage key={item.message.id} message={item.message} remote={m} sender={bots.bots[m?.from.slice(4) ?? live?.from.slice(4) ?? ''] ?? c.bot}
-              names={bots.bots} teamItem={teamItem} grouped={grouped}
+            {(!followUp || followUpRow) && <BotTimelineMessage key={item.message.id} message={item.message} remote={m} sender={bots.bots[m?.from.slice(4) ?? live?.from.slice(4) ?? ''] ?? c.bot}
+              names={bots.bots} teamItem={teamItem} grouped={grouped} modelFailure={modelFailure}
               answer={m && stored.find((r) => r.from === 'user' && r.reply_to_id === m.id)?.body}
-              readOnly={readOnly || (agentThread && !writableAgent(threadAgent))} todo={todo} stopped={m && bots.stoppedAsks[remoteId]?.has(m.id)}
+              readOnly={readOnly || (agentThread && !writableAgent(threadAgent))} todo={todo} taskTodo={taskTodo} stopped={m && bots.stoppedAsks[remoteId]?.has(m.id)}
               result={taskId ? resultItems.find((item) => item.task_id === taskId) : undefined}
-              task={anchoredTask ? tasks.find((t) => t.id === anchoredTask) : undefined}
-              report={anchoredTask ? latestTaskReport(stored, anchoredTask) : undefined}
-              followUp={followUp} onLocate={onLocate}
-              followUpTask={followUpTaskId ? tasks.find((t) => t.id === followUpTaskId) : undefined}
-              followUpTodo={followUpTodo}
+              cardTaskId={rootTaskId} currentTaskId={taskId}
+              task={anchoredTask ? tasks.find((t) => t.id === taskId) : undefined}
+              report={taskId ? latestTaskReport(stored, taskId) : undefined}
+              followUp={followUpRow} onLocate={onLocate}
               note={m?.note_id ? notes.get(m.note_id) : undefined}
               warnings={warnings} onReply={m ? (text) => sendRemote(text, [], [], undefined, m) : undefined} onPlan={onPlan} onApprove={approve}
               resendRows={m?.receipts.some(r => r.state === 'undelivered' && r.reason === 'stopped') ? resendRows(m) : undefined}
-              onJump={onJump} supervisorMain={supervisorMain} onResult={onResult} onAccess={onAccess} />
+              onRetryRelay={readOnly ? undefined : (relay, turnNo) => botSession.retryMessage(relay.conversation_id, relay.message_id, turnNo)}
+              onJump={onJump} supervisorMain={supervisorMain} onResult={onResult} onAccess={onAccess} />}
             {m && warnings.filter((warning) => warning.anchor_message_id === m.id).map((warning) => <WorkWarning key={warning.id} warning={warning} tasks={tasks} />)}
           </>
         }
@@ -437,7 +452,6 @@ export default function ChatPanel(props: Props) {
             {finished && <BotMessageRow name={c.name} supervisor={supervisor}><article className="bc-card bc-message-card">
               <strong className="bc-inline"><Icon name="report-solid" size={16} />{t.title}</strong>
               {t.changes !== undefined && <ResultFileCount count={t.changes} />}
-              {t.summary && <Fold text={t.summary} />}
               <div className="bc-actions"><span className="bc-grow">{t.state === 'merged' && <span className="bc-pill">已合并</span>}</span><button type="button" className="bc-btn" onClick={() => onResult(t.id)}>详情</button></div>
             </article></BotMessageRow>}
           </div>

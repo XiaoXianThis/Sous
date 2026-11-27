@@ -3,9 +3,12 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../lib/api'
 import { ui } from '../lib/app'
-import { botApi, type BotMessage, type BotTeamItem } from '../lib/bot-api'
-import { latestTaskReport, taskAnchors, taskFollowUp, taskOf } from '../lib/bot-result'
-import { botSession } from '../lib/bot-session'
+import { botApi, type Bot, type BotConversation, type BotMessage, type BotTeamItem, type BotTodo, type ModelFailureCause } from '../lib/bot-api'
+import { botConversation, botTodos } from '../lib/bot-chat'
+import { latestTaskReport, linkedTaskCards, pendingTaskTodos, projectTaskFollowUps, taskAnchors, taskFollowUp, taskOf } from '../lib/bot-result'
+import { botSession, useBotSession } from '../lib/bot-session'
+import type { HubEvent } from '../lib/types'
+import ChatPanel from './ChatPanel'
 import BotMemories from './BotMemories'
 import { BotPermissionFields } from './BotDialogs'
 import BotTeam from './BotTeam'
@@ -36,6 +39,13 @@ const report: BotMessage = { id: 'report', seq: 3, conversation_id: 'c', from: '
 const task: BotTeamItem = { id: 'task', task_id: 'task', helper_id: 'helper', title: '整理导航', state: 'done', updated_at: 1 }
 
 describe('Bot result card', () => {
+  it.each([[0, 2, '1 文件 +0 −2'], [7, undefined, '1 文件']] as const)('shows exact line counts only together', async (lines_added, lines_removed, label) => {
+    await render(<BotTimelineMessage message={toTimelineMessage(report)} remote={report}
+      result={{ ...task, file_count: 1, lines_added, lines_removed }} grouped={false}
+      readOnly onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)
+    expect(el.querySelector('.bc-file-count')?.textContent).toBe(label)
+  })
+
   it.each([12, 0, undefined])('only renders the count line when Core provides file_count (%s)', async (file_count) => {
     const onResult = vi.fn()
     await render(<BotTimelineMessage message={toTimelineMessage(report)} remote={report} result={{ ...task, file_count }} grouped={false}
@@ -51,45 +61,121 @@ describe('Bot result card', () => {
   })
 })
 
-it('groups cards with ordinary Bot messages and keeps handoff markers outside the jump target', async () => {
-  const ask: BotMessage = { ...report, id: 'ask', kind: 'ask', about: [], handoff: { by: 'sup', original_message_id: 'first' } }
+it('groups ordinary Bot cards and locates the folded handoff itself', async () => {
+  const ask: BotMessage = { ...report, id: 'ask', from: 'user', kind: 'ask', about: [], receipts: [{ recipient: 'bot:lead', state: 'replied', authority: 'instruction', reply_message_id: 'actual-reply' }], handoff: { by: 'sup', original_message_id: 'first' } }
   const plan: BotMessage = { ...report, id: 'plan', kind: 'info', presentation: 'todo', about: [{ type: 'plan', id: 'p' }] }
   const delegate: BotMessage = { ...report, id: 'delegate', kind: 'delegate', to: ['agent:codex'], body: '检查导航', about: [], quote: { message_id: 'first', body: '先看首页', attachments: [] } }
   const event: BotMessage = { ...report, id: 'event', kind: 'info', presentation: 'event', about: [] }
   const jump = vi.fn()
+  const locate = vi.fn()
   await render(<>{[ask, report, plan, delegate, event].map((m) => <BotTimelineMessage key={m.id} message={toTimelineMessage(m)} remote={m}
-    grouped={m !== ask} readOnly supervisorMain="main" onJump={jump} onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)}</>)
-  for (const m of [ask, report, plan, delegate]) expect(isBotTimelineRow(m)).toBe(true)
+    grouped={m !== ask && m !== report} readOnly supervisorMain="main" onJump={jump} onLocate={locate} onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)}</>)
+  for (const m of [report, plan, delegate]) expect(isBotTimelineRow(m)).toBe(true)
   expect(isBotTimelineRow(event)).toBe(false)
-  expect(el.querySelectorAll('.bc-bot-message')).toHaveLength(4)
+  expect(el.querySelectorAll('.bc-bot-message')).toHaveLength(3)
   expect(el.querySelectorAll('.bc-bot-message .bc-avatar')).toHaveLength(1)
   const askRow = el.querySelector('[data-locate="ask"]')!
-  expect(askRow.querySelector('.bc-handoff')).toBeNull()
-  const handoff = askRow.previousElementSibling as HTMLButtonElement
-  expect(handoff.classList.contains('bc-handoff')).toBe(true)
+  expect(askRow.querySelector('.bc-user-bubble, .bc-bot-message')).toBeNull()
+  const fold = askRow.querySelector('details')!
+  expect(fold.open).toBe(false)
+  expect(fold.textContent).toContain(ask.body)
+  act(() => askRow.querySelector<HTMLButtonElement>('[data-receipt-state=replied] button')!.click())
+  expect(locate).toHaveBeenCalledExactlyOnceWith('actual-reply')
+  const handoff = askRow.querySelector<HTMLButtonElement>('.bc-handoff')!
   act(() => handoff.click())
   expect(jump).toHaveBeenCalledExactlyOnceWith('main', 'first')
   expect(el.querySelector('.bc-delegate blockquote')?.textContent).toContain('先看首页')
   expect(el.querySelector('[data-locate="delegate"] .bc-delegate')?.textContent).toContain('codex')
 })
 
+it('reprojects historical review events as live approvals and completion without moving the task card', async () => {
+  const lead: Bot = { id: 'lead', kind: 'lead', name: '官网', avatar: { kind: 'initial', value: '官' }, persona: '', profile_version: 1, perm_version: 1 }
+  const remote: BotConversation = { id: 'c', kind: 'main', bot_id: lead.id, title: lead.name, archived: false, read_only: true,
+    updated_at: 1, last_message_seq: 3, unread_count: 0, needs_user_count: 1, running_count: 0 }
+  const conversation = botConversation(remote, { [lead.id]: lead }, [])
+  const onLocate = vi.fn()
+  const delegate: BotMessage = { ...report, id: 'delegate', seq: 1, kind: 'delegate', summary: '任务说明' }
+  const notice: BotMessage = { ...report, id: 'waiting', seq: 2, from: 'system', kind: 'info', presentation: 'todo', body: '等待审查' }
+  const wake: BotMessage = { ...report, id: 'wake', from: 'system', presentation: 'event', body: '普通助手过程', summary: '等待审查' }
+  const todo: BotTodo = { id: 'todo', kind: 'blocked_change', source_id: 'task', bot_id: lead.id, conversation_id: remote.id,
+    message_id: notice.id, title: notice.body, created_at: 1, reason_code: 'needs_review',
+    merge_todo: { task_id: 'task', reason: 'needs_review', revision: 1, path_count: 0, review_status: 'pending' } }
+  let messages = [delegate, notice, wake]
+  let pending = [todo]
+  let state: BotTeamItem['state'] = 'done'
+  let seq = 10
+  vi.spyOn(botApi, 'conversations').mockImplementation(async () => ({ conversations: [remote], last_seq: seq }))
+  vi.spyOn(botApi, 'conversation').mockImplementation(async () => ({ conversation: remote, bot: lead, children: [], last_seq: seq }))
+  vi.spyOn(botApi, 'bots').mockResolvedValue({ bots: [lead], last_seq: seq })
+  vi.spyOn(botApi, 'messages').mockImplementation(async () => ({ messages, parts: [], last_seq: seq }))
+  vi.spyOn(botApi, 'read').mockImplementation(async (_, through) => ({ conversation_id: remote.id, read_seq: through, unread_count: 0, last_seq: seq }))
+  vi.spyOn(botApi, 'todos').mockImplementation(async () => ({ todos: pending, counts: { plan: 0, ask: 0, access: 0, blocked_change: pending.length }, last_seq: seq }))
+  const team = vi.spyOn(botApi, 'team').mockImplementation(async (_, finished) => ({ bot_id: lead.id, max_parallel: 1, running_count: 0,
+    queued_count: 0, items: finished ? [{ ...task, state }] : [], last_seq: seq }))
+  function Panel() {
+    const bots = useBotSession()
+    return <ChatPanel conversation={conversation} tasks={[]} teamOpen={false} onTeam={vi.fn()} onBack={vi.fn()} onProfile={vi.fn()}
+      onTask={vi.fn()} onPlan={vi.fn()} onResult={vi.fn()} onApprove={vi.fn()} onArchive={vi.fn()} onLocate={onLocate}
+      plans={[]} todos={botTodos(bots.todos?.todos ?? [], [conversation])} focusInput={0} backLabel="返回" />
+  }
+  const publish = (type: string, payload: object = {}) => botSession.event({ id: String(++seq), seq, type, actor: 'system', ts: 1,
+    payload: { bot_id: lead.id, conversation_id: remote.id, ...payload } } as HubEvent)
+  const rows = () => [...el.querySelectorAll<HTMLButtonElement>('.bc-event button')]
+  await botSession.start()
+  await render(<Panel />)
+  expect(team).toHaveBeenCalledWith(lead.id, true)
+  expect(rows().map((line) => line.textContent)).toEqual(['等你处理 · 等待审查'])
+  const card = el.querySelector('[data-task-card="task"]')
+  const approved = { ...notice, id: 'approved', seq: 4, body: '审查已通过，等你确认合并' }
+  const approvalReport: BotMessage = { ...wake, id: 'approval-report', seq: 5, report_kind: 'approval', report_state: 'review_required', summary: approved.body }
+  messages = [...messages, approved, approvalReport]
+  pending = [{ ...todo, message_id: approved.id, merge_todo: { task_id: 'task', reason: 'needs_review', revision: 1, path_count: 1, approval: true } }]
+  await act(async () => {
+    publish('bot.message.created', { message_id: approved.id })
+    publish('bot.todo.changed', { todo_id: todo.id, kind: todo.kind, message_id: approved.id, action: 'upsert' })
+  })
+  expect(rows().map((line) => line.textContent)).toEqual(['等你处理 · 审查已通过，等你确认合并'])
+  act(() => rows()[0].click())
+  expect(onLocate).toHaveBeenCalledExactlyOnceWith(delegate.id)
+  const separator: BotMessage = { ...report, id: 'conversation', seq: 6, from: 'user', kind: 'chat', about: [], body: '请合并' }
+  const merged: BotMessage = { ...wake, id: 'merged', seq: 7, report_kind: 'delivery', report_state: 'merged', summary: undefined, body: '不显示在跟进行' }
+  messages = [...messages, separator, merged]
+  pending = []
+  state = 'merged'
+  await act(async () => {
+    publish('bot.todo.changed', { todo_id: todo.id, kind: todo.kind, action: 'remove' })
+    publish('bot.message.created', { message_id: merged.id })
+    publish('bot.team.changed')
+  })
+  const finishedRows = ['等你处理 · 审查已通过，等你确认合并', '完成 · 已合并']
+  expect(rows().map((line) => line.textContent)).toEqual(finishedRows)
+  expect(el.querySelector('[data-task-card="task"]')).toBe(card)
+  act(() => root.unmount())
+  root = createRoot(el)
+  await render(<Panel />)
+  expect(rows().map((line) => line.textContent)).toEqual(finishedRows)
+  expect(el.querySelectorAll('[data-task-card]')).toHaveLength(1)
+  expect(el.textContent).not.toContain('普通助手过程')
+})
+
 describe('one card per task', () => {
   const delegate: BotMessage = { ...report, id: 'd', seq: 1, kind: 'delegate', to: ['helper:codex'], body: '在根目录创建 hello.txt，内容为 hello',
     summary: '创建 hello.txt', about: [{ type: 'task', id: 't1' }] }
   const done: BotMessage = { ...report, id: 'r', seq: 2, from: 'system', to: ['bot:lead'], presentation: 'event',
-    body: '助手任务「创建 hello.txt」：已完成\n\n改动 1 个文件。', summary: '已写入 hello', about: [{ type: 'task', id: 't1' }] }
+    body: '助手任务「创建 hello.txt」：已完成\n\n改动 1 个文件。', result_summary: '已写入 hello', about: [{ type: 'task', id: 't1' }] }
 
-  async function timeline(messages: BotMessage[], onLocate = vi.fn(), state?: BotTeamItem['state'], blocked = false, finished: BotTeamItem['state'] = 'done') {
+  async function timeline(messages: BotMessage[], onLocate = vi.fn(), state: BotTeamItem['state'] = 'done', todo?: BotTodo) {
     const anchors = taskAnchors(messages)
-    await render(<>{messages.map((m) => {
-      const followUp = taskFollowUp(m, anchors)
+    const result = { ...task, id: 't1', task_id: 't1', state, phase: state === 'running' && messages.length === 1 ? 'idle' : undefined, file_count: 1 }
+    const { rows } = projectTaskFollowUps(messages, anchors, linkedTaskCards([result]), [result], pendingTaskTodos(todo ? [todo] : []), new Map(), new Set(), new Map())
+    await render(<>{messages.flatMap((m) => {
+      const followUp = rows.get(m.id)
+      if (!followUp && taskFollowUp(m, anchors)) return []
       const anchored = m.kind === 'delegate' && !followUp ? taskOf(m) : undefined
-      return <BotTimelineMessage key={m.id} message={toTimelineMessage(m)} remote={m} grouped={false} readOnly
-        followUp={followUp} followUpTask={followUp && state ? { state } : undefined} onLocate={onLocate} report={anchored ? latestTaskReport(messages, anchored) : undefined}
-        followUpTodo={followUp && blocked ? { id: 'todo', kind: 'blocked_work', source_id: 't1', bot_id: 'lead', title: m.summary, created_at: 1 } : undefined}
+      return [<BotTimelineMessage key={m.id} message={toTimelineMessage(m)} remote={m} grouped={false} readOnly
+        followUp={followUp} onLocate={onLocate} taskTodo={anchored ? todo : undefined} report={anchored ? latestTaskReport(messages, anchored) : undefined}
         task={anchored ? { id: anchored, helper: 'codex', title: '创建 hello.txt', state: 'running', updated_at: 1, phase: 'idle' } : undefined}
-        result={anchored || followUp ? { ...task, id: 't1', task_id: 't1', state: finished, file_count: 1 } : undefined}
-        onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />
+        result={result} onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />]
     })}</>)
   }
 
@@ -99,43 +185,119 @@ describe('one card per task', () => {
     expect(el.querySelectorAll('.bc-delegate, .bc-message-card')).toHaveLength(1)
     const card = el.querySelector('[data-locate="d"] .bc-delegate')!
     expect(card.textContent).toContain('创建 hello.txt')
-    expect(card.querySelector('.bc-task-done')?.textContent).toContain('已写入 hello')
+    expect(card.querySelector('.bc-work-status')?.textContent).toBe('完成 · 执行结束 · 已写入 hello')
     expect(card.querySelector('.bc-file-count')?.textContent).toBe('1 文件')
     expect(card.querySelector('details.bc-brief')?.hasAttribute('open')).toBe(false)
     const line = el.querySelector<HTMLButtonElement>('[data-locate="r"] .bc-event button')!
-    expect(line.textContent?.trim()).toBe('完成 · 已写入 hello')
+    expect(line.textContent?.trim()).toBe('完成 · 执行结束 · 已写入 hello')
     act(() => line.click())
     expect(onLocate).toHaveBeenCalledExactlyOnceWith('d')
     expect(isBotTimelineRow(done, undefined, 'd')).toBe(false)
   })
 
+  it('keeps legacy summary, body, and transcript out of both forms of task card and the follow-up', async () => {
+    const transcriptOnly = { ...done, result_summary: undefined, summary: '旧摘要', body: '普通助手过程', transcript_tail: '私有过程尾段' }
+    await timeline([delegate, transcriptOnly], vi.fn(), 'running')
+    expect(el.querySelector('.bc-event button')?.textContent).toBe('进行中 · 运行中')
+    expect(el.textContent).not.toMatch(/旧摘要|普通助手过程|私有过程尾段/)
+    await timeline([transcriptOnly])
+    expect(el.querySelectorAll('[data-task-card]')).toHaveLength(1)
+    expect(el.querySelector('.bc-work-status')?.textContent).toBe('完成 · 执行结束')
+    expect(el.textContent).not.toMatch(/旧摘要|普通助手过程|私有过程尾段/)
+    await timeline([{ ...transcriptOnly, result_summary: '明确的成果摘要' }])
+    expect(el.textContent).toContain('明确的成果摘要')
+  })
+
   it('labels a follow-up by the live task state and leaves the reason to an open blocked-work todo', async () => {
-    const blockedReport = { ...done, summary: '隔离环境里找不到验收命令' }
-    await timeline([delegate, blockedReport], vi.fn(), 'blocked', true)
-    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('等你处理')
-    act(() => root.unmount())
-    root = createRoot(el)
+    const blockedReport = { ...done, result_summary: '隔离环境里找不到验收命令' }
+    await timeline([delegate, blockedReport], vi.fn(), 'done', { id: 'todo', kind: 'blocked_work', source_id: 't1', bot_id: 'lead', title: blockedReport.result_summary, created_at: 1 })
+    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('等你处理 · 受阻')
     await timeline([delegate, blockedReport], vi.fn(), 'failed')
     expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('失败 · 隔离环境里找不到验收命令')
-    act(() => root.unmount())
-    root = createRoot(el)
     await timeline([delegate, blockedReport], vi.fn(), 'running')
-    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('进行中 · 隔离环境里找不到验收命令')
+    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('进行中 · 运行中 · 隔离环境里找不到验收命令')
   })
 
   it.each([
-    ['merged', '已合并到项目'], ['cancelled', '助手已叫停。'], ['discarded', '已丢弃'],
-  ] as const)('uses finished-team state for a %s follow-up even with a stale todo', async (state, summary) => {
-    await timeline([delegate, { ...done, summary }], vi.fn(), undefined, true, state)
+    ['merged', '已合并', '已合并到项目'], ['cancelled', '已叫停', '助手已叫停。'], ['discarded', '已丢弃', '候选分支已保留'],
+  ] as const)('uses finished-team state for a %s follow-up after the todo closes', async (state, detail, summary) => {
+    await timeline([delegate, { ...done, result_summary: summary }], vi.fn(), state)
     const line = el.querySelector('[data-locate="r"] .bc-event button')
-    expect(line?.textContent?.trim()).toBe(`完成 · ${summary}`)
+    expect(line?.textContent?.trim()).toBe(`完成 · ${detail} · ${summary}`)
     expect(line?.querySelector('svg')).not.toBeNull()
   })
 
+  it.each([
+    ['pending', '等待审查'],
+    ['changed', '候选已更新，需要重新审查'],
+    ['approved', '审查已通过，等你确认合并'],
+    ['legacy', '等待审查或确认'],
+  ] as const)('shows the %s substate on the original card without trusting the todo title', async (substate, status) => {
+    const title = '无关的待办标题'
+    const notice: BotMessage = { ...done, id: 'merge', seq: 3, kind: 'info', presentation: 'todo', body: title }
+    const todo: BotTodo = { id: 'todo', kind: 'blocked_change', source_id: 't1', bot_id: 'lead', reason_code: 'needs_review',
+      title, message_id: notice.id, created_at: 1, action: { type: 'review_change', object_id: 't1' },
+      merge_todo: substate === 'legacy' ? undefined : { task_id: 't1', revision: 1, path_count: 0, reason: 'needs_review',
+        approval: substate === 'approved', review_status: substate === 'approved' ? undefined : substate } }
+    const messages = [delegate, done, notice]
+    const locate = vi.fn()
+    const draw = (state: BotTeamItem['state']) => timeline(messages, locate, state, state === 'merged' ? undefined : todo)
+    await draw('done')
+    expect(el.querySelector('[data-locate="r"]')).toBeNull()
+    const line = el.querySelector<HTMLButtonElement>('[data-locate="merge"] .bc-event button')!
+    expect(line.textContent).toBe(`等你处理 · ${status}`)
+    act(() => line.click())
+    expect(locate).toHaveBeenCalledExactlyOnceWith(delegate.id)
+    const card = el.querySelector('.bc-delegate')
+    expect(card?.textContent).toContain(status)
+    expect(el.querySelectorAll('.bc-delegate, .bc-message-card')).toHaveLength(1)
+    await draw('merged')
+    expect(el.querySelector('.bc-delegate')).toBe(card)
+    expect(card?.textContent).toContain('已合并')
+    expect(card?.textContent).not.toContain(status)
+    expect(el.querySelectorAll('.bc-delegate, .bc-message-card')).toHaveLength(1)
+  })
+
+  it('reuses the original card for a linked conflict task and directs details to the new task', async () => {
+    const repair: BotMessage = { ...delegate, id: 'repair-delegate', seq: 3, about: [{ type: 'task', id: 'repair' }] }
+    const original = { ...task, task_id: 't1', state: 'done' } as const
+    const onResult = vi.fn()
+    const draw = (state: BotTeamItem['state'], todo?: BotTodo, messages = [delegate, done, repair]) => {
+      const result: BotTeamItem = { ...task, task_id: 'repair', follows: 't1', state, phase: state === 'queued' ? 'waiting_machine' : undefined, updated_at: 2 }
+      const chain = linkedTaskCards([original, result])
+      const anchors = taskAnchors(messages, chain.root)
+      const { rows } = projectTaskFollowUps(messages, anchors, chain, [original, result], pendingTaskTodos(todo ? [todo] : []), new Map(), new Set(), new Map())
+      return render(<>{messages.flatMap((m) => {
+        const id = taskOf(m)!
+        const followUp = rows.get(m.id)
+        if (!followUp && taskFollowUp(m, anchors, chain.root)) return []
+        return [<BotTimelineMessage key={m.id} message={toTimelineMessage(m)} remote={m} grouped={false} readOnly
+          cardTaskId={chain.root(id)} currentTaskId={chain.current(id)} followUp={followUp}
+          result={result} taskTodo={todo} onPlan={vi.fn()} onApprove={vi.fn()} onResult={onResult} />]
+      })}</>)
+    }
+    await draw('queued')
+    const card = el.querySelector('[data-task-card="t1"]')!
+    expect(card.getAttribute('data-locate')).toBe(delegate.id)
+    expect(card.textContent).toContain('进行中 · 解决冲突')
+    await draw('done', { id: 'review', source_id: 'repair', bot_id: 'lead', kind: 'blocked_change', reason_code: 'needs_review', created_at: 1,
+      merge_todo: { task_id: 'repair', reason: 'needs_review', revision: 1, path_count: 0, review_status: 'pending' } })
+    expect(card.textContent).toContain('等你处理 · 等待审查')
+    await draw('merged')
+    expect(card.textContent).toContain('完成 · 已合并')
+    expect(el.querySelector('[data-task-card]')).toBe(card)
+    expect(el.querySelectorAll('[data-task-card]')).toHaveLength(1)
+    act(() => card.querySelector<HTMLButtonElement>('.bc-actions button')!.click())
+    expect(onResult).toHaveBeenCalledExactlyOnceWith('repair')
+    await draw('merged', undefined, [repair])
+    expect(el.querySelector('[data-task-card="t1"]')?.getAttribute('data-locate')).toBe(repair.id)
+    expect(el.querySelectorAll('[data-task-card]')).toHaveLength(1)
+  })
+
   it('shows the live status on the anchored card while the task runs', async () => {
-    await timeline([delegate])
+    await timeline([delegate], vi.fn(), 'running')
     expect(el.querySelectorAll('.bc-delegate')).toHaveLength(1)
-    expect(el.querySelector('.bc-delegate .bc-work-status')?.textContent).toBe('空闲')
+    expect(el.querySelector('.bc-delegate .bc-work-status')?.textContent).toBe('进行中 · 空闲')
     expect(el.querySelector('.bc-task-done')).toBeNull()
   })
 
@@ -185,22 +347,6 @@ it('adds no note fold when the note is just the summary', async () => {
   await render(<BotTimelineMessage message={toTimelineMessage(moved)} remote={moved} grouped={false} readOnly supervisorMain="main" onJump={vi.fn()}
     note="创建 hello.txt" onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)
   expect(el.querySelector('details.bc-tool-fold')).toBeNull()
-})
-
-it('folds a long result body without truncating it and expands on demand', async () => {
-  const body = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行`).join('\n\n')
-  const long: BotMessage = { ...report, body }
-  await render(<BotTimelineMessage message={toTimelineMessage(long)} remote={long} result={task} grouped={false} readOnly
-    onResult={vi.fn()} onPlan={vi.fn()} onApprove={vi.fn()} />)
-  const fold = el.querySelector('.bc-fold')!
-  expect(el.querySelector('.line-clamp-2')).toBeNull()
-  expect(fold.hasAttribute('data-open')).toBe(false)
-  expect(fold.textContent).toContain('第 20 行')
-  const toggle = fold.querySelector<HTMLButtonElement>('.bc-fold-toggle')!
-  expect(toggle.textContent).toBe('展开')
-  act(() => toggle.click())
-  expect(fold.hasAttribute('data-open')).toBe(true)
-  expect(toggle.textContent).toBe('收起')
 })
 
 it('uses the child todo deadline and removes the reply input at expiry without claiming a disposition', async () => {
@@ -254,9 +400,23 @@ it('renders exact queue positions and idle time only from supplied fields', asyn
     <TaskPhase task={{ state: 'running', phase: 'adapter_resync' }} />
   </>)
   expect([...el.querySelectorAll('.bc-work-status')].map((row) => row.textContent)).toEqual([
-    '等机器 · 排 2', '等机器', '排队合并 · 第 2', '排队合并', '空闲 · 5 分', '空闲', '需要处理',
+    '进行中 · 等机器 · 排 2', '进行中 · 等机器', '进行中 · 排队合并 · 第 2', '进行中 · 排队合并', '进行中 · 空闲 · 5 分', '进行中 · 空闲', '等你处理 · 需要处理',
   ])
   expect(el.querySelector('.bc-work-status:last-child')?.getAttribute('data-tip')).toBe('adapter_resync')
+})
+
+it('sorts remote team tasks by the shared category, including a todo after execution', async () => {
+  await render(<BotTeam name="负责人" supervisor={false} remote limit={2} data={null}
+    tasks={[
+      { id: 'working', title: '运行', helper: 'codex', state: 'running', phase: 'verifying', updated_at: 1 },
+      { id: 'failed', title: '失败任务', helper: 'codex', state: 'failed', agentId: 'a2', updated_at: 1 },
+      { id: 'approval', title: '审批任务', helper: 'codex', state: 'done', phase: 'merge_queued', updated_at: 1 },
+    ]} todos={[{ id: 'todo', kind: 'blocked_change', bot_id: 'lead', source_id: 'approval', created_at: 1 }]}
+    onClose={vi.fn()} onTask={vi.fn()} onScene={vi.fn()} onProfile={vi.fn()} />)
+  expect([...el.querySelectorAll('.bc-slot [data-task-category]')].map((row) => row.textContent)).toEqual([
+    '等你处理 · 等待审查或确认', '失败', '进行中 · 检查中',
+  ])
+  expect(el.querySelector('.bc-slot[data-waiting]')?.textContent).toContain('审批任务')
 })
 
 it('leaves an unavailable pool track unfilled despite existing leases', async () => {
@@ -335,6 +495,174 @@ it('renders a terminal undelivered receipt with the stop explanation and no send
   expect(receipt.textContent).toContain('已叫停 · 未送达')
   expect(receipt.querySelector('[data-tip]')?.getAttribute('data-tip')).toBe('叫停时未确认送达')
   expect(el.textContent).not.toContain('发送中')
+})
+
+describe('model failure receipt', () => {
+  const message: BotMessage = { ...report, from: 'user', kind: 'chat', about: [], to: ['bot:lead'],
+    receipts: [{ recipient: 'bot:lead', authority: 'instruction', state: 'delivered' }] }
+  const failure = { recipient: 'bot:lead', turnNo: 2, retryable: true }
+  const draw = (modelFailure: typeof failure & { reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; onRetry?: () => Promise<void>; onTeam?: () => void }, remote = message) =>
+    render(<BotTimelineMessage message={toTimelineMessage(remote)} remote={remote} grouped={false} readOnly={false}
+      modelFailure={modelFailure} onPlan={vi.fn()} onApprove={vi.fn()} onResult={vi.fn()} />)
+
+  it('retries once in place, then returns the original receipt to delivery and reply labels', async () => {
+    let accept!: () => void
+    const onRetry = vi.fn(() => new Promise<void>((resolve) => { accept = resolve }))
+    await draw({ ...failure, onRetry })
+    expect(el.querySelectorAll('.bc-user-bubble')).toHaveLength(1)
+    expect(el.querySelectorAll('.bc-receipt')).toHaveLength(1)
+    expect(el.querySelector('.bc-bot-message, .bc-event')).toBeNull()
+    expect(el.textContent).toContain('未回复 · 模型调用失败')
+    expect(el.textContent).toContain('重试会继续处理原消息，不用再发一遍')
+    expect(el.textContent).not.toContain('可能已部分执行')
+    expect(onRetry).not.toHaveBeenCalled()
+    const button = el.querySelector('button')!
+    expect(button.textContent).toBe('重试')
+    act(() => { button.click(); button.click() })
+    expect(button.disabled).toBe(true)
+    expect(button.textContent).toBe('正在重试…')
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    await act(async () => accept())
+    expect(el.querySelector('button')).toBeNull()
+    expect(el.textContent).toContain('已送达')
+    await draw({ ...failure, onRetry }, { ...message, receipts: [{ ...message.receipts[0], state: 'replied' }] })
+    expect(el.textContent).toContain('已回复')
+    expect(el.textContent).not.toContain('模型调用失败')
+  })
+
+  it('distinguishes the per-turn limit from a model service failure', async () => {
+    await draw({ ...failure, reason: 'model_limit', onRetry: vi.fn() })
+    expect(el.textContent).toContain('未回复 · 本轮模型调用达到上限')
+    expect(el.textContent).not.toContain('模型调用失败')
+  })
+
+  it.each([
+    ['upstream_error', 502, '模型调用失败 · 上游返回 502'],
+    ['timeout', 504, '模型调用失败 · 请求超时（504）'],
+    ['timeout', undefined, '模型调用失败 · 请求超时'],
+    ['rate_limited', 429, '模型调用失败 · 请求过于频繁'],
+    ['quota_exhausted', 429, '模型调用失败 · 额度已用完'],
+    ['auth_failed', 401, '模型调用失败 · 鉴权失败（401）'],
+    ['model_unavailable', 404, '模型调用失败 · 模型不可用'],
+    ['context_too_long', 400, '模型调用失败 · 内容超出模型上限'],
+    ['bad_request', 400, '模型调用失败 · 请求被拒绝（400）'],
+    ['network', undefined, '模型调用失败 · 网络连接失败'],
+    ['stream_error', undefined, '模型调用失败 · 返回中断'],
+  ] as const)('names the %s cause (%s) with details behind a disclosure', async (cause, httpStatus, text) => {
+    await draw({ ...failure, cause, httpStatus, onRetry: vi.fn() })
+    expect(el.querySelector('.bc-model-failure > span')!.textContent).toBe(`未回复 · ${text}`)
+    const toggle = el.querySelector<HTMLButtonElement>('.bc-model-failure-toggle')!
+    expect(toggle.textContent).toBe('详情')
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(el.querySelector('.bc-model-failure-detail')).toBeNull()
+    act(() => toggle.click())
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    const detail = el.querySelector('.bc-model-failure-detail')!
+    expect(detail.id).toBe(toggle.getAttribute('aria-controls'))
+    expect(detail.textContent).toContain('重试会继续处理原消息，不用再发一遍')
+    act(() => toggle.click())
+    expect(el.querySelector('.bc-model-failure-detail')).toBeNull()
+    expect(el.querySelector('.bc-model-failure')!.getAttribute('data-cause')).toBe(cause)
+    expect(el.querySelector('.bc-model-failure button:not(.bc-model-failure-toggle)')!.textContent).toBe('重试')
+  })
+
+  it('falls back to the generic label for a failure recorded before causes', async () => {
+    await draw({ ...failure, onRetry: vi.fn() })
+    expect(el.querySelector('.bc-model-failure > span')!.textContent).toBe('未回复 · 模型调用失败')
+    expect(el.querySelector('.bc-model-failure-toggle')).toBeNull()
+    expect(el.querySelector('.bc-model-failure')!.hasAttribute('data-cause')).toBe(false)
+  })
+
+  it('ignores a cause code it does not know', async () => {
+    await draw({ ...failure, cause: 'https://evil.example' as never, onRetry: vi.fn() })
+    expect(el.querySelector('.bc-model-failure > span')!.textContent).toBe('未回复 · 模型调用失败')
+    expect(el.textContent).not.toContain('evil')
+  })
+
+  it('keeps the reason label when Core also sent a cause', async () => {
+    await draw({ ...failure, reason: 'model_limit', cause: 'upstream_error', httpStatus: 502 })
+    expect(el.textContent).toContain('未回复 · 本轮模型调用达到上限')
+    expect(el.textContent).not.toContain('502')
+  })
+
+  it('shows the cause for an unsafe replay and offers only the team', async () => {
+    await draw({ ...failure, retryable: false, cause: 'quota_exhausted', httpStatus: 429, onTeam: vi.fn(), onRetry: vi.fn() })
+    expect(el.querySelector('.bc-model-failure > span')!.textContent).toBe('未回复 · 模型调用失败 · 额度已用完 · 可能已部分执行')
+    expect(el.querySelector('.bc-model-failure button:not(.bc-model-failure-toggle)')!.textContent).toBe('查看团队')
+  })
+
+  it('lets a retry be tried again after the request itself fails', async () => {
+    const onRetry = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined)
+    await draw({ ...failure, cause: 'network', onRetry })
+    const button = () => el.querySelector<HTMLButtonElement>('.bc-model-failure button:not(.bc-model-failure-toggle)')!
+    await act(async () => button().click())
+    expect(el.querySelector('[role=status]')!.textContent).toBe('重试未完成，请稍后再试')
+    expect(button().disabled).toBe(false)
+    expect(button().textContent).toBe('重试')
+    await act(async () => { button().click(); button().click() })
+    expect(onRetry).toHaveBeenCalledTimes(2)
+    expect(el.querySelector('.bc-model-failure')).toBeNull()
+  })
+
+  it('shows only the team action for unsafe replay', async () => {
+    const onTeam = vi.fn(), onRetry = vi.fn()
+    await draw({ ...failure, retryable: false, onTeam, onRetry })
+    expect(el.querySelectorAll('.bc-receipt')).toHaveLength(1)
+    expect(el.querySelector('.bc-bot-message, .bc-event')).toBeNull()
+    expect(el.textContent).toContain('未回复 · 模型调用失败 · 可能已部分执行')
+    const button = el.querySelector('button')!
+    expect(button.textContent).toBe('查看团队')
+    act(() => button.click())
+    expect(onTeam).toHaveBeenCalledTimes(1)
+    expect(onRetry).not.toHaveBeenCalled()
+  })
+
+  it.each(['lead', 'sup'])('binds the %s receipt to the original message and opens the team for an unsafe failure', async (id) => {
+    const bot: Bot = { id, kind: id === 'sup' ? 'supervisor' : 'lead', name: 'Sous', avatar: { kind: 'initial', value: 'S' },
+      persona: '', profile_version: 1, perm_version: 1 }
+    const remote: BotConversation = { id: 'c', kind: 'main', bot_id: id, title: bot.name, archived: false, read_only: false,
+      updated_at: 1, last_message_seq: 3, unread_count: 0, needs_user_count: 0, running_count: 0 }
+    const conversation = botConversation(remote, { [id]: bot }, [])
+    const onTeam = vi.fn()
+    const request = vi.spyOn(botApi, 'retryMessage').mockResolvedValue({ turn_no: 2 })
+    const send = vi.spyOn(botApi, 'send')
+    vi.spyOn(botApi, 'conversation').mockResolvedValue({ conversation: remote, bot, children: [], last_seq: 3 })
+    let retryable = false
+    vi.spyOn(botApi, 'messages').mockImplementation(async () => ({ last_seq: 3, parts: [], messages: [{ ...message,
+      receipts: [{ ...message.receipts[0], recipient: `bot:${id}` }], model_failure: { turn_no: 2, retryable, reason: 'tool_arguments' } }] }))
+    await render(<ChatPanel conversation={conversation} tasks={[]} teamOpen={false} onTeam={onTeam} onBack={vi.fn()} onProfile={vi.fn()}
+      onTask={vi.fn()} onPlan={vi.fn()} onResult={vi.fn()} onApprove={vi.fn()} onArchive={vi.fn()} onLocate={vi.fn()}
+      plans={[]} todos={[]} focusInput={0} backLabel="返回" />)
+    const button = () => el.querySelector<HTMLButtonElement>('.bc-model-failure button:not(.bc-model-failure-toggle)')!
+    const label = () => el.querySelector('.bc-model-failure span')?.textContent
+    expect(label()).toBe('未回复 · 工具参数无效 · 可能已部分执行')
+    expect(button().textContent).toBe('查看团队')
+    act(() => button().click())
+    expect(onTeam).toHaveBeenCalledTimes(1)
+    expect(request).not.toHaveBeenCalled()
+    retryable = true
+    await act(async () => botSession.latest(remote.id, true))
+    expect(label()).toBe('未回复 · 工具参数无效')
+    expect(button().textContent).toBe('重试')
+    expect(el.querySelectorAll('.bc-receipt')).toHaveLength(1)
+    expect(el.querySelector('.bc-bot-message, .bc-event')).toBeNull()
+    await act(async () => button().click())
+    expect(request).toHaveBeenCalledExactlyOnceWith(remote.id, message.id, 2)
+    expect(send).not.toHaveBeenCalled()
+    expect(el.querySelectorAll('.bc-user-bubble')).toHaveLength(1)
+    expect(el.querySelector('.bc-model-failure')).toBeNull()
+    expect(el.querySelector('[data-receipt-state="delivered"]')).not.toBeNull()
+  })
+
+  it('keeps errors local without showing backend details', async () => {
+    const onRetry = vi.fn().mockRejectedValue(new Error('private upstream diagnostic'))
+    await draw({ ...failure, onRetry })
+    const button = el.querySelector('button')!
+    await act(async () => button.click())
+    expect(el.querySelector('[role=status]')?.textContent).toBe('重试未完成，请稍后再试')
+    expect(el.textContent).not.toContain('private upstream diagnostic')
+    expect(button.disabled).toBe(false)
+  })
 })
 
 it('folds child runtime logs without Markdown or a summary projection', async () => {
