@@ -42,6 +42,49 @@ type storeMergeHost struct {
 // FinishAgentWork. On recovery or error, observe the ref; do not replay this
 // effect. The caller records publication evidence separately.
 func (b *BotBridge) PublishAgentGitCandidate(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions) error {
+	if e.Revision != 1 {
+		return botchat.ErrDenied // Revisions require a committed rework admission.
+	}
+	return b.publishAgentGitCandidate(ctx, e, opts, nil)
+}
+
+// ReworkGitPublishAdmission must verify the live rework ledger inside the
+// effect writer and return the exact original candidate/target pin. It is
+// called only for a fresh branch intent, never by startup recovery.
+//
+// The caller must also validate both revisions' immutable artifact/drain
+// receipts before entering the writer; startup uses ObserveGitBranchIntent.
+type ReworkGitPublishAdmission func(*store.Writer, store.MergeCandidate) (ReworkGitSource, error)
+
+// ReworkGitSource is the host-resolved predecessor pin from the rework ledger.
+// IntentSeq is the predecessor's immutable branch-intent sequence.
+type ReworkGitSource struct {
+	Revision, IntentSeq, Epoch, CheckpointSeq int64
+	OID, ManifestDigest, TargetOID            string
+}
+
+func readAppliedReworkSource(w *store.Writer, taskID string, pin ReworkGitSource) (store.MergeCandidate, error) {
+	c, err := w.MergeBranchIntent(taskID, pin.Revision)
+	if err != nil || c.Version != pin.IntentSeq || c.RuntimeEpoch != pin.Epoch || c.SourceCheckpointSeq != pin.CheckpointSeq ||
+		c.CandidateOID != pin.OID || c.ManifestDigest != pin.ManifestDigest {
+		return c, botchat.ErrDenied
+	}
+	p, err := w.MergePublishEvidence(taskID, pin.Revision, c.Version)
+	if err != nil || p.Kind != "branch" || p.Outcome != "applied" || p.ObservedResultOID != c.CandidateOID ||
+		p.ObservedResultTreeOID != c.SourceTreeOID || p.RuntimeEpoch != c.RuntimeEpoch || p.ManifestDigest != c.ManifestDigest || p.ExpectedTargetOID != c.ExpectedTargetOID {
+		return c, botchat.ErrDenied
+	}
+	return c, nil
+}
+
+func (b *BotBridge) PublishAgentGitRework(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, admit ReworkGitPublishAdmission) error {
+	if e.Revision <= 1 || admit == nil {
+		return botchat.ErrDenied
+	}
+	return b.publishAgentGitCandidate(ctx, e, opts, admit)
+}
+
+func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, admit ReworkGitPublishAdmission) error {
 	if !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || e.State != "branch_intended" ||
 		e.Revision <= 0 || e.Version <= 0 || e.SourceCheckpointSeq <= 0 || e.TargetRef == "" {
 		return botchat.ErrDenied
@@ -83,14 +126,6 @@ func (b *BotBridge) PublishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 		if err := CheckAgentEffect(ctx, w, AgentWriteback, a.Agent, ""); err != nil {
 			return err
 		}
-		var previous string
-		if c.Revision > 1 {
-			prior, err := w.MergeCandidate(c.TaskID, c.Revision-1)
-			if err != nil || prior.BranchRef != c.BranchRef || prior.ProjectID != c.ProjectID {
-				return botchat.ErrDenied
-			}
-			previous = prior.CandidateOID
-		}
 		limited, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		effect, cancel := context.WithDeadline(limited, a.ExpiresAt)
@@ -101,9 +136,105 @@ func (b *BotBridge) PublishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 		if err := verifyGitDeliveryTree(effect, a.Directory, c.CandidateOID, c.SourceTreeOID); err != nil {
 			return err
 		}
-		return PublishGitCandidate(effect, a.Directory, e, previous)
+		if c.Revision == 1 {
+			return PublishGitCandidate(effect, a.Directory, e, "")
+		}
+		if admit == nil {
+			return botchat.ErrDenied
+		}
+		pin, err := admit(w, c)
+		if err != nil {
+			return err
+		}
+		if pin.Revision != c.Revision-1 || pin.TargetOID != c.SourceBaseOID {
+			return botchat.ErrDenied
+		}
+		source, err := readAppliedReworkSource(w, c.TaskID, pin)
+		if err != nil {
+			return err
+		}
+		return publishReworkGitCandidate(effect, a.Directory, source, c, pin.TargetOID)
 	})
 	return err
+}
+
+// ReworkGitPrepareAdmission revalidates the exact preparing ledger row and
+// resolves live execution authority in the effect writer. No preparation is
+// allowed merely because a source candidate was published.
+type ReworkGitPrepareAdmission func(context.Context, *store.Writer, store.MergeCandidate, localrun.AgentReworkCopyPin) (AgentJobAuthority, error)
+
+type StageReworkGitCopy func(context.Context, localrun.AgentCopySpec, localrun.AgentReworkCopyPin) (localrun.AgentReworkCopyReceipt, error)
+
+// PrepareAgentGitRework preserves and stages the source while holding the
+// physical lock. Its caller must first verify the source's historical
+// artifact and drain receipts. This does not activate or mount the generation.
+func (b *BotBridge) PrepareAgentGitRework(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, sourcePin ReworkGitSource, pin localrun.AgentReworkCopyPin, admit ReworkGitPrepareAdmission, stage StageReworkGitCopy) (out localrun.AgentReworkCopyReceipt, err error) {
+	if !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || admit == nil || stage == nil ||
+		pin.IntentSeq <= sourcePin.IntentSeq || pin.RuntimeEpoch != sourcePin.Epoch+1 || pin.LeaseID == "" ||
+		pin.TargetOID != sourcePin.TargetOID || pin.SourceCandidateOID != sourcePin.OID || pin.InputOID != "" || pin.InputTreeOID != "" {
+		return out, botchat.ErrDenied
+	}
+	h := storeMergeHost{bridge: b, opts: opts}
+	unlock, err := h.LockDelivery(ctx, e)
+	if err != nil {
+		return out, err
+	}
+	defer unlock()
+	_, err = b.s.log.Write(ctx, func(w *store.Writer) error {
+		c, err := readAppliedReworkSource(w, e.TaskID, sourcePin)
+		if err != nil || c.CopyID != e.CopyID || c.ProjectID != e.ProjectID || c.TargetRef != e.TargetRef {
+			return botchat.ErrDenied
+		}
+		l, err := w.CopyLease(c.CopyID)
+		if err != nil || l.TaskID != c.TaskID || l.ProjectID != c.ProjectID || l.Mode != store.CopyIsolatedRW ||
+			l.State != "retained" || l.RuntimeEpoch != c.RuntimeEpoch || l.CandidateRev != c.Revision || l.CheckpointSeq != c.SourceCheckpointSeq ||
+			l.PhysicalKey != e.PhysicalKey || l.DirectoryEpoch != e.DirectoryEpoch || l.TargetRef != c.TargetRef || l.SourceBaseOID != c.SourceBaseOID ||
+			pin.OldBaseline != (localrun.AgentCopyBaseline{PhysicalKey: l.PhysicalKey, TargetRef: l.TargetRef, BaseOID: l.SourceBaseOID, ManifestDigest: l.BaseManifestDigest}) {
+			return botchat.ErrDenied
+		}
+		lease, err := w.ResourceLease(pin.LeaseID)
+		if err != nil || lease.Kind != store.WorkExecution || lease.State != "active" || lease.RuntimeEpoch != pin.RuntimeEpoch ||
+			lease.TaskID != c.TaskID || lease.ProjectID != c.ProjectID || lease.AgentID != l.AgentID || lease.AcquiredSeq <= pin.IntentSeq {
+			return botchat.ErrDenied
+		}
+		a, err := admit(ctx, w, c, pin)
+		if err != nil {
+			return err
+		}
+		if a.Epoch != l.DirectoryEpoch || a.Agent.ID != l.AgentID || a.Agent.CopyID != l.ID || a.Agent.TaskID != c.TaskID || a.Agent.BotID != lease.BotID {
+			return botchat.ErrDenied
+		}
+		effect, cancel := context.WithDeadline(ctx, a.ExpiresAt)
+		defer cancel()
+		if err := b.s.checkBranchRepository(effect, a, l.PhysicalKey); err != nil {
+			return err
+		}
+		if err := preserveReworkGitCandidate(effect, a.Directory, c, pin.TargetOID); err != nil {
+			return err
+		}
+		input, err := prepareGitDeliveryInput(effect, a.Directory, DeliveryEntry{MergeCandidate: c}, true, false)
+		if err != nil {
+			return err
+		}
+		if input.TargetOID != pin.TargetOID {
+			return ErrDeliveryMoved
+		}
+		pin.InputOID, pin.InputTreeOID = input.ResultOID, input.ResultTreeOID
+		spec := localrun.AgentCopySpec{Home: opts.RuntimeHome, Project: c.ProjectID, Agent: l.AgentID, Source: a.Directory, SourceIdentity: a.Identity,
+			PhysicalKey: l.PhysicalKey, TargetRef: c.TargetRef, BaseOID: c.SourceBaseOID, Mode: localrun.AgentCopyGitWrite}
+		out, err = stage(effect, spec, pin)
+		if err == nil && out.Pin != pin {
+			return botchat.ErrDenied
+		}
+		if err != nil {
+			return err
+		}
+		return checkReworkGitSource(effect, a.Directory, c, pin.TargetOID)
+	})
+	if err != nil {
+		return localrun.AgentReworkCopyReceipt{}, err
+	}
+	return out, nil
 }
 
 func (s *Service) checkBranchRepository(ctx context.Context, a AgentJobAuthority, physicalKey string) error {
