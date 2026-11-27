@@ -22,40 +22,74 @@ import (
 // attempts exactly one turn on an isolated ledger, with one harmless reply
 // tool and no dispatch loop, real workspace bindings, or allowlist changes.
 func QualifyCodexTurn(ctx context.Context, log *eventlog.Log, p provider.Provider, model string, role botchat.Role, guest botdriver.Guest, allowModel func() bool) error {
+	f, err := seedCodexQualification(ctx, log, role)
+	if err != nil {
+		return err
+	}
+	s := f.supervisor(p, model, qualificationCodex{guest, allowModel})
+	s.ctx = ctx
+	if ran, _, err := s.nextBotTurn(ctx, f.botID); err != nil || !ran {
+		return errors.New("qualification turn did not run to completion")
+	}
+	turn, err := log.Store.LatestBotTurn(ctx, f.botID)
+	if err != nil {
+		return errors.New("qualification turn missing from ledger")
+	}
+	if turn.State != "done" {
+		return fmt.Errorf("qualification turn did not finish: %s", turn.Reason)
+	}
+	messages, err := log.Store.ConversationMessagesAfter(ctx, f.convID, 0, 0)
+	if err != nil || len(messages) != 2 || messages[0].ID != f.messageID || messages[1].ReplyToID != f.messageID {
+		return errors.New("expected exactly one linked MCP reply and no published tail")
+	}
+	return nil
+}
+
+type codexQualificationFixture struct {
+	router                   *botchat.Router
+	botID, convID, messageID string
+}
+
+func seedCodexQualification(ctx context.Context, log *eventlog.Log, role botchat.Role) (codexQualificationFixture, error) {
+	var f codexQualificationFixture
 	projectID := ""
 	switch role {
 	case botchat.RoleSupervisor:
 	case botchat.RoleLead:
 		projectID = "qualification"
 		if _, err := log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: projectID, Name: "Qualification fixture"})); err != nil {
-			return errors.New("could not seed qualification project")
+			return f, errors.New("could not seed qualification project")
 		}
 	default:
-		return errors.New("unsupported qualification role")
+		return f, errors.New("unsupported qualification role")
 	}
 	if err := log.EnableBotChat(ctx); err != nil {
-		return errors.New("could not enable fixture bot chat")
+		return f, errors.New("could not enable fixture bot chat")
 	}
 	bot, err := log.Store.BotForProject(ctx, projectID)
 	if err != nil {
-		return errors.New("qualification bot not found")
+		return f, errors.New("qualification bot not found")
 	}
 	conv, err := log.Store.BotMainConversation(ctx, bot.ID)
 	if err != nil {
-		return errors.New("qualification conversation not found")
+		return f, errors.New("qualification conversation not found")
 	}
 	// This synthetic store is never shared with the app. Select the real
 	// registry key so ProxyModel applies the production namespace restriction.
 	if _, err := log.Store.DB().ExecContext(ctx, `UPDATE bots SET driver=? WHERE id=?`, botdriver.DriverCodex, bot.ID); err != nil {
-		return errors.New("could not set fixture driver")
+		return f, errors.New("could not set fixture driver")
 	}
 	router := &botchat.Router{Log: log, Now: time.Now}
 	msg, err := router.PostUser(ctx, conv.ID, botchat.UserMessage{ClientMessageID: "qualification-once", Body: "Use the Sous MCP reply tool exactly once. Set ref to the exact current inbox item ID and body to 'qualification ok'. Do not call other tools. Then finish."})
 	if err != nil {
-		return errors.New("could not post fixture inbox item")
+		return f, errors.New("could not post fixture inbox item")
 	}
-	s := New(Options{Log: log, Provider: p, Model: model, Bot: &BotOptions{
-		BindingVersion: "codex-qualification", Gather: -1, Tools: qualificationReply{router, msg.MessageID},
+	return codexQualificationFixture{router, bot.ID, conv.ID, msg.MessageID}, nil
+}
+
+func (f codexQualificationFixture) supervisor(p provider.Provider, model string, driver TurnDriver) *Supervisor {
+	return New(Options{Log: f.router.Log, Provider: p, Model: model, Bot: &BotOptions{
+		BindingVersion: "codex-qualification", Gather: -1, Tools: qualificationReply{f.router, f.messageID},
 		Permissions: func(_ context.Context, b store.Bot) (botchat.BotPerms, error) {
 			p := botchat.BotPerms{BotID: b.ID, ProjectID: b.ProjectID, Active: b.ArchivedAt == 0, Version: b.PermVersion, Tools: []string{"reply"}}
 			if b.ProjectID != "" {
@@ -63,24 +97,8 @@ func QualifyCodexTurn(ctx context.Context, log *eventlog.Log, p provider.Provide
 			}
 			return p, nil
 		},
-		Drivers: map[string]TurnDriver{botdriver.DriverCodex: qualificationCodex{guest, allowModel}},
+		Drivers: map[string]TurnDriver{botdriver.DriverCodex: driver},
 	}})
-	s.ctx = ctx
-	if ran, _, err := s.nextBotTurn(ctx, bot.ID); err != nil || !ran {
-		return errors.New("qualification turn did not run to completion")
-	}
-	turn, err := log.Store.LatestBotTurn(ctx, bot.ID)
-	if err != nil {
-		return errors.New("qualification turn missing from ledger")
-	}
-	if turn.State != "done" {
-		return fmt.Errorf("qualification turn did not finish: %s", turn.Reason)
-	}
-	messages, err := log.Store.ConversationMessagesAfter(ctx, conv.ID, 0, 0)
-	if err != nil || len(messages) != 2 || messages[0].ID != msg.MessageID || messages[1].ReplyToID != msg.MessageID {
-		return errors.New("expected exactly one linked MCP reply and no published tail")
-	}
-	return nil
 }
 
 type qualificationCodex struct {
