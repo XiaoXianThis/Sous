@@ -273,6 +273,70 @@ describe('Supervisor relay invalidation', () => {
     conversation_id: id, message_id: 'copy', recipient: 'bot:lead', state: 'read' as const,
   } }
 
+  const original = { ...request, relay: undefined, receipts: [receipt('read')] }
+  const answered = { ...request, relay: { ...request.relay, state: 'replied' as const, reply_message_id: 'answer', reply: '323' } }
+  const marker = { ...msg('transfer', 90, 'system'), presentation: 'event' as const, handoff: {
+    by: 'sup', original_message_id: original.id, target_conversation_id: id, target_message_id: 'copy',
+  } }
+  const created = (seq: number, conversation_id: string, message_id: string) =>
+    session.event(event('bot.message.created', seq, { conversation_id, message_id }))
+
+  it('shows a first transfer and the real reply on the same parked row without moving the anchor', async () => {
+    const neighbor = msg('neighbor', 5, 'bot:sup') // Server order, not numeric order across parts.
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original, neighbor], 'older', 9))
+    await session.start(); session.watch(sup)
+    await session.page(sup, 'around', original.id)
+
+    messages.mockResolvedValue(page([{ ...request, body: 'not the parked body', receipts: [receipt('delivered')] }, marker], undefined, 91))
+    created(91, sup, marker.id)
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[0].relay).toEqual(request.relay))
+    expect(session.state.messages[sup].messages[0]).toMatchObject({ body: original.body, receipts: original.receipts })
+
+    messages.mockResolvedValue(page([answered, marker], undefined, 92))
+    created(92, id, 'answer')
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[0].relay).toEqual(answered.relay))
+    expect(session.state.messages[sup]).toMatchObject({ around: original.id, next_before: 'older' })
+    expect(session.state.messages[sup].messages).toEqual([{ ...original, relay: answered.relay }, neighbor])
+    expect(messages).toHaveBeenCalledWith(sup, { around: original.id })
+  })
+
+  it('uses the transfer marker to reread only the non-adjacent original outside the latest page', async () => {
+    const unrelated = msg('unrelated', 7, 'user')
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([unrelated, original], 'older', 9))
+    await session.start(); session.watch(sup)
+    await session.page(sup, 'around', unrelated.id)
+    messages.mockClear().mockImplementation(async (_id, query) => query?.around === original.id
+      ? page([request, msg('outside', 10, 'bot:sup')], undefined, 91)
+      : page([marker], undefined, 91))
+
+    created(91, sup, marker.id)
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[1].relay).toEqual(request.relay))
+    expect(messages.mock.calls).toEqual([[sup], [sup, { around: original.id }]])
+    expect(session.state.messages[sup]).toMatchObject({ around: unrelated.id, next_before: 'older', messages: [unrelated, { ...original, relay: request.relay }] })
+  })
+
+  it('rejects an older targeted relay response arriving after a newer latest projection', async () => {
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([request], 'older', 9))
+    await session.start(); session.watch(sup)
+    await session.page(sup, 'around', request.id)
+
+    const newer = { ...request, relay: { ...request.relay, state: 'read' as const }, receipts: [receipt('read')] }
+    const stale = { ...request, relay: { ...request.relay, model_failure: { turn_no: 2, retryable: true } }, receipts: [receipt('delivered')] }
+    let release!: (value: BotMessagesPage) => void
+    messages.mockClear().mockImplementation(async (_id, query) => query?.around
+      ? new Promise<BotMessagesPage>((resolve) => { release = resolve })
+      : page([newer, marker], undefined, 92))
+    session.event(event('bot.turn.state', 91, { turn_no: 2, state: 'blocked', reason_code: 'model_failed' }))
+    await vi.waitFor(() => expect(release).toBeDefined())
+    created(92, sup, marker.id)
+    await vi.waitFor(() => expect(session.state.messages[sup].messages[0].receipts).toEqual(newer.receipts))
+    const emitted = session.snapshot()
+    release(page([stale], undefined, 91))
+    await vi.waitFor(() => expect(session.snapshot()).toBeGreaterThan(emitted))
+    expect(session.state.messages[sup]).toMatchObject({ around: request.id, next_before: 'older', messages: [newer] })
+    expect(session.state.messages[sup].messages[0].relay?.model_failure).toBeUndefined()
+  })
+
   it('refreshes a parked supervisor message when its lead actually replies', async () => {
     const answered = { ...request, relay: { ...request.relay, state: 'replied' as const, reply_message_id: 'answer', reply: '未核实' } }
     const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([request], 'older', 9))

@@ -7,7 +7,11 @@ import type { Attachment, HubEvent } from './types'
 
 interface Draft extends BotSend { attachmentViews?: Attachment[] }
 interface LiveReply { id: string; from: string; turn: number; index: number; text: string; at: number }
-interface Timeline extends BotMessagesPage { around?: string }
+interface Timeline extends BotMessagesPage {
+  around?: string
+  // Targeted reads for a parked timeline can be newer than the page it displays.
+  receiptSeq?: ReadonlyMap<string, number>
+}
 
 const freshState = () => ({
   enabled: false,
@@ -264,17 +268,29 @@ export class BotSession {
       if (!alive() || this.timelineRequest.get(id) !== request) return
       const old = this.state.messages[id]
       if (old?.around) {
-        // Source question events cover the whole conversation, not just this page.
-        if (page.question_events) this.setPage(id, { ...old, question_events: page.question_events })
-        return
+        this.setPage(id, { ...old, ...this.projectReceipts(old, old.messages, page),
+          // Source question events cover the whole conversation, not just this page.
+          question_events: page.last_seq >= old.last_seq ? page.question_events ?? old.question_events : old.question_events,
+          last_seq: Math.max(old.last_seq, page.last_seq),
+        })
+      } else {
+        const first = page.messages[0]?.id
+        const prefix = old?.messages.findIndex((m) => m.id === first) ?? -1
+        const pending = old?.messages.filter((m) => m.seq > page.last_seq) ?? []
+        const messages = distinct([...(prefix > 0 ? old!.messages.slice(0, prefix) : []), ...page.messages, ...pending.filter((m) => !page.messages.some((v) => v.id === m.id))])
+        this.setPage(id, { ...page, ...this.projectReceipts(old, messages, page),
+          next_before: prefix > 0 ? old?.next_before : page.next_before,
+        })
       }
-      const first = page.messages[0]?.id
-      const prefix = old?.messages.findIndex((m) => m.id === first) ?? -1
-      const pending = old?.messages.filter((m) => m.seq > page.last_seq) ?? []
-      this.setPage(id, { ...page,
-        next_before: prefix > 0 ? old?.next_before : page.next_before,
-        messages: distinct([...(prefix > 0 ? old!.messages.slice(0, prefix) : []), ...page.messages, ...pending.filter((m) => !page.messages.some((v) => v.id === m.id))]),
-      })
+      // A transfer marker can be at the tail while its original is far back in
+      // the loaded history. Only reread originals named by an authoritative marker.
+      const loaded = this.state.messages[id].messages
+      const present = new Set(page.messages.map((m) => m.id))
+      const originals = new Set(page.messages.flatMap(({ handoff }) =>
+        handoff?.by === 'sup' && handoff.target_conversation_id && handoff.original_message_id ? [handoff.original_message_id] : []))
+      for (const m of loaded) {
+        if (!m.relay && !present.has(m.id) && originals.has(m.id)) void this.refreshRelay(id, m.id).catch(() => {})
+      }
     }, invalidate)
   }
 
@@ -288,11 +304,10 @@ export class BotSession {
     const page = await botApi.messages(id, { before, around })
     if (generation !== this.generation || request !== this.timelineRequest.get(id)) return
     const old = this.state.messages[id]
-    this.setPage(id, { ...page, around: around ?? (before ? old?.around : undefined),
-      messages: before ? distinct([...page.messages, ...(old?.messages ?? [])]) : page.messages,
-    })
+    const messages = before ? distinct([...page.messages, ...(old?.messages ?? [])]) : page.messages
+    this.setPage(id, { ...page, around: around ?? (before ? old?.around : undefined), ...this.projectReceipts(old, messages, page) })
     this.emit()
-    if (!this.state.messages[id].around && (before || page.last_seq < this.seq)) void this.latest(id, true).catch(() => {})
+    if (page.last_seq < this.seq || (before && !this.state.messages[id].around)) void this.latest(id, true).catch(() => {})
   }
 
   private refreshAsk(id: string, message: string) {
@@ -308,13 +323,33 @@ export class BotSession {
     }, true)
   }
 
+  private projectReceipts(old: Timeline | undefined, rows: BotMessage[], page: BotMessagesPage) {
+    const prior = new Map(old?.messages.map((m) => [m.id, m]))
+    const incoming = new Map(page.messages.map((m) => [m.id, m]))
+    const receiptSeq = new Map<string, number>()
+    const messages = rows.map((row) => {
+      const previous = prior.get(row.id)
+      const next = incoming.get(row.id)
+      const seen = old?.receiptSeq?.get(row.id) ?? old?.last_seq ?? 0
+      const useIncoming = !!next && (!previous || page.last_seq >= seen)
+      receiptSeq.set(row.id, useIncoming ? page.last_seq : seen)
+      if (!previous || (!next && previous === row)) return row
+      const update = useIncoming ? next : undefined
+      const currentRelay = previous.relay
+      const relay = currentRelay?.state === 'replied' && currentRelay.reply_message_id &&
+        (update?.relay?.state !== 'replied' || !update.relay.reply_message_id) ? currentRelay : update?.relay ?? currentRelay
+      return (update?.receipts ?? []).reduce(withReceipt, { ...row, receipts: previous.receipts, relay })
+    })
+    return { messages, receiptSeq }
+  }
+
   private refreshRelay(id: string, message: string) {
     return this.refresh(`relay:${id}:${message}`, async (alive) => {
       const page = await botApi.messages(id, { around: message })
       const current = this.state.messages[id]
-      const relay = page.messages.find((m) => m.id === message)?.relay
-      if (!alive() || !current || !relay || page.last_seq < current.last_seq) return
-      this.setPage(id, { ...current, messages: current.messages.map((m) => m.id === message ? { ...m, relay } : m) })
+      const target = page.messages.find((m) => m.id === message)
+      if (!alive() || !current || !target?.relay || !current.messages.some((m) => m.id === message)) return
+      this.setPage(id, { ...current, ...this.projectReceipts(current, current.messages, { ...page, messages: [target] }) })
     }, true)
   }
 

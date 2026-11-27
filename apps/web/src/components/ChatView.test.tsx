@@ -310,6 +310,25 @@ describe('Bot chat composer and message location', () => {
     expect(target.classList.contains('bc-located')).toBe(true)
   })
 
+  it('updates a parked receipt without replacing the focused row or initiating another scroll', async () => {
+    const row: Message = { id: 'root', thread_id: 'chat', role: 'user', seq: 1, created_at: 1, content: '原消息' }
+    const locate = { id: row.id, nonce: 1 }
+    const show = (receipt: string) => render(undefined, { ...botView, messages: [row], unloadedLatest: true, locate,
+      content: () => <div data-locate={row.id} tabIndex={-1}>{row.content}<span>{receipt}</span></div> })
+    await show('已读')
+    const target = el.querySelector<HTMLElement>('[data-locate=root]')!
+    const scroll = el.querySelector<HTMLElement>('.bc-timeline')!
+    const scrollTo = vi.spyOn(scroll, 'scrollTo')
+    scroll.scrollTop = 134
+    await show('已转给负责人')
+    await show('负责人已回复')
+    expect(el.querySelector('[data-locate=root]')).toBe(target)
+    expect(document.activeElement).toBe(target)
+    expect(target.textContent).toBe('原消息负责人已回复')
+    expect(scrollTo).not.toHaveBeenCalled()
+    expect(scroll.scrollTop).toBe(134)
+  })
+
   it('replaces the previous message highlight and clears the latest after 1.2 s', async () => {
     vi.useFakeTimers()
     try {
