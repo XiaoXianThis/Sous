@@ -204,7 +204,7 @@ func (p *page) runUntilDone(nodeID, prompt string) runView {
 func TestZeroTrustEndToEnd(t *testing.T) {
 	w := tunneltest.NewWorld(t)
 	brainM := startMachine(t, w, "大脑", 0)
-	w.PutDomain()
+	domainKey := w.PutDomain()
 	worker := startMachine(t, w, "工作机", -1)
 	p := newPage(t, w)
 
@@ -334,8 +334,16 @@ func TestZeroTrustEndToEnd(t *testing.T) {
 
 	// 7. Fail over: a second brain machine takes over with the state.
 	standby := startMachine(t, w, "备用大脑", 1)
-	w.PutDomain() // wrap the data key to the new brain too
-	time.Sleep(time.Second)
+	w.RewrapDomain(domainKey, 1)
+	tunneltest.Eventually(t, "the standby can open the primary snapshot's epoch", func() bool {
+		manifest, ok := standby.b.C.Snapshot()
+		domain := standby.b.C.Domain()
+		if !ok || manifest.Holder != brainM.cfg.NodeID || domain == nil {
+			return false
+		}
+		_, err := domain.Key(manifest.Epoch, standby.cfg.NodeID, standby.b.C.KEMKey())
+		return err == nil
+	})
 	brainM.stop()
 	tunneltest.Eventually(t, "the standby leads", standby.b.Leading)
 	tunneltest.Eventually(t, "the standby has the runs", func() bool {

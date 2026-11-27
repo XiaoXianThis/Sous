@@ -193,23 +193,38 @@ func (w *World) PutPause(paused bool) {
 func (w *World) PutDomain() []byte {
 	w.T.Helper()
 	key := trust.RandomBytes(32)
+	w.putDomain(key, 0)
+	return key
+}
+
+// RewrapDomain gives the current brains the existing epoch's key. Use it when
+// adding a standby that must read a snapshot already published in that epoch.
+func (w *World) RewrapDomain(key []byte, epoch int64) {
+	w.T.Helper()
+	w.putDomain(key, epoch)
+}
+
+func (w *World) putDomain(key []byte, epoch int64) {
+	w.T.Helper()
 	w.mu.Lock()
 	w.domV++
 	v := w.domV
 	r := w.Roster
 	w.mu.Unlock()
+	if epoch == 0 {
+		epoch = v
+	}
 	wraps := map[string]string{}
-	wraps["user"], _ = trust.WrapDomainKey(key, v, "user", w.IDKEM.Public())
+	wraps["user"], _ = trust.WrapDomainKey(key, epoch, "user", w.IDKEM.Public())
 	for _, n := range r.Brains() {
 		pub, _ := trust.B64.DecodeString(n.KEMPub)
-		wraps[n.ID], _ = trust.WrapDomainKey(key, v, n.ID, pub)
+		wraps[n.ID], _ = trust.WrapDomainKey(key, epoch, n.ID, pub)
 	}
 	doc, _ := trust.Sign(w.ID, trust.TDomain, trust.DomainKeys{T: trust.TDomain, V: v, IAT: time.Now().Unix(),
-		Epochs: []trust.DomainEpoch{{Epoch: v, Wraps: wraps}}})
+		Epochs: []trust.DomainEpoch{{Epoch: epoch, Wraps: wraps}}})
 	if err := w.Session().Put(context.Background(), "domain", doc); err != nil {
 		w.T.Fatal("domain:", err)
 	}
-	return key
 }
 
 func waitReady(t testing.TB, c *tunnel.Client) {
