@@ -95,6 +95,22 @@ test('a Guest ask is a namespaced function with a resumable request ID', async t
   assert(args.deadline > Date.now())
 })
 
+test('scope witnesses distinguish an ordinary turn from one resumed queue item', async t => {
+  const { model, response } = await wire(t, { ordinaryActive: id => id === 'lead', collaboration: () => undefined })
+  model.phase('stop-target', { topic: 'separate collaboration' })
+  model.trackOrdinary('lead', marker('ordinary'))
+  const replied = (await response(['stay_silent'], line('ordinary'))).body.output[0]
+  assert.equal(replied.content[0].text, '普通用户请求仍完成。')
+  model.trackQueueItem('original-pending-id')
+  const queue = id => ({ role: 'user', content: `<data from="collaboration_queue">引用 ${id}</data>` })
+  await response(['stay_silent'], [queue('other-id')])
+  await response(['stay_silent'], [queue('original-pending-id'), ...line('ordinary')])
+  assert.equal(model.queueWitnesses(), 0, 'History and unrelated queue items are not evidence')
+  const claimed = (await response(['stay_silent'], [queue('original-pending-id')])).body.output[0]
+  assert.equal(claimed.name, 'stay_silent')
+  assert.equal(model.queueWitnesses(), 1)
+})
+
 test('exact fixture command output works from a fresh directory', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'sous-kv-fixture-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
