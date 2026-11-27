@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,6 +37,7 @@ func TestDesktopAgentAskAndStopE2E(t *testing.T) {
 	t.Run("unproven fence retains the lease", func(t *testing.T) { runDesktopAgentAsk(t, "unproven-fence") })
 	t.Run("loss before ready has no durable baseline", func(t *testing.T) { runDesktopAgentAsk(t, "pre-ready-loss") })
 	t.Run("detached checkout blocks before launch", func(t *testing.T) { runDesktopAgentAsk(t, "detached") })
+	t.Run("detached after pin blocks before launch", func(t *testing.T) { runDesktopAgentAsk(t, "detached-cached") })
 }
 
 func TestDesktopAgentModelProtocolMismatchE2E(t *testing.T) {
@@ -131,6 +133,36 @@ func botAgentProjectDir(t *testing.T) string {
 	return project
 }
 
+// The wrapper detaches this disposable checkout at the end of the HEAD-file
+// discovery call, after Git has already returned a valid attached copy pin.
+// Without the admission recheck the Hub seals and invokes the runner.
+func detachAfterAgentPin(t *testing.T, project string) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'" }
+	dir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+git=` + quote(git) + `
+if [ "$PWD" = ` + quote(project) + ` ]; then
+  case " $* " in
+    *' --git-path HEAD '*)
+      "$git" "$@"
+      "$git" switch -q --detach HEAD
+      exit 0 ;;
+  esac
+fi
+exec "$git" "$@"
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func runDesktopAgentAsk(t *testing.T, mode string) {
 	t.Helper()
 	t.Setenv("SOUS_BOT_AGENTS", "1")
@@ -164,16 +196,20 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		lead = &botAgentTwoPoolLead{botWorkScript: script}
 	}
 	project := botAgentGitFixture(t)
-	if mode == "detached" {
+	switch mode {
+	case "detached":
 		botWorkGit(t, project, "switch", "--detach", "HEAD")
+	case "detached-cached":
+		detachAfterAgentPin(t, project)
 	}
+	detached := mode == "detached" || mode == "detached-cached"
 	quotaControl := mode == "quota-continue" || mode == "quota-fail"
 	timeout := 12 * time.Second
 	if quotaControl || mode == "quota" {
 		timeout = 25 * time.Second
 	}
 	f := newBotE2EHubWithTimeout(t, timeout, lead, func(home string) *autowork.Config {
-		if mode != "answer" && mode != "stop" && mode != "detached" {
+		if mode != "answer" && mode != "stop" && !detached {
 			if err := os.WriteFile(filepath.Join(home, mode+"-fixture"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +284,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			}
 		}
 	}
-	if mode == "detached" || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" || mode == "verify-exit1" {
+	if detached || mode == "unproven-fence" || mode == "pre-ready-loss" || mode == "model-protocol" || mode == "verify-fail" || mode == "verify-exit1" {
 		var todos struct{ Todos []store.BotTodo }
 		wait("blocked work todo", func() bool {
 			f.call("GET", "/api/v1/todos?kind=blocked_work", "", 200, &todos)
@@ -313,9 +349,12 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 					t.Errorf("missing diagnostic %s", line)
 				}
 			}
-		} else if mode == "detached" {
-			if todo.ReasonCode != "detached_head" || copies != 0 {
-				t.Fatalf("detached HEAD must block before reserving a copy: %+v, copies=%d", todo, copies)
+		} else if detached {
+			var intents int
+			err := f.Store.DB().QueryRowContext(f.ctx, `SELECT COUNT(*) FROM events WHERE type IN (?, ?, ?, ?, ?)`,
+				event.BotAgentCopyPut, event.BotAgentLeaseAcquired, event.BotAgentSessionPut, event.BotAgentInterruptPut, event.BotAgentPromptBegun).Scan(&intents)
+			if todo.ReasonCode != "detached_head" || copies != 0 || intents != 0 || err != nil {
+				t.Fatalf("detached HEAD must block before launch: %+v, copies=%d intents=%d (%v)", todo, copies, intents, err)
 			}
 		} else {
 			if todo.ReasonCode != "recovery_evidence_incomplete" || copies != 1 {
@@ -395,6 +434,7 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		return
 	}
 	var recoveryInput botchat.PostedMessage
+	var beforeRecovery store.AgentRef
 	const recoveryBody = "fixture instruction queued before session loss"
 	if mode == "recover" {
 		wait("initial prompt at the runner", func() bool {
@@ -405,6 +445,11 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		f.call("GET", teamPath, "", 200, &team)
 		if len(team.Items) != 1 || team.Items[0].ConversationID == "" {
 			t.Fatalf("missing original child conversation: %+v", team)
+		}
+		var err error
+		beforeRecovery, err = f.Store.AgentForTask(deadline, team.Items[0].TaskID)
+		if err != nil || beforeRecovery.ACPSessionID != "private-fixture-session" {
+			t.Fatalf("missing original ACP session: %+v (%v)", beforeRecovery, err)
 		}
 		f.call("POST", "/api/v1/conversations/"+team.Items[0].ConversationID+"/messages",
 			`{"client_message_id":"recovery-input","delivery":"queue","body":"`+recoveryBody+`"}`, 202, &recoveryInput)
@@ -527,8 +572,13 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 		t.Fatalf("terminal transition skipped the synthetic host fence: %v", err)
 	}
 	if mode == "recover" {
+		afterRecovery, err := f.Store.AgentForTask(f.ctx, beforeRecovery.TaskID)
+		if err != nil || afterRecovery.ID != beforeRecovery.ID || afterRecovery.CopyID != beforeRecovery.CopyID ||
+			afterRecovery.DelegationID != beforeRecovery.DelegationID || afterRecovery.ACPSessionID != "recovered-fixture-session" {
+			t.Fatalf("fresh ACP session changed the task, delegation or copy: %+v (%v)", afterRecovery, err)
+		}
 		var epoch, incarnation, attempts, interruption int64
-		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(a.record,'$.RuntimeEpoch'),json_extract(a.record,'$.SessionIncarnation'),
+		err = f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(a.record,'$.RuntimeEpoch'),json_extract(a.record,'$.SessionIncarnation'),
 		 (SELECT COUNT(*) FROM bot_agent_recoveries r WHERE r.agent_id=a.id),
 		 (SELECT MAX(interruption_seq) FROM bot_agent_recoveries r WHERE r.agent_id=a.id) FROM bot_agent_sessions a WHERE a.id=?`, owner.AgentID).
 			Scan(&epoch, &incarnation, &attempts, &interruption)
@@ -549,7 +599,8 @@ func runDesktopAgentAsk(t *testing.T, mode string) {
 			t.Fatal(err)
 		}
 		var prompt guestwork.PromptInput
-		if err := frame.Decode(&prompt); err != nil || !strings.Contains(prompt.Text, recoveryInput.MessageID) || !strings.Contains(prompt.Text, recoveryBody) {
+		if err := frame.Decode(&prompt); err != nil || !strings.Contains(prompt.Text, recoveryInput.MessageID) || !strings.Contains(prompt.Text, recoveryBody) ||
+			!strings.Contains(prompt.Text, beforeRecovery.TaskID) || !strings.Contains(prompt.Text, "不重复已完成的副作用") {
 			t.Fatalf("replacement did not receive the authorized child input: %v", err)
 		}
 	}

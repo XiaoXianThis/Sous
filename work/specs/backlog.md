@@ -43,7 +43,7 @@ P4 G 开发期间，在多个工作树并行跑测试、机器负载较高时，
 ## 桌面开箱即用验收后续
 
 - 审批前重启后，负责人会话首次审查该候选却提示「交付需要重新审查」。应区分首次审查和重新审查；界面文案由协调者决定。
-- Codex ACP 2.10.0（`source=sous`）尚未验收 `FreshRecovery`。原 ACP 会话 load 和桌面审批／合并状态恢复通过，不能代替新建 ACP 会话续接的资格验收。
+- Codex ACP 2.10.0（`source=sous`）的 `FreshRecovery` 保持 `false`，不登记。真实 Linux arm64 Guest 中移除原 Codex 状态后，`session/load` 返回 `load_uncertain`，不是明确的「会话不存在」，不能据此安全地自动新建会话。验收夹具显式新建的会话已通过离线续接，核对了同一副本且未重复写入；上游请求 **0 次**。等适配器提供可明确判定「会话不存在」的信号后再重新验收；现有不确定响应继续阻断恢复，避免重复副作用。
 - Claude Code bot 驱动暂停：已发现的 macOS arm64 安装是 Mach-O，不能在 Linux arm64 Guest 运行。后续只评估两条隔离路径：用户自供可在 Guest 运行的 Linux arm64 ELF，或单独验证隔离的 macOS VM。两条路径均需重新验证 Sous 模型代理、凭据隔离与许可条件；Sous 不下载、不捆绑，不在宿主直接运行。
 
 ## 让主管和负责人学会协调子 agent
