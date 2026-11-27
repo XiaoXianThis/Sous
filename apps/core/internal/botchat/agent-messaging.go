@@ -105,6 +105,7 @@ type AgentLedger interface {
 	// An answer reserved to a live blocking ask is excluded from piggyback
 	// selection; only that ask's own request can claim its answer.
 	PendingAgentDeliveries(agentID string, mode store.DeliveryMode, limit int) ([]AgentDelivery, error)
+	PendingAgentPromptDeliveries(agentID string, limit int) ([]AgentDelivery, error)
 	ReturnedAgentDelivery(agentID, messageID string) (store.DeliveryEvidence, error)
 	// AgentTurnDeliveries returns actual claims in this turn, both prompt and MCP.
 	AgentTurnDeliveries(store.PromptIntent) ([]AgentDelivery, error)
@@ -131,6 +132,7 @@ type AgentDelivery struct {
 	RequestID string // nonempty for an MCP claim
 	Accepted  bool   // proven prompt acceptance or shim return
 	Replayed  bool
+	Passive   bool // merge status notice, never a standalone trigger
 }
 
 // AgentBinding comes from the trusted parent connection, never a Guest frame.

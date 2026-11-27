@@ -260,10 +260,50 @@ func TestBotDeliveryTreeProofAndNoticesAreAtomic(t *testing.T) {
 		if got != id || created || err != nil {
 			return fmt.Errorf("notice replay: %q %v %v", got, created, err)
 		}
+		if rows, err := w.PendingAgentDeliveries(b.ID, DeliveryPiggyback, 10); err != nil || !slices.ContainsFunc(rows, func(d AgentDelivery) bool { return d.MessageID == id }) {
+			return fmt.Errorf("notice missing from piggyback: %+v %v", rows, err)
+		}
+		if rows, err := w.PendingAgentPromptDeliveries(b.ID, 10); err != nil || len(rows) != 1 || rows[0].MessageID != id || !rows[0].Passive {
+			return fmt.Errorf("notice was not marked passive: %+v %v", rows, err)
+		}
 		return nil
 	}); len(evs) != 0 {
 		t.Fatalf("notice replay appended events: %+v", evs)
 	}
+	f.message(t, b, "follow-up", "queue")
+	botWrite(t, f.st, func(w *Writer) error {
+		rows, err := w.PendingAgentPromptDeliveries(b.ID, 10)
+		if err != nil || len(rows) != 2 || rows[0].MessageID != "follow-up" || rows[0].Passive || rows[1].MessageID != id || !rows[1].Passive {
+			return fmt.Errorf("prompt should carry queued input and one passive notice: %+v %v", rows, err)
+		}
+		turn, err := w.BeginAgentPrompt(messagingPrompt(b, "follow-up", id, "follow-up"))
+		if err != nil {
+			return err
+		}
+		for _, messageID := range turn.InputIDs {
+			if err := w.RecordAgentDelivery(DeliveryEvidence{AgentID: b.ID, MessageID: messageID,
+				TurnNo: turn.TurnNo, RuntimeEpoch: b.RuntimeEpoch, SessionIncarnation: b.SessionIncarnation,
+				EvidenceID: "prompt-proof", Kind: "prompt_accepted", ObservedAt: f.now + 1}); err != nil {
+				return err
+			}
+		}
+		if err := w.EndAgentDeliveries(turn, "cancelled"); err != nil {
+			return err
+		}
+		if err := w.SetAgentPromptState(b.ID, turn.TurnNo, b.RuntimeEpoch, turn.Version, "cancelled"); err != nil {
+			return err
+		}
+		for _, get := range []func() ([]AgentDelivery, error){
+			func() ([]AgentDelivery, error) { return w.PendingAgentPromptDeliveries(b.ID, 10) },
+			func() ([]AgentDelivery, error) { return w.PendingAgentDeliveries(b.ID, "", 10) },
+		} {
+			rows, err := get()
+			if err != nil || len(rows) != 1 || rows[0].MessageID != "follow-up" || !rows[0].Replayed {
+				return fmt.Errorf("cancelled user input should replay, but not the accepted notice: %+v %v", rows, err)
+			}
+		}
+		return nil
+	})
 }
 
 func TestBotDeliveryCopyRetentionIsScopedAndKeepsEvidence(t *testing.T) {

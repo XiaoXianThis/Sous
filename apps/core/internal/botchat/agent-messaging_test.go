@@ -200,6 +200,72 @@ func TestAgentDeliveryMatrix(t *testing.T) {
 	}
 }
 
+type passivePromptLedger struct {
+	AgentLedger
+	notice string
+}
+
+func (l passivePromptLedger) PendingAgentPromptDeliveries(id string, limit int) ([]AgentDelivery, error) {
+	rows, err := l.AgentLedger.PendingAgentPromptDeliveries(id, limit)
+	for i := range rows {
+		rows[i].Passive = rows[i].MessageID == l.notice
+	}
+	slices.SortStableFunc(rows, func(a, b AgentDelivery) int {
+		if a.Passive == b.Passive {
+			return 0
+		}
+		if a.Passive {
+			return 1
+		}
+		return -1
+	})
+	return rows, err
+}
+
+func TestAgentPassiveNoticeWaitsForUserOrContinuationPrompt(t *testing.T) {
+	for _, continuing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continuing=%v", continuing), func(t *testing.T) {
+			f := newAgentFixture(t)
+			var previous store.PromptIntent
+			if continuing {
+				previous = f.begin("previous")
+			}
+			const notice = "merge-status"
+			base := f.Agents.Ledger
+			f.Agents.Ledger = func(w *store.Writer) AgentLedger { return passivePromptLedger{base(w), notice} }
+			f.write(func(w *store.Writer) error {
+				_, err := appendMessage(f.ctx, w, f.now(), f.child, Actor{Kind: ActorSystem, ID: "system"}, event.MessagePayload{Content: "main moved"},
+					event.BotMessageRoutedPayload{MessageID: notice, Kind: "info", Delivery: "piggyback", Routes: []event.BotRoute{{Recipient: "agent:a1", Authority: "data"}}})
+				return err
+			})
+			if !continuing {
+				if p, fresh, err := f.PrepareAgentPrompt(f.ctx, f.binding, "next"); err != nil || fresh || p.Intent.Key != "" || f.receipts(notice)[0].State != "sending" {
+					t.Fatalf("passive notice initiated a prompt or was lost: %+v %v %v", p, fresh, err)
+				}
+			}
+			user := f.post(f.child, UserMessage{Body: "follow up", Delivery: "queue"})
+			if continuing {
+				if err := f.ObserveAgentTurn(f.ctx, f.binding, previous.TurnNo, AgentTurnObservation{EvidenceID: "previous", End: "done", Processed: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, fresh, err := f.PrepareAgentPrompt(f.ctx, f.binding, "next")
+			if err != nil || !fresh || !slices.Equal(p.Intent.InputIDs, []string{notice, user.MessageID}) || !strings.Contains(p.Text, "main moved") {
+				t.Fatalf("next prompt lost or reordered the notice: %+v %v %v", p, fresh, err)
+			}
+			if err := f.ObserveAgentTurn(f.ctx, f.binding, p.Intent.TurnNo, AgentTurnObservation{EvidenceID: "terminal", End: "done", Processed: true}); err != nil {
+				t.Fatal(err)
+			}
+			if f.receipts(notice)[0].State != "read" {
+				t.Fatal("notice was not delivered")
+			}
+			if p, fresh, err := f.PrepareAgentPrompt(f.ctx, f.binding, "another"); err != nil || fresh || len(p.Items) != 0 {
+				t.Fatalf("accepted notice was sent twice: %+v %v %v", p, fresh, err)
+			}
+		})
+	}
+}
+
 func TestAgentTerminalReceiptsRequireEvidenceForEachDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name, end, want     string
@@ -1163,6 +1229,10 @@ func (d fakeAgentLedger) ClaimAgentDeliveries(c store.DeliveryClaim) error {
 		d.claims[id] = c
 	}
 	return nil
+}
+
+func (d fakeAgentLedger) PendingAgentPromptDeliveries(id string, limit int) ([]AgentDelivery, error) {
+	return d.PendingAgentDeliveries(id, "", limit)
 }
 
 func (d fakeAgentLedger) PendingAgentDeliveries(id string, mode store.DeliveryMode, limit int) ([]AgentDelivery, error) {

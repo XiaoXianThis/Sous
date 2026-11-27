@@ -120,14 +120,17 @@ type Options struct {
 }
 
 type activity struct {
-	Topic      string
-	ThreadID   string // in bot mode the activity map is keyed by bot, not thread
-	Step       int
-	Tool       string
-	Since      time.Time
-	Compacting bool
-	Cancel     context.CancelFunc
-	ReplyTo    int64
+	Topic           string
+	ThreadID        string // in bot mode the activity map is keyed by bot, not thread
+	Step            int
+	Tool            string
+	Since           time.Time
+	Compacting      bool
+	Cancel          context.CancelFunc
+	ReplyTo         int64
+	BotConversation string
+	BotTurnNo       int64
+	BotCancel       context.CancelCauseFunc
 }
 
 type Supervisor struct {

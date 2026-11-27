@@ -33,7 +33,10 @@ const (
 // Compactor must not hide retries in middleware; this loop meters its own.
 type BotOptions struct {
 	BindingVersion string
-	Tools          BotTools
+	// Drivers supplies qualified in-process adapters by the persisted driver ID.
+	// builtin is reserved for the Hub implementation.
+	Drivers map[string]TurnDriver
+	Tools   BotTools
 	// AgentTools publishes and revalidates the separately gated lead → agent tools.
 	AgentTools BotTools
 	// AgentSummaries runs a background refresh loop and returns on cancellation.
@@ -160,31 +163,41 @@ type botCandidate struct {
 }
 
 type botSnapshot struct {
-	ProfileVersion  int64            `json:"profile_version"`
-	RetryOf         int64            `json:"retry_of,omitempty"`
-	SegmentSeq      int64            `json:"segment_seq,omitempty"`
-	Through         int64            `json:"through"`
-	Tail            string           `json:"tail"`
-	RequestHash     string           `json:"request_hash"`
-	PermissionsHash string           `json:"permissions_hash"`
-	DraftID         string           `json:"draft_id"`
-	Roots           BotRoots         `json:"roots"`
-	Delegations     map[string]int64 `json:"delegations,omitempty"`
+	CollaborationInboxItem *store.InboxItem     `json:"collaboration_inbox_item,omitempty"`
+	ProfileVersion         int64                `json:"profile_version"`
+	RetryOf                int64                `json:"retry_of,omitempty"`
+	SegmentSeq             int64                `json:"segment_seq,omitempty"`
+	Through                int64                `json:"through"`
+	Driver                 string               `json:"driver,omitempty"`
+	Environment            *EnvironmentSnapshot `json:"environment,omitempty"`
+	Tail                   string               `json:"tail"`
+	RequestHash            string               `json:"request_hash"`
+	PermissionsHash        string               `json:"permissions_hash"`
+	DraftID                string               `json:"draft_id"`
+	Roots                  BotRoots             `json:"roots"`
+	Delegations            map[string]int64     `json:"delegations,omitempty"`
 }
+
+// turnClaim is never passed across the driver boundary.
+type turnClaim = event.BotTurnStartedPayload
 
 type botWork struct {
 	bot             store.Bot
 	conv            store.Conversation
-	turn            event.BotTurnStartedPayload
+	turn            turnClaim
 	inputs          []botInput
 	messages        []store.ConversationMessage
 	snapshot        botSnapshot
 	req             provider.Request
 	head, protected int
 	memoryIDs       []string
+	input           TurnInput
+	restored        bool
 	// cause and httpStatus are set only for a model_failed end.
-	cause      string
-	httpStatus int
+	cause             string
+	httpStatus        int
+	trailingTextBytes int
+	trailingTextHash  string
 }
 
 func (b botWork) context() BotTurnContext {
@@ -222,6 +235,12 @@ func (s *Supervisor) startBots(ctx context.Context) {
 		switch ev.Type {
 		case event.BotMessageCreated, event.BotChanged, event.BotDelegationPut, event.BotTurnRetryRequested, event.SignalReceived, event.SignalTriaged:
 			s.wakeBots()
+		case event.BotTurnFinished:
+			var p event.BotTurnStatePayload
+			if ev.Decode(&p) == nil && p.State == "stopped" {
+				s.cancelBotTurn(p.BotID, p.ConversationID, p.TurnNo)
+				s.wakeBots()
+			}
 		case event.BotMessageReceipt:
 			var p event.BotMessageReceiptPayload
 			if ev.Decode(&p) == nil && p.Receipt.State == "delivered" && strings.HasPrefix(p.Receipt.Recipient, "bot:") {
@@ -254,7 +273,7 @@ func (s *Supervisor) startBots(ctx context.Context) {
 			case <-ticker.C:
 			case <-s.botWake:
 			}
-			if !provider.Usable(ctx, s.opt.Provider) {
+			if len(s.opt.Bot.Drivers) == 0 && !provider.Usable(ctx, s.opt.Provider) {
 				continue
 			}
 			bots, err := s.opt.Log.Store.Bots(ctx, true)
@@ -270,6 +289,16 @@ func (s *Supervisor) startBots(ctx context.Context) {
 		}
 	}()
 	s.wakeBots()
+}
+
+// Only the committed stop for this exact claim can cancel its model context.
+// A delayed event from a prior turn must not cancel a newly started turn.
+func (s *Supervisor) cancelBotTurn(botID, conversationID string, turnNo int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a := s.active[botID]; a != nil && a.BotConversation == conversationID && a.BotTurnNo == turnNo && a.BotCancel != nil {
+		a.BotCancel(errBotStopped)
+	}
 }
 
 func (s *Supervisor) wakeBots() {
@@ -325,13 +354,16 @@ func (s *Supervisor) setBotGatherLocked(botID string, wait time.Duration) {
 }
 
 func (s *Supervisor) nextBotTurn(ctx context.Context, botID string) (bool, time.Duration, error) {
-	if !provider.Usable(ctx, s.opt.Provider) || s.opt.Bot.BindingVersion == "" {
+	if s.opt.Bot.BindingVersion == "" {
 		return false, 0, nil
 	}
 	st := s.opt.Log.Store
 	bot, err := st.Bot(ctx, botID)
 	if err != nil {
 		return false, 0, err
+	}
+	if !s.botDriverAvailable(ctx, bot) {
+		return false, 0, nil
 	}
 	active, err := st.ActiveBotTurn(ctx, botID)
 	if err == nil {
@@ -583,6 +615,7 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 		return 0
 	})
 	b.snapshot.ProfileVersion, b.snapshot.DraftID = bot.ProfileVersion, newID()
+	b.snapshot.Driver = runtimeDriverID(bot.Driver)
 	b.snapshot.PermissionsHash = botPermissionsHash(perms)
 	if b.snapshot.Through, err = st.LastSeq(ctx); err != nil {
 		return botWork{}, 0, err
@@ -595,6 +628,7 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 			return botWork{}, 0, err
 		}
 	}
+	b.snapshot.Environment = &EnvironmentSnapshot{Revision: b.snapshot.Through, At: now}
 	b.snapshot.Tail, err = s.botTail(ctx, b, perms, candidates)
 	if err != nil {
 		return botWork{}, 0, err
@@ -670,7 +704,7 @@ func (s *Supervisor) loadBotInputs(ctx context.Context, b *botWork) error {
 func (s *Supervisor) restoreBotWork(ctx context.Context, b *botWork) error {
 	if b.bot.ArchivedAt != 0 || b.conv.ArchivedAt != 0 || b.turn.BindingVersion != s.opt.Bot.BindingVersion || b.turn.PermVersion != b.bot.PermVersion ||
 		json.Unmarshal(b.turn.Inputs, &b.inputs) != nil || json.Unmarshal(b.turn.Snapshot, &b.snapshot) != nil || len(b.inputs) == 0 ||
-		b.snapshot.ProfileVersion != b.bot.ProfileVersion || b.snapshot.RequestHash == "" || b.snapshot.DraftID == "" {
+		b.snapshot.ProfileVersion != b.bot.ProfileVersion || runtimeDriverID(b.snapshot.Driver) != runtimeDriverID(b.bot.Driver) || b.snapshot.RequestHash == "" || b.snapshot.DraftID == "" {
 		return store.ErrBotConflict
 	}
 	if err := s.loadBotInputs(ctx, b); err != nil {
@@ -683,6 +717,7 @@ func (s *Supervisor) restoreBotWork(ctx context.Context, b *botWork) error {
 	if botPermissionsHash(p) != b.snapshot.PermissionsHash {
 		return errBotStale
 	}
+	b.restored = true
 	return s.prepareBotRequest(ctx, b, p, true)
 }
 
@@ -730,14 +765,17 @@ func (s *Supervisor) checkBotStart(ctx context.Context, w *store.Writer, b botWo
 }
 
 var (
+	errBotStopped   = errors.New("bot turn stopped by committed control")
 	errBotStale     = errors.New("bot turn state or permission changed")
 	errBotDrift     = errors.New("bot tool call changed during replay")
 	errBotUncertain = errors.New("bot tool outcome is uncertain")
 	errBotBudget    = errors.New("bot model call budget exhausted")
 	errBotArguments = errors.New("bot repeatedly sent invalid tool arguments")
-	// errBotSilent ends a turn that chose stay_silent; it is not a failure.
-	errBotSilent = errors.New("bot turn stayed silent")
 )
+
+func (b botWork) matchesTurn(t store.BotTurn) bool {
+	return t.ConversationID == b.conv.ID && t.TurnNo == b.turn.TurnNo && t.InputSeq == b.turn.InputSeq
+}
 
 // liveBotTurn and the effect check run under the same writer lock as control
 // events. A control committed before this effect prevents it; a control
@@ -751,12 +789,13 @@ func (s *Supervisor) liveBotTurn(ctx context.Context, w *store.Writer, b botWork
 	if err != nil {
 		return err
 	}
-	if live.ArchivedAt != 0 || conv.ArchivedAt != 0 || live.PermVersion != b.turn.PermVersion || live.ProfileVersion != b.snapshot.ProfileVersion {
+	if live.ArchivedAt != 0 || conv.ArchivedAt != 0 || live.PermVersion != b.turn.PermVersion || live.ProfileVersion != b.snapshot.ProfileVersion ||
+		runtimeDriverID(live.Driver) != runtimeDriverID(b.snapshot.Driver) {
 		return errBotStale
 	}
 	if b.turn.TurnNo != 0 {
 		t, err := w.ActiveBotTurn(b.bot.ID)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && (t.ConversationID != b.conv.ID || t.TurnNo != b.turn.TurnNo)) {
+		if errors.Is(err, store.ErrNotFound) || (err == nil && !b.matchesTurn(t)) {
 			return errBotStale
 		}
 		if err != nil {
@@ -807,17 +846,59 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 	ctx = tool.WithTurn(ctx, tool.Turn{ThreadID: b.conv.ThreadID, MainThreadID: mainID, ProjectID: b.bot.ProjectID,
 		TopicID: b.conv.SubjectID, FirstSeq: b.inputs[0].Seq, ReplyTo: b.turn.InputSeq})
 	ctx = sysmap.WithRefs(ctx, sysmap.Refs{ThreadID: b.conv.ThreadID})
+	turnCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	s.mu.Lock()
-	s.active[b.bot.ID] = &activity{ThreadID: b.conv.ThreadID, Topic: b.conv.SubjectID, Since: time.Now()}
+	s.active[b.bot.ID] = &activity{ThreadID: b.conv.ThreadID, Topic: b.conv.SubjectID, Since: time.Now(),
+		BotConversation: b.conv.ID, BotTurnNo: b.turn.TurnNo, BotCancel: cancel}
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.active, b.bot.ID); s.mu.Unlock() }()
-	text, ordinal, err := s.runBotModel(ctx, b)
+	// Close the race where the stop was committed and notified before the
+	// model context registered. After registration the listener owns cancel.
+	active, err := s.opt.Log.Store.ActiveBotTurn(turnCtx, b.bot.ID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && !b.matchesTurn(active) {
+		return true, 0, nil
+	}
+	if errors.Is(context.Cause(turnCtx), errBotStopped) {
+		return true, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	driverCtx, cancelDriver := context.WithCancelCause(turnCtx)
+	defer cancelDriver(nil)
+	executor := &turnExecutor{s: s, work: b, ctx: driverCtx, cancel: cancelDriver, seen: make(map[string]int), admitted: make(map[int]bool)}
+	driver := s.opt.Bot.Drivers[runtimeDriverID(b.bot.Driver)]
+	builtin := runtimeDriverID(b.bot.Driver) == store.BuiltinBotDriver
+	if builtin {
+		driver = builtinTurnDriver{req: b.req, head: b.head, protected: b.protected, softWindow: int(SoftRatio * float64(s.window(ctx))), retryDelay: s.opt.Bot.RetryDelay}
+	}
+	if driver == nil {
+		return false, 0, errBotStale
+	}
+	result := driver.RunTurn(driverCtx, b.driverInput(), ToolCatalog{specs: cloneToolSpecs(b.req.Tools)}, executor)
+	cancelDriver(nil)
+	executor.modelMu.Lock()
+	executor.modelMu.Unlock()
+	executor.mu.Lock()
+	executor.closed = true
+	text, ordinal, silent := executor.legacyReply, executor.ordinal, executor.silent
+	err = errors.Join(result.Err, executor.failure)
+	executor.mu.Unlock()
+	if errors.Is(context.Cause(turnCtx), errBotStopped) {
+		return true, 0, nil // control already persisted the terminal state; do not replay the claim
+	}
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err() // resume the same turn after shutdown
 	}
-	silent := errors.Is(err, errBotSilent)
-	if silent {
-		err = nil
+	if builtin && strings.TrimSpace(text) != "" && err == nil {
+		err = s.publishBuiltinDraft(turnCtx, b, text)
+	}
+	if !builtin {
+		b.trailingTextBytes = len(result.TailText)
+		if b.trailingTextBytes != 0 {
+			b.trailingTextHash = botHash([]byte(result.TailText))
+		}
 	}
 	state, reason := botEndState(err)
 	var modelErr *botModelError
@@ -828,7 +909,7 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 		slog.Warn("supervisor: bot model response failed", "bot", b.bot.ID, "turn", b.turn.TurnNo,
 			"model_calls", modelErr.attempts, "http_status", b.httpStatus, "cause", b.cause, "transient", provider.Transient(modelErr.cause))
 	}
-	if !silent && state == "done" && strings.TrimSpace(text) == "" && b.hasUserInput() {
+	if builtin && !silent && state == "done" && strings.TrimSpace(text) == "" && b.hasUserInput() {
 		// Tool-only turns (steer, delegate) still acknowledge each human input.
 		text = botReceiptText
 	}
@@ -839,10 +920,24 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 		}
 		return err == nil, 0, err
 	}
-	if state == "done" && b.turn.Mode == string(botchat.ModeChat) {
+	if builtin && state == "done" && b.turn.Mode == string(botchat.ModeChat) {
 		s.maybeCompactBot(ctx, b)
 	}
 	return true, 0, nil
+}
+
+func (s *Supervisor) publishBuiltinDraft(ctx context.Context, b botWork, text string) error {
+	// Serialize ephemeral draft publication with the durable cancellation fence.
+	_, _, err := s.opt.Log.Store.Write(ctx, func(w *store.Writer) error {
+		if err := s.liveBotTurn(ctx, w, b); err != nil {
+			return err
+		}
+		s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
+			BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, Text: text,
+		}))
+		return nil
+	})
+	return err
 }
 
 type botModelError struct {
@@ -865,6 +960,8 @@ func botEndState(err error) (state, reason string) {
 		return "blocked", "uncertain_effect"
 	case errors.Is(err, errBotBudget):
 		return "blocked", "model_limit"
+	case errors.Is(err, errBotToolBudget):
+		return "blocked", "tool_limit"
 	case errors.Is(err, errBotArguments):
 		return "blocked", "tool_arguments"
 	case errors.As(err, &modelErr):
@@ -872,169 +969,6 @@ func botEndState(err error) (state, reason string) {
 	default:
 		return "blocked", "execution_failed"
 	}
-}
-
-func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, error) {
-	var n int
-	st := s.opt.Log.Store
-	for ; n < MaxSteps; n++ {
-		_, err := st.BotTurnStep(ctx, b.conv.ID, b.turn.TurnNo, store.BotModelOrdinal+n)
-		if errors.Is(err, store.ErrNotFound) {
-			break
-		}
-		if err != nil {
-			return "", 0, err
-		}
-	}
-	req := b.req
-	ordinal, retry, reported := 0, 0, 0
-	seen := map[string]int{}
-	argumentStreaks := map[string]int{}
-	asked := false
-	var overflow bool
-	for ; n < MaxSteps; n++ {
-		if err := s.meterBotCall(ctx, b, n); err != nil {
-			return "", ordinal, err
-		}
-		s.mu.Lock()
-		s.active[b.bot.ID].Step = n
-		s.mu.Unlock()
-		streamed := false
-		modelReq := req.WithToolArgumentErrors()
-		if b.bot.Kind == string(botchat.RoleLead) {
-			modelReq = modelReq.WithNonStrictResponsesTool("delegate")
-		}
-		resp, err := s.opt.Provider.Stream(ctx, modelReq, func(d provider.Delta) {
-			streamed = streamed || d.Text != "" || d.Thinking != ""
-		})
-		if err != nil {
-			if !streamed && !overflow && ordinal == 0 && isOverflow(err) {
-				overflow = true
-				req = trimBotRequest(b.req, int(SoftRatio*float64(s.window(ctx))), b.head, b.protected)
-				continue
-			}
-			if !streamed && provider.Transient(err) && retry < 2 && n < MaxSteps-1 {
-				if err := s.waitBotRetry(ctx, retry); err != nil {
-					return "", ordinal, err
-				}
-				retry++
-				continue
-			}
-			return "", ordinal, &botModelError{cause: err, attempts: n + 1}
-		}
-		retry = 0
-		s.record(b.conv.ThreadID, b.bot.Kind, provider.ModelOf(resp, s.opt.Model), s.opt.Provider, resp)
-		calls, text := resp.Message.ToolCalls(), resp.Message.PlainText()
-		if len(calls) == 0 {
-			// A stream can emit prose before asking for tools; only after
-			// completion do we know this is the final, user-facing answer.
-			text = boundBotReply(text)
-			if strings.TrimSpace(text) != "" && ctx.Err() == nil {
-				s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
-					BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, Text: text}))
-			}
-			return text, ordinal, nil
-		}
-		if n == MaxSteps-1 || len(calls) > 128 {
-			break
-		}
-		results := provider.Message{Role: provider.RoleTool}
-		rejected := map[string]bool{}
-		for _, call := range calls {
-			s.mu.Lock()
-			s.active[b.bot.ID].Tool = call.Name
-			s.mu.Unlock()
-			hash := botArgsHash(call.Args)
-			key := call.Name + "\x00" + hash
-			seen[key]++
-			silent := call.Name == silentSpec.Name && len(calls) == 1 && strings.TrimSpace(text) == ""
-			result, err := s.runBotTool(ctx, b, ordinal, call, hash, reported, silent, asked, seen[key])
-			if err != nil {
-				return "", ordinal, err
-			}
-			ordinal++
-			previous, seenThisRound := rejected[call.Name]
-			rejected[call.Name] = (previous || !seenThisRound) && result.ArgumentRejection != nil
-			asked = asked || call.Name == "ask" && !result.IsError
-			reported += result.NewMessages
-			if silent && !result.IsError {
-				return "", ordinal, errBotSilent
-			}
-			origin := "tool"
-			role, mode := botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode)
-			if botchat.ToolAllowed(role, mode, call.Name) || s.agentToolName(role, mode, call.Name) &&
-				slices.ContainsFunc(b.req.Tools, func(t provider.ToolSpec) bool { return t.Name == call.Name }) {
-				origin += ":" + call.Name
-			}
-			r := &provider.ToolResult{CallID: call.ID, IsError: result.IsError, Content: botchat.RenderData(origin, result.Content)}
-			if result.NewMessages > 0 {
-				r.Content += fmt.Sprintf("\n\n【sous】收件箱有 %d 条新消息。", result.NewMessages)
-			}
-			results.Parts = append(results.Parts, provider.Part{ToolResult: r})
-		}
-		s.mu.Lock()
-		s.active[b.bot.ID].Tool = ""
-		s.mu.Unlock()
-		// One strike per tool per completed model round, not per call in a
-		// batch. A missing tool or a different result breaks its streak.
-		for name := range argumentStreaks {
-			if !rejected[name] {
-				delete(argumentStreaks, name)
-			}
-		}
-		for name, invalid := range rejected {
-			if invalid {
-				argumentStreaks[name]++
-				if argumentStreaks[name] >= 3 {
-					return "", ordinal, errBotArguments
-				}
-			}
-		}
-		if n == MaxSteps-2 {
-			results.Parts[len(results.Parts)-1].ToolResult.Content += wrapUpNote
-		}
-		msg := resp.Message
-		msg.Role = provider.RoleAssistant
-		msg.Parts = slices.Clone(msg.Parts)
-		for i, p := range msg.Parts {
-			if p.Text != "" {
-				msg.Parts[i].Text = botchat.RenderData("assistant", p.Text)
-			}
-		}
-		req.Messages = append(req.Messages, msg, results)
-		req.CacheAt = slices.Clone(req.CacheAt)
-		if len(req.CacheAt) > 0 {
-			req.CacheAt[len(req.CacheAt)-1] = len(req.Messages) - 1
-		}
-	}
-	return "", ordinal, errBotBudget
-}
-
-func (s *Supervisor) waitBotRetry(ctx context.Context, retry int) error {
-	delay := s.opt.Bot.RetryDelay
-	if delay == 0 {
-		delay = 2 * time.Second
-	}
-	t := time.NewTimer(delay << retry)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
-func (s *Supervisor) meterBotCall(ctx context.Context, b botWork, n int) error {
-	_, err := s.opt.Log.Write(ctx, func(w *store.Writer) error {
-		if err := s.liveBotTurn(ctx, w, b); err != nil {
-			return err
-		}
-		_, err := w.Append(botEvent(event.BotTurnStep, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotTurnStepPayload{
-			ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, Ordinal: store.BotModelOrdinal + n, Tool: "@model", ArgsHash: b.snapshot.RequestHash, State: "committed"}))
-		return err
-	})
-	return err
 }
 
 func botHash(raw []byte) string {
@@ -1226,7 +1160,7 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 	at := s.opt.Now().UnixMilli()
 	_, err := s.opt.Log.Write(ctx, func(w *store.Writer) error {
 		current, err := w.ActiveBotTurn(b.bot.ID)
-		if errors.Is(err, store.ErrNotFound) || err == nil && (current.ConversationID != b.conv.ID || current.TurnNo != b.turn.TurnNo) {
+		if errors.Is(err, store.ErrNotFound) || err == nil && !b.matchesTurn(current) {
 			return nil // a control transaction already stopped this generation
 		}
 		if err != nil {
@@ -1246,6 +1180,11 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 				if err := s.appendBotTurnReplies(ctx, w, b, boundBotReply(text), at); err != nil {
 					return err
 				}
+			}
+		}
+		if b.trailingTextBytes > 0 {
+			if _, err := w.Append(botEvent(event.BotTrailingTextDropped, b.conv.ThreadID, at, event.BotTrailingTextDroppedPayload{Bytes: b.trailingTextBytes, Hash: b.trailingTextHash})); err != nil {
+				return err
 			}
 		}
 		finished := event.BotTurnStatePayload{

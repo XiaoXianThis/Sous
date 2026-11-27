@@ -1,6 +1,7 @@
 package botchat
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -282,8 +283,13 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		}
 		// No active prompt: all three modes are eligible, including fallback
 		// after a turn that used no Sous tools. The original mode is untouched.
-		entries, err := db.PendingAgentDeliveries(a.ID, "", maxAgentBatch)
-		if err != nil || !launch && len(entries) == 0 {
+		var entries []AgentDelivery
+		if launch {
+			entries, err = db.PendingAgentDeliveries(a.ID, "", maxAgentBatch)
+		} else {
+			entries, err = db.PendingAgentPromptDeliveries(a.ID, maxAgentBatch)
+		}
+		if err != nil || !launch && (len(entries) == 0 || entries[0].Passive) {
 			return err
 		}
 		// Do not drain a turn and then bury its trigger behind a long queue
@@ -303,7 +309,12 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 		if err != nil {
 			return err
 		}
-		selected, _ := budgetAgentItems(items, budget, first)
+		required := first
+		if required == "" && !launch {
+			required = entries[0].MessageID
+		}
+		slices.SortFunc(items, func(a, b DeliveryItem) int { return cmp.Compare(a.Seq, b.Seq) })
+		selected, _ := budgetAgentItems(items, budget, required)
 		for _, i := range selected {
 			p.Items = append(p.Items, items[i])
 		}
@@ -322,6 +333,9 @@ func (r *Router) prepareAgentPrompt(ctx context.Context, b AgentBinding, key, ki
 			}
 			intent.IntentHash = hashAgentJSON(p.Text)
 		} else {
+			if p.Text, err = RenderAgentPrompt(p.Items); err != nil {
+				return err
+			}
 			intent.IntentHash = hashAgentJSON(intent.InputIDs)
 		}
 		p.Intent, err = db.BeginAgentPrompt(intent)
