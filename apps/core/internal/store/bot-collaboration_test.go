@@ -198,7 +198,7 @@ func TestCollaborationQuestionDeadlinesAndTaskSubscription(t *testing.T) {
 		return err
 	})
 	f.reject(ErrCollaborationInvalid, func(w *Writer) error {
-		_, err := w.EscalateCollaborationQuestion("child-question", "", true, f.now.Add(9*time.Minute))
+		_, err := w.EscalateCollaborationQuestion("child-question", "", true, f.now.Add(10*time.Minute-time.Millisecond))
 		return err
 	})
 	f.write(func(w *Writer) error {
@@ -206,6 +206,10 @@ func TestCollaborationQuestionDeadlinesAndTaskSubscription(t *testing.T) {
 		if err == nil && (q.HolderLayer != "supervisor" || *q.Deadline != f.now.Add(40*time.Minute).UnixMilli()) {
 			t.Fatalf("supervisor holder %+v", q)
 		}
+		return err
+	})
+	f.reject(ErrCollaborationInvalid, func(w *Writer) error {
+		_, err := w.EscalateCollaborationQuestion("child-question", "", true, f.now.Add(40*time.Minute-time.Millisecond))
 		return err
 	})
 	f.write(func(w *Writer) error {
@@ -321,6 +325,11 @@ func TestCollaborationUserStopAndHourlyPauseAreDistinct(t *testing.T) {
 	}
 	if c := check(f.c.ID); c.ReadOnly || c.PausedReason != "hourly_quota" || c.ResumeAt == nil || *c.ResumeAt != f.now.Add(time.Hour).UnixMilli() {
 		t.Fatalf("pause: %+v", c)
+	}
+	before := f.now.Add(time.Hour - time.Millisecond)
+	f.write(func(w *Writer) error { return w.ReconcileCollaborationPauses(before, 1) })
+	if c := check(f.c.ID); c.PausedReason != "hourly_quota" || c.ResumeAt == nil || *c.ResumeAt != f.now.Add(time.Hour).UnixMilli() {
+		t.Fatalf("resumed before the rolling hour elapsed: %+v", c)
 	}
 	f.write(func(w *Writer) error { return w.ReconcileCollaborationPauses(f.now.Add(time.Hour), 1) })
 	if c := check(f.c.ID); c.ReadOnly || c.PausedReason != "" || c.ResumeAt != nil {
