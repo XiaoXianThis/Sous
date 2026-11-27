@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join, resolve } from 'node:path'
@@ -1726,6 +1727,18 @@ try {
       latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
       model: kvModel, report, page: () => page, peerGit: (...args) => gitAt(peerProject, ...args),
       prepareToolchain: async () => {
+        if (process.env.OOB_KV_GO_CACHE) {
+          // Reuse only a trusted, prebuilt image from another completed run.
+          // Sous still verifies the pinned record and actual image before mount.
+          const source = await realpath(process.env.OOB_KV_GO_CACHE)
+          const dest = join(home, 'toolchains')
+          await mkdir(dest, { mode: 0o700, recursive: true })
+          for (const name of ['go-1.27.4-3392582988a2.img', 'go-1.27.4-3392582988a2.img.sha256']) {
+            const input = join(source, name)
+            assert((await lstat(input)).isFile(), 'Expected trusted regular cache files')
+            await copyFile(input, join(dest, name), fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE)
+          }
+        }
         await mkdir(join(project, '.sous'), { mode: 0o700 })
         await writeFile(join(project, '.sous/toolchains'), kvToolchain, { mode: 0o600, flag: 'wx' })
         git('add', '--', '.sous/toolchains')
