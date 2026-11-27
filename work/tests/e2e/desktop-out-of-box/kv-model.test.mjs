@@ -60,12 +60,13 @@ test('paired dispatch sends two scoped calls and does not repeat after tool resu
   assert.deepEqual(sent.map(x => x.name), ['stay_silent'])
 })
 
-test('fixture only injects an opted-in transient failure, exactly once', async t => {
+test('fixture only injects opted-in transient failures, then succeeds', async t => {
   const { model, response } = await wire(t, {})
-  model.phase('retry')
-  model.injectTransient()
+  model.phase('retry', { failures: 2 })
+  assert.equal((await response(['stay_silent'], line('retry'))).status, 503)
   assert.equal((await response(['stay_silent'], line('retry'))).status, 503)
   assert.equal((await response(['stay_silent'], line('retry'))).status, 200)
+  assert.equal(model.retryRequests(), 3)
   assert.equal(model.counts().unexpected_requests, 0)
 })
 
