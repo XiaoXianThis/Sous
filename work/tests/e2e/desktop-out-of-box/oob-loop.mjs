@@ -1744,6 +1744,12 @@ try {
         git('add', '--', '.sous/toolchains')
         git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '-m', 'Declare fixture Go toolchain')
       },
+      get: path => context.request.get(new URL(path, origin).href, { maxRedirects: 0, timeout: 5000 }),
+      copyReady: (agent, epoch) => {
+        assert(/^[A-Za-z0-9_-]+$/u.test(agent) && Number.isSafeInteger(epoch) && epoch > 0)
+        return lstat(join(home, 'agent-runs', `${agent}-${epoch}-launch`, 'copy-ready.json'))
+          .then(result => result.isFile(), error => { if (error.code !== 'ENOENT') throw error; return false })
+      },
       post: (path, data) => page.evaluate(async ({ path, data }) => {
         const prefix = 'sous_csrf='
         const csrf = document.cookie.split(/;\s*/u).find(cookie => cookie.startsWith(prefix))?.slice(prefix.length) ?? ''

@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { activeAgentExecution } from './sqlite-evidence.mjs'
 import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay } from './kv-fixture.mjs'
 
 export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
 const live = process.env.OOB_KV_LIVE === '1'
 const p4Only = process.env.OOB_KV_P4_ONLY === '1'
 const mobileOnly = process.env.OOB_KV_MOBILE_ONLY === '1'
-assert([p4Only, mobileOnly, kvRetryEnabled].filter(Boolean).length < 2 && !(live && (p4Only || mobileOnly)),
+const childOnly = process.env.OOB_KV_CHILD_ONLY === '1'
+const stopOnly = process.env.OOB_KV_STOP_ONLY === '1'
+const quotaOnly = process.env.OOB_KV_QUOTA_ONLY === '1'
+const standalone = [p4Only, mobileOnly, childOnly, stopOnly, quotaOnly, kvRetryEnabled]
+assert(standalone.filter(Boolean).length < 2 && !(live && standalone.some(Boolean)),
   'Diagnostic modes are independent and offline-only')
 const hour = 3_600_000
 const match = (actual, regex, message) => assert.match(actual, regex, message)
@@ -22,6 +26,7 @@ export const kvQueries = (sqlite, sql) => ({
   collaboration: topic => sqlite(`SELECT id,topic,rounds,stop_reason,pause_until,ended_at FROM bot_collaborations WHERE topic=${sql(topic)}`)[0],
   activeCollaboration: id => sqlite(`SELECT id,bot_id FROM bot_collaboration_turns WHERE collaboration_id=${sql(id)} AND finished_at IS NULL`)[0],
   collaborationMessages: id => sqlite(`SELECT id,sender,recipient,intent,body,summary FROM bot_collaboration_messages WHERE collaboration_id=${sql(id)} ORDER BY seq`),
+  ordinaryActive: id => sqlite(`SELECT 1 FROM bot_turns WHERE conversation_id=${sql(id)} AND state='started' AND is_auto=0`)[0] != null,
   questionOpen: id => sqlite(`SELECT state FROM bot_collaboration_questions WHERE source_id=${sql(id)}`)[0]?.state === 'open',
 })
 
@@ -219,6 +224,82 @@ export async function runKVProject(h) {
     untouched(before)
     step.effect = afterEffect.req.id
   })
+
+  const runChildAsk = () => run('07-child-ask', async (stage, step) => {
+    assert(model, 'Child ask diagnostic requires the offline model fixture')
+    const before = head()
+    stage('owner composer and committed delegation')
+    model.hold('guest-question')
+    try {
+      const { request, tasks: [child] } = await dispatch(lead, 'question', ['question'])
+      const delegation = await find('owner input claims this exact task', () => sqlite(`SELECT s.turn_no,s.effect_ref AS task_id
+        FROM bot_turn_steps s JOIN bot_turns t USING(conversation_id,turn_no)
+        WHERE s.conversation_id=${q(lead.id)} AND s.tool='delegate' AND s.state='committed' AND s.effect_ref=${q(child.task_id)}
+          AND EXISTS(SELECT 1 FROM json_each(t.inputs) i WHERE json_extract(i.value,'$.id')=${q(request.id)}
+            AND json_extract(i.value,'$.seq')=${request.message_seq})`)[0])
+      step.dispatch = { message_seq: request.message_seq, ...delegation }
+      stage('same task receives execution lease and intended Guest prompt')
+      const leased = await find('same task lease and prompt', () => sqlite(`SELECT s.id AS agent_id,s.copy_id,l.acquired_seq,t.turn_no,t.state,json_extract(s.record,'$.RuntimeEpoch') AS runtime_epoch
+        FROM bot_agent_sessions s JOIN bot_work_leases l ON l.task_id=s.task_id AND l.agent_id=s.id AND l.kind='execution'
+        JOIN bot_agent_turns t ON t.agent_id=s.id WHERE s.task_id=${q(child.task_id)} ORDER BY l.acquired_seq,t.turn_no LIMIT 1`)[0], 30_000)
+      step.launch = leased
+      stage('runner copy-ready; this is not ACP handshake evidence')
+      const terminal = () => sqlite(`SELECT state FROM auto_work WHERE id=${q(child.task_id)}`)[0]?.state
+      const requireRunning = () => assert(!['blocked','failed','cancelled','dropped','done'].includes(terminal()), 'Child task terminated before the current observation')
+      await find('runner copy-ready', async () => { requireRunning(); return h.copyReady(leased.agent_id, leased.runtime_epoch) }, 90_000)
+      step.copy_ready = true
+      stage('same task active ACP progress and scoped loopback model request')
+      const running = await find('Guest processed the actual prompt', () => {
+        requireRunning()
+        return (!model || model.waiting('guest-question')) && activeAgentExecution(sqlite, child.task_id)
+      }, 90_000)
+      assert.equal(running.agent_id, leased.agent_id)
+      assert.equal(running.runtime_epoch, leased.runtime_epoch)
+      assert(sqlite(`SELECT 1 FROM bot_agent_turns WHERE agent_id=${q(running.agent_id)} AND turn_no=${running.turn_no} AND intent_key='launch'`)[0])
+      assert.equal(model.guestRequests(), 1)
+      step.acp = { turn_no: running.turn_no, stage: running.stage, loopback_requests: 1 }
+      model?.resume('guest-question')
+      stage('actual MCP ask receipt for the same agent and prompt')
+      const ask = await find('MCP ask has a linked source', () => {
+        const call = sqlite(`SELECT c.request_id,c.turn_no,json_extract(c.record,'$.State') AS state,
+            a.message_id AS source_id,a.wait FROM bot_agent_calls c JOIN bot_agent_asks a
+            ON a.agent_id=c.agent_id AND a.message_id=json_extract(c.record,'$.ResultRef')
+          WHERE c.agent_id=${q(leased.agent_id)} AND c.turn_no=${running.turn_no} AND json_extract(c.record,'$.Tool')='ask'`)[0]
+        if (!call) requireRunning()
+        return call
+      }, 30_000)
+      assert.equal(ask.wait, 1)
+      assert(['intended','committed'].includes(ask.state), 'Waiting ask may still be intended while holding a durable source')
+      step.mcp = ask
+      stage('durable lead holder, exact due interval, and no user to-do yet')
+      const stored = sqlite(`SELECT source_id,holder,deadline,created_at,user_message_id,state FROM bot_collaboration_questions
+        WHERE source_id=${q(ask.source_id)} AND sender=${q(`agent:${leased.agent_id}`)}`)
+      assert.equal(stored.length, 1)
+      const row = stored[0]
+      assert.equal(row.holder, lead.bot_id)
+      assert.equal(row.deadline - row.created_at, 600_000)
+      assert.equal(row.user_message_id, null)
+      assert.equal(row.state, 'open')
+      assert.equal(count('bot_todos', `kind='ask' AND (source_id=${q(ask.source_id)} OR message_id=${q(ask.source_id)})`), 0)
+      step.store = row
+      stage('API and visible to-do projection of the exact same source')
+      const response = await h.get('/api/v1/bot/questions?status=open')
+      assert.equal(response.status(), 200)
+      const list = (await response.json()).items.filter(item => item.id === ask.source_id)
+      assert.equal(list.length, 1)
+      assert.deepEqual([list[0].holder_layer,list[0].to,list[0].deadline,list[0].user_message_id ?? null], ['lead',lead.bot_id,row.deadline,null])
+      step.api = { status: response.status(), source_id: list[0].id }
+      await todoRail()
+      const projected = rowBy('bot-row', `collaboration-ask:${ask.source_id}`)
+      await record('07-question-lead', projected.getByText(/在负责人 · 剩 \d+ 分钟/u))
+      assert((await projected.innerText()).includes(question))
+      assert.equal(await projected.getByRole('button', exact('回答')).count(), 0)
+      untouched(before)
+    } finally { model?.resume('guest-question') }
+  })
+
+  if (childOnly) return runChildAsk()
+  if (stopOnly || quotaOnly) return runP4()
 
   if (p4Only) {
     await runP4()
@@ -500,7 +581,7 @@ export async function runKVProject(h) {
     step.screens = ['kv-08-mobile-light.png', 'kv-08-mobile-dark.png']
   })
 
-  async function runP4() { return run('07-p4', async (stage, step) => {
+  async function runP4() { return run(stopOnly ? '07-scoped-stop' : quotaOnly ? '07-quota-recovery' : '07-p4', async (stage, step) => {
     const before = head()
     const peerHead = h.peerGit('rev-parse', 'dev').trim()
     stage('second project via the same signed bridge and a controlled restart')
@@ -538,83 +619,162 @@ export async function runKVProject(h) {
       await target.click()
       await page().locator('.bc-collab-footer').waitFor()
     }
-    stage('bidirectional tell and ask; supervisor sees summaries, not private bodies')
-    const exchange = await collab('exchange', 'exchange', '向对方各发一条 tell 和 ask；每条只给主管一句不包含全文的摘要。答复实际收到的问题。')
-    await find('first direction sent', () => p4.collaborationMessages(exchange.id).some(m => m.intent === 'ask' && m.sender === lead.bot_id))
-    await openConversation(peer.id)
-    await sendChat(peer.id, `${marker('exchange-back')} 在协作 ${exchange.id} 给 ${lead.bot_id} 各发一条 tell 和 ask；每条只给主管一句摘要。`)
-    const traffic = await find('tell and ask from both leads', () => {
-      const messages = p4.collaborationMessages(exchange.id).filter(m => m.body.includes('KV-P4 私有全文：') || live)
-      return [lead.bot_id, peer.bot_id].every(id => ['tell','ask'].every(intent => messages.some(m => m.sender === id && m.intent === intent))) && messages
-    })
-    await openConversation(supervisor.id)
-    if (model) {
-      model.phase('summary-check', { messages: traffic })
-      await sendChat(supervisor.id, `${marker('summary-check')} 请查看协作摘要，无需转发或回复。`)
-      await find('supervisor model saw summaries only', model.summaryReceived)
-    }
-    const groups = page().getByRole('button', { name: /协作中 · \d+ 条往来/u }).and(page().locator('[aria-expanded=false]'))
-    for (let i = await groups.count(); i > 0; i--) await groups.first().click()
-    for (const msg of traffic) {
-      assert(msg.summary && msg.body && msg.summary !== msg.body && !msg.summary.includes('\n'))
-      const summaryNode = rowBy('locate', `collaboration-summary:${msg.id}`)
-      await summaryNode.waitFor()
-      assert((await summaryNode.innerText()).includes(msg.summary))
-      assert(!(await page().locator('.bc-chat').innerText()).includes(msg.body))
-    }
-    await record('07-summary', rowBy('locate', `collaboration-summary:${traffic[0].id}`))
-    await detail(exchange, traffic[0])
-    await record('07-private-thread', rowBy('locate', traffic[0].id))
-    assert((await rowBy('locate', traffic[0].id).innerText()).includes(traffic[0].body))
-    step.exchange = exchange.id
-
-    stage('real child MCP ask stays with lead before escalating')
-    const { tasks: [child] } = await dispatch(lead, 'question', ['question'])
-    const questionRow = () => sqlite(`SELECT q.source_id,q.holder,q.deadline,q.user_message_id,q.created_at FROM bot_collaboration_questions q
-      JOIN bot_agent_sessions s ON q.sender='agent:'||s.id WHERE s.task_id=${q(child.task_id)}`)[0]
-    let initial
-    await checkAndContinue('child_question_at_lead', async () => {
-      initial = await find('child ask at lead', questionRow, 90_000)
-      assert.equal(initial.holder, lead.bot_id)
-      assert.equal(initial.deadline - initial.created_at, 10 * 60_000)
-      assert.equal(initial.user_message_id, null)
-      await todoRail()
-      await record('07-question-lead', page().getByRole('complementary', { name: '待办' }).getByText(/在负责人 · 剩 \d+ 分钟/u).first())
-      step.child_question = initial.source_id
-    }, step)
-
-    stage('12 real automatic rounds close the pair and expose its read-only reason')
-    const cycle = await collab('cycle', 'cycle', '先给对方发一条 tell，之后每次收到都用不同序号反馈一条新进展，直到系统停止；不要自行结束。')
-    const closed = await find('pair limit reached', () => {
-      const c = p4.collaboration(cycle.topic)
-      return c?.stop_reason && c
-    })
-    assert.equal(closed.stop_reason, 'pair_turn_limit')
-    assert.equal(closed.rounds, 12)
-    assert.equal(count('bot_collaboration_turns', `collaboration_id=${q(cycle.id)} AND finished_at IS NOT NULL`), 12)
-    await record('07-pair-limit', page().getByRole('button', { name: /协作已结束 · 已到 12 轮上限/u }).first())
-    step.limit = cycle.id
-
-    stage('authenticated owner stops an active collaboration; UI says 已叫停')
-    await checkAndContinue('user_stop', async () => {
-      const stopCase = await collab('stop', 'stop', '发送一条 tell 后，让对方在自动轮维持工作直到用户叫停，不要自行关闭。', true)
+    async function assertScopedStop() {
+      assert(model, 'Scoped stop requires offline scheduling holds')
+      const keep = await collab('stop-control', 'open-only', '只打开会话，不发送消息。')
+      model.hold('guest-skeleton')
+      model.hold('ordinary')
       try {
-        const turn = await find('peer has active automatic turn', () => p4.activeCollaboration(stopCase.id))
-        if (model) await find('active peer model request reaches the test hold', () => model.waiting('stop-active'), 12_000)
-        const [conversation, number] = turn.id.split('/')
-        assert.equal(conversation, peer.id)
-        // The Collaboration UI currently has no lead stop button. Use the same
-        // authenticated member action (not a Store update), then assert the UI.
-        const result = await h.post(`/api/v1/conversations/${conversation}/messages`, {
-          client_message_id: randomUUID(), kind: 'stop', body: '叫停', expected_turn_no: Number(number),
-        })
-        step.stop_http_status = result
-        assert.equal(result, 202, 'Authenticated direct stop failed')
-        const done = await find('user stop persisted', () => p4.collaboration(stopCase.topic).stop_reason === 'user_stopped' && p4.collaboration(stopCase.topic))
-        assert(done.ended_at)
-        await record('07-user-stop', page().getByRole('button', { name: /协作已结束 · 已叫停/u }).first())
-      } finally { model?.resume('stop-active') }
-    }, step)
+        const { tasks: [task] } = await dispatch(lead, 'stop-task', ['skeleton'])
+        const taskExec = await find('unrelated task holds an actual execution lease', () => activeAgentExecution(sqlite, task.task_id))
+        const target = await collab('stop-target', 'stop', '发一条 tell，等用户操作。', true)
+        const targetTurn = await find('target automatic turn is executing', () => model.waiting('stop-target-active') && p4.activeCollaboration(target.id))
+        assert.equal(targetTurn.bot_id, peer.bot_id)
+        const tag = marker('ordinary-stop-control')
+        model.trackOrdinary(lead.id, tag)
+        await openConversation(lead.id)
+        const request = await sendChat(lead.id, `${tag} 简短回答，不派发任务。`)
+        const ordinary = () => chatEvidence(sqlite, request.id).find(row => row.turn_no != null)
+        const held = await find('ordinary turn is running concurrently', () => model.waiting('ordinary') && ordinary()?.turn_state === 'started' && ordinary())
+        const path = `/api/v1/bot/collaborations/${target.id}/stop`
+        const sent = []
+        const observe = req => {
+          if (/^\/api\/v1\/bot\/collaborations\/[^/]+\/stop$/u.test(new URL(req.url()).pathname) && req.method() === 'POST') {
+            sent.push(new URL(req.url()).pathname)
+          }
+        }
+        const stillIndependent = () => {
+          assert.equal(p4.collaboration(keep.topic).ended_at, null)
+          assert.equal(ordinary()?.turn_no, held.turn_no)
+          assert.equal(ordinary()?.turn_state, 'started')
+          const current = activeAgentExecution(sqlite, task.task_id)
+          assert.equal(current?.agent_id, taskExec.agent_id)
+          assert.equal(current?.copy_id, taskExec.copy_id)
+          untouched(before)
+          assert.equal(h.peerGit('rev-parse', 'dev').trim(), peerHead)
+        }
+        const browserPage = page()
+        browserPage.on('request', observe)
+        try {
+          stage('cancel confirmation without sending a request or changing state')
+          await detail(target)
+          const button = page().locator('.bc-collab-footer').getByRole('button', exact('叫停协作'))
+          await button.click()
+          const dialog = openDialog()
+          await dialog.getByText('叫停这条协作？', { exact: true }).waitFor()
+          await dialog.getByText('其他协作和已派出的任务不会停止。', { exact: true }).waitFor()
+          await record('07-stop-confirm')
+          await dialog.getByRole('button', exact('取消')).click()
+          await dialog.waitFor({ state: 'detached' })
+          assert.deepEqual(sent, [])
+          assert.equal(p4.collaboration(target.topic).ended_at, null)
+          assert.equal(p4.activeCollaboration(target.id)?.id, targetTurn.id)
+          stillIndependent()
+          step.cancelled = true
+          stage('confirm scoped stop from the real button, preserving other work')
+          await button.click()
+          const [response] = await Promise.all([
+            page().waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === path),
+            openDialog().getByRole('button', exact('叫停')).click(),
+          ])
+          assert.equal(response.status(), 200)
+          assert.deepEqual(sent, [path])
+          const result = (await response.json()).collaboration
+          assert.equal(result.id, target.id)
+          assert.equal(result.stop_reason, 'user_stopped')
+          await record('07-user-stop', page().locator('.bc-collab-footer').getByText(/协作已结束 · 已叫停/u))
+          assert.equal(p4.collaboration(target.topic).stop_reason, 'user_stopped')
+          assert.equal(p4.activeCollaboration(target.id), undefined)
+          stillIndependent()
+          step.confirmed = { target: target.id, retained_collaboration: keep.id, retained_task: task.task_id, retained_turn: held.turn_no }
+        } finally { browserPage.off('request', observe) }
+        model.resume('ordinary')
+        await find('ordinary user turn completes after scoped stop', () => ordinary()?.turn_state === 'done')
+      } finally {
+        for (const gate of ['ordinary','stop-target-active','guest-skeleton']) model.resume(gate)
+      }
+    }
+
+    async function assertQuotaResume(paused) {
+      assert(model, 'Quota resume exact-once proof requires the offline model witness')
+      const pending = () => sqlite(`SELECT id,recipient FROM bot_collaboration_messages
+        WHERE collaboration_id=${q(paused.id)} AND state='pending' ORDER BY seq`)
+      const [item, ...extra] = pending()
+      assert(item && extra.length === 0, 'Expected one original pending item; do not seed it via SQL')
+      const previous = paused.rounds
+      model.trackQueueItem(item.id)
+      stage('wait naturally for the original queued item and UI to resume; no time or SQLite writes')
+      await find('same queued item resumes after resume_at', () => {
+        const current = p4.collaboration(paused.topic)
+        const state = sqlite(`SELECT state,reported FROM bot_collaboration_messages WHERE id=${q(item.id)}`)[0]
+        if (Date.now() < paused.pause_until) {
+          assert.equal(state.state, 'pending')
+          assert.equal(current.rounds, previous)
+          assert.equal(model.queueWitnesses(), 0)
+        }
+        return current.pause_until === null && state.state === 'claimed' && state.reported === 1 && model.queueWitnesses() === 1
+      }, Math.max(120_000, paused.pause_until - Date.now() + 120_000))
+      await find('exactly one subsequent auto turn finished', () => {
+        const turns = sqlite(`SELECT bot_id,started_at,finished_at FROM bot_collaboration_turns
+          WHERE collaboration_id=${q(paused.id)} ORDER BY started_at,id LIMIT -1 OFFSET ${previous}`)
+        assert(turns.length <= 1, 'Original queue item was processed more than once')
+        return turns[0]?.finished_at && turns[0]
+      }).then(turn => {
+        assert.equal(turn.bot_id, item.recipient)
+        assert(turn.started_at >= paused.pause_until)
+      })
+      assert.equal(model.queueWitnesses(), 1)
+      assert.equal(p4.collaboration(paused.topic).rounds, previous + 1)
+      await page().locator('.bc-collab-footer').getByText(/本小时自动轮数已用完，已暂停/u).waitFor({ state: 'detached' })
+      await record('07-hourly-resumed', page().locator('.bc-collab-footer').getByRole('button', exact('叫停协作')))
+      step.resumed = { item_id: item.id, original_resume_at: paused.pause_until, processed: 1 }
+    }
+
+    if (stopOnly) return assertScopedStop()
+    if (!quotaOnly) {
+      stage('bidirectional tell and ask; supervisor sees summaries, not private bodies')
+      const exchange = await collab('exchange', 'exchange', '向对方各发一条 tell 和 ask；每条只给主管一句不包含全文的摘要。答复实际收到的问题。')
+      await find('first direction sent', () => p4.collaborationMessages(exchange.id).some(m => m.intent === 'ask' && m.sender === lead.bot_id))
+      await openConversation(peer.id)
+      await sendChat(peer.id, `${marker('exchange-back')} 在协作 ${exchange.id} 给 ${lead.bot_id} 各发一条 tell 和 ask；每条只给主管一句摘要。`)
+      const traffic = await find('tell and ask from both leads', () => {
+        const messages = p4.collaborationMessages(exchange.id).filter(m => m.body.includes('KV-P4 私有全文：') || live)
+        return [lead.bot_id, peer.bot_id].every(id => ['tell','ask'].every(intent => messages.some(m => m.sender === id && m.intent === intent))) && messages
+      })
+      await openConversation(supervisor.id)
+      if (model) {
+        model.phase('summary-check', { messages: traffic })
+        await sendChat(supervisor.id, `${marker('summary-check')} 请查看协作摘要，无需转发或回复。`)
+        await find('supervisor model saw summaries only', model.summaryReceived)
+      }
+      const groups = page().getByRole('button', { name: /协作中 · \d+ 条往来/u }).and(page().locator('[aria-expanded=false]'))
+      for (let i = await groups.count(); i > 0; i--) await groups.first().click()
+      for (const msg of traffic) {
+        assert(msg.summary && msg.body && msg.summary !== msg.body && !msg.summary.includes('\n'))
+        const summaryNode = rowBy('locate', `collaboration-summary:${msg.id}`)
+        await summaryNode.waitFor()
+        assert((await summaryNode.innerText()).includes(msg.summary))
+        assert(!(await page().locator('.bc-chat').innerText()).includes(msg.body))
+      }
+      await record('07-summary', rowBy('locate', `collaboration-summary:${traffic[0].id}`))
+      await detail(exchange, traffic[0])
+      await record('07-private-thread', rowBy('locate', traffic[0].id))
+      assert((await rowBy('locate', traffic[0].id).innerText()).includes(traffic[0].body))
+      step.exchange = exchange.id
+
+      stage('12 real automatic rounds close the pair and expose its read-only reason')
+      const cycle = await collab('cycle', 'cycle', '先给对方发一条 tell，之后每次收到都用不同序号反馈一条新进展，直到系统停止；不要自行结束。')
+      const closed = await find('pair limit reached', () => {
+        const c = p4.collaboration(cycle.topic)
+        return c?.stop_reason && c
+      })
+      assert.equal(closed.stop_reason, 'pair_turn_limit')
+      assert.equal(closed.rounds, 12)
+      assert.equal(count('bot_collaboration_turns', `collaboration_id=${q(cycle.id)} AND finished_at IS NOT NULL`), 12)
+      await record('07-pair-limit', page().getByRole('button', { name: /协作已结束 · 已到 12 轮上限/u }).first())
+      step.limit = cycle.id
+
+    }
 
     stage('charge real rolling hourly budget until a queued item pauses')
     let paused
@@ -638,59 +798,10 @@ export async function runKVProject(h) {
     await record('07-hourly-resume-time')
     step.pause = { id: paused.id, resume_at: paused.pause_until }
 
-    // Until a signed test-only clock is available, stop at the real observable
-    // states; never wait an hour or relabel these boundary checks as passed.
-    if (!h.advanceClock) {
-      step.deferred_checks = ['question_lead_to_supervisor_to_user', 'hourly_quota_resume']
+    if (quotaOnly) await assertQuotaResume(paused)
+    else {
+      step.deferred_checks = ['child_question_boundaries', 'scoped_user_stop', 'hourly_quota_resume']
       report.coverage_complete = false
-    } else {
-      assert(initial, 'Child question must exist before advancing its deadlines')
-      stage('cross each question deadline in the isolated Hub create exactly one user to-do')
-      const escalation = () => sqlite(`SELECT json_extract(payload,'$.from_layer') AS from_layer,
-        json_extract(payload,'$.to_layer') AS to_layer,json_extract(payload,'$.waited_minutes') AS waited,
-        json_extract(payload,'$.automatic') AS automatic FROM events WHERE type='bot.collaboration.question.escalated'
-        AND json_extract(payload,'$.question_id')=${q(initial.source_id)} ORDER BY seq`)
-      await h.advanceClock(initial.deadline - 1)
-      assert.equal(questionRow().holder, lead.bot_id)
-      assert.equal(questionRow().user_message_id, null)
-      assert.deepEqual(escalation(), [])
-      await h.advanceClock(initial.deadline + 1)
-      const atSupervisor = await find('question reaches supervisor first', () => { const r = questionRow(); return r?.holder === 'sup' && r },
-        15_000)
-      assert.equal(atSupervisor.user_message_id, null)
-      assert.equal(escalation().length, 1)
-      await todoRail()
-      await record('07-question-supervisor', page().getByRole('complementary', { name: '待办' }).getByText(/在主管 · 剩 \d+ 分钟/u).first())
-      await h.advanceClock(atSupervisor.deadline - 1)
-      assert.equal(questionRow().holder, 'sup')
-      assert.equal(questionRow().user_message_id, null)
-      await h.advanceClock(atSupervisor.deadline + 1)
-      const user = await find('question reaches user', () => { const r = questionRow(); return r?.holder === 'user' && r.user_message_id && r },
-        15_000)
-      const hops = escalation()
-      assert.deepEqual(hops.map(x => [x.from_layer, x.to_layer, x.automatic]), [['lead','supervisor',1],['supervisor','user',1]])
-      assert(hops[0].waited >= 10 && hops[1].waited >= 30)
-      assert.equal(user.deadline, null)
-      const list = sqlite(`SELECT id FROM bot_todos WHERE kind='ask' AND closed_at=0 AND message_id=${q(user.user_message_id)}`)
-      assert.equal(list.length, 1)
-      await todoRail()
-      await record('07-question-user', rowBy('bot-row', list[0].id).getByText(question, { exact: true }))
-      step.escalation = hops
-
-      stage('rolling hour expires; durable pause and visible badge are cleared')
-      const priorRounds = p4.collaboration(paused.topic).rounds
-      await h.advanceClock(paused.pause_until - 1)
-      assert.equal(p4.collaboration(paused.topic).pause_until, paused.pause_until)
-      assert.equal(p4.collaboration(paused.topic).rounds, priorRounds)
-      await h.advanceClock(paused.pause_until + 1)
-      model?.phase('idle') // let the next claimed turn settle without sending another item
-      await find('paused session resumes', () => p4.collaboration(paused.topic).pause_until === null, 15_000)
-      await find('queued collaboration resumes processing', () => p4.collaboration(paused.topic).rounds > priorRounds)
-      assert.equal(escalation().length, 2)
-      await openConversation(lead.id)
-      await detail(paused)
-      await page().getByText(/本小时自动轮数已用完，已暂停/u).waitFor({ state: 'detached' })
-      await record('07-hourly-resumed', page().locator('.bc-collab-footer').getByText(/bot 之间的协作/u))
     }
     untouched(before)
     assert.equal(h.peerGit('rev-parse', 'dev').trim(), peerHead)
@@ -720,7 +831,7 @@ export async function runKVProject(h) {
     step.dev = before
   })
   await runP4()
-  if (report.coverage_complete === false) failedChecks.push('desktop_time_boundaries_not_run')
+  if (report.coverage_complete === false) failedChecks.push('separate_desktop_diagnostics_not_run')
   if (failedChecks.length) {
     setStage('KV: one or more required acceptance checks failed')
     assert.fail(failedChecks.join(', '))

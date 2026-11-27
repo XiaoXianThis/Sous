@@ -19,6 +19,8 @@ export async function startKVModel(readers) {
   const mismatch = Object.create(null)
   const release = new Map()
   const dispatched = new Set()
+  const ordinary = new Map()
+  let guestRequests = 0, watchedQueueItem, queueWitnesses = 0
   const counts = () => ({ scripted_requests: requestCount, upstream_requests: 0, unexpected_requests: failures, mismatches: { ...mismatch } })
   const summaryReceived = () => summaryChecked
   const hold = key => {
@@ -78,6 +80,8 @@ export async function startKVModel(readers) {
         return chat('## 结果\n已完成本次 KV 任务；交给宿主验收。')
       }
       if (kind === 'question') {
+        guestRequests++
+        await wait('guest-question')
         const askTool = [...tools].find(name => /(?:^|__)ask$/.test(name))
         assert(askTool, sousNS ? 'guest_namespace_no_ask' : 'guest_missing_sous_mcp')
         const invocation = emit('guest-question', askTool, {
@@ -92,6 +96,16 @@ export async function startKVModel(readers) {
     const silent = () => tools.has('stay_silent') ? [emit('silent', 'stay_silent', {})] : []
     if (!active || (!tools.has('delegate') && !tools.has('stay_silent'))) return silent()
     const { key } = active
+    const tail = JSON.stringify(input.at(-1) ?? {})
+    if (watchedQueueItem && tail.includes('collaboration_queue') && tail.includes(watchedQueueItem)) {
+      queueWitnesses++
+      return silent()
+    }
+    const normal = [...ordinary].find(([id, tag]) => text.includes(tag) && readers.ordinaryActive?.(id))
+    if (normal && !tail.includes('collaboration_queue')) {
+      await wait('ordinary')
+      return chat('普通用户请求仍完成。')
+    }
     if (key === 'summary-check' && tools.has('handoff') && text.includes(marker(key))) {
       const context = `${body.instructions ?? ''}\n${text}`
       assert(!active.messages.some(m => context.includes(m.body)), 'supervisor_private_body')
@@ -170,6 +184,7 @@ export async function startKVModel(readers) {
       if (!text.includes(marker(key)) && !back) return silent()
       if (!c) return [emit(`${key}-open`, 'collaboration_open', { peer: `bot:${active.peer.bot_id}`, topic: active.topic })]
       const out = readers.collaborationMessages(c.id)
+      if (active.mode === 'open-only') return silent()
       if (!out.some(m => m.sender === active.lead.bot_id)) {
         return active.mode === 'exchange'
           ? [send(active.lead.bot_id, { intent: 'tell', body: 'KV-P4 私有全文：JSON 文件名暂定 kv.json。', summary: '已确定存储格式。' }),
@@ -229,5 +244,9 @@ export async function startKVModel(readers) {
   })
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
   return { server, config: { model, url: `http://127.0.0.1:${server.address().port}/v1` }, phase, hold, resume, counts,
+    guestRequests: () => guestRequests,
+    trackOrdinary: (conversation, tag) => ordinary.set(conversation, tag),
+    trackQueueItem: id => { watchedQueueItem = id; queueWitnesses = 0 },
+    queueWitnesses: () => queueWitnesses,
     retryRequests: () => retryRequests, waiting: key => Boolean(release.get(key)?.entered && release.get(key)?.paused), summaryReceived }
 }
