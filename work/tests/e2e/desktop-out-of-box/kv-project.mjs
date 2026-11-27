@@ -1,0 +1,586 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay } from './kv-fixture.mjs'
+
+export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
+const live = process.env.OOB_KV_LIVE === '1'
+const hour = 3_600_000
+const match = (actual, regex, message) => assert.match(actual, regex, message)
+const exact = name => ({ name, exact: true })
+export const kvQueries = (sqlite, sql) => ({
+  userMessage: ({ lead, key }) => sqlite(`SELECT b.id FROM bot_messages b JOIN messages m ON m.id=b.id
+    WHERE b.origin='user' AND b.conversation_id=${sql(lead.id)} AND instr(m.content,${sql(marker(key))})=1
+    ORDER BY b.message_seq DESC LIMIT 1`)[0]?.id,
+  collaboration: topic => sqlite(`SELECT id,topic,rounds,stop_reason,pause_until,ended_at FROM bot_collaborations WHERE topic=${sql(topic)}`)[0],
+  activeCollaboration: id => sqlite(`SELECT id,bot_id FROM bot_collaboration_turns WHERE collaboration_id=${sql(id)} AND finished_at IS NULL`)[0],
+  collaborationMessages: id => sqlite(`SELECT id,sender,recipient,intent,body,summary FROM bot_collaboration_messages WHERE collaboration_id=${sql(id)} ORDER BY seq`),
+  questionOpen: id => sqlite(`SELECT state FROM bot_collaboration_questions WHERE source_id=${sql(id)}`)[0]?.state === 'open',
+})
+
+export async function runKVProject(h) {
+  const { sqlite, git, env, project, peerProject, poll, rowBy, todoRail, openDialog,
+    openConversation, sendChat, configureModel, openProject, literal: q, findHandoff, findLeadReply,
+    chatEvidence, latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage, model, report } = h
+  const long = 240_000
+  const steps = report.steps.kv = {}
+  const failedChecks = []
+  const checkAndContinue = async (label, fn, step) => {
+    try { await fn() }
+    catch {
+      failedChecks.push(label)
+      ;(step.failed_checks ??= []).push(label)
+    }
+  }
+  const page = () => h.page()
+  const head = () => git('rev-parse', 'dev').trim()
+  const untouched = expected => {
+    assert.equal(head(), expected, 'Unexpected change to dev')
+    assert.equal(git('status', '--porcelain').trim(), '', 'Project checkout became dirty')
+  }
+  const run = async (name, fn) => {
+    const step = steps[name] = { status: 'running' }
+    const stage = label => { step.last_check = label; setStage(`KV ${name}: ${label}`) }
+    try { const value = await fn(stage, step); step.status = step.failed_checks ? 'fail' : 'pass'; delete step.last_check; return value }
+    catch (error) { step.status = 'fail'; throw error }
+  }
+  const find = (label, fn, timeout = long) => poll(label, fn, timeout, undefined, timeout > long ? 2000 : 200)
+  const waits = async (target, ms = long) => {
+    await target.waitFor({ timeout: ms })
+    await target.scrollIntoViewIfNeeded({ timeout: ms })
+  }
+  const record = async (name, target) => { if (target) await waits(target); await shot(`kv-${name}`) }
+  const action = async (task, todo, label, endpoint, confirm = false) => {
+    await todoRail()
+    const target = rowBy('bot-row', todo.id).getByRole('button', exact(label))
+    if (confirm) await target.click()
+    const [response] = await Promise.all([
+      page().waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST'),
+      (confirm ? openDialog().getByRole('button', exact(label)) : target).click(),
+    ])
+    assert.equal(response.status(), 202)
+    assert.equal(response.request().postDataJSON().candidate_rev, todo.candidate_rev)
+    return response.json()
+  }
+  const todo = (task, reason) => find(`${reason} todo`, () => deliveryTodo(task, reason))
+  const candidate = task => JSON.parse(latestDelivery(task).record)
+  const approved = task => find('pinned independent approval', () => {
+    const t = deliveryTodo(task, 'needs_review')
+    return t?.approved === 1 && t
+  })
+  const review = task => sqlite(`SELECT seq,json_extract(payload,'$.independent_ok') AS ok,
+    json_extract(payload,'$.verified') AS verified,json_extract(payload,'$.reason') AS reason
+    FROM events WHERE task_id=${q(task.task_id)} AND type='task.reviewed' ORDER BY seq DESC LIMIT 1`)[0]
+  const merge = async (task, approval) => {
+    const before = head()
+    const data = await action(task, approval, '合并', 'merge')
+    assert(data.approval_id)
+    const result = await find('consumed approval', () => sqlite(`SELECT m.state,p.id FROM bot_merge_entries m
+      JOIN bot_merge_approvals p ON m.task_id=p.task_id AND m.candidate_rev=p.candidate_rev
+      WHERE m.task_id=${q(task.task_id)} AND m.candidate_rev=${approval.candidate_rev} AND m.state='merged'
+      AND p.id=${q(data.approval_id)} AND p.consumed_by<>''`)[0])
+    assert.notEqual(head(), before)
+    assert.equal(git('status', '--porcelain').trim(), '')
+    return result
+  }
+  const card = task => rowBy('task-card', task.task_id)
+  const status = (task, text) => card(task).getByText(text, { exact: true })
+  const count = (table, where = '1') => sqlite(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n
+  const projectTasks = (lead, request) => sqlite(`SELECT a.id AS task_id,a.title,a.state,a.review_task_id,a.helper,s.id AS agent_id,s.copy_id
+     FROM auto_work a LEFT JOIN bot_agent_sessions s ON s.task_id=a.id
+     WHERE a.project_id=${q(lead.project_id)} AND a.bot_id=${q(lead.bot_id)} AND a.first_seq>=${request.message_seq}
+     ORDER BY a.first_seq,a.id`)
+  const dispatch = async (lead, key, kinds, extra = {}) => {
+    await openConversation(lead.id)
+    model?.phase(key, { lead, jobs: kinds, ...extra })
+    const text = `${marker(key)} ${kinds.map(kind => `${jobs[kind][0]}：${jobs[kind][1]}`).join('\n')} ${extra.combined ?? ''}\n${ownerApproval}${extra.prompt ?? ''}`
+    const request = await sendChat(lead.id, text)
+    await rowBy('locate', request.id).waitFor()
+    const found = await find('persisted task(s) for this message', () => {
+      const rows = projectTasks(lead, request)
+      assert(rows.length <= kinds.length, 'Duplicate dispatch')
+      return rows.length === kinds.length && rows
+    })
+    assert(found.every(t => t.helper === 'codex'))
+    return { request, tasks: found }
+  }
+  const go = (...args) => execFileSync('go', args, { cwd: project, env: { ...env, PATH: process.env.PATH, GOENV: 'off',
+    GOTOOLCHAIN: 'local', GOPROXY: 'off', GOSUMDB: 'off', KV_FILE: join(env.TMPDIR, 'kv-acceptance.json') }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+
+  await run('setup', async (stage, step) => {
+    stage('signature, isolated empty dev branch, real desktop login')
+    verifySignature()
+    assert.equal(git('ls-tree', '--name-only', 'dev').trim(), '')
+    await configureModel()
+    step.initial_dev = head()
+  })
+  const lead = await openProject(project, 'test-project')
+  const supervisor = sqlite("SELECT id FROM conversations WHERE bot_id='sup' AND kind='main'")[0]
+  assert(supervisor)
+
+  let relayProof, skeletonTask
+  await run('01-relay', async (stage, step) => {
+    const before = head()
+    const taskCount = count('auto_work')
+    stage('exact quote and pending linked receipt')
+    model?.phase('relay', { lead: { ...lead, id: supervisor.id }, recipient: lead })
+    model?.hold('relay-answer')
+    await openConversation(supervisor.id)
+    const original = `${marker('relay')} ${relay}`
+    const request = await sendChat(supervisor.id, original)
+    const copy = await find('exact handoff', () => findHandoff(sqlite, lead.id, request.id))
+    const stored = sqlite(`SELECT root.id,root.content,child.content AS local_copy FROM messages child
+      JOIN messages root ON root.id=child.original_message_id WHERE child.id=${q(copy.id)}`)[0]
+    assert.equal(stored?.id, request.id)
+    assert.equal(stored.content, original)
+    if (stored.local_copy) assert.equal(stored.local_copy, original)
+    const origin = rowBy('locate', request.id)
+    const relayed = origin.locator('[data-receipt-state="relayed"]').getByText(/已转给/)
+    try {
+      // Open the persisted copy first; this also proves the handoff is linked
+      // in the recipient's real conversation, without requiring a duplicate body.
+      await openConversation(lead.id)
+      await rowBy('locate', copy.id).locator('.bc-handoff').waitFor()
+      await openConversation(supervisor.id)
+      await checkAndContinue('pending_relay_receipt', async () => {
+        await waits(relayed, 12_000)
+        await shot('kv-01-relayed')
+        assert.equal(findLeadReply(sqlite, lead, copy), undefined, 'Pending receipt must predate the lead reply')
+      }, step)
+    } finally { model?.resume('relay-answer') }
+    stage('substantive answer and UI jumps to the actual message')
+    const answer = await find('linked reply', () => findLeadReply(sqlite, lead, copy))
+    const body = sqlite(`SELECT content FROM messages WHERE id=${q(answer.reply_id)}`)[0].content
+    match(body, /(?:^|\D)323(?:\D|$)/u, 'Lead did not answer the calculation')
+    assert(!original.includes('323'))
+    const jump = origin.locator('[data-receipt-state="replied"]').getByRole('button', { name: /已回复/u })
+    await checkAndContinue('replied_relay_receipt_and_jump', async () => {
+      await waits(jump, 12_000)
+      await shot('kv-01-replied')
+      await jump.click()
+      await rowBy('locate', answer.reply_id).and(page().locator('.bc-located')).waitFor()
+    }, step)
+    assert.equal(count('auto_work'), taskCount)
+    untouched(before)
+    relayProof = { original: request.id, copy: copy.id, reply: answer.reply_id }
+    Object.assign(step, relayProof)
+    if (step.failed_checks) await shot('kv-01-relay-ui-mismatch')
+  })
+
+  await run('02-skeleton', async (stage, step) => {
+    stage('dispatch from empty dev and wait for first candidate')
+    const before = head()
+    const { tasks: [task] } = await dispatch(lead, 'skeleton', ['skeleton'], { prompt: '\n验收命令字段使用 test -s main.go && test -s main_test.go；当前复制起点没有工具链声明，代码合并后另跑 go test ./...。' })
+    skeletonTask = task
+    stage('first independent review, owner approval, merge to dev')
+    untouched(before)
+    const approval = await approved(task)
+    assert.equal(review(task).ok, 1)
+    assert.equal(candidate(task).TargetRef, 'refs/heads/dev')
+    await record('02-approved', status(task, '等你处理 · 审查已通过'))
+    step.merge = await merge(task, approval)
+    await openConversation(lead.id)
+    await record('02-merged', status(task, '完成 · 已合并'))
+    go('test', '-count=1', './...')
+    assert.equal(go('run', '.'), `${baseUsage}\n`)
+    step.dev = head()
+  })
+
+  await run('03-conflict', async (stage, step) => {
+    stage('two concurrent Guest leases and overlapping same-line changes')
+    const base = head()
+    for (const kind of ['separators', 'case']) model?.hold(`guest-${kind}`)
+    const { tasks } = await dispatch(lead, 'conflict', ['separators', 'case'], { combined: `若发生冲突，最终写法必须是 ${combinedUsage}。` })
+    const ids = tasks.map(t => q(t.task_id)).join(',')
+    const concurrent = await find('overlapping execution leases', () => {
+      const rows = sqlite(`SELECT DISTINCT l.task_id,s.copy_id FROM bot_work_leases l JOIN bot_agent_sessions s ON s.task_id=l.task_id
+        WHERE l.task_id IN (${ids}) AND l.kind='execution' AND l.state='active' AND s.copy_id<>''`)
+      return rows.length === 2 && rows
+    })
+    assert.notEqual(concurrent[0].copy_id, concurrent[1].copy_id)
+    step.overlap = concurrent
+    await record('03-overlap', page().locator('.bc-work-warning').filter({ hasText: 'main.go' }).first())
+    for (const kind of ['separators', 'case']) model?.resume(`guest-${kind}`)
+    await Promise.all(tasks.map(approved))
+    const withUsage = (text) => tasks.find(t => git('show', `${candidate(t).CandidateOID}:main.go`).includes(`return "${text}"`))
+    const first = withUsage('usage: kv set|get|list|delete'), second = withUsage('Usage: kv set/get/list/delete')
+    assert(first && second && first.task_id !== second.task_id)
+    assert.equal(candidate(first).SourceBaseOID, base)
+    assert.equal(candidate(second).SourceBaseOID, base)
+    untouched(base)
+    assert.equal(count('bot_merge_entries', `task_id IN (${ids}) AND state='merged'`), 0)
+    stage('owner creates real conflict and resolves from the UI')
+    const pending = await approved(second)
+    await merge(first, await approved(first))
+    const afterFirst = head()
+    await action(second, pending, '合并', 'merge')
+    const next = await find('conflict or requeue', () => deliveryTodo(second, 'conflict') || deliveryTodo(second, 'ref_moved'))
+    if (!deliveryTodo(second, 'conflict')) await action(second, next, '重排', 'delivery-action')
+    const blocked = await todo(second, 'conflict')
+    untouched(afterFirst)
+    await todoRail()
+    await record('03-conflict', rowBy('bot-row', blocked.id).getByRole('button', exact('交给负责人解决')))
+    const original = candidate(second)
+    const response = await action(second, blocked, '交给负责人解决', 'delivery-action')
+    assert(response.task_id && response.task_id !== second.task_id)
+    assert.equal(sqlite(`SELECT actor FROM events WHERE seq=${response.seq} AND type='bot.agent.merge.owner_action'
+      AND json_extract(payload,'$.action')='resolve_conflict' AND json_extract(payload,'$.followup_task_id')=${q(response.task_id)}`)[0]?.actor, 'user')
+    const repair = { task_id: response.task_id }
+    stage('combined candidate passes independent review; user alone merges')
+    const ready = await approved(repair)
+    assert.equal(review(repair).ok, 1)
+    assert(git('show', `${candidate(repair).CandidateOID}:main.go`).includes(`return "${combinedUsage}"`))
+    untouched(afterFirst)
+    step.merge = await merge(repair, ready)
+    assert.equal(latestDelivery(second).state, 'superseded')
+    assert.equal(git('rev-parse', original.BranchRef).trim(), original.CandidateOID)
+    await openConversation(lead.id)
+    await record('03-combined', status(second, '完成 · 已合并'))
+    assert.equal(go('run', '.'), `${combinedUsage}\n`)
+  })
+
+  let keep, cancelled, discardHead
+  await run('04-review', async (stage, step) => {
+    discardHead = head()
+    stage('initial review is distinguishable and rejects the defect')
+    model?.hold('rejected-review')
+    const { tasks: [first] } = await dispatch(lead, 'rejected', ['rejected'])
+    try {
+      await checkAndContinue('initial_review_wording', async () => {
+        await waits(status(first, '等你处理 · 等待审查'), 30_000)
+        await shot('kv-04-first-review')
+      }, step)
+    } finally { model?.resume('rejected-review') }
+    const rejection = await find('negative review persisted', () => {
+      const r = review(first)
+      return r?.verified === 1 && r.ok === 0 && r
+    })
+    assert.equal(count('bot_merge_approvals', `task_id=${q(first.task_id)}`), 0)
+    untouched(discardHead)
+    stage('correct candidate and prove re-review wording (not first review)')
+    model?.hold('corrected-review')
+    const { tasks: [fixed] } = await dispatch(lead, 'corrected', ['corrected'], { rejected: first.task_id,
+      prompt: `\n先前任务 ${first.task_id} 的候选未通过。修正这一候选而不是忽略历史。` })
+    try {
+      await checkAndContinue('rereview_wording', async () => {
+        await waits(status(fixed, '等你处理 · 候选已更新，需要重新审查'), 30_000)
+        await shot('kv-04-rereview')
+      }, step)
+    } finally { model?.resume('corrected-review') }
+    const approval = await approved(fixed)
+    assert(review(fixed).seq > rejection.seq && review(fixed).ok === 1)
+    await checkAndContinue('corrected_candidate_linked_to_rejected_review', async () => {
+      assert(fixed.task_id === first.task_id || fixed.review_task_id === first.task_id,
+        'A fresh unrelated approval does not prove re-review')
+    }, step)
+    const tree = git('show', `${candidate(fixed).CandidateOID}:main.go`)
+    assert(tree.includes('KV values are persisted as JSON.') && !tree.includes('TODO_UNSAFE'))
+    keep = { fixed, approval }
+    await todoRail()
+    const row = rowBy('bot-row', approval.id)
+    await row.getByRole('button', exact('丢弃')).click()
+    const dialog = openDialog()
+    await record('04-cancel-dialog', dialog.getByRole('button', exact('取消')))
+    await dialog.getByRole('button', exact('取消')).click()
+    await dialog.waitFor({ state: 'detached' })
+    cancelled = deliveryTodo(fixed, 'needs_review')
+    assert.deepEqual(cancelled, approval)
+    await row.getByRole('button', exact('合并')).waitFor()
+    untouched(discardHead)
+    step.approval = approval.id
+  })
+
+  await run('05-restart-and-discard', async (stage, step) => {
+    const { fixed, approval } = keep
+    const snapshot = () => ({ todo: deliveryTodo(fixed, 'needs_review'), delivery: latestDelivery(fixed),
+      dispatches: sqlite('SELECT id,first_seq FROM auto_work ORDER BY first_seq,id'),
+      sessions: sqlite('SELECT id,task_id,copy_id FROM bot_agent_sessions ORDER BY task_id,id') })
+    const before = snapshot()
+    assert.deepEqual(before.todo, cancelled)
+    const branch = candidate(fixed).BranchRef
+    const branchHead = git('rev-parse', branch).trim()
+    stage('close and reopen signed desktop with the same SQLite and project')
+    await stop()
+    assert.deepEqual(snapshot(), before)
+    await start()
+    await openConversation(lead.id)
+    await record('05-restarted', status(fixed, '等你处理 · 审查已通过'))
+    await todoRail()
+    await rowBy('bot-row', approval.id).getByRole('button', exact('合并')).waitFor()
+    assert.deepEqual(snapshot(), before, 'Pending approval, candidate, task or Guest identity changed across restart')
+    untouched(discardHead)
+    stage('confirm discard; candidate is rejected, branch survives, dev unchanged')
+    const result = await action(fixed, approval, '丢弃', 'delivery-action', true)
+    await find('discard persisted', () => latestDelivery(fixed)?.state === 'rejected' &&
+      count('bot_todos', `id=${q(approval.id)} AND closed_at>0`) === 1)
+    assert.equal(git('rev-parse', branch).trim(), branchHead)
+    untouched(discardHead)
+    await openConversation(lead.id)
+    await record('05-discarded', status(fixed, '完成 · 已丢弃'))
+    step.discard_seq = result.seq
+  })
+
+  steps['06-retry'] = { status: 'disabled' }
+  if (kvRetryEnabled) await run('06-retry', async (stage, step) => {
+    stage('one transient upstream failure; retry same original message without UI action')
+    assert(model, 'Do not inject failures in live mode')
+    const before = head(), tasks = count('auto_work')
+    model.phase('retry', { lead })
+    model.injectTransient()
+    model.hold('retry-success')
+    await openConversation(lead.id)
+    const req = await sendChat(lead.id, `${marker('retry')} 请只回答这条消息，不修改任何文件。`)
+    const original = rowBy('locate', req.id)
+    const retrying = original.getByText('模型暂时没响应，正在重试（2/3）', { exact: true })
+    try { await record('06-auto-retrying', retrying) }
+    finally { model.resume('retry-success') }
+    const attempts = await find('automatic model retry settles', () => {
+      const rows = chatEvidence(sqlite, req.id).filter(r => r.kind === 'request' && r.turn_no != null)
+      return rows.at(-1)?.turn_state === 'done' && rows
+    })
+    assert.equal(attempts.length, 1, 'Automatic retry must remain inside the original turn')
+    assert.equal(attempts[0].model_attempts, 2)
+    assert.equal(attempts[0].tool_steps, 0)
+    assert.equal(count('events', `type='bot.turn.model_retry' AND json_extract(payload,'$.conversation_id')=${q(lead.id)}
+      AND json_extract(payload,'$.turn_no')=${attempts[0].turn_no}`), 1)
+    assert.equal(count('events', "type='bot.turn.retry_requested' AND actor='user'"), 0)
+    assert.equal(count('auto_work'), tasks)
+    await record('06-auto-retry', rowBy('locate', req.id).locator('[data-receipt-state="read"]'))
+    untouched(before)
+    step.message = req.id
+  })
+
+  await run('08-mobile', async (stage, step) => {
+    stage('real project timeline, task detail and To-do at 390×844 in both themes')
+    const before = head(), taskCount = count('auto_work')
+    const { fixed } = keep
+    await page().setViewportSize({ width: 390, height: 844 })
+    for (const theme of ['light', 'dark']) {
+      await setAppearance(theme)
+      await openConversation(supervisor.id)
+      const receipt = rowBy('locate', relayProof.original).locator('[data-receipt-state="replied"]')
+      await record(`08-mobile-relay-${theme}`, receipt.getByRole('button', { name: /已回复/u }))
+      await receipt.getByRole('button', { name: /已回复/u }).click()
+      await rowBy('locate', relayProof.reply).waitFor()
+      await waits(status(skeletonTask, '完成 · 已合并'))
+      await record(`08-mobile-${theme}`, status(fixed, '完成 · 已丢弃'))
+      await card(fixed).getByRole('button', exact('详情')).click()
+      await openDialog().waitFor()
+      await page().keyboard.press('Escape')
+      await todoRail()
+      assert.equal(await rowBy('bot-row', cancelled.id).count(), 0)
+      assert(await page().evaluate(() => innerWidth === 390 && innerHeight === 844 && document.documentElement.scrollWidth <= innerWidth))
+    }
+    await page().setViewportSize({ width: 1440, height: 900 })
+    assert.equal(count('auto_work'), taskCount)
+    untouched(before)
+    step.screens = ['kv-08-mobile-light.png', 'kv-08-mobile-dark.png']
+  })
+
+  await run('07-p4', async (stage, step) => {
+    const before = head()
+    const peerHead = h.peerGit('rev-parse', 'dev').trim()
+    stage('second project via the same signed bridge and a controlled restart')
+    await stop()
+    await start(peerProject)
+    const peer = await openProject(peerProject, 'test-peer')
+    assert.notEqual(peer.bot_id, lead.bot_id)
+    assert.notEqual(peer.project_id, lead.project_id)
+    const p4 = kvQueries(sqlite, q)
+    const collab = async (key, mode, prompt, hold = false) => {
+      const topic = `KV 协作 ${key}`
+      model?.phase(key, { lead, peer, topic, mode })
+      if (hold) model?.hold(`${key}-active`)
+      await openConversation(lead.id)
+      await sendChat(lead.id, `${marker(key)} 与 test-peer 的负责人 ${peer.bot_id} 建协作，话题精确为「${topic}」。${prompt}`)
+      const c = await find('created collaboration', () => p4.collaboration(topic))
+      const members = sqlite(`SELECT bot_id FROM bot_collaboration_members WHERE collaboration_id=${q(c.id)} ORDER BY bot_id`).map(m => m.bot_id)
+      assert.deepEqual(members, [lead.bot_id, peer.bot_id].sort())
+      await page().getByRole('button', { name: /协作/u }).first().waitFor()
+      return c
+    }
+    const detail = async (c, summary = undefined) => {
+      const target = summary ? rowBy('locate', `collaboration-summary:${summary.id}`) :
+        page().locator('.bc-collab-entry').filter({ hasText: c.topic }).first()
+      await target.click()
+      await page().locator('.bc-collab-footer').waitFor()
+    }
+    stage('bidirectional tell and ask; supervisor sees summaries, not private bodies')
+    const exchange = await collab('exchange', 'exchange', '向对方各发一条 tell 和 ask；每条只给主管一句不包含全文的摘要。答复实际收到的问题。')
+    await find('first direction sent', () => p4.collaborationMessages(exchange.id).some(m => m.intent === 'ask' && m.sender === lead.bot_id))
+    await openConversation(peer.id)
+    await sendChat(peer.id, `${marker('exchange-back')} 在协作 ${exchange.id} 给 ${lead.bot_id} 各发一条 tell 和 ask；每条只给主管一句摘要。`)
+    const traffic = await find('tell and ask from both leads', () => {
+      const messages = p4.collaborationMessages(exchange.id).filter(m => m.body.includes('KV-P4 私有全文：') || live)
+      return [lead.bot_id, peer.bot_id].every(id => ['tell','ask'].every(intent => messages.some(m => m.sender === id && m.intent === intent))) && messages
+    })
+    await openConversation(supervisor.id)
+    if (model) {
+      model.phase('summary-check', { messages: traffic })
+      await sendChat(supervisor.id, `${marker('summary-check')} 请查看协作摘要，无需转发或回复。`)
+      await find('supervisor model saw summaries only', model.summaryReceived)
+    }
+    const groups = page().getByRole('button', { name: /协作中 · \d+ 条往来/u }).and(page().locator('[aria-expanded=false]'))
+    for (let i = await groups.count(); i > 0; i--) await groups.first().click()
+    for (const msg of traffic) {
+      assert(msg.summary && msg.body && msg.summary !== msg.body && !msg.summary.includes('\n'))
+      const summaryNode = rowBy('locate', `collaboration-summary:${msg.id}`)
+      await summaryNode.waitFor()
+      assert((await summaryNode.innerText()).includes(msg.summary))
+      assert(!(await page().locator('.bc-chat').innerText()).includes(msg.body))
+    }
+    await record('07-summary', rowBy('locate', `collaboration-summary:${traffic[0].id}`))
+    await detail(exchange, traffic[0])
+    await record('07-private-thread', rowBy('locate', traffic[0].id))
+    assert((await rowBy('locate', traffic[0].id).innerText()).includes(traffic[0].body))
+    step.exchange = exchange.id
+
+    stage('real child MCP ask stays with lead before escalating')
+    const { tasks: [child] } = await dispatch(lead, 'question', ['question'])
+    const questionRow = () => sqlite(`SELECT q.source_id,q.holder,q.deadline,q.user_message_id,q.created_at FROM bot_collaboration_questions q
+      JOIN bot_agent_sessions s ON q.sender='agent:'||s.id WHERE s.task_id=${q(child.task_id)}`)[0]
+    const initial = await find('child ask at lead', questionRow)
+    assert.equal(initial.holder, lead.bot_id)
+    assert.equal(initial.deadline - initial.created_at, 10 * 60_000)
+    assert.equal(initial.user_message_id, null)
+    await todoRail()
+    await record('07-question-lead', page().getByRole('complementary', { name: '待办' }).getByText(/在负责人 · 剩 \d+ 分钟/u).first())
+
+    stage('12 real automatic rounds close the pair and expose its read-only reason')
+    const cycle = await collab('cycle', 'cycle', '先给对方发一条 tell，之后每次收到都用不同序号反馈一条新进展，直到系统停止；不要自行结束。')
+    const closed = await find('pair limit reached', () => {
+      const c = p4.collaboration(cycle.topic)
+      return c?.stop_reason && c
+    })
+    assert.equal(closed.stop_reason, 'pair_turn_limit')
+    assert.equal(closed.rounds, 12)
+    assert.equal(count('bot_collaboration_turns', `collaboration_id=${q(cycle.id)} AND finished_at IS NOT NULL`), 12)
+    await record('07-pair-limit', page().getByRole('button', { name: /协作已结束 · 已到 12 轮上限/u }).first())
+    step.limit = cycle.id
+
+    stage('authenticated owner stops an active collaboration; UI says 已叫停')
+    const stopCase = await collab('stop', 'stop', '发送一条 tell 后，让对方在自动轮维持工作直到用户叫停，不要自行关闭。', true)
+    try {
+      const turn = await find('peer has active automatic turn', () => p4.activeCollaboration(stopCase.id))
+      const [conversation, number] = turn.id.split('/')
+      assert.equal(conversation, peer.id)
+      // The Collaboration UI currently has no lead stop button. Use the same
+      // authenticated member action (not a Store update), then assert the UI.
+      const result = await h.post(`/api/v1/conversations/${conversation}/messages`, {
+        client_message_id: randomUUID(), kind: 'stop', body: '叫停', expected_turn_no: Number(number),
+      })
+      assert.equal(result.status(), 202)
+      const done = await find('user stop persisted', () => p4.collaboration(stopCase.topic).stop_reason === 'user_stopped' && p4.collaboration(stopCase.topic))
+      assert(done.ended_at)
+      await record('07-user-stop', page().getByRole('button', { name: /协作已结束 · 已叫停/u }).first())
+    } finally { model?.resume('stop-active') }
+
+    stage('charge real rolling hourly budget until a queued item pauses')
+    let paused
+    for (let i = 1; i <= 7 && !paused; i++) {
+      const current = await collab(`quota-${i}`, 'quota-fill', '先给对方发有效期两小时的 tell，随后每次收到都反馈不同序号的新进展，直到系统停止或暂停。')
+      const state = await find('pair ended or quota paused', () => {
+        const c = p4.collaboration(current.topic)
+        return (c.ended_at || c.pause_until) && c
+      })
+      if (state.pause_until) paused = state
+      else assert.equal(state.stop_reason, 'pair_turn_limit')
+    }
+    assert(paused, 'Hourly quota did not pause a remaining collaboration')
+    assert(paused.pause_until > Date.now())
+    assert(sqlite(`SELECT count(*) AS n FROM bot_auto_hourly_turns WHERE started_at>${Date.now() - hour}
+      AND bot_id IN (${q(lead.bot_id)},${q(peer.bot_id)}) GROUP BY bot_id`).some(r => r.n >= 30))
+    const affected = page().locator('.bc-collab-entry').filter({ hasText: paused.topic })
+    await record('07-hourly-paused', affected.getByText('· 已暂停'))
+    await detail(paused)
+    await page().locator(`.bc-collab-footer time[datetime=${JSON.stringify(new Date(paused.pause_until).toISOString())}]`).waitFor()
+    await record('07-hourly-resume-time')
+    step.pause = { id: paused.id, resume_at: paused.pause_until }
+
+    stage('natural two-hop timeouts create exactly one user to-do')
+    const escalation = () => sqlite(`SELECT json_extract(payload,'$.from_layer') AS from_layer,
+      json_extract(payload,'$.to_layer') AS to_layer,json_extract(payload,'$.waited_minutes') AS waited,
+      json_extract(payload,'$.automatic') AS automatic FROM events WHERE type='bot.collaboration.question.escalated'
+      AND json_extract(payload,'$.question_id')=${q(initial.source_id)} ORDER BY seq`)
+    const atSupervisor = await find('question reaches supervisor first', () => { const r = questionRow(); return r?.holder === 'sup' && r },
+      Math.max(60_000, initial.deadline + 90_000 - Date.now()))
+    assert.equal(atSupervisor.user_message_id, null)
+    await todoRail()
+    await record('07-question-supervisor', page().getByRole('complementary', { name: '待办' }).getByText(/在主管 · 剩 \d+ 分钟/u).first())
+    const user = await find('question reaches user', () => { const r = questionRow(); return r?.holder === 'user' && r.user_message_id && r },
+      Math.max(60_000, atSupervisor.deadline + 90_000 - Date.now()))
+    const hops = escalation()
+    assert.deepEqual(hops.map(x => [x.from_layer, x.to_layer, x.automatic]), [['lead','supervisor',1],['supervisor','user',1]])
+    assert(hops[0].waited >= 10 && hops[1].waited >= 30)
+    assert.equal(user.deadline, null)
+    const list = sqlite(`SELECT id FROM bot_todos WHERE kind='ask' AND closed_at=0 AND message_id=${q(user.user_message_id)}`)
+    assert.equal(list.length, 1)
+    await todoRail()
+    await record('07-question-user', rowBy('bot-row', list[0].id).getByText(question, { exact: true }))
+    step.escalation = hops
+
+    stage('rolling hour expires; durable pause and visible badge are cleared')
+    model?.phase('idle') // let the next claimed turn settle without sending another item
+    await find('paused session resumes', () => p4.collaboration(paused.topic).pause_until === null, Math.max(60_000, paused.pause_until + 90_000 - Date.now()))
+    await openConversation(lead.id)
+    await detail(paused)
+    await page().getByText(/本小时自动轮数已用完，已暂停/u).waitFor({ state: 'detached' })
+    await record('07-hourly-resumed', page().locator('.bc-collab-footer').getByText(/bot 之间的协作/u))
+    untouched(before)
+    assert.equal(h.peerGit('rev-parse', 'dev').trim(), peerHead)
+    assert.equal(h.peerGit('status', '--porcelain').trim(), '')
+  })
+
+  await run('final-cli', async (stage, step) => {
+    stage('Go tests and four CLI commands in separate processes with on-disk JSON')
+    const before = head()
+    go('test', '-count=1', './...')
+    assert.equal(go('run', '.'), `${combinedUsage}\n`)
+    assert.equal(go('run', '.', 'set', 'z', '最后'), '')
+    assert.equal(go('run', '.', 'set', 'a', '前面'), '')
+    assert.equal(go('run', '.', 'get', 'a'), '前面\n')
+    assert.equal(go('run', '.', 'list'), 'a=前面\nz=最后\n')
+    assert.deepEqual(JSON.parse(await readFile(join(env.TMPDIR, 'kv-acceptance.json'), 'utf8')), { a: '前面', z: '最后' })
+    assert.equal(go('run', '.', 'delete', 'a'), '')
+    assert.throws(() => go('run', '.', 'get', 'a'))
+    assert.equal(go('run', '.', 'list'), 'z=最后\n')
+    assert.deepEqual(JSON.parse(await readFile(join(env.TMPDIR, 'kv-acceptance.json'), 'utf8')), { z: '最后' })
+    await openConversation(lead.id)
+    await record('final', page().getByRole('textbox', exact('发消息')))
+    untouched(before)
+    assert(count('bot_merge_entries', "state='merged'") >= 3)
+    step.dev = before
+  })
+  if (failedChecks.length) {
+    setStage('KV: one or more required acceptance checks failed')
+    assert.fail(failedChecks.join(', '))
+  }
+}
+
+const secretPattern = /(?:https?:\/\/[^\s"'<>]+|\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b)/iu
+export function safeEvidenceText(text, forbidden) {
+  return !secretPattern.test(text) && forbidden.filter(Boolean).every(value => !text.toLowerCase().includes(value.toLowerCase()))
+}
+
+export async function verifyKVEvidence(path, forbidden) {
+  const entries = await readdir(path, { withFileTypes: true })
+  const images = []
+  for (const entry of entries) {
+    assert(entry.isFile() && /^(?:kv-[a-z0-9-]+\.png|report\.json)$/.test(entry.name), 'Unexpected evidence file')
+    const bytes = await readFile(join(path, entry.name))
+    assert(safeEvidenceText(bytes.toString(entry.name.endsWith('.png') ? 'latin1' : 'utf8'), forbidden), 'Evidence credential/address scan failed')
+    if (entry.name.endsWith('.png')) images.push(join(path, entry.name))
+  }
+  if (images.length) {
+    const recognizer = fileURLToPath(new URL('./kv-scan.swift', import.meta.url))
+    const recognized = execFileSync('/usr/bin/swift', [recognizer, ...images], {
+      encoding: 'utf8', timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    assert(safeEvidenceText(recognized, forbidden) && safeEvidenceText(recognized.replace(/\s+/gu, ''), forbidden.filter(v => v && !/\s/u.test(v))),
+      'Screenshot credential/address scan failed')
+  }
+  return entries.length
+}

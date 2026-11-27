@@ -12,6 +12,8 @@ import { activeAgentExecution, closedRows, rows } from './sqlite-evidence.mjs'
 import { requestEvidence, trackUpstream, upstreamEvidence } from './upstream-evidence.mjs'
 import { forwardUpstream } from './upstream-meter.mjs'
 import { honestUnverifiedRelay } from './relay-evidence.mjs'
+import { kvQueries, runKVProject, safeEvidenceText, verifyKVEvidence } from './kv-project.mjs'
+import { startKVModel } from './kv-model.mjs'
 
 const recentResponseRequests = []
 
@@ -115,24 +117,29 @@ if (args.length === 2 && args[0] === '--check-db') {
   await checkDB(args[1])
   process.exit(process.exitCode ?? 0)
 }
-assert(args.length === 1 && ['--dry', '--timeline', '--live', '--full', '--go-todo', '--go-todo-restart'].includes(args[0]), 'Usage: node oob-loop.mjs --dry | --timeline | --live | --full | --go-todo | --go-todo-restart | --check-db <state-dir>')
+assert(args.length === 1 && ['--dry', '--timeline', '--live', '--full', '--go-todo', '--go-todo-restart', '--kv-project'].includes(args[0]), 'Usage: node oob-loop.mjs --dry | --timeline | --live | --full | --go-todo | --go-todo-restart | --kv-project | --check-db <state-dir>')
+const kv = args[0] === '--kv-project', kvLive = kv && process.env.OOB_KV_LIVE === '1'
+assert(!(kvLive && process.env.OOB_KV_AUTO_RETRY === '1'), 'KV failure injection is offline-only')
 const timelineOnly = args[0] === '--timeline', restartOnly = args[0] === '--go-todo-restart'
 const goTodo = args[0] === '--go-todo' || restartOnly
 const dry = args[0] === '--dry' || timelineOnly, full = args[0] === '--full'
 const root = new URL('../../../../', import.meta.url)
-const bundle = process.env.SOUS_TEST_E2E_BUNDLE || fileURLToPath(new URL('build/desktop/e2e/sous.app/', root))
+const bundle = process.env.SOUS_TEST_E2E_BUNDLE ? resolve(process.env.SOUS_TEST_E2E_BUNDLE) : fileURLToPath(new URL('build/desktop/e2e/sous.app/', root))
 const runs = fileURLToPath(new URL('work/tmp/desktop-out-of-box/runs/', root))
 const { chromium } = await import('playwright-core')
 await mkdir(runs, { recursive: true, mode: 0o700 })
-const run = await mkdtemp(join(runs, dry ? 'dry-' : 'live-'))
+const run = await mkdtemp(join(runs, kv ? (kvLive ? 'kv-live-' : 'kv-offline-') : dry ? 'dry-' : 'live-'))
 const evidence = join(run, 'evidence'), state = join(run, 'state')
-const home = join(state, 'sous'), project = join(state, 'test-project')
+const home = join(state, 'sous'), project = join(state, 'test-project'), peerProject = join(state, 'test-peer')
 const env = { PATH: shellPath, HOME: join(state, 'user'), TMPDIR: join(state, 'tmp'),
   SOUS_HOME: home, SOUS_LOG_DIR: join(state, 'logs'), SOUS_E2E_PROJECT: project }
 const db = join(home, 'workspace', 'hub.db')
 let workspaceStopped = false
 const sqlite = sql => workspaceStopped ? closedRows(db, sql, env) : rows(db, sql, env)
-const git = (...argv) => execFileSync('git', ['-C', project, ...argv], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+const gitAt = (dir, ...argv) => execFileSync('git', ['-C', dir, ...argv], { env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+const git = (...argv) => gitAt(project, ...argv)
+const verifySignature = () => execFileSync('codesign', ['--verify', '--deep', '--strict', bundle], { stdio: 'ignore' })
+if (kv) verifySignature()
 const version = execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(bundle, 'Contents/Info.plist')], { env: { PATH: shellPath }, encoding: 'utf8' }).trim()
 assert.equal(version, 'dev', 'Expected the dev E2E bundle')
 
@@ -141,26 +148,28 @@ const report = { mode: args[0].slice(2), steps: {} }
 const stopOnUpstreamFailure = goTodo && process.env.OOB_GO_TODO_STOP_ON_UPSTREAM_FAILURE === '1'
 const upstreamStop = new AbortController()
 
-async function poll(label, read, timeout = 20000, signal = upstreamStop.signal) {
+async function poll(label, read, timeout = 20000, signal = upstreamStop.signal, interval = 200) {
   const deadline = Date.now() + timeout
   do {
     signal?.throwIfAborted()
     const value = await read()
     if (value) return value
-    await delay(200)
+    await delay(interval, undefined, { signal: signal ?? undefined })
   } while (Date.now() < deadline)
   throw Object.assign(new Error(`${label}: timeout`), { name: 'TimeoutError' })
 }
 
-async function start() {
-  const viewport = goTodo ? { width: 1440, height: 900 } : { width: 1180, height: 780 }
+async function start(selectedProject = project) {
+  const viewport = goTodo || kv ? { width: 1440, height: 900 } : { width: 1180, height: 780 }
   context = await browser.newContext({ viewport, serviceWorkers: 'block' })
   context.on('weberror', event => {
     const error = event.error()
     ;(report.browser_errors ??= []).push(dry ? error.message : failureKind(error))
   })
   workspaceStopped = false
-  app = spawn(join(bundle, 'Contents/MacOS/sous-desktop'), ['--e2e'], { env, cwd: state, stdio: 'ignore' })
+  app = spawn(join(bundle, 'Contents/MacOS/sous-desktop'), ['--e2e'], {
+    env: { ...env, SOUS_E2E_PROJECT: selectedProject }, cwd: state, stdio: 'ignore',
+  })
   exited = new Promise(resolve => {
     app.once('error', () => resolve({ code: -1 }))
     app.once('exit', (code, signal) => resolve({ code, signal }))
@@ -201,6 +210,7 @@ async function stop() {
 
 // Never record Playwright traces, raw provider responses, or credential fields.
 async function shot(name) {
+  if (kv && !name.startsWith('kv-')) name = `kv-${name}`
   await page.screenshot({ path: join(evidence, `${name}.png`),
     mask: [page.locator('input[type="password"], input[type="url"]'), page.getByRole('alert')], timeout: 8000 })
 }
@@ -231,7 +241,7 @@ async function collectDiagnostics() {
   return { directory: root, files, total_lines: files.reduce((sum, file) => sum + file.lines, 0) }
 }
 
-async function openProject() {
+async function openProject(selectedProject = project, name = 'test-project') {
   const nav = page.getByRole('button', { name: '新建项目', exact: true })
   const skip = page.getByRole('button', { name: '稍后再选，先看看', exact: true })
   if (dry) {
@@ -244,7 +254,7 @@ async function openProject() {
     page.getByRole('button', { name: '选择本机文件夹', exact: true }).click(),
   ])
   assert(created.ok(), `Project registration returned ${created.status()}`)
-  const directory = await realpath(project)
+  const directory = await realpath(selectedProject)
   const binding = await poll('project binding', () => sqlite(`SELECT project_id FROM auto_work_grants WHERE directory = ${literal(directory)}`)[0])
   report.steps.project = { project_id: binding.project_id, bound: true }
   const list = await context.request.get(`${origin}/api/v1/conversations`, { maxRedirects: 0, timeout: 5000 })
@@ -252,7 +262,7 @@ async function openProject() {
   assert(list.ok(), `Project bound; GET /api/v1/conversations returned ${list.status()} in the bundled Hub`)
   const lead = await poll('project lead projection', () => sqlite(`SELECT c.id, b.id AS bot_id FROM conversations c
     JOIN bots b ON b.id=c.bot_id WHERE c.kind='main' AND b.kind='lead' AND b.project_id=${literal(binding.project_id)}`)[0])
-  const title = page.getByRole('button', { name: 'test-project资料', exact: true })
+  const title = page.getByRole('button', { name: `${name}资料`, exact: true })
   await title.filter({ hasText: '负责人' }).waitFor()
   await page.getByRole('textbox', { name: '发消息', exact: true }).waitFor()
   if (dry) {
@@ -266,7 +276,7 @@ async function openProject() {
 
 // Explicit live opt-in only. The loopback meter streams to one fixed HTTPS
 // endpoint, never follows redirects, and keeps credentials outside the app.
-let modelMeter, modelConfig
+let modelMeter, modelConfig, kvModel, evidenceForbidden = []
 
 async function preflightGoModel(probe, counts, single = false) {
   const interval = 300000
@@ -305,11 +315,13 @@ async function startModelMeter() {
   const model = process.env.OOB_MODEL_ID
   const key = process.env.OOB_MODEL_KEY
   const configuredLimit = Number(process.env.OOB_MODEL_HTTP_LIMIT ?? (restartOnly ? 30 : goTodo ? 60 : 80))
-  const limit = goTodo ? Math.min(configuredLimit, restartOnly ? 30 : stopOnUpstreamFailure ? 100 : 60) : configuredLimit
+  const limit = kvLive ? Math.min(process.env.OOB_MODEL_HTTP_LIMIT === undefined ? 60 : configuredLimit, 60)
+    : goTodo ? Math.min(configuredLimit, restartOnly ? 30 : stopOnUpstreamFailure ? 100 : 60) : configuredLimit
   if (restartOnly) assert(stopOnUpstreamFailure, 'Restart-only live requires strict stop')
   if (goTodo && stopOnUpstreamFailure) assert(process.env.OOB_GO_TODO_PREFLIGHT_BODY, 'Strict Go CLI live requires a full-shape preflight')
   assert(base.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash)
   assert(model && key && Number.isSafeInteger(limit) && limit > 0 && limit <= 200)
+  if (kvLive) evidenceForbidden.push(key, base.href, base.host, base.hostname)
   const prefix = `/${randomUUID()}`
   const counts = { total: 0, responses: 0, models: 0, rejected_at_limit: 0, limit,
     upstream: { responses: upstreamEvidence(), models: upstreamEvidence() } }
@@ -397,7 +409,7 @@ async function startModelMeter() {
     if (!reserve(route)) {
       counts.rejected_at_limit++
       res.writeHead(429).end()
-      if (stopOnUpstreamFailure) stopUpstream('model_budget_exhausted', route)
+      if (kvLive || stopOnUpstreamFailure) stopUpstream('model_budget_exhausted', route)
       return
     }
     const headers = { authorization: `Bearer ${key}`, accept: req.headers.accept ?? '*/*' }
@@ -1633,6 +1645,23 @@ try {
   git('init', '--quiet', '--initial-branch=main')
   git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'E2E fixture')
   if (goTodo) await seedGoTodo()
+  if (kv) {
+    git('branch', '-m', 'dev')
+    await mkdir(peerProject, { mode: 0o700 })
+    gitAt(peerProject, 'init', '--quiet', '--initial-branch=dev')
+    gitAt(peerProject, '-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'E2E peer fixture')
+    if (kvLive) modelConfig = await startModelMeter()
+    else {
+      kvModel = await startKVModel({ ...kvQueries(sqlite, literal),
+        handoff: active => {
+          const id = kvQueries(sqlite, literal).userMessage(active)
+          if (id) return findHandoff(sqlite, active.recipient.id, id)
+        },
+      })
+      modelMeter = kvModel.server
+      modelConfig = kvModel.config
+    }
+  }
   if (full) {
     await writeFile(join(project, 'go.mod'), 'module example.invalid/wordcount\n\ngo 1.27\n')
     git('checkout', '--quiet', '-b', 'dev')
@@ -1690,6 +1719,18 @@ try {
       assert.equal(sqlite('SELECT count(*) AS n FROM bot_turns')[0].n, 0)
       report.steps.timeline_restart = { user_messages: before, upstream_model_turns: 0, stale_locator_rejected: true, new_page_captured: true }
     }
+  } else if (kv) {
+    const scenario = runKVProject({ sqlite, git, env, project, peerProject, evidence, poll, rowBy, navTab, todoRail, openDialog,
+      openConversation, sendChat, configureModel, openProject, literal, findHandoff, findLeadReply, chatEvidence,
+      latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
+      model: kvModel, report, page: () => page, peerGit: (...args) => gitAt(peerProject, ...args),
+      post: (path, data) => context.request.post(new URL(path, origin).href, { data, headers: { Origin: origin }, maxRedirects: 0 }),
+    })
+    if (kvLive) {
+      const stopped = new Promise((_, reject) => upstreamStop.signal.addEventListener('abort', () => reject(upstreamStop.signal.reason), { once: true }))
+      await Promise.race([scenario, stopped])
+    } else await scenario
+    if (kvModel) assert.equal(kvModel.counts().unexpected_requests, 0, 'Unexpected scripted model requests')
   } else if (goTodo) {
     if (stopOnUpstreamFailure) {
       const stopped = new Promise((_, reject) => {
@@ -1730,6 +1771,12 @@ try {
     } catch { report.failure_db_unavailable = true }
   }
   if (dry && page) await shot('blocked').catch(() => {})
+  if (kv && !kvLive && page) {
+    // Only local fixture output. Reduce Playwright detail to one safe line.
+    const firstLine = String(error.message).split('\n')[0]
+    if (safeEvidenceText(firstLine, evidenceForbidden) && !firstLine.includes(state)) report.fixture_error = firstLine
+    await shot('kv-blocked').catch(() => {})
+  }
 } finally {
   try {
     await stop()
@@ -1741,7 +1788,7 @@ try {
     report.cleanup_failed = true
     await browser?.close().catch(() => {})
   }
-  if (!dry && !report.ok) {
+  if (!dry && !kv && !report.ok) {
     try { report.diagnostics = await collectDiagnostics() }
     catch { report.diagnostics_unavailable = true }
   }
@@ -1762,7 +1809,26 @@ try {
     report.request_evidence = recentResponseRequests.sort((a, b) => a.request_no - b.request_no)
   }
   report.browser_off_origin_blocked = externalBlocked
-  await writeFile(join(evidence, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 })
-  console.log(JSON.stringify({ ...report, evidence }))
+  const reportPath = join(evidence, 'report.json')
+  const writeReport = value => writeFile(reportPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+  if (kv) {
+    report.fixture_model = kvModel?.counts()
+    const kvSteps = report.steps.kv ??= {}
+    for (const step of ['setup', '01-relay', '02-skeleton', '03-conflict', '04-review', '05-restart-and-discard', '06-retry', '07-p4', '08-mobile', 'final-cli']) {
+      kvSteps[step] ??= { status: step === '06-retry' && process.env.OOB_KV_AUTO_RETRY !== '1' ? 'disabled' : 'not_run' }
+    }
+    // The failure summary never includes provider responses or captured requests.
+    try {
+      assert(safeEvidenceText(JSON.stringify(report), evidenceForbidden))
+      await writeReport(report)
+      report.evidence_scan = { files: await verifyKVEvidence(evidence, evidenceForbidden), passed: true }
+      await writeReport(report)
+    } catch {
+      await rm(evidence, { recursive: true, force: true })
+      console.log(JSON.stringify({ ok: false, error: 'evidence_scan_failed' }))
+      process.exitCode = 1
+    }
+  } else await writeReport(report)
+  if (process.exitCode !== 1 || report.evidence_scan?.passed || !kv) console.log(JSON.stringify({ ...report, evidence }))
   if (!report.ok) process.exitCode = 1
 }
