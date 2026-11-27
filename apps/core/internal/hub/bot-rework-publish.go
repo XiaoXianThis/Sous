@@ -30,10 +30,9 @@ func (h agentCandidateHost) prepareGitRework(ctx context.Context, e autowork.Del
 	return h.queue.authority.bridge.PrepareAgentGitRework(ctx, e, h.opts, reworkSourcePin(p, pin.TargetOID), pin, admit, stage)
 }
 
-// publishGitRework is only for fresh publication. The caller supplies a live
-// ledger admission binding both lease IDs and the exact publish_pending intent;
-// observation and queueing remain separate, never a fallback to another CAS.
-func (h agentCandidateHost) publishGitRework(ctx context.Context, e autowork.DeliveryEntry, priorLeaseID, leaseID string, admit autowork.ReworkGitPublishAdmission) error {
+// publishGitRework is only for fresh publication by the live execution path.
+// Startup may observe the branch but must never call this method.
+func (h agentCandidateHost) publishGitRework(ctx context.Context, e autowork.DeliveryEntry, intent store.BotReworkIntent, admit autowork.ReworkGitPublishAdmission) error {
 	if e.Revision <= 1 || admit == nil {
 		return store.ErrBotConflict
 	}
@@ -45,12 +44,12 @@ func (h agentCandidateHost) publishGitRework(ctx context.Context, e autowork.Del
 	if err != nil {
 		return err
 	}
-	if old.leaseID != priorLeaseID || next.leaseID != leaseID || old.agentID != next.agentID || old.incarnation != next.incarnation ||
+	if old.leaseID != intent.PriorLeaseID || next.leaseID != intent.LeaseID || old.agentID != next.agentID || old.incarnation != next.incarnation ||
 		old.sessionID != next.sessionID || old.intent.CopyID != next.intent.CopyID || next.intent.Version != e.Version || next.intent.RuntimeEpoch != old.intent.RuntimeEpoch+1 {
 		return store.ErrBotConflict
 	}
-	return h.queue.authority.bridge.PublishAgentGitRework(ctx, e, h.opts, func(w *store.Writer, candidate store.MergeCandidate) (autowork.ReworkGitSource, error) {
-		pin, err := admit(w, candidate)
+	return h.queue.authority.bridge.PublishAgentGitRework(ctx, e, h.opts, intent, func(w *store.Writer, live store.BotReworkIntent, candidate store.MergeCandidate) (autowork.ReworkGitSource, error) {
+		pin, err := admit(w, live, candidate)
 		if err != nil {
 			return pin, err
 		}

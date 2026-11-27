@@ -61,6 +61,7 @@ type BotReworkIntent struct {
 	SourceEpoch, SessionIncarnation, SourceCheckpointSeq     int64
 	LeaseID                                                  string
 	RuntimeEpoch                                             int64
+	BranchAttemptSeq, BranchIntentSeq                        int64
 	EvidenceID                                               string
 }
 
@@ -75,6 +76,7 @@ type botReworkChange struct {
 	IntentSeq, ExpectedVersion int64
 	Next                       BotReworkState
 	LeaseID, EvidenceID        string
+	BranchIntentSeq            int64 `json:",omitempty"`
 }
 
 func readBotRework(ctx context.Context, q botQuerier, taskID string, seq int64) (BotReworkIntent, error) {
@@ -332,6 +334,22 @@ func (w *Writer) AdvanceBotRework(taskID string, seq, version int64, next BotRew
 	return w.advanceBotRework(taskID, botReworkChange{IntentSeq: seq, ExpectedVersion: version, Next: next, EvidenceID: evidenceID}, nowMS)
 }
 
+// ReserveBotReworkBranchAttempt must commit before the branch CAS is tried.
+// It never returns an existing reservation as permission for another attempt.
+// Startup is observation-only, including when no reservation was committed.
+func (w *Writer) ReserveBotReworkBranchAttempt(expected BotReworkIntent, branchIntentSeq, nowMS int64) (BotReworkIntent, error) {
+	if expected.State != BotReworkPublishPending || expected.BranchAttemptSeq != 0 || branchIntentSeq <= 0 {
+		return BotReworkIntent{}, ErrBotConflict
+	}
+	if _, err := w.CheckBotReworkAuthority(expected, nowMS); err != nil {
+		return BotReworkIntent{}, err
+	}
+	return w.advanceBotRework(expected.TaskID, botReworkChange{
+		IntentSeq: expected.IntentSeq, ExpectedVersion: expected.Version, Next: BotReworkPublishPending,
+		EvidenceID: expected.EvidenceID, BranchIntentSeq: branchIntentSeq,
+	}, nowMS)
+}
+
 func (w *Writer) advanceBotRework(taskID string, p botReworkChange, nowMS int64) (BotReworkIntent, error) {
 	if nowMS <= 0 {
 		return BotReworkIntent{}, ErrBotConflict
@@ -346,6 +364,10 @@ func projectBotReworkAdvance(w *Writer, ev event.Event, p botReworkChange) error
 	i, err := w.botReworkRecord(ev.TaskID, p.IntentSeq)
 	if err != nil || i.Version != p.ExpectedVersion || (p.Next != BotReworkPreparing && !agentKey(p.EvidenceID)) || (p.Next != BotReworkPreparing && p.LeaseID != "") {
 		return errOrConflict(err)
+	}
+	reserving := i.State == BotReworkPublishPending && p.Next == BotReworkPublishPending && p.BranchIntentSeq > 0
+	if p.BranchIntentSeq != 0 && !reserving {
+		return ErrBotConflict
 	}
 	if p.Next == BotReworkBlocked && i.State != BotReworkBlocked && i.State != BotReworkAwaitingApproval {
 		i.BlockedFrom = i.State // Keep the task exclusive, including unknown effects.
@@ -380,6 +402,7 @@ func projectBotReworkAdvance(w *Writer, ev event.Event, p botReworkChange) error
 				return errOrConflict(err)
 			}
 		case i.State == BotReworkRunning && p.Next == BotReworkPublishPending,
+			i.State == BotReworkPublishPending && p.Next == BotReworkPublishPending && p.BranchIntentSeq > 0,
 			i.State == BotReworkPublishPending && p.Next == BotReworkReviewPending,
 			i.State == BotReworkReviewPending && p.Next == BotReworkAwaitingApproval:
 			if l.State != "released" || l.Release == nil || l.Release.Kind != "exited" {
@@ -411,8 +434,17 @@ func projectBotReworkAdvance(w *Writer, ev event.Event, p botReworkChange) error
 				if c.State != "branch_intended" {
 					return ErrBotConflict
 				}
+				if reserving {
+					if i.BranchAttemptSeq != 0 || c.Version != p.BranchIntentSeq || i.EvidenceID != p.EvidenceID {
+						return ErrBotConflict
+					}
+					if _, err := w.MergePublishEvidence(c.TaskID, c.Revision, c.Version); !errors.Is(err, ErrNotFound) {
+						return errOrConflict(err)
+					}
+					i.BranchAttemptSeq, i.BranchIntentSeq = ev.Seq, c.Version
+				}
 			case BotReworkReviewPending:
-				if c.State != "queued" || c.ReadySeq <= l.AcquiredSeq {
+				if c.State != "queued" || c.ReadySeq <= l.AcquiredSeq || i.BranchAttemptSeq <= c.ReadySeq || i.BranchIntentSeq != c.ReadySeq {
 					return ErrBotConflict
 				}
 			case BotReworkAwaitingApproval:

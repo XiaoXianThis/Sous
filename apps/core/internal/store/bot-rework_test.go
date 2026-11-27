@@ -225,7 +225,8 @@ func TestBotReworkConcurrentAcceptAndClaim(t *testing.T) {
 }
 
 func TestBotReworkNewRevisionHandoff(t *testing.T) {
-	f := newAgentStoreFixture(t)
+	path := filepath.Join(t.TempDir(), "handoff.db")
+	f := newAgentStoreFixtureAt(t, path)
 	a, r := f.reworkSource(t)
 	i := acceptRework(t, f, r)
 	l := f.reworkLease(a, "new-generation")
@@ -290,6 +291,64 @@ func TestBotReworkNewRevisionHandoff(t *testing.T) {
 			return err
 		}
 		return advance(w, BotReworkPublishPending, "new-branch-intent")
+	})
+	fresh := i
+	botWrite(t, f.st, func(w *Writer) error {
+		var err error
+		if c, err = w.MergeCandidate(i.TaskID, i.NextRev); err != nil {
+			return err
+		}
+		if _, err := w.ReserveBotReworkBranchAttempt(i, c.Version+1, f.now); !errors.Is(err, ErrBotConflict) {
+			return fmt.Errorf("wrong branch intent reservation = %v", err)
+		}
+		return nil
+	})
+	type reservation struct {
+		intent BotReworkIntent
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan reservation, 2)
+	for range 2 {
+		go func() {
+			<-start
+			var got BotReworkIntent
+			_, _, err := f.st.Write(t.Context(), func(w *Writer) (err error) {
+				got, err = w.ReserveBotReworkBranchAttempt(fresh, c.Version, f.now)
+				return err
+			})
+			results <- reservation{got, err}
+		}()
+	}
+	close(start)
+	wins := 0
+	for range 2 {
+		got := <-results
+		if got.err == nil {
+			i = got.intent
+			wins++
+		} else if !errors.Is(got.err, ErrBotConflict) {
+			t.Fatal(got.err)
+		}
+	}
+	if wins != 1 || i.State != BotReworkPublishPending || i.BranchAttemptSeq != i.Version || i.BranchIntentSeq != c.Version {
+		t.Fatalf("wrong reservation: wins=%d intent=%+v", wins, i)
+	}
+	f.st = messagingStoreReopen(t, f.st, path)
+	botWrite(t, f.st, func(w *Writer) error {
+		if err := w.EnableBotAgents(); err != nil {
+			return err
+		}
+		live, err := w.BotRework(i.TaskID, i.IntentSeq)
+		if err != nil || live != i {
+			return fmt.Errorf("reservation did not survive reopen: %+v %v", live, err)
+		}
+		for _, pin := range []BotReworkIntent{fresh, live} {
+			if _, err := w.ReserveBotReworkBranchAttempt(pin, c.Version, f.now); !errors.Is(err, ErrBotConflict) {
+				return fmt.Errorf("publication replay = %v", err)
+			}
+		}
+		return nil
 	})
 	botWrite(t, f.st, func(w *Writer) error {
 		if err := advance(w, BotReworkReviewPending, "before-observation"); !errors.Is(err, ErrBotConflict) {

@@ -45,16 +45,14 @@ func (b *BotBridge) PublishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 	if e.Revision != 1 {
 		return botchat.ErrDenied // Revisions require a committed rework admission.
 	}
-	return b.publishAgentGitCandidate(ctx, e, opts, nil)
+	return b.publishAgentGitCandidate(ctx, e, opts, store.BotReworkIntent{}, nil)
 }
 
-// ReworkGitPublishAdmission must verify the live rework ledger inside the
-// effect writer and return the exact original candidate/target pin. It is
-// called only for a fresh branch intent, never by startup recovery.
-//
-// The caller must also validate both revisions' immutable artifact/drain
-// receipts before entering the writer; startup uses ObserveGitBranchIntent.
-type ReworkGitPublishAdmission func(*store.Writer, store.MergeCandidate) (ReworkGitSource, error)
+// ReworkGitPublishAdmission checks the host's artifact/drain pins against the
+// live intent. It runs both before reserving the attempt and immediately
+// before CAS, under the same physical lock; it must have no side effects.
+// Startup uses ObserveGitBranchIntent, not this admission or the CAS path.
+type ReworkGitPublishAdmission func(*store.Writer, store.BotReworkIntent, store.MergeCandidate) (ReworkGitSource, error)
 
 // ReworkGitSource is the host-resolved predecessor pin from the rework ledger.
 // IntentSeq is the predecessor's immutable branch-intent sequence.
@@ -77,14 +75,15 @@ func readAppliedReworkSource(w *store.Writer, taskID string, pin ReworkGitSource
 	return c, nil
 }
 
-func (b *BotBridge) PublishAgentGitRework(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, admit ReworkGitPublishAdmission) error {
-	if e.Revision <= 1 || admit == nil {
+func (b *BotBridge) PublishAgentGitRework(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, intent store.BotReworkIntent, admit ReworkGitPublishAdmission) error {
+	if e.Revision <= 1 || admit == nil || intent.State != store.BotReworkPublishPending || intent.BranchAttemptSeq != 0 ||
+		e.TaskID != intent.TaskID || e.Revision != intent.NextRev || e.RuntimeEpoch != intent.RuntimeEpoch {
 		return botchat.ErrDenied
 	}
-	return b.publishAgentGitCandidate(ctx, e, opts, admit)
+	return b.publishAgentGitCandidate(ctx, e, opts, intent, admit)
 }
 
-func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, admit ReworkGitPublishAdmission) error {
+func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntry, opts StoreMergeHostOptions, intent store.BotReworkIntent, admit ReworkGitPublishAdmission) error {
 	if !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || e.State != "branch_intended" ||
 		e.Revision <= 0 || e.Version <= 0 || e.SourceCheckpointSeq <= 0 || e.TargetRef == "" {
 		return botchat.ErrDenied
@@ -95,7 +94,8 @@ func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 		return err
 	}
 	defer unlock()
-	_, err = b.s.log.Write(ctx, func(w *store.Writer) error {
+	var reserved store.BotReworkIntent
+	check := func(w *store.Writer, reserve bool) error {
 		c, err := w.MergeCandidate(e.TaskID, e.Revision)
 		if err != nil || c.State != "branch_intended" || c.Version != e.Version || c.ProjectID != e.ProjectID ||
 			c.CopyID != e.CopyID || c.RuntimeEpoch != e.RuntimeEpoch || c.SourceCheckpointSeq != e.SourceCheckpointSeq ||
@@ -142,19 +142,40 @@ func (b *BotBridge) publishAgentGitCandidate(ctx context.Context, e DeliveryEntr
 		if admit == nil {
 			return botchat.ErrDenied
 		}
-		pin, err := admit(w, c)
+		live := intent
+		if !reserve {
+			live = reserved // Only this call can reach here with its fresh reservation.
+			if live.BranchAttemptSeq == 0 || live.BranchIntentSeq != c.Version {
+				return botchat.ErrDenied
+			}
+		}
+		if _, err := b.ReworkAuthority(effect, w, live, botchat.StageDelivery); err != nil {
+			return err
+		}
+		pin, err := admit(w, live, c)
 		if err != nil {
 			return err
 		}
-		if pin.Revision != c.Revision-1 || pin.TargetOID != c.SourceBaseOID {
+		if pin.Revision != live.SourceRev || pin.Epoch != live.SourceEpoch || pin.CheckpointSeq != live.SourceCheckpointSeq ||
+			pin.OID != live.SourceOID || pin.ManifestDigest != live.SourceManifest || pin.TargetOID != live.TargetOID || pin.TargetOID != c.SourceBaseOID {
 			return botchat.ErrDenied
 		}
 		source, err := readAppliedReworkSource(w, c.TaskID, pin)
 		if err != nil {
 			return err
 		}
+		if reserve {
+			reserved, err = w.ReserveBotReworkBranchAttempt(live, c.Version, time.Now().UnixMilli())
+			return err
+		}
 		return publishReworkGitCandidate(effect, a.Directory, source, c, pin.TargetOID)
-	})
+	}
+	if e.Revision > 1 {
+		if _, err := b.s.log.Write(ctx, func(w *store.Writer) error { return check(w, true) }); err != nil {
+			return err
+		}
+	}
+	_, err = b.s.log.Write(ctx, func(w *store.Writer) error { return check(w, false) })
 	return err
 }
 

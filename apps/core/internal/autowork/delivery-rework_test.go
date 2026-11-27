@@ -42,7 +42,9 @@ func TestReworkHostRequiresHistoricalAppliedReceiptAndPhysicalLock(t *testing.T)
 		t.Fatalf("legacy entry point accepted a rework revision: %v", err)
 	}
 	opts := StoreMergeHostOptions{RuntimeHome: f.home}
-	if err := f.bridge.PublishAgentGitRework(f.ctx, next, opts, func(*store.Writer, store.MergeCandidate) (ReworkGitSource, error) {
+	intent := store.BotReworkIntent{BotReworkRequest: store.BotReworkRequest{TaskID: next.TaskID},
+		State: store.BotReworkPublishPending, NextRev: next.Revision, RuntimeEpoch: next.RuntimeEpoch}
+	if err := f.bridge.PublishAgentGitRework(f.ctx, next, opts, intent, func(*store.Writer, store.BotReworkIntent, store.MergeCandidate) (ReworkGitSource, error) {
 		t.Fatal("entered rework admission without a physical lock")
 		return pin, nil
 	}); !errors.Is(err, botchat.ErrDenied) {
