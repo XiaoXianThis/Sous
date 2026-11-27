@@ -137,6 +137,20 @@ func (q *agentLaunchQueue) loadPrepared(ctx context.Context, taskID string) (out
 		if err != nil {
 			return out, err
 		}
+	} else {
+		input, err = autowork.ReadConflictInput(ctx, q.log.Store.DB(), j.id)
+		if err == nil && input.Epoch != dir.Epoch {
+			err = autowork.ErrReviewInputUnavailable
+		}
+		if err == nil {
+			pin, err = q.service.PrepareConflictInput(ctx, input, pin)
+		}
+		if errors.Is(err, autowork.ErrReviewInputUnavailable) {
+			return out, q.blockUnlaunched(ctx, j.id, store.BlockedWorkReviewInput)
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return out, err
+		}
 	}
 	out.plan = agentLaunchPlan{ReviewInput: input, TaskID: j.id, BotID: j.bot, ProjectID: j.project, DelegationID: j.delegation,
 		HelperID: j.helper, Version: a.Version, DirectoryEpoch: dir.Epoch, Pool: pool.Binding, Copy: pin}

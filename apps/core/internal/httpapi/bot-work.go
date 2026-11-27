@@ -217,8 +217,14 @@ type todoCursor struct {
 	IncludeExpired bool   `json:"include_expired,omitempty"`
 }
 
+type mergeTodoView struct {
+	store.MergeTodo
+	ApprovalPin *MergeSelection `json:"approval_pin,omitempty"`
+}
+
 type botTodoView struct {
 	store.BotTodo
+	MergeTodo      *mergeTodoView      `json:"merge_todo,omitempty"`
 	Title          string              `json:"title"`
 	Deadline       int64               `json:"deadline,omitempty"`
 	Action         *botchat.TodoAction `json:"action,omitempty"`
@@ -249,9 +255,24 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 	var seq int64
 	if agents {
 		page, seq, err = botSnapshot(ctx, db, func(tx *sql.Tx) (map[string]any, error) {
-			return botTodoPage(ctx, tx, func(ctx context.Context, kind botchat.TodoKind, id string, n int) ([]botchat.Todo, error) {
+			page, err := botTodoPage(ctx, tx, func(ctx context.Context, kind botchat.TodoKind, id string, n int) ([]botchat.Todo, error) {
 				return router.TodosInTx(ctx, tx, kind, id, n)
 			}, groups, kind, botID, cursor, limit, agents, includeExpired)
+			if err != nil || s.BotAgents.Merge == nil {
+				return page, err
+			}
+			for _, row := range page["todos"].([]botTodoView) {
+				if m := row.MergeTodo; m != nil && m.Approval {
+					live, err := s.BotAgents.Merge.TaskMerge(ctx, tx, m.TaskID)
+					if err != nil {
+						return nil, err
+					}
+					if live != nil && live.CandidateRev == m.Revision && live.Approval != nil && approvableMerge(*live) {
+						m.ApprovalPin = live.Approval
+					}
+				}
+			}
+			return page, nil
 		})
 	} else {
 		seq, err = s.log.Store.LastSeq(ctx)
@@ -309,6 +330,9 @@ func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, bo
 			if !allowed {
 				continue
 			}
+			if !agents && t.MergeTodo != nil {
+				continue // Desktop P3 notices must not offer actions over the tunnel.
+			}
 			if !agents && group == botchat.TodoAsk {
 				var p3 bool
 				if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_agent_asks WHERE message_id=?)`, t.SourceID).Scan(&p3); err != nil {
@@ -321,7 +345,11 @@ func botTodoPage(ctx context.Context, db botQuery, load func(context.Context, bo
 			counts[countName]++
 			if (kind == "" || botchat.TodoKind(kind) == group) &&
 				(cursor.ID == "" || t.CreatedAt < cursor.At || t.CreatedAt == cursor.At && t.ID > cursor.ID) {
-				out = append(out, botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Deadline: t.Deadline, Action: &t.Action})
+				row := botTodoView{BotTodo: t.BotTodo, Title: excerpt(t.Title), Deadline: t.Deadline, Action: &t.Action}
+				if t.MergeTodo != nil {
+					row.MergeTodo = &mergeTodoView{MergeTodo: *t.MergeTodo}
+				}
+				out = append(out, row)
 			}
 		}
 	}

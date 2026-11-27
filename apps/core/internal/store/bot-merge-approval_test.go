@@ -234,7 +234,7 @@ func TestBotMergeTodoApprovalWordingFollowsCandidatePins(t *testing.T) {
 	botWrite(t, f.st, func(w *Writer) error { return w.PutMergeCandidate(c, c.Version) })
 	forged := MergeTodo{TaskID: a.TaskID, Revision: c.Revision, Code: "review_required", Reason: "needs_review", Approval: true}
 	if made := putMergeTodoFixture(t, f, forged); made.MergeTodo == nil || made.MergeTodo.Approval ||
-		mergeTodoText(*made.MergeTodo) != "交付需要重新审查，候选已保留，请检查后再决定。" {
+		mergeTodoText(*made.MergeTodo) != "等待审查" {
 		t.Fatalf("unpinned candidate read as approval: %+v", made.MergeTodo)
 	}
 
@@ -262,7 +262,14 @@ func TestBotMergeTodoApprovalWordingFollowsCandidatePins(t *testing.T) {
 	})
 	rows, err := f.st.BotTodos(t.Context(), mergeTodoKind, a.BotID, 10)
 	if err != nil || len(rows) != 1 || rows[0].MergeTodo == nil || !rows[0].MergeTodo.Approval ||
-		mergeTodoText(*rows[0].MergeTodo) != "改动已通过审查，等你确认合并；候选已保留。" {
+		mergeTodoText(*rows[0].MergeTodo) != "审查已通过，等你确认合并" {
 		t.Fatalf("pinned candidate missing approval wording: %+v %v", rows, err)
+	}
+	var body, notice string
+	var hasSummary bool
+	err = f.st.DB().QueryRowContext(t.Context(), `SELECT m.content,json_extract(b.flags,'$.report_notice'),json_type(b.flags,'$.summary') IS NOT NULL
+	 FROM bot_messages b JOIN messages m ON m.id=b.id WHERE b.kind='report' AND b.conversation_id=?`, rows[0].ConversationID).Scan(&body, &notice, &hasSummary)
+	if err != nil || body != "审查已通过，等你确认合并" || notice != TaskReportReviewNotice || hasSummary {
+		t.Fatalf("approval report: body=%q notice=%q hasSummary=%v (%v)", body, notice, hasSummary, err)
 	}
 }

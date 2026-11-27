@@ -194,11 +194,11 @@ func (s *agentSession) observeTurn(ctx context.Context, id uint64, out guestwork
 	if id == 0 || id != s.wireID {
 		return botchat.ErrStaleVersion
 	}
-	summary, err := s.mcp.ObserveTurn(ctx, s.turn.TurnNo, id, out)
+	tail, err := s.mcp.ObserveTurn(ctx, s.turn.TurnNo, id, out)
 	if err != nil {
 		return err
 	}
-	out.Summary = summary
+	out.Summary, out.TranscriptTail = "", tail
 	if out.Evidence == "acp_response" {
 		s.observeStartedLocked(ctx, s.active)
 	}

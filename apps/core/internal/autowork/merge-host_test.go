@@ -152,9 +152,9 @@ func TestAgentResultReadyFrameAndReadFollowCommittedTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	const summary = "Summary from the ACP turn"
-	f.artifact.Summary = summary
+	f.artifact.TranscriptTail = summary
 	result := f.artifact
-	result.Summary = "" // The native copy receipt has no ACP summary.
+	result.TranscriptTail = "" // The native copy receipt has no ACP transcript.
 	calls := 0
 	f.bridge.options.ResolveAgentResult = func(_ context.Context, p DeliveryEntry) (guestwork.Result, error) {
 		calls++
@@ -206,7 +206,7 @@ func TestAgentResultReadyFrameAndReadFollowCommittedTransfer(t *testing.T) {
 	if frames != 1 || calls != 0 {
 		t.Fatalf("result completion notified %d times, resolved %d times inside writer", frames, calls)
 	}
-	if res := get(""); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"summary":"`+summary+`"`) ||
+	if res := get(""); res.Code != http.StatusOK || strings.Contains(res.Body.String(), summary) ||
 		!strings.Contains(res.Body.String(), `"path":"a.txt"`) || strings.Contains(res.Body.String(), f.artifact.Directory) {
 		t.Fatalf("result metadata did not refresh safely: %d %s", res.Code, res.Body)
 	}
@@ -371,6 +371,11 @@ func TestStoreMergeQueueDisablesAutoMergeIntoReview(t *testing.T) {
 		return w.PutAgent(a, a.Version)
 	})
 	f.finishForReview(e)
+	const hold = "Do not merge; wait for owner approval."
+	f.write(func(w *store.Writer) error {
+		_, err := w.Tx().Exec(`UPDATE auto_work SET verify='go test ./...', acceptance=?, bot_policy=json_set(bot_policy,'$.AutoMerge',json('false')) WHERE id=?`, hold, e.TaskID)
+		return err
+	})
 	v := &verdict{text: `{"merge":true,"confidence":"high","reason":"passed"}`}
 	f.s.Model = func() (Model, bool) { return Model{ID: "review-fixture", Provider: v}, true }
 	if err := f.s.saveSettings(f.ctx, HelperSettings{AutoMerge: false}); err != nil {
@@ -406,8 +411,14 @@ func TestStoreMergeQueueDisablesAutoMergeIntoReview(t *testing.T) {
 		got.ExpectedResultOID != "" || got.ReviewSeq <= 0 || locked || strings.TrimSpace(gitT(f.t, f.dir, "rev-parse", e.TargetRef)) != e.SourceBaseOID {
 		t.Fatalf("disabled auto merge did not retain a fresh approval preview: %+v", got)
 	}
-	if len(v.got) == 0 {
-		t.Fatal("independent review did not run before the manual gate")
+	if len(v.got) != 1 {
+		t.Fatalf("independent review requests before the manual gate = %d", len(v.got))
+	}
+	req := v.got[0]
+	prompt := req.Messages[0].PlainText()
+	if !strings.Contains(req.System, "technical verdict, not permission to merge") || !strings.Contains(prompt, hold) ||
+		!strings.HasPrefix(prompt, `Trusted verification for this exact tree: "go test ./..." exited 0.`) {
+		t.Fatalf("wrong independent review input: %s\n%s", req.System, prompt)
 	}
 	f.write(func(w *store.Writer) error {
 		c, err := w.MergeCandidate(e.TaskID, e.Revision)
@@ -516,6 +527,12 @@ func TestStoreMergeHostRoutesRealAuthority(t *testing.T) {
 			if err != nil || !review.HardGateOK || review.Seq <= e.Version || !review.Verified ||
 				review.IndependentOK != (kind == "automatic" || kind == "plain" || kind == "fenced-at-apply") {
 				t.Fatalf("review = %+v, error = %v", review, err)
+			}
+			if len(v.got) != 1 || strings.Contains(v.got[0].Messages[0].PlainText(), "Trusted verification for this exact tree:") {
+				t.Fatal("artifact without a configured command must not claim command verification")
+			}
+			if kind == "automatic" && !strings.Contains(v.got[0].System, "without the user looking at it") {
+				t.Fatal("an auto-merge eligible candidate must retain the automatic merge review question")
 			}
 			unlock, err := h.LockDelivery(f.ctx, e)
 			if err != nil {

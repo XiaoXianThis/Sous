@@ -316,8 +316,10 @@ func (s *Server) getAgentTask(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
 	type detail struct {
 		autowork.TaskView
-		Merge   *TaskMergeView `json:"merge,omitempty"`
-		LastSeq int64          `json:"last_seq"`
+		TranscriptTail string         `json:"transcript_tail,omitempty"`
+		Merge          *TaskMergeView `json:"merge,omitempty"`
+		Follows        string         `json:"follows,omitempty"`
+		LastSeq        int64          `json:"last_seq"`
 	}
 	out, seq, err := botSnapshot(ctx, s.log.Store.DB(), func(tx *sql.Tx) (detail, error) {
 		var out detail
@@ -329,6 +331,11 @@ func (s *Server) getAgentTask(w http.ResponseWriter, r *http.Request) {
 			Scan(&out.ID, &out.ProjectID, &out.ThreadID, &out.TopicID, &out.PlanID, &out.Kind, &out.Title, &out.State, &reason,
 				&raw, &out.Branch, &out.Helper, &deps, &out.CreatedAt, &out.UpdatedAt, &verify)
 		if err != nil {
+			return out, err
+		}
+		if link, err := store.ReadConflictFollowup(ctx, tx, id, false); err == nil {
+			out.Follows = link.Original
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return out, err
 		}
 		out.ExecutionStage, out.LastActivityAt, err = autowork.ReadExecutionObservation(ctx, tx, id)
@@ -348,11 +355,14 @@ func (s *Server) getAgentTask(w http.ResponseWriter, r *http.Request) {
 			if verify != "" {
 				out.VerifyExit, out.VerificationPerformed = result.VerifyExit, true
 			}
-			out.Summary = reportExcerpt(result.Summary)
+			out.TranscriptTail = result.TranscriptTail
 		}
 		_ = json.Unmarshal([]byte(deps), &out.DependsOn)
 		if s.BotAgents.Merge != nil {
 			out.Merge, err = s.BotAgents.Merge.TaskMerge(ctx, tx, id)
+			if out.Merge != nil && out.Merge.State == "rejected" && out.State == autowork.StateDone {
+				out.State, out.Phase = autowork.StateDiscarded, "已丢弃"
+			}
 			if m := out.Merge; m != nil && m.Approval != nil && !approvableMerge(*m) {
 				withoutApproval := *m
 				withoutApproval.Approval = nil
@@ -391,6 +401,55 @@ func oid(s string) bool {
 	}
 	_, err := hex.DecodeString(s)
 	return err == nil
+}
+
+func (s *Server) postDeliveryAction(w http.ResponseWriter, r *http.Request) {
+	ctx, taskID := r.Context(), r.PathValue("id")
+	if !s.browserBotAgents(ctx) || s.BotAgents.Merge == nil {
+		botError(w, botchat.ErrUnsupportedPhase)
+		return
+	}
+	if !s.auth.RequireFresh(w, r) {
+		return
+	}
+	var body struct {
+		Action   string `json:"action"`
+		Revision int64  `json:"candidate_rev"`
+	}
+	if err := decodeBotRequest(r, &body); err != nil || body.Revision <= 0 {
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	switch body.Action {
+	case "discard", "requeue", "resolve_conflict":
+	default:
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	var out struct {
+		Seq    int64  `json:"seq"`
+		TaskID string `json:"task_id,omitempty"`
+	}
+	_, err := s.log.Write(ctx, func(w *store.Writer) error {
+		var err error
+		if body.Action == "resolve_conflict" {
+			if s.BotAgents.Conflict == nil {
+				return botchat.ErrUnsupportedPhase
+			}
+			out.Seq, out.TaskID, err = s.BotAgents.Conflict.ResolveConflict(ctx, w, taskID, body.Revision)
+			return err
+		}
+		out.Seq, err = w.ApplyDeliveryAction(taskID, body.Action, body.Revision)
+		return err
+	})
+	if errors.Is(err, store.ErrBotConflict) {
+		err = botchat.ErrStaleVersion
+	}
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, out)
 }
 
 func (s *Server) postManualMerge(w http.ResponseWriter, r *http.Request) {

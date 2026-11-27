@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/redact"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
@@ -79,12 +82,21 @@ func (m AgentMCP) ObserveTurn(ctx context.Context, turnNo int64, promptID uint64
 	if err != nil {
 		return "", err
 	}
-	summary := ""
-	if o.End == "done" {
-		summary, o.RunLog = botchat.SplitHelperOutput(result.Summary)
+	tail := ""
+	if o.Processed {
+		tail = result.TranscriptTail
+		if tail == "" {
+			tail = result.Summary
+		} // accept an older Guest frame as detail only
+		tail = strings.TrimSpace(redact.Mask(strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) && r != '\n' && r != '\t' {
+				return -1
+			}
+			return r
+		}, tail)))
 	}
 	o.EvidenceID = fmt.Sprintf("acp:%d:%d:%d", m.Binding.RuntimeEpoch, turnNo, promptID)
-	return summary, m.Router.ObserveAgentTurn(ctx, m.Binding, turnNo, o)
+	return tail, m.Router.ObserveAgentTurn(ctx, m.Binding, turnNo, o)
 }
 
 func turnObservation(result guestwork.TurnOutput) (o botchat.AgentTurnObservation, err error) {
@@ -106,7 +118,7 @@ func turnObservation(result guestwork.TurnOutput) (o botchat.AgentTurnObservatio
 			}
 		}
 	case guestwork.TurnNotAccepted:
-		if (result.Code == "prompt_active" || result.Code == "not_logged_in") && result.Evidence == "" && !result.Cancelled && result.StopReason == "" && result.Summary == "" {
+		if (result.Code == "prompt_active" || result.Code == "not_logged_in") && result.Evidence == "" && !result.Cancelled && result.StopReason == "" && result.Summary == "" && result.TranscriptTail == "" {
 			return botchat.AgentTurnObservation{End: "unsent"}, nil
 		}
 	}

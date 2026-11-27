@@ -102,7 +102,7 @@ func (s *Service) FinishAgentWork(ctx context.Context, w *store.Writer, lease st
 		return store.ErrBotConflict
 	}
 	r := *result
-	r.Directory = "" // This API never publishes a worker-provided host path.
+	r.Directory, r.Summary = "", "" // Do not persist worker paths or legacy text.
 	return s.persistWorkState(ctx, w, j, StateDone, "执行已验证，等待改动审查。", &r, false)
 }
 

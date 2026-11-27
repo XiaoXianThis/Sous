@@ -730,6 +730,11 @@ agent-fence)
     case "$arg" in --source|--source-identity) exit 8 ;; esac
   done
   : > fenced
+  if [ -f transient-startup-fence ] && [ ! -f transient-startup-fence-seen ]; then
+    : > transient-startup-fence-seen
+    printf '%s\n' 'agent_fence_unproven: fixture Guest temporarily unavailable' >&2
+    exit 1
+  fi
   if [ -f unproven-fence-fixture ]; then
     printf '%s\n' 'agent_fence_unproven: fixture has no durable drain receipt' >&2
     exit 1
@@ -789,6 +794,11 @@ if [ -f interrupted ]; then
   printf '%s\n' "$prompt" > recovery-prompt.json
 else
   printf '%s\n' "$prompt" > initial-prompt.json
+  if [ -f restart-fixture ]; then
+    : > interrupted
+    read -r shutdown || exit 0
+    exit 0
+  fi
   if [ -f recover-fixture ]; then
     n=0
     while [ ! -f interrupt-now ]; do

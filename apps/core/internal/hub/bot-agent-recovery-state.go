@@ -40,10 +40,8 @@ func (r *desktopAgentRuntime) fenceStartup(ctx context.Context) error {
 			continue
 		}
 		delete(byTask, ref.TaskID)
-		ctxFence, cancel := context.WithTimeout(ctx, 30*time.Second)
 		target := autowork.AgentStopTarget{Agent: ref, Lease: l}
-		proof, err := r.stops().DrainAgent(ctxFence, target)
-		cancel()
+		proof, err := r.drainStartupAgent(ctx, target)
 		if err != nil {
 			// Preserve the unresolved owner; startup cannot admit either dispatcher.
 			return r.blockUnprovenAgentFence(ctx, target, err)
@@ -56,6 +54,30 @@ func (r *desktopAgentRuntime) fenceStartup(ctx context.Context) error {
 		return errors.New("cannot fence execution lease without its durable copy owner")
 	}
 	return nil
+}
+
+// A reconnect failure during startup can be transient. Retry the exact same
+// owner against the same fence, without opening a replacement Guest or
+// releasing the lease. Keep the original startup time budget.
+func (r *desktopAgentRuntime) drainStartupAgent(ctx context.Context, target autowork.AgentStopTarget) (autowork.AgentDrainEvidence, error) {
+	fence, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	proof, err := r.stops().DrainAgent(fence, target)
+	if !errors.Is(err, localrun.ErrAgentFenceUnproven) {
+		return proof, err
+	}
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-fence.Done():
+		return proof, err
+	case <-timer.C:
+		next, retryErr := r.stops().DrainAgent(fence, target)
+		if fence.Err() != nil && retryErr != nil {
+			return proof, errors.Join(err, retryErr)
+		}
+		return next, retryErr
+	}
 }
 
 // Park the exact failed owner without synthesizing an interruption or freeing

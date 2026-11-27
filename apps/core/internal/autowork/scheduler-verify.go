@@ -83,6 +83,45 @@ func (s *Service) reserveVerificationSlot(ctx context.Context) error {
 	}
 }
 
+// BotSlotCapacity samples the slot budgets used by admission. It does not
+// predict an individual task's eligibility (pool, copy and authorization).
+func (s *Service) BotSlotCapacity(ctx context.Context, botID, projectID string, botLimit int) (configured, free, limit, headroom int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live, err := s.log.Store.ActiveResourceLeases(ctx)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	configured = s.machineSlots()
+	free = max(0, configured-s.machineUsage(live))
+	limit = max(0, min(botLimit, configured))
+	projectKey := projectKeyOf(projectID)
+	_, projectBusy := s.occupied[projectKey]
+	botUsed := 0
+	for _, local := range s.occupied {
+		if local.botID == botID {
+			botUsed++
+		}
+	}
+	for _, lease := range live {
+		if lease.Kind != store.WorkExecution {
+			continue
+		}
+		if lease.BotID == botID {
+			botUsed++
+		}
+		projectBusy = projectBusy || projectKeyOf(lease.ProjectID) == projectKey
+	}
+	if s.agents == nil || !s.log.Store.BotAgentsEnabled() {
+		// P2 admits one worker per project, even when other slots are free.
+		limit = min(1, limit)
+		if projectBusy {
+			return configured, free, limit, 0, nil
+		}
+	}
+	return configured, free, limit, max(0, min(free, limit-botUsed)), nil
+}
+
 func (s *Service) machineSlots() int {
 	if s.Slots > 0 {
 		return s.Slots

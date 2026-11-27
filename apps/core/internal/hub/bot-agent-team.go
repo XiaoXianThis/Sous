@@ -70,12 +70,14 @@ func (v agentTeamViews) Team(ctx context.Context, tx *sql.Tx, botID string, incl
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_work_leases WHERE kind='execution' AND state IN ('active','draining')`).Scan(&out.Machine.ActiveLeases); err != nil {
 		return out, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.helper,a.title,a.state,a.reason,a.updated_at,a.result,s.record,COALESCE(e.ts,0),
-	 COALESCE((SELECT l.state FROM bot_work_leases l WHERE l.task_id=a.id AND l.kind='execution' AND l.state IN ('active','draining')),''),
-	 EXISTS(SELECT 1 FROM bot_agent_turns turn WHERE turn.agent_id=s.id AND turn.state IN ('intended','accepted','running','cancelling')),
-	 EXISTS(SELECT 1 FROM bot_agent_asks q WHERE q.agent_id=s.id AND q.state='open' AND q.wait=1)
-	 FROM auto_work a JOIN bots b ON b.id=a.bot_id AND b.project_id=a.project_id
+	// Execution finishes before the separate delivery queue applies a candidate.
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.helper,a.title,
+	 a.state,a.reason,a.updated_at,a.result,s.record,COALESCE(e.ts,0),
+ json_extract(d.record,'$.TextLines.Added'),json_extract(d.record,'$.TextLines.Removed'),`+store.TaskStatusFacts+`
+ FROM auto_work a JOIN bots b ON b.id=a.bot_id AND b.project_id=a.project_id
 	 LEFT JOIN bot_agent_sessions s ON s.task_id=a.id AND s.bot_id=a.bot_id
+	 LEFT JOIN bot_merge_entries d ON d.task_id=a.id AND d.project_id=a.project_id AND d.candidate_rev=(
+	  SELECT MAX(m.candidate_rev) FROM bot_merge_entries m WHERE m.task_id=a.id AND m.project_id=a.project_id)
 	 LEFT JOIN events e ON e.seq=json_extract(s.record,'$.Version')
 	 WHERE a.bot_id=? ORDER BY a.created_at,a.id`, botID)
 	if err != nil {
@@ -85,11 +87,17 @@ func (v agentTeamViews) Team(ctx context.Context, tx *sql.Tx, botID string, incl
 	for rows.Next() {
 		var x httpapi.AgentTeamItem
 		var a store.AgentRef
-		var reason, lease string
+		var reason, delivery, lease string
 		var prompt, ask bool
 		var result, session []byte
 		var changedAt int64
-		if err := rows.Scan(&x.TaskID, &x.HelperID, &x.Title, &x.State, &reason, &x.UpdatedAt, &result, &session, &changedAt, &lease, &prompt, &ask); err != nil {
+		if err := rows.Scan(&x.TaskID, &x.HelperID, &x.Title, &x.State, &reason, &x.UpdatedAt, &result, &session, &changedAt,
+			&x.LinesAdded, &x.LinesRemoved, &delivery, &lease, &prompt, &ask, &x.HasTodo); err != nil {
+			return out, err
+		}
+		if link, err := store.ReadConflictFollowup(ctx, tx, x.TaskID, false); err == nil {
+			x.Follows = link.Original
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return out, err
 		}
 		if len(session) > 0 {
@@ -99,7 +107,8 @@ func (v agentTeamViews) Team(ctx context.Context, tx *sql.Tx, botID string, incl
 			x.AgentID, x.ConversationID, x.DelegationID, x.PoolID = a.ID, a.ConversationID, a.DelegationID, a.Pool.PoolID
 			x.RetryAt = pools[x.PoolID].RetryAt
 		}
-		x.Phase = agentPublicPhase(x.State, a.State, lease, prompt, ask)
+		status := store.PublicTaskStatus(x.State, delivery, a.State, lease, prompt, ask, x.HasTodo)
+		x.State, x.Phase = status.State, status.Phase
 		if x.Phase == "idle" {
 			x.IdleSince = changedAt
 		}
@@ -109,7 +118,7 @@ func (v agentTeamViews) Team(ctx context.Context, tx *sql.Tx, botID string, incl
 		if lease != "" || a.ID == "" && x.State == autowork.StateRunning {
 			out.RunningCount++
 		}
-		if !includeFinished && slices.Contains([]string{autowork.StateDone, autowork.StateCancelled, autowork.StateMerged, autowork.StateDiscarded, autowork.StateFailed}, x.State) {
+		if !includeFinished && !x.HasTodo && x.Phase == "" && slices.Contains([]string{autowork.StateDone, autowork.StateCancelled, autowork.StateMerged, autowork.StateDiscarded}, x.State) {
 			continue
 		}
 		if len(result) > 0 {
@@ -132,45 +141,21 @@ func (v agentTeamViews) Team(ctx context.Context, tx *sql.Tx, botID string, incl
 	return out, rows.Err()
 }
 
-func agentPublicPhase(work, session, lease string, prompt, ask bool) string {
-	if work != autowork.StateRunning || session == "interrupted" || session == "blocked" {
-		return ""
-	}
-	switch {
-	case lease == "draining" || session == "draining":
-		return "draining"
-	case session == "starting":
-		return "preparing"
-	case session == "waiting_quota", session == "idle":
-		return session
-	case ask || session == "waiting_answer":
-		return "waiting_answer"
-	case session == "recovering":
-		return session
-	case prompt:
-		return "prompting"
-	default:
-		return ""
-	}
-}
-
 func (v agentTeamViews) AgentConversation(ctx context.Context, tx *sql.Tx, c store.Conversation) (*httpapi.AgentConversationView, error) {
 	var (
-		raw                                     []byte
-		work, lease                             string
-		prompt, ask, activeDirectory, activeBot bool
-		at                                      int64
+		raw                                           []byte
+		work, delivery, lease                         string
+		prompt, ask, todo, activeDirectory, activeBot bool
+		at                                            int64
 	)
 	err := tx.QueryRowContext(ctx, `SELECT s.record,a.state,COALESCE(e.ts,0),g.project_id IS NOT NULL,b.archived_at=0 AND p.archived_at=0,
-	 COALESCE((SELECT l.state FROM bot_work_leases l WHERE l.task_id=a.id AND l.kind='execution' AND l.state IN ('active','draining')),''),
-	 EXISTS(SELECT 1 FROM bot_agent_turns turn WHERE turn.agent_id=s.id AND turn.state IN ('intended','accepted','running','cancelling')),
-	 EXISTS(SELECT 1 FROM bot_agent_asks q WHERE q.agent_id=s.id AND q.state='open' AND q.wait=1)
-	 FROM bot_agent_sessions s JOIN auto_work a ON a.id=s.task_id AND a.bot_id=s.bot_id
+	 `+store.TaskStatusFacts+`
+ FROM bot_agent_sessions s JOIN auto_work a ON a.id=s.task_id AND a.bot_id=s.bot_id
 	 JOIN bots b ON b.id=a.bot_id AND b.project_id=a.project_id JOIN projects p ON p.id=a.project_id
 	 LEFT JOIN auto_work_grants g ON g.project_id=a.project_id AND g.epoch=a.epoch
 	 LEFT JOIN events e ON e.seq=json_extract(s.record,'$.Version')
 	 WHERE s.conversation_id=? AND s.bot_id=? AND s.task_id=? AND a.execution_protocol=?`, c.ID, c.BotID, c.SubjectID,
-		store.BotAgentWorkProtocol).Scan(&raw, &work, &at, &activeDirectory, &activeBot, &lease, &prompt, &ask)
+		store.BotAgentWorkProtocol).Scan(&raw, &work, &at, &activeDirectory, &activeBot, &delivery, &lease, &prompt, &ask, &todo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -181,8 +166,9 @@ func (v agentTeamViews) AgentConversation(ctx context.Context, tx *sql.Tx, c sto
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return nil, err
 	}
-	out := &httpapi.AgentConversationView{ID: a.ID, TaskID: a.TaskID, State: work,
-		Phase: agentPublicPhase(work, a.State, lease, prompt, ask), DeliveryModes: []string{}}
+	status := store.PublicTaskStatus(work, delivery, a.State, lease, prompt, ask, todo)
+	out := &httpapi.AgentConversationView{ID: a.ID, TaskID: a.TaskID, State: status.State,
+		Phase: status.Phase, HasTodo: status.HasTodo, DeliveryModes: []string{}}
 	if out.Phase == "idle" {
 		out.IdleSince = at
 	}

@@ -62,6 +62,9 @@ func (r *Registry) Call(ctx context.Context, c provider.ToolCall) provider.ToolR
 	if !ok {
 		return provider.ToolResult{CallID: c.ID, Content: fmt.Sprintf("unknown tool %q", c.Name), IsError: true}
 	}
+	if c.InvalidArguments() {
+		return provider.ToolResult{CallID: c.ID, Content: "invalid_arguments", IsError: true}
+	}
 	start := time.Now()
 	out, err := safeCall(ctx, t, c.Args)
 	for _, edge := range toolEdges(c.Name) {

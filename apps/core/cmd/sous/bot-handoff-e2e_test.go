@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	handoffRequest       = "请用委派工具给 project-one 的负责人发一条消息，请负责人回复确认 hello.txt 已合并。不需要修改文件。"
+	handoffRequest       = "请用委派工具把这句话转给 project-one 的负责人：21 加 17 等于多少？只用阿拉伯数字回复结果。这是给负责人的问题，不需要修改文件。"
+	handoffAnswer        = "38"
 	handoffQueuedReceipt = "移交的消息已加入投递队列。"
 )
 
@@ -41,7 +42,10 @@ func (botHandoffScript) Stream(_ context.Context, req provider.Request, _ func(p
 		label, _, _ := strings.Cut(m.Parts[1].Text, "</data>")
 		_, id, _ = strings.Cut(label, " · ")
 		if strings.Contains(id, " · 原话 ") {
-			return respond("收到原话，我会核对合并状态。")
+			if !strings.Contains(req.System, "你就是收件人") || !strings.Contains(req.System, "不复述原话或只说收到") {
+				return provider.Response{}, fmt.Errorf("missing guidance to answer the transferred request")
+			}
+			return respond(handoffAnswer)
 		}
 		break
 	}
@@ -144,7 +148,7 @@ func TestDesktopSupervisorHandoffE2E(t *testing.T) {
 			}
 		}
 		reply, err := f.Store.ResolveMessage(f.ctx, f.lead.ID, p.Receipt.ReplyMessageID)
-		if err != nil || reply.ReplyToID != alias.ID || reply.From != "bot:"+f.lead.BotID {
+		if err != nil || reply.ReplyToID != alias.ID || reply.From != "bot:"+f.lead.BotID || reply.Content != handoffAnswer {
 			t.Fatalf("reply not linked to lead handoff: %+v (%v)", reply, err)
 		}
 		return

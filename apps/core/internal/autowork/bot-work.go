@@ -550,18 +550,23 @@ func (s *Service) reportWork(w *store.Writer, j job, state, text string, r *gues
 	if state == StateRunning {
 		return nil
 	}
-	cleanReason, _ := botchat.SplitHelperOutput(text)
-	body, summary := cleanReason, botchat.MessageSummary(cleanReason)
+	body, _ := botchat.SplitHelperOutput(text)
+	var summary string
+	if j.Protocol != store.BotAgentWorkProtocol {
+		summary = botchat.MessageSummary(body)
+	}
 	if body == "" {
 		body = stateLabel(state) + "。"
 	}
 	if r != nil {
 		body += fmt.Sprintf("\n\n改动 %d 个文件。", r.Changes)
-		clean, _ := botchat.SplitHelperOutput(r.Summary)
-		if clean != "" {
-			body += "\n\n" + clip(clean, 1800)
+		if j.Protocol != store.BotAgentWorkProtocol {
+			clean, _ := botchat.SplitHelperOutput(r.Summary)
+			if clean != "" {
+				body += "\n\n" + clip(clean, 1800)
+			}
+			summary = botchat.MessageSummary(clean)
 		}
-		summary = botchat.MessageSummary(clean)
 	}
 	notice := stateLabel(state) + "，无需跟进"
 	switch {
@@ -573,6 +578,13 @@ func (s *Service) reportWork(w *store.Writer, j job, state, text string, r *gues
 		notice = stateLabel(state) + "，查看卡片判断是否需要处理或请老板决定"
 	case state == StateMerged:
 		notice = "已合并到项目，无需跟进"
+	}
+	if j.Protocol == store.BotAgentWorkProtocol {
+		kind := store.TaskReportStatus
+		if r != nil && (state == StateDone || state == store.TaskReportReviewRequired) {
+			kind = store.TaskReportResult
+		}
+		return w.AppendAgentTaskReport(c, j.ID, state, body, summary, notice, false, kind)
 	}
 	return w.AppendTaskReport(c, j.ID, state, body, summary, notice, false)
 }
@@ -628,6 +640,11 @@ func (b *BotBridge) authorizeJob(ctx context.Context, w *store.Writer, j job, st
 			}
 		default:
 			return botchat.ErrDenied
+		}
+	}
+	if protocol == store.BotAgentWorkProtocol {
+		if ok, _, err := conflictDelegation(w, j, time.Now()); err != nil || !ok {
+			return errors.Join(botchat.ErrDenied, err)
 		}
 	}
 	leaf := botchat.Delegation{ID: j.Delegation}
@@ -792,6 +809,9 @@ func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, 
 		if err != nil {
 			return err
 		}
+		if c.ManualReviewAfter > 0 {
+			return ErrDeliveryTreeMismatch
+		}
 		// An owner's enqueue intent must never silently fall back to auto if
 		// the caller has not hydrated its candidate-bound approval.
 		if _, err = w.LatestManualMergeIntent(c.TaskID, c.Revision); err == nil {
@@ -826,7 +846,7 @@ func readMergeApplyIntent(w *store.Writer, e DeliveryEntry, p PreparedDelivery, 
 	if err != nil || c.State != MergeApplying || c.Version != e.Version || c.SourceBaseOID != e.SourceBaseOID || c.ProjectID != e.ProjectID || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.TargetRef != e.TargetRef || c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef || c.RuntimeEpoch != e.RuntimeEpoch || c.ManifestDigest != e.ManifestDigest || c.ExpectedTargetOID != p.TargetOID || c.ExpectedResultOID != p.ResultOID || c.ReviewSeq != review.Seq || c.PolicyVersion != review.PolicyVersion {
 		return c, botchat.ErrDenied
 	}
-	if c.CandidateTreeOID != p.ResultTreeOID {
+	if c.CandidateTreeOID != p.ResultTreeOID || c.ManualReviewAfter != e.ManualReviewAfter {
 		return c, ErrDeliveryTreeMismatch
 	}
 	return c, nil
@@ -847,8 +867,15 @@ func (b *BotBridge) WithManualMergeAuthority(ctx context.Context, e DeliveryEntr
 	}
 	return withManualMergeApproval(e, p, review, mergeEntryID, func(fn func(ManualMergeApprovalWriter) error) error {
 		_, err := b.s.log.Write(ctx, func(w *store.Writer) error {
-			if _, err := readMergeApplyIntent(w, e, p, review); err != nil {
+			c, err := readMergeApplyIntent(w, e, p, review)
+			if err != nil {
 				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+			}
+			if c.ManualReviewAfter > 0 {
+				intent, err := w.LatestManualMergeIntent(c.TaskID, c.Revision)
+				if err != nil || intent.Version <= c.ManualReviewAfter || intent.ID != e.ManualApprovalID {
+					return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+				}
 			}
 			var botID string
 			if err := w.Tx().QueryRowContext(ctx, `SELECT a.bot_id FROM auto_work a JOIN tasks t ON t.id=a.id

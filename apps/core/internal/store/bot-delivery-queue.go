@@ -188,6 +188,9 @@ func (w *Writer) ApplyMergeQueueChange(projectID string, expectedVersion int64, 
 				return err
 			}
 			if c.State == "merged" {
+				if err := w.supersedeResolvedConflicts(c); err != nil {
+					return err
+				}
 				if err := w.appendMergeCompletion(c); err != nil {
 					return err
 				}

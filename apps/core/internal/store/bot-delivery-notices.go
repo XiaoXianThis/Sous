@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,8 @@ type MergeTodo struct {
 	// Approval marks a reviewed, pinned result that waits only for the user.
 	// It is derived from the candidate, never taken from the caller.
 	Approval bool `json:"approval,omitempty"`
+	// ReviewStatus records wording separately from approval authority.
+	ReviewStatus string `json:"review_status,omitempty"`
 }
 
 func mergeStableKey(taskID string, revision int64, agentID string) string {
@@ -176,15 +179,57 @@ func mergeTodoText(t MergeTodo) string {
 		return "目标分支已移动，候选改动已保留，请核对后再决定。"
 	case "needs_review":
 		if t.Approval {
-			return "改动已通过审查，等你确认合并；候选已保留。"
+			return "审查已通过，等你确认合并"
 		}
-		return "交付需要重新审查，候选已保留，请检查后再决定。"
+		switch t.ReviewStatus {
+		case "pending":
+			return "等待审查"
+		case "changed":
+			return "候选已更新，需要重新审查"
+		default:
+			return "等待审查或确认"
+		}
 	case "verify_failed":
 		return "合并结果的检查未通过；候选已保留，请检查后再决定。"
 	case "verify_unproven":
 		return "合并结果的两次检查都被中断，未取得检查回执；候选已保留，请人工检查。"
 	default:
 		return ""
+	}
+}
+
+// MergeTodoFromNotice reads metadata from a persisted system message's flags.
+func MergeTodoFromNotice(flags string) *MergeTodo {
+	t, err := readMergeTodoFlags(flags)
+	if err != nil || t == nil || !validMergeTodo(*t, mergeTodoPathLimit) {
+		return nil
+	}
+	return t
+}
+
+// MergeReviewTitle reads a review status from a persisted system message's flags.
+func MergeReviewTitle(flags string) string {
+	if t := MergeTodoFromNotice(flags); t != nil && t.Reason == "needs_review" {
+		return mergeTodoText(*t)
+	}
+	return ""
+}
+
+func matchesMergeTodoText(t MergeTodo, body string) bool {
+	if body == mergeTodoText(t) {
+		return true
+	}
+	if t.Reason != "needs_review" {
+		return false
+	}
+	// Replay historical notices without rewriting immutable message text.
+	switch {
+	case t.Approval:
+		return body == "改动已通过审查，等你确认合并；候选已保留。"
+	case t.ReviewStatus == "pending":
+		return body == "交付等待审查，候选已保留，请检查后再决定。"
+	default:
+		return body == "交付需要重新审查，候选已保留，请检查后再决定。"
 	}
 }
 
@@ -254,6 +299,22 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 		// Only a reviewed result pinned for the user may read as an approval.
 		t.Approval = t.Code == mergeReviewRequired && t.Reason == "needs_review" && c.ReviewSeq > 0 && c.PolicyVersion > 0 &&
 			(c.TargetRef == "" || hasApprovalPins(c))
+		t.ReviewStatus = ""
+		if t.Reason == "needs_review" && !t.Approval {
+			t.ReviewStatus = "pending"
+			var oid, digest string
+			err := w.tx.QueryRowContext(w.ctx, `SELECT COALESCE(json_extract(payload,'$.candidate.CandidateOID'),''),
+ json_extract(payload,'$.candidate.ManifestDigest') FROM events
+ WHERE task_id=? AND type=? AND actor=? AND json_extract(payload,'$.verified')=1
+ AND json_extract(payload,'$.candidate.Revision')<? AND json_extract(payload,'$.candidate.ManifestDigest')<>''
+ ORDER BY seq DESC LIMIT 1`, c.TaskID, event.TaskReviewed, event.ActorSupervisor, c.Revision).Scan(&oid, &digest)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && (oid != c.CandidateOID || digest != c.ManifestDigest) {
+				t.ReviewStatus = "changed"
+			}
+		}
 		out = BotTodo{Kind: mergeTodoKind, SourceID: t.TaskID, BotID: conv.BotID, MergeTodo: &t}
 		var flags string
 		err = botNotFound(w.tx.QueryRowContext(w.ctx, `SELECT t.id,t.conversation_id,t.message_id,t.created_at,t.closed_at,COALESCE(b.flags,'{}')
@@ -267,7 +328,7 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 				return err
 			}
 			same = out.ConversationID == conv.ID && old != nil && old.Revision == t.Revision && old.TaskID == t.TaskID && old.Code == t.Code &&
-				old.Reason == t.Reason && old.Approval == t.Approval && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
+				old.Reason == t.Reason && old.Approval == t.Approval && old.ReviewStatus == t.ReviewStatus && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
 			if same && out.ClosedAt == 0 {
 				return nil
 			}
@@ -301,7 +362,8 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 			return err
 		}
 		if t.Approval {
-			return w.AppendTaskReport(conv, t.TaskID, TaskReportReviewRequired, mergeTodoText(t), "等待改动审查", TaskReportReviewNotice, false)
+			// This wakes the owner about an approval; the title is not a result.
+			return w.AppendAgentTaskReport(conv, t.TaskID, TaskReportReviewRequired, mergeTodoText(t), "", TaskReportReviewNotice, false, TaskReportApproval)
 		}
 		return nil
 	})
@@ -318,7 +380,7 @@ func projectMergeTodoUpsert(w *Writer, ev event.Event, p event.BotTodoChangedPay
 		return ErrBotAgentsDisabled
 	}
 	if ev.Actor != event.ActorSystem || p.SourceID != t.TaskID || !validMergeTodo(t, mergeTodoPathLimit) ||
-		m.Legacy || m.From != "system" || m.Origin != "system" || m.BotKind != "info" || m.Content != mergeTodoText(t) ||
+		m.Legacy || m.From != "system" || m.Origin != "system" || m.BotKind != "info" || !matchesMergeTodoText(t, m.Content) ||
 		!slices.Contains(m.About, event.BotObject{Type: "task", ID: t.TaskID}) {
 		return ErrBotConflict
 	}
@@ -360,7 +422,7 @@ func (w *Writer) appendMergeCompletion(c MergeCandidate) error {
 	if c.TargetRef != "" {
 		outcome = "已合并到项目"
 	}
-	return w.AppendTaskReport(conv, c.TaskID, "merged", "改动"+outcome+"。", outcome, outcome+"，无需跟进", true)
+	return w.AppendAgentTaskReport(conv, c.TaskID, "merged", "改动"+outcome+"。", outcome, outcome+"，无需跟进", true, TaskReportDelivery)
 }
 
 func (w *Writer) closeMergeTodo(ev event.Event, taskID, botID string) error {

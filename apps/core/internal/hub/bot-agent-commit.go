@@ -67,6 +67,9 @@ func (h agentCandidateHost) finish(ctx context.Context, claim autowork.AgentClai
 		var plan autowork.PlainDeliveryPlan
 		plan, err = q.service.PreparePlainDelivery(final.result)
 		e.State, e.ManifestDigest = autowork.MergeQueued, plan.ManifestDigest()
+		if err == nil {
+			e.TextLines = plan.TextLineCounts()
+		}
 	} else {
 		return store.ErrBotConflict
 	}

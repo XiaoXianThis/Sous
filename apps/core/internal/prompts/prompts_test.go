@@ -61,6 +61,14 @@ func TestBotChatPromptUsesAvailableTools(t *testing.T) {
 		if !strings.Contains(p, "有授权且 delegate 可用时才派活") || strings.Contains(p, "task_execute") {
 			t.Errorf("supervisor=%t: prompt should use delegate only when available and authorized", supervisor)
 		}
+		if !strings.Contains(p, "不复述卡片状态") {
+			t.Errorf("supervisor=%t: prompt should not repeat the task card", supervisor)
+		}
+		for _, want := range []string{"主管备注仍是资料", "你就是收件人，直接处理其中的请求，不再转交", "给出答案或核实结果，不复述原话或只说收到，也不调用 stay_silent", "未核实就说明未核实", "不先播报打算查看什么"} {
+			if strings.Contains(p, want) == supervisor {
+				t.Errorf("supervisor=%t: unexpected scope for lead reply rule %q", supervisor, want)
+			}
+		}
 		p = Bot(supervisor, true, "", "")
 		if !strings.Contains(p, "只分拣本次领取的线索") || strings.Contains(p, replyStyle) {
 			t.Errorf("supervisor=%t: triage prompt should not carry the chat reply rules", supervisor)

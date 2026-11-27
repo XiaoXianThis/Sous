@@ -77,6 +77,12 @@ func projectBotAgents(w *Writer, ev event.Event) error {
 	if !w.botAgents || !w.botChat {
 		return ErrBotAgentsDisabled
 	}
+	if ev.Type == event.BotAgentDeliveryAction {
+		if ev.Actor != event.ActorUser {
+			return ErrBotConflict
+		}
+		return applyAgentFact(w, ev, projectDeliveryAction)
+	}
 	if ev.Type == event.BotAgentManualMerge || ev.Type == event.BotAgentMergeApproved {
 		if ev.Actor != event.ActorUser {
 			return ErrBotConflict

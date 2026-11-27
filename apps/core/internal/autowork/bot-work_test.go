@@ -11,6 +11,7 @@ import (
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/tool"
 )
@@ -471,6 +472,46 @@ func TestBotWorkReportIsDataForOwner(t *testing.T) {
 	}
 	if err := f.st.DB().QueryRow(`SELECT source_id FROM bot_todos WHERE closed_at=0`).Scan(&source); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("todo not cleared: %v", err)
+	}
+}
+
+func TestAgentWorkPublishesOnlyAResultSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, summary, want string
+		result                        bool
+	}{
+		{"p3 without final", store.BotAgentWorkProtocol, "", "", true},
+		{"p3 untrusted worker summary", store.BotAgentWorkProtocol, "完成并验证。\n详细结果", "", true},
+		{"p3 status only", store.BotAgentWorkProtocol, "", "", false},
+		{"legacy status summary", "", "", "状态说明。", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBotWorkFixture(t)
+			r, err := f.delegate(f.args, f.turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := job{ID: r.TaskID, Bot: f.turn.Policy.BotID, Protocol: tc.protocol}
+			var result *guestwork.Result
+			wantBody := "状态说明。"
+			if tc.result {
+				result = &guestwork.Result{Changes: 1, Summary: tc.summary}
+				wantBody += "\n\n改动 1 个文件。"
+				if tc.summary != "" && tc.protocol != store.BotAgentWorkProtocol {
+					wantBody += "\n\n" + tc.summary
+				}
+			}
+			f.write(func(w *store.Writer) error {
+				return f.s.reportWork(w, j, StateDone, "状态说明。", result, false)
+			})
+			var summary sql.NullString
+			var body string
+			err = f.st.DB().QueryRow(`SELECT json_extract(b.flags,'$.summary'),m.content
+			 FROM bot_messages b JOIN messages m ON m.id=b.id WHERE b.kind='report'`).Scan(&summary, &body)
+			if err != nil || summary.String != tc.want || summary.Valid != (tc.want != "") || body != wantBody {
+				t.Fatalf("report: summary=%+v body=%q (%v)", summary, body, err)
+			}
+		})
 	}
 }
 

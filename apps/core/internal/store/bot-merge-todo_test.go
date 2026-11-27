@@ -146,6 +146,22 @@ func TestBotMergeTodoAcceptsVerificationCodes(t *testing.T) {
 }
 
 func TestBotMergeTodoNewRevisionReanchorsExistingTodo(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, reason, text string
+		priorReview, same        bool
+	}{
+		{"target-moved", "target_moved", "ref_moved", "目标分支已移动", false, false},
+		{"first-review", "review_required", "needs_review", "等待审查", false, false},
+		{"unchanged-candidate", "review_required", "needs_review", "等待审查", true, true},
+		{"changed-candidate", "review_required", "needs_review", "候选已更新，需要重新审查", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testMergeTodoRevision(t, tc.code, tc.reason, tc.text, tc.priorReview, tc.same)
+		})
+	}
+}
+
+func testMergeTodoRevision(t *testing.T, code, reason, text string, priorReview, same bool) {
 	path := filepath.Join(t.TempDir(), "hub.db")
 	f := newAgentStoreFixtureAt(t, path)
 	a := f.start(t, f.task(t, "p", "a", true))
@@ -170,7 +186,23 @@ func TestBotMergeTodoNewRevisionReanchorsExistingTodo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondData := MergeTodo{TaskID: a.TaskID, Revision: first.Revision + 1, Code: "target_moved", Reason: "ref_moved", Paths: []string{"new.go"}, PathCount: 131}
+	secondData := MergeTodo{TaskID: a.TaskID, Revision: first.Revision + 1, Code: code, Reason: reason, Paths: []string{"new.go"}, PathCount: 131}
+	oid, digest := "new-commit", "new-manifest"
+	if same {
+		oid, digest = first.CandidateOID, first.ManifestDigest
+	}
+	if priorReview {
+		botWrite(t, f.st, func(w *Writer) error {
+			ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{
+				"pass": true, "verified": true,
+				"candidate": map[string]any{"Revision": first.Revision, "CandidateOID": first.CandidateOID, "ManifestDigest": first.ManifestDigest},
+			})
+			ev.TaskID = first.TaskID
+			_, err := w.Append(ev)
+			return err
+		})
+	}
+	f.st = messagingStoreReopen(t, f.st, path)
 	var current BotTodo
 	botWrite(t, f.st, func(w *Writer) error {
 		copy, err := readCopyLease(w.ctx, w.tx, a.CopyID)
@@ -187,8 +219,8 @@ func TestBotMergeTodoNewRevisionReanchorsExistingTodo(t *testing.T) {
 			return err
 		}
 		c := MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: copy.ID, Revision: copy.CandidateRev, RuntimeEpoch: copy.RuntimeEpoch,
-			TargetRef: copy.TargetRef, BranchRef: first.BranchRef, SourceBaseOID: copy.SourceBaseOID, CandidateOID: "new-commit",
-			SourceTreeOID: "new-tree", ManifestDigest: "new-manifest", SourceCheckpointSeq: seq, State: "branch_intended"}
+			TargetRef: copy.TargetRef, BranchRef: first.BranchRef, SourceBaseOID: copy.SourceBaseOID, CandidateOID: oid,
+			SourceTreeOID: "new-tree", ManifestDigest: digest, SourceCheckpointSeq: seq, State: "branch_intended"}
 		if err := w.PutMergeCandidate(c, 0); err != nil {
 			return err
 		}
@@ -209,10 +241,10 @@ func TestBotMergeTodoNewRevisionReanchorsExistingTodo(t *testing.T) {
 		return err
 	})
 	if current.ID != old.ID || current.MessageID == old.MessageID || current.MergeTodo == nil || current.MergeTodo.Revision != secondData.Revision ||
-		current.MergeTodo.Reason != "ref_moved" || current.MergeTodo.PathCount != 131 || !slices.Equal(current.MergeTodo.Paths, []string{"new.go"}) {
+		current.MergeTodo.Reason != reason || current.MergeTodo.PathCount != 131 || !slices.Equal(current.MergeTodo.Paths, []string{"new.go"}) {
 		t.Fatalf("old=%+v current=%+v detail=%+v", old, current, current.MergeTodo)
 	}
-	if m, err := f.st.ResolveMessage(t.Context(), current.ConversationID, current.MessageID); err != nil || m.Content == oldMessage.Content || strings.Contains(m.Content, "new.go") {
+	if m, err := f.st.ResolveMessage(t.Context(), current.ConversationID, current.MessageID); err != nil || !strings.HasPrefix(m.Content, text) || code == "review_required" && m.Content != text || strings.Contains(m.Content, "new.go") {
 		t.Fatalf("new anchor did not use the new controlled text: %q %v", m.Content, err)
 	}
 	if m, err := f.st.ResolveMessage(t.Context(), old.ConversationID, old.MessageID); err != nil || m.Content != oldMessage.Content {

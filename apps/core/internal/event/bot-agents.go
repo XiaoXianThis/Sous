@@ -32,6 +32,7 @@ const (
 	BotAgentSummaryPut        Type = "bot.agent.summary.put"
 	BotAgentMergeOrder        Type = "bot.agent.merge.order"
 	BotAgentManualMerge       Type = "bot.agent.merge.manual"
+	BotAgentDeliveryAction    Type = "bot.agent.merge.owner_action"
 	BotAgentMergeApproved     Type = "bot.agent.merge.approved"
 	BotAgentMergeApprovalUsed Type = "bot.agent.merge.approval.used"
 	BotAgentMergeNotified     Type = "bot.agent.merge.notified"

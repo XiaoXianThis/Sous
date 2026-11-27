@@ -46,7 +46,7 @@ func TestAgentStartupBeforeHandshakeWithoutAnchorRetainsLease(t *testing.T) {
 	if j, err := f.s.job(f.ctx, r.TaskID); err != nil || j.State != StateBlocked || j.Reason != "recovery_evidence_incomplete" {
 		t.Fatalf("crashed launch without identity did not park: %+v %v", j, err)
 	}
-	if task, err := f.st.Task(f.ctx, r.TaskID); err != nil || task.Status != event.TaskBlocked || task.StatusReason != "无法核对助手的运行或恢复证据；已保留现场，请人工检查。" {
+	if task, err := f.st.Task(f.ctx, r.TaskID); err != nil || task.Status != event.TaskBlocked || task.StatusReason != store.BlockedWorkText("recovery_evidence_incomplete") {
 		t.Fatalf("startup did not persist a readable status reason: %+v (%v)", task, err)
 	}
 	todos, err := f.st.BotTodos(f.ctx, "blocked_work", f.turn.Policy.BotID, 10)

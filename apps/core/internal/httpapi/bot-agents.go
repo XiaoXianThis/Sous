@@ -18,6 +18,11 @@ type BotAgentSources struct {
 	Warnings      WorkWarningSource
 	Conversations AgentConversationSource
 	Merge         ManualMergeSource
+	Conflict      ConflictResolutionSource
+}
+
+type ConflictResolutionSource interface {
+	ResolveConflict(context.Context, *store.Writer, string, int64) (int64, string, error)
 }
 
 type AgentMessageSource interface {
@@ -75,12 +80,14 @@ type MachineView struct {
 type AgentTeamItem struct {
 	ID              string   `json:"id"`
 	TaskID          string   `json:"task_id"`
+	Follows         string   `json:"follows,omitempty"`
 	AgentID         string   `json:"agent_id,omitempty"`
 	ConversationID  string   `json:"conversation_id,omitempty"`
 	HelperID        string   `json:"helper_id"`
 	Title           string   `json:"title"`
 	State           string   `json:"state"`
 	Phase           string   `json:"phase,omitempty"`
+	HasTodo         bool     `json:"has_todo,omitempty"`
 	ReasonCode      string   `json:"reason_code,omitempty"`
 	PoolID          string   `json:"pool_id,omitempty"`
 	RetryAt         int64    `json:"retry_at,omitempty"`
@@ -92,6 +99,8 @@ type AgentTeamItem struct {
 	DelegationID    string   `json:"delegation_id,omitempty"`
 	DeliveryModes   []string `json:"delivery_modes"`
 	FileCount       *int     `json:"file_count,omitempty"`
+	LinesAdded      *int     `json:"lines_added,omitempty"`
+	LinesRemoved    *int     `json:"lines_removed,omitempty"`
 }
 
 type QuotaPoolView struct {
@@ -137,6 +146,7 @@ type AgentConversationView struct {
 	TaskID          string   `json:"task_id"`
 	State           string   `json:"state"`
 	Phase           string   `json:"phase,omitempty"`
+	HasTodo         bool     `json:"has_todo,omitempty"`
 	IdleSince       int64    `json:"idle_since,omitempty"`
 	DeliveryModes   []string `json:"delivery_modes"`
 	DefaultDelivery string   `json:"default_delivery,omitempty"`
@@ -146,12 +156,14 @@ type AgentConversationView struct {
 }
 
 type TaskMergeView struct {
-	State        string          `json:"state"`
-	CandidateRev int64           `json:"candidate_rev"`
-	TargetBranch string          `json:"target_branch,omitempty"`
-	BlockedCode  string          `json:"blocked_code,omitempty"`
-	WarningID    string          `json:"warning_id,omitempty"`
-	Approval     *MergeSelection `json:"approval,omitempty"`
+	State              string          `json:"state"`
+	CandidateRev       int64           `json:"candidate_rev"`
+	TargetBranch       string          `json:"target_branch,omitempty"`
+	BranchRef          string          `json:"branch_ref,omitempty"`
+	ContinuationTaskID string          `json:"continuation_task_id,omitempty"`
+	BlockedCode        string          `json:"blocked_code,omitempty"`
+	WarningID          string          `json:"warning_id,omitempty"`
+	Approval           *MergeSelection `json:"approval,omitempty"`
 }
 
 // MergeSelection binds the displayed candidate and, for Git, its merge

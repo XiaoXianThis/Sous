@@ -464,12 +464,16 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 	rows, err := q.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,
 		CASE WHEN t.kind='blocked_work' THEN m.content ELSE COALESCE(p.title,a.title,j.title,NULLIF(json_extract(e.payload,'$.quote'),''),q.content,m.content) END,
 		COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0),
-		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END,t.reason_code,t.revision
+		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END,t.reason_code,t.revision,COALESCE(notice.flags,'{}'),
+		COALESCE(candidate.candidate_rev,0)
 		FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id JOIN messages m ON m.id=t.message_id
+		LEFT JOIN bot_messages notice ON t.kind='blocked_change' AND notice.id=m.id AND notice.sender='system' AND notice.origin='system'
 		LEFT JOIN messages src ON t.kind='ask' AND src.id=t.source_id LEFT JOIN events e ON e.seq=src.event_seq
 		LEFT JOIN plans p ON t.kind='plan' AND p.id=t.source_id
 		LEFT JOIN approvals a ON t.kind='access' AND a.id=t.source_id
 		LEFT JOIN auto_work j ON t.kind IN ('access','blocked_change','blocked_work') AND j.id=t.source_id
+		LEFT JOIN bot_merge_entries candidate ON t.kind='blocked_change' AND candidate.task_id=j.id AND candidate.project_id=j.project_id
+			AND candidate.candidate_rev=(SELECT MAX(latest.candidate_rev) FROM bot_merge_entries latest WHERE latest.task_id=j.id)
 		LEFT JOIN bot_messages b ON t.kind='ask' AND b.id=t.source_id
 		LEFT JOIN messages q ON q.id=m.original_message_id
 		WHERE t.closed_at=0 AND c.archived_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?)
@@ -477,6 +481,7 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 		AND (t.kind<>'plan' OR p.status='pending')
 		AND (t.kind<>'access' OR a.status='pending' AND a.review='user' OR j.state='awaiting_confirm')
 		AND (t.kind<>'blocked_change' OR j.state='done' AND COALESCE(json_extract(CAST(j.result AS TEXT),'$.changes'),0)>0)
+		AND (candidate.candidate_rev IS NULL OR candidate.state IN ('blocked','conflict','uncertain'))
 		AND (t.kind<>'blocked_work' OR ? AND j.state='blocked' AND j.execution_protocol=? AND j.bot_id=c.bot_id)
 		AND (e.type IS NULL OR e.type<>'trigger.fired' OR EXISTS(SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status='running' AND r.paused=0 AND r.archived=0
 			AND NOT EXISTS(SELECT 1 FROM run_messages a WHERE a.run_id=r.id AND a.delivered=1 AND a.created_at>=e.ts)))
@@ -488,8 +493,20 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 	out := []Todo{}
 	for rows.Next() {
 		var t Todo
-		if err := rows.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.Title, &t.Deadline, &t.Action.ObjectID, &t.ReasonCode, &t.Revision); err != nil {
+		var noticeFlags string
+		var candidateRev int64
+		if err := rows.Scan(&t.ID, &t.Kind, &t.SourceID, &t.BotID, &t.ConversationID, &t.MessageID, &t.CreatedAt, &t.Title, &t.Deadline, &t.Action.ObjectID, &t.ReasonCode, &t.Revision, &noticeFlags, &candidateRev); err != nil {
 			return nil, err
+		}
+		if candidateRev != 0 {
+			candidate := store.MergeTodoFromNotice(noticeFlags)
+			if candidate == nil || candidate.TaskID != t.SourceID || candidate.Revision != candidateRev {
+				continue // Do not expose an obsolete action or fall back to a legacy todo.
+			}
+			t.MergeTodo, t.ReasonCode = candidate, candidate.Reason
+			if title := store.MergeReviewTitle(noticeFlags); title != "" {
+				t.Title = title
+			}
 		}
 		t.Action.Type = map[string]string{"plan": "review_plan", "ask": "reply", "blocked_change": "review_change", "blocked_work": "open_task", "access": "open_access"}[t.Kind]
 		out = append(out, t)

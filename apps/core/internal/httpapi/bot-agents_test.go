@@ -602,6 +602,21 @@ func TestP3HTTPBlockedWorkTodoIsNotAnApproval(t *testing.T) {
 	}
 }
 
+func TestP3HTTPDeliveryActionRequiresFreshExactRequest(t *testing.T) {
+	f := newP3Fixture(t, ":memory:", true)
+	f.login(t)
+	path := "/api/v1/auto-tasks/" + testTaskID + "/delivery-action"
+	if _, err := f.log.Store.DB().Exec(`UPDATE sessions SET created_at=?`, time.Now().Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "discard", "candidate_rev": 1}, 401, "reauth")
+	if _, err := f.log.Store.DB().Exec(`UPDATE sessions SET created_at=?`, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "requeue", "candidate_rev": 1, "target_oid": testDigest}, 400, "invalid")
+	requireBotResponse(t, f.env, "POST", path, map[string]any{"action": "discard", "candidate_rev": 2}, 409, "stale_version")
+}
+
 func TestP3HTTPManualMergeFreshExactAndAtomic(t *testing.T) {
 	f := newP3Fixture(t, ":memory:", true)
 	f.login(t)

@@ -227,6 +227,147 @@ func TestWriterAgentLaunchPromptSealsBriefAndInitialBatchOnce(t *testing.T) {
 	}
 }
 
+func TestResultSummaryRequiresConfirmedReportInProcessedTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name, end                        string
+		confirm, processed, next, reopen bool
+	}{
+		{name: "sealed after reopen", end: "done", confirm: true, processed: true, reopen: true},
+		{name: "no ACP receipt", end: "done", processed: true},
+		{name: "cancelled", end: "cancelled", confirm: true},
+		{name: "not a normal ACP end", end: "done", confirm: true},
+		{name: "not reused by later turn", end: "done", confirm: true, processed: true, next: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ledger.db")
+			f := newWriterAgentFixtureAt(t, path, true)
+			p, _, err := f.PrepareAgentLaunchPrompt(f.ctx, f.binding, "complete the task")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const key = "final-report"
+			firstLine := strings.Repeat("验🧪", 65)
+			raw, err := json.Marshal(guestwork.GuestReportArgs{RequestID: key, Summary: firstLine + "\nnot published"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.CallAgentMCP(f.ctx, f.binding, p.Intent.TurnNo, "report", raw); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want string) {
+				t.Helper()
+				f.write(func(w *store.Writer) error {
+					got, err := w.AgentResultSummary(f.agent.TaskID)
+					if err != nil || got != want {
+						t.Fatalf("summary=%q want=%q (%v)", got, want, err)
+					}
+					return nil
+				})
+			}
+			if tc.confirm {
+				if err := f.ConfirmAgentMCP(f.ctx, f.binding, p.Intent.TurnNo, key, "report-receipt"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check("") // committed and confirmed is still provisional
+			if tc.reopen {
+				if err := f.Log.Store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				f.open(path)
+				if err := f.Log.EnableBotChat(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+				f.write(func(w *store.Writer) error { return w.EnableBotAgents() })
+			}
+			if err := f.ObserveAgentTurn(f.ctx, f.binding, p.Intent.TurnNo, AgentTurnObservation{Accepted: true, Processed: tc.processed, End: tc.end, EvidenceID: "terminal"}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.confirm {
+				if err := f.ConfirmAgentMCP(f.ctx, f.binding, p.Intent.TurnNo, key, "late-receipt"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.next {
+				f.post(f.child, UserMessage{Body: "check one more thing"})
+				n, _, err := f.PrepareAgentPrompt(f.ctx, f.binding, "next-turn")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.ObserveAgentTurn(f.ctx, f.binding, n.Intent.TurnNo, AgentTurnObservation{Processed: true, End: "done", EvidenceID: "next-terminal"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := ""
+			if tc.confirm && tc.processed && !tc.next {
+				want = string([]rune(firstLine)[:120])
+			}
+			check(want)
+		})
+	}
+}
+
+func TestTaskResultDoesNotPromotePrivateReplyOrInboxAck(t *testing.T) {
+	f := newWriterAgentFixtureAt(t, filepath.Join(t.TempDir(), "ledger.db"), true)
+	p, _, err := f.PrepareAgentLaunchPrompt(f.ctx, f.binding, "complete the task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := p.Intent.TurnNo
+	id := f.post(f.child, UserMessage{Body: "private question", Delivery: "piggyback"}).MessageID
+	call := func(tool, raw string) AgentMCPResult {
+		t.Helper()
+		out, err := f.CallAgentMCP(f.ctx, f.binding, turn, tool, json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	confirm := func(key string) {
+		t.Helper()
+		if err := f.ConfirmAgentMCP(f.ctx, f.binding, turn, key, "proof-"+key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("inbox", `{"request_id":"delivery"}`)
+	confirm("delivery")
+	call("inbox", fmt.Sprintf(`{"request_id":"ack","ack_ids":[%q]}`, id))
+	confirm("ack")
+	private := call("report", fmt.Sprintf(`{"request_id":"direct","summary":"Private answer","reply_to_id":%q}`, id)).MessageID
+	confirm("direct")
+	if m := f.message(f.child.ID, private); m.ReplyToID != id || m.Content != "Private answer" {
+		t.Fatalf("private reply did not keep its body and reference: %+v", m)
+	}
+	f.write(func(w *store.Writer) error {
+		c, err := w.AgentCall(f.agent.ID, "direct")
+		if err != nil {
+			return err
+		}
+		if c.ReportSummary != "" || c.ReportReceipt != "" {
+			t.Fatalf("private reply gained work report provenance: %+v", c)
+		}
+		return nil
+	})
+	// Also reject a new ledger row claiming summary provenance over the
+	// existing private reply message, rather than trusting router filtering.
+	if _, err := f.Log.Write(f.ctx, func(w *store.Writer) error {
+		return w.PutAgentCall(store.AgentCall{AgentID: f.agent.ID, RequestID: "forged", TurnNo: turn, RuntimeEpoch: f.agent.RuntimeEpoch,
+			Tool: "report", ArgsHash: "forged", State: "intended", ResultRef: private, ReportSummary: "Private answer"}, 0)
+	}); !errors.Is(err, store.ErrBotConflict) {
+		t.Fatalf("explicit reply accepted as work result: %v", err)
+	}
+	if err := f.ObserveAgentTurn(f.ctx, f.binding, turn, AgentTurnObservation{Processed: true, End: "done", EvidenceID: "terminal"}); err != nil {
+		t.Fatal(err)
+	}
+	f.write(func(w *store.Writer) error {
+		got, err := w.AgentResultSummary(f.agent.TaskID)
+		if got != "" || err != nil {
+			t.Fatalf("private reply or ack promoted to result: %q (%v)", got, err)
+		}
+		return nil
+	})
+}
+
 func TestWriterAgentDefaultDeliveryMatchesPublishedModes(t *testing.T) {
 	f := newWriterAgentFixture(t)
 	for _, tc := range []struct {

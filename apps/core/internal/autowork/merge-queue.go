@@ -649,7 +649,7 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 	if e.TargetRef != "" && (!validCommit.MatchString(prep.TargetOID) || !validCommit.MatchString(prep.ResultOID) || !validCommit.MatchString(prep.ResultTreeOID)) {
 		return q.block(ctx, e, MergeReviewing, MergeBlocked, "unverified_preflight")
 	}
-	if v, ok := q.host.(deliveryVerifier); ok && e.TargetRef != "" && prep.ResultTreeOID != e.SourceTreeOID {
+	if v, ok := q.host.(deliveryVerifier); ok && needsProspectiveVerification(e.MergeCandidate, prep.ResultTreeOID) {
 		required, err := v.deliveryVerificationRequired(ctx, e, prep)
 		if err == nil && required {
 			var unlock func()
@@ -682,8 +682,16 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 	if !review.HardGateOK || !review.Verified || review.Seq <= 0 || review.PolicyVersion <= 0 || review.Candidate != deliveryCandidatePin(e, prep) {
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
 	}
+	if review.RequireIndependent && !review.IndependentOK {
+		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_failed", prep.Paths)
+	}
 	if manual && e.TargetRef != "" && e.ManualApprovalTargetOID != "" && e.ManualApprovalTargetOID != prep.TargetOID {
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "target_moved", prep.Paths)
+	}
+	if !manual && e.ManualReviewAfter > 0 {
+		e.ExpectedTargetOID, e.CandidateTreeOID = prep.TargetOID, prep.ResultTreeOID
+		e.ReviewSeq, e.PolicyVersion = review.Seq, review.PolicyVersion
+		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
 	}
 	if !manual {
 		if gate, ok := q.host.(deliveryAutomaticGate); ok {

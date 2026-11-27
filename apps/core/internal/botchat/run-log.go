@@ -2,12 +2,11 @@ package botchat
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/redact"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -15,32 +14,9 @@ import (
 
 const RunLogPresentation = "run_log"
 
-var (
-	terminalDecoration = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-	rawHelperLine      = regexp.MustCompile(`^(?:(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\s|(?i:\[?(?:trace|debug|info|warn(?:ing)?|error|fatal|stderr)(?:\]|:|\s{2,})|\[?\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d|\{\s*"(?:level|timestamp|time|severity)"\s*:|sous-diag\s|Model metadata for .+ not found\b))`)
-)
-
-// SplitHelperOutput separates diagnostic lines embedded in ACP response text
-// from a helper-authored summary. It does not ingest child process stderr.
+// SplitHelperOutput separates embedded ACP diagnostics from a helper's summary.
 func SplitHelperOutput(text string) (summary, log string) {
-	var safe, diagnostic []string
-	text = terminalDecoration.ReplaceAllString(strings.ReplaceAll(text, "\r\n", "\n"), "")
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) && r != '\t' {
-				return -1
-			}
-			return r
-		}, line)
-		candidate := summaryPrefix.ReplaceAllString(strings.TrimSpace(line), "")
-		candidate = strings.TrimLeft(candidate, "*_`~ ")
-		if rawHelperLine.MatchString(candidate) {
-			diagnostic = append(diagnostic, line)
-		} else {
-			safe = append(safe, line)
-		}
-	}
-	return strings.TrimSpace(strings.Join(safe, "\n")), strings.Join(diagnostic, "\n")
+	return guestwork.SplitHelperOutput(text)
 }
 
 // appendAgentRunLog puts a bounded plaintext excerpt in the authenticated

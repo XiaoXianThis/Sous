@@ -16,7 +16,8 @@ var ErrReviewInputUnavailable = errors.New("review input is unavailable")
 type ReviewInput struct {
 	TaskID, ProjectID            string
 	Candidate                    store.MergeCandidate
-	legacyResult                 string
+	legacyResult, conflictTask   string
+	conflictTarget               string
 	base, title, Epoch, physical string
 }
 
@@ -61,10 +62,13 @@ func ReadReviewInput(ctx context.Context, db reviewInputReader, project, taskID 
 
 func (in ReviewInput) Check(ctx context.Context, w *store.Writer) error {
 	live, err := ReadReviewInput(ctx, w.Tx(), in.ProjectID, in.TaskID)
+	if in.conflictTask != "" {
+		live, err = ReadConflictInput(ctx, w.Tx(), in.conflictTask)
+	}
 	if err != nil {
 		return err
 	}
-	if live.Candidate.Version != in.Candidate.Version || live.Candidate.Revision != in.Candidate.Revision || live.legacyResult != in.legacyResult || live.base != in.base || live.Epoch != in.Epoch || live.physical != in.physical {
+	if live.Candidate.Version != in.Candidate.Version || live.Candidate.Revision != in.Candidate.Revision || live.legacyResult != in.legacyResult || live.base != in.base || live.Epoch != in.Epoch || live.physical != in.physical || live.conflictTarget != in.conflictTarget {
 		return ErrReviewInputUnavailable
 	}
 	return nil

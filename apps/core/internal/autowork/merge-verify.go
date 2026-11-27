@@ -63,8 +63,12 @@ func (v mergeVerification) matches(e DeliveryEntry, p PreparedDelivery, policy l
 		v.result.Receipt.Binding == v.start.Binding && validVerifyExit(v.result.Receipt)
 }
 
+func needsProspectiveVerification(c store.MergeCandidate, tree string) bool {
+	return c.TargetRef != "" && (tree != c.SourceTreeOID || c.ManualReviewAfter > 0)
+}
+
 func checkProspectiveVerification(e DeliveryEntry, p PreparedDelivery, policy localrun.AgentVerifyPolicy) error {
-	if e.TargetRef == "" || p.ResultTreeOID == e.SourceTreeOID {
+	if !needsProspectiveVerification(e.MergeCandidate, p.ResultTreeOID) {
 		return nil
 	}
 	v := p.host.verification
@@ -143,7 +147,7 @@ func ReadAgentVerifyPolicy(ctx context.Context, database string, request AgentVe
 		request.TaskID, request.Revision, request.PhysicalKey, store.BotAgentWorkProtocol).
 		Scan(&originalProject, &spec.Source, &spec.SourceIdentity, &command, &version, &raw)
 	policy := verificationPolicy(command, version)
-	if err != nil || originalProject != request.ProjectID || json.Unmarshal(raw, &candidate) != nil || candidate.Version != request.Version || candidate.SourceTreeOID == request.TreeOID ||
+	if err != nil || originalProject != request.ProjectID || json.Unmarshal(raw, &candidate) != nil || candidate.Version != request.Version || !needsProspectiveVerification(candidate, request.TreeOID) ||
 		!allowedTarget(candidate.TargetRef) || !filepath.IsAbs(spec.Source) || !policy.Valid() {
 		return localrun.AgentCopySpec{}, localrun.AgentVerifyPolicy{}, localrun.ErrAgentVerifyUnproven
 	}
@@ -280,7 +284,7 @@ func (h *storeMergeHost) verificationJob(ctx context.Context, w *store.Writer, e
 }
 
 func (h *storeMergeHost) verifyDelivery(ctx context.Context, e DeliveryEntry, p PreparedDelivery) error {
-	if !h.prepared(e, p) || h.opts.RunVerify == nil || e.TargetRef == "" || p.ResultTreeOID == e.SourceTreeOID {
+	if !h.prepared(e, p) || h.opts.RunVerify == nil || !needsProspectiveVerification(e.MergeCandidate, p.ResultTreeOID) {
 		return localrun.ErrAgentVerifyUnproven
 	}
 	s := h.bridge.s

@@ -43,7 +43,8 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		c.SourceCheckpointSeq < 0 || c.SourceCheckpointSeq >= ev.Seq ||
 		c.PolicyVersion < 0 || c.Rank < 0 || c.RuntimeEpoch < 0 || !agentKey(c.ManifestDigest) || len(c.Dependencies) > 256 ||
 		!agentOneOf(c.State, "branch_intended", "queued", "reviewing", "apply_intended", "blocked", "conflict", "uncertain", "merged", "rejected", "superseded") ||
-		c.BlockedCode != "" && (c.RuntimeEpoch == 0 || !agentKey(c.BlockedCode)) {
+		c.BlockedCode != "" && (c.RuntimeEpoch == 0 || !agentKey(c.BlockedCode)) ||
+		c.TextLines != nil && (c.TextLines.Added < 0 || c.TextLines.Removed < 0 || c.RuntimeEpoch == 0) {
 		return ErrBotConflict
 	}
 	copy, err := readCopyLease(w.ctx, w.tx, c.CopyID)
@@ -77,6 +78,10 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 	if err := w.tx.QueryRowContext(w.ctx, `SELECT COALESCE(MAX(candidate_rev),0) FROM bot_merge_entries WHERE task_id=?`, c.TaskID).Scan(&latest); err != nil {
 		return err
 	}
+	if c.ManualReviewAfter != old.ManualReviewAfter && (ev.Type != event.BotAgentDeliveryAction || c.ManualReviewAfter != ev.Seq ||
+		old.State != "blocked" || old.BlockedCode != "target_moved" || c.State != "queued") {
+		return ErrBotConflict
+	}
 	if old.Version == 0 {
 		if c.Revision != latest+1 || copy.CandidateRev != c.Revision || copy.SourceBaseOID != c.SourceBaseOID ||
 			!agentOneOf(c.State, "branch_intended", "queued", "blocked") || c.State == "branch_intended" && c.TargetRef == "" ||
@@ -102,7 +107,8 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		}
 	} else if c.Revision != latest || old.CopyID != c.CopyID || old.SourceBaseOID != c.SourceBaseOID || old.CandidateOID != c.CandidateOID ||
 		old.RuntimeEpoch != c.RuntimeEpoch || old.SourceTreeOID != c.SourceTreeOID || old.BranchRef != c.BranchRef ||
-		old.ManifestDigest != c.ManifestDigest || old.SourceCheckpointSeq != c.SourceCheckpointSeq || old.ReadySeq != 0 && old.ReadySeq != c.ReadySeq ||
+		old.ManifestDigest != c.ManifestDigest || old.SourceCheckpointSeq != c.SourceCheckpointSeq || !sameDeliveryLineCounts(old.TextLines, c.TextLines) ||
+		old.ReadySeq != 0 && old.ReadySeq != c.ReadySeq ||
 		!validMergeTransition(old.State, c.State) || !validMergePinChange(old, c) {
 		return ErrBotConflict
 	}
@@ -121,6 +127,15 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		return err
 	}
 	if c.State == "apply_intended" {
+		if c.ManualReviewAfter > 0 {
+			intent, err := w.LatestManualMergeIntent(c.TaskID, c.Revision)
+			if err != nil {
+				return errOrConflictUnlessDB(err)
+			}
+			if intent.Version <= c.ManualReviewAfter {
+				return ErrBotConflict
+			}
+		}
 		if c.TargetRef == "HEAD" || c.ReadySeq == 0 || c.ReviewSeq == 0 || c.PolicyVersion == 0 || c.TargetRef != "" && (!agentKey(c.ExpectedTargetOID) || !agentKey(c.ExpectedResultOID)) ||
 			c.RuntimeEpoch > 0 && (c.RuntimeEpoch != copy.RuntimeEpoch || c.TargetRef != "" && !agentKey(c.CandidateTreeOID)) {
 			return ErrBotConflict
@@ -189,6 +204,10 @@ func errOrConflictUnlessDB(err error) error {
 }
 
 const mergeReviewRequired = "review_required"
+
+func sameDeliveryLineCounts(a, b *DeliveryLineCounts) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
 
 func hasApprovalPins(c MergeCandidate) bool {
 	return c.CandidateTreeOID != "" || c.ExpectedTargetOID != ""

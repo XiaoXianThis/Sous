@@ -254,7 +254,11 @@ func notifyBotAgentTeams(ctx context.Context, w *store.Writer) error {
 func (r *desktopAgentRuntime) sources() httpapi.BotAgentSources {
 	team := agentTeamViews{runtime: r}
 	return httpapi.BotAgentSources{Messages: r.router, Team: team, Quota: team, Warnings: agentDeliveryViews{},
-		Conversations: team, Merge: agentDeliveryViews{}}
+		Conversations: team, Merge: agentDeliveryViews{}, Conflict: r}
+}
+
+func (r *desktopAgentRuntime) ResolveConflict(ctx context.Context, w *store.Writer, task string, rev int64) (int64, string, error) {
+	return r.queue.authority.bridge.ResolveConflict(ctx, w, task, rev)
 }
 
 func (r *desktopAgentRuntime) serve(ctx context.Context) {

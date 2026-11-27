@@ -100,7 +100,9 @@ func blockedWorkText(reason string) string {
 		return "助手原来的额度池绑定已变化；已保留现场，请核对设置后重试。"
 	case "unreported_changes":
 		return "发现未报告的改动；已保留现场，请核对后再继续。"
-	case "recovery_uncertain", "recovery_evidence_incomplete", "evidence_incomplete":
+	case "recovery_evidence_incomplete":
+		return "无法核对助手的运行或恢复证据，本任务不会自动续跑。请在团队子线程叫停；如果不能叫停，可退出并重开客户端，让它重新核对旧会话是否已退出。确认已叫停后再检查副本并决定是否重新派发；若仍无法叫停，请保留现场，不要重复派发。"
+	case "recovery_uncertain", "evidence_incomplete":
 		return "无法核对助手的运行或恢复证据；已保留现场，请人工检查。"
 	default:
 		return ""

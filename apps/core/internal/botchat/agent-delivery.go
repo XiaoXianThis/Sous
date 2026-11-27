@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
@@ -85,7 +86,6 @@ func clipAgentExcerpt(body string) string {
 func MessageSummary(body string) string { return oneLine(body, 60) }
 
 var (
-	summaryPrefix   = regexp.MustCompile(`^(?:>\s*|#{1,6}\s+|[-+*]\s+|[0-9]+[.)]\s+|\[[xX ]\]\s+)+`)
 	summaryRule     = regexp.MustCompile(`^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$`)
 	summaryLink     = regexp.MustCompile(`!?\[([^\]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])`)
 	summaryEmphasis = regexp.MustCompile(`(^|[^\p{L}\p{N}_])_{1,2}([^_]+)_{1,2}($|[^\p{L}\p{N}_])`)
@@ -106,7 +106,7 @@ func oneLine(body string, max int) string {
 		if summaryRule.MatchString(line) {
 			continue
 		}
-		line = summaryPrefix.ReplaceAllString(line, "")
+		line = guestwork.TrimHelperLinePrefix(line)
 		if line != "" && (line[0] == '`' || line[0] == '~') {
 			ch := line[0]
 			n := len(line) - len(strings.TrimLeft(line, string(ch)))
@@ -504,7 +504,14 @@ func (r *Router) ObserveAgentTurn(ctx context.Context, b AgentBinding, turnNo in
 		if o.End == "" {
 			return nil
 		}
-		if err := endAgentTurn(db, turn, o.End); err != nil {
+		if o.Processed {
+			if err := db.EndAgentDeliveries(turn, o.End); err != nil {
+				return err
+			}
+			if err := db.CompleteProcessedAgentPrompt(turn); err != nil {
+				return err
+			}
+		} else if err := endAgentTurn(db, turn, o.End); err != nil {
 			return err
 		}
 		if o.Processed {

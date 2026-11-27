@@ -19,6 +19,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/plans"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/prompts"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/supervisor"
 )
 
@@ -82,12 +83,9 @@ func NewBot(d hub.AgentDeps, o Options, bot supervisor.BotOptions) (hub.AgentMod
 			return out, nil
 		}
 	}
-	if bot.Slots == nil && d.AutoWork != nil {
-		bot.Slots = func(context.Context, string) int {
-			if d.AutoWork.Slots > 0 {
-				return d.AutoWork.Slots
-			}
-			return autowork.DefaultSlots()
+	if bot.Capacity == nil && d.AutoWork != nil {
+		bot.Capacity = func(ctx context.Context, b store.Bot, botLimit int) (int, int, int, int, error) {
+			return d.AutoWork.BotSlotCapacity(ctx, b.ID, b.ProjectID, botLimit)
 		}
 	}
 	return newModule(d, o, &bot)

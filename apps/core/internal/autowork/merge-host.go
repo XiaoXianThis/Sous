@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
@@ -144,13 +145,14 @@ type storeMergePreparation struct {
 
 type mergeReviewRecord struct {
 	event.TaskReviewedPayload
-	Candidate       botchat.MergeCandidatePin `json:"candidate"`
-	ResultOID       string                    `json:"result_oid,omitempty"`
-	PolicyVersion   int64                     `json:"policy_version"`
-	VerificationSeq int64                     `json:"verification_seq,omitempty"`
-	HardGateOK      bool                      `json:"hard_gate_ok"`
-	Verified        bool                      `json:"verified"`
-	IndependentOK   bool                      `json:"independent_ok"`
+	Candidate          botchat.MergeCandidatePin `json:"candidate"`
+	ResultOID          string                    `json:"result_oid,omitempty"`
+	PolicyVersion      int64                     `json:"policy_version"`
+	VerificationSeq    int64                     `json:"verification_seq,omitempty"`
+	HardGateOK         bool                      `json:"hard_gate_ok"`
+	Verified           bool                      `json:"verified"`
+	IndependentOK      bool                      `json:"independent_ok"`
+	RequireIndependent bool                      `json:"require_independent,omitempty"`
 }
 
 func deliveryCopyModeMatches(e DeliveryEntry, l store.CopyLease) bool {
@@ -272,7 +274,7 @@ func (h *storeMergeHost) reviewJob(ctx context.Context, w *store.Writer, e Deliv
 	c, err := w.MergeCandidate(e.TaskID, e.Revision)
 	if err != nil || c.State != MergeReviewing || c.Version != e.Version || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq ||
 		c.RuntimeEpoch != e.RuntimeEpoch || c.SourceBaseOID != e.SourceBaseOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef ||
-		deliveryCandidatePin(DeliveryEntry{MergeCandidate: c}, PreparedDelivery{}) != deliveryCandidatePin(e, PreparedDelivery{}) {
+		c.ManualReviewAfter != e.ManualReviewAfter || deliveryCandidatePin(DeliveryEntry{MergeCandidate: c}, PreparedDelivery{}) != deliveryCandidatePin(e, PreparedDelivery{}) {
 		return job{}, 0, ErrQueueChanged
 	}
 	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, e.TaskID))
@@ -311,11 +313,24 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	}
 	s := h.bridge.s
 	var j job
+	var conflict *conflictDeliveryReview
 	review := DeliveryReview{Candidate: p.host.pin}
 	_, err := s.log.Write(ctx, func(w *store.Writer) error {
 		var err error
 		j, review.PolicyVersion, err = h.reviewJob(ctx, w, e, p.host.grant)
-		return err
+		if err != nil {
+			return err
+		}
+		link, err := store.ReadConflictFollowup(ctx, w.Tx(), j.ID, false)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		conflict = &conflictDeliveryReview{HandoffAvailable: link.TargetOID != "" && link.TargetOID == e.SourceBaseOID}
+		review.RequireIndependent = true
+		return nil
 	})
 	if err != nil {
 		return review, err
@@ -349,7 +364,17 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	}
 	var reason string
 	if e.TargetRef != "" {
-		review.HardGateOK, review.IndependentOK, reason = ReviewProspectiveGitDelivery(ctx, p.host.grant.Directory, j.ID, j.Goal, j.Acceptance, m, p)
+		var verifiedCommand string
+		if review.Verified {
+			// Either the retained artifact covers this same source tree, or
+			// checkProspectiveVerification proved a rerun on the result tree.
+			verifiedCommand = strings.TrimSpace(j.Verify)
+		}
+		// Only relax the delivery question when the pinned authorization
+		// cannot auto-merge, even if the live settings change during review.
+		var snap botPolicy
+		ownerGated := e.ManualReviewAfter > 0 || (json.Unmarshal([]byte(j.Policy), &snap) == nil && !snap.AutoMerge)
+		review.HardGateOK, review.IndependentOK, reason = reviewProspectiveGitDelivery(ctx, p.host.grant.Directory, j.ID, j.Goal, j.Acceptance, m, p, verifiedCommand, ownerGated, conflict)
 	} else {
 		review.HardGateOK, review.IndependentOK, reason = ReviewPlainDelivery(ctx, j.ID, j.Goal, j.Acceptance, m, p.host.plain)
 	}
@@ -370,7 +395,7 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 		payload := mergeReviewRecord{
 			TaskReviewedPayload: event.TaskReviewedPayload{Pass: review.HardGateOK && review.Verified && review.IndependentOK, Reason: reason},
 			Candidate:           review.Candidate, ResultOID: p.ResultOID, PolicyVersion: review.PolicyVersion, VerificationSeq: p.host.verification.resultSeq,
-			HardGateOK: review.HardGateOK, Verified: review.Verified, IndependentOK: review.IndependentOK,
+			HardGateOK: review.HardGateOK, Verified: review.Verified, IndependentOK: review.IndependentOK, RequireIndependent: review.RequireIndependent,
 		}
 		ev := event.New(event.TaskReviewed, event.ActorSupervisor, j.Thread, payload)
 		ev.TaskID = j.ID
@@ -411,10 +436,17 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 	var r mergeReviewRecord
 	if err := json.Unmarshal(raw, &r); err != nil || r.Candidate != review.Candidate || r.ResultOID != p.ResultOID ||
 		r.PolicyVersion != review.PolicyVersion || r.HardGateOK != review.HardGateOK || r.Verified != review.Verified || r.IndependentOK != review.IndependentOK ||
-		r.VerificationSeq != p.host.verification.resultSeq {
+		r.VerificationSeq != p.host.verification.resultSeq || r.RequireIndependent != review.RequireIndependent {
 		return errors.Join(ErrDeliveryTreeMismatch, err)
 	}
-	if e.TargetRef != "" && p.ResultTreeOID != e.SourceTreeOID {
+	_, linkErr := store.ReadConflictFollowup(ctx, w.Tx(), e.TaskID, false)
+	if linkErr != nil && !errors.Is(linkErr, store.ErrNotFound) {
+		return linkErr
+	}
+	if (linkErr == nil) != r.RequireIndependent || r.RequireIndependent && !r.IndependentOK {
+		return botchat.ErrManualMergeNeedsReview
+	}
+	if needsProspectiveVerification(e.MergeCandidate, p.ResultTreeOID) {
 		var command string
 		if err := w.Tx().QueryRowContext(ctx, `SELECT verify FROM auto_work WHERE id=?`, e.TaskID).Scan(&command); err != nil {
 			return errors.Join(localrun.ErrAgentVerifyUnproven, err)

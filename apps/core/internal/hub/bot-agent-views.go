@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
@@ -85,7 +86,29 @@ func readAgentMergeSnapshot(ctx context.Context, tx *sql.Tx, id string) (out age
 	if err != nil {
 		return out, err
 	}
-	return out, json.Unmarshal(raw, &out.candidate)
+	if err := json.Unmarshal(raw, &out.candidate); err != nil {
+		return out, err
+	}
+	if out.liveDirAndBot && out.workDone && out.reason == "needs_review" {
+		err = tx.QueryRowContext(ctx, `WITH RECURSIVE origins(id,depth) AS (
+ SELECT ?1,0 UNION ALL SELECT e.task_id,origins.depth+1 FROM origins JOIN events e
+ ON json_extract(e.payload,'$.followup_task_id')=origins.id AND e.type='bot.agent.merge.owner_action'
+ AND e.actor='user' AND json_extract(e.payload,'$.action')='resolve_conflict' WHERE origins.depth<64
+ ), grants(id,bot,project,depth) AS (
+ SELECT a.delegation_id,a.bot_id,a.project_id,0 FROM origins JOIN auto_work a ON a.id=origins.id
+ UNION ALL SELECT d.parent_id,g.bot,g.project,g.depth+1 FROM grants g JOIN bot_delegations d ON d.id=g.id
+ WHERE d.parent_id IS NOT NULL AND g.depth<64
+ ) SELECT NOT EXISTS(SELECT 1 FROM grants LEFT JOIN bot_delegations d ON d.id=grants.id
+ WHERE d.id IS NULL OR d.bot_id<>grants.bot OR d.project_id<>grants.project OR d.state<>'active' OR d.expires_at<=?2 OR grants.depth>=64)
+ AND NOT EXISTS(SELECT 1 FROM origins WHERE depth>=64)
+ AND NOT EXISTS(SELECT 1 FROM origins o JOIN auto_work a ON a.id=o.id JOIN bot_delegations d ON d.id=a.delegation_id
+ JOIN auto_work child ON child.id=?1 JOIN bot_delegations leaf ON leaf.id=child.delegation_id
+ WHERE o.depth>0 AND (d.scope<>leaf.scope OR d.assignee<>leaf.assignee OR a.state<>'done'))
+ AND EXISTS(SELECT 1 FROM bot_agent_copies c WHERE c.id=?3 AND c.task_id=?1 AND c.state='retained'
+ AND json_extract(c.record,'$.RuntimeEpoch')=?4 AND json_extract(c.record,'$.CandidateRev')=?5)`,
+			id, time.Now().UnixMilli(), out.candidate.CopyID, out.candidate.RuntimeEpoch, out.candidate.Revision).Scan(&out.liveDirAndBot)
+	}
+	return out, err
 }
 
 func (s agentMergeSnapshot) selection() *httpapi.MergeSelection {
@@ -119,8 +142,14 @@ func (agentDeliveryViews) TaskMerge(ctx context.Context, tx *sql.Tx, taskID stri
 		return nil, err
 	}
 	c := s.candidate
-	return &httpapi.TaskMergeView{State: c.State, CandidateRev: c.Revision, TargetBranch: strings.TrimPrefix(c.TargetRef, "refs/heads/"),
-		BlockedCode: s.reason, WarningID: s.warning, Approval: s.selection()}, nil
+	out := &httpapi.TaskMergeView{State: c.State, CandidateRev: c.Revision, TargetBranch: strings.TrimPrefix(c.TargetRef, "refs/heads/"),
+		BranchRef: c.BranchRef, BlockedCode: s.reason, WarningID: s.warning, Approval: s.selection()}
+	if link, err := store.ReadConflictFollowup(ctx, tx, taskID, true); err == nil && link.Revision == c.Revision {
+		out.ContinuationTaskID = link.TaskID
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (agentDeliveryViews) ManualMerge(ctx context.Context, w *store.Writer, taskID string) (httpapi.ManualMergeCandidate, error) {

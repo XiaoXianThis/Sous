@@ -669,6 +669,11 @@ func PrepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry) (Prepa
 }
 
 func prepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry, published bool) (PreparedDelivery, error) {
+	return prepareGitDeliveryInput(ctx, dir, e, published, false)
+}
+
+// Repair input may contain Git conflict markers. It is never returned to the merge queue.
+func prepareGitDeliveryInput(ctx context.Context, dir string, e DeliveryEntry, published, repair bool) (PreparedDelivery, error) {
 	target, err := exactTarget(ctx, dir, e.TargetRef)
 	if err != nil {
 		return PreparedDelivery{}, err
@@ -689,7 +694,8 @@ func prepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry, publis
 	if err != nil || tree != e.SourceTreeOID {
 		return PreparedDelivery{}, errors.New("candidate tree differs from sealed tree")
 	}
-	if _, err = exactDeliveryDiff(ctx, dir, e.SourceBaseOID, e.CandidateOID); err != nil {
+	sourceDiff, err := exactDeliveryDiff(ctx, dir, e.SourceBaseOID, e.CandidateOID)
+	if err != nil {
 		return PreparedDelivery{}, err
 	}
 	objects, err := deliveryValue(ctx, dir, "rev-parse", "--path-format=absolute", "--git-path", "objects")
@@ -711,22 +717,41 @@ func prepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry, publis
 	if err = os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
 		return PreparedDelivery{}, err
 	}
-	tree, err = deliveryValue(ctx, tmp, "merge-tree", "--write-tree", "--no-messages", target, e.CandidateOID)
+	output, err := deliveryGit(ctx, tmp, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", target, e.CandidateOID)
+	tree, conflicts, _ := strings.Cut(string(output), "\x00")
+	tree = strings.TrimSuffix(tree, "\n")
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 && validCommit.MatchString(strings.SplitN(tree, "\n", 2)[0]) {
-			return PreparedDelivery{}, ErrConflict
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || !validCommit.MatchString(tree) {
+			return PreparedDelivery{}, err
 		}
-		return PreparedDelivery{}, err
+		if !repair {
+			return PreparedDelivery{TargetOID: target, Paths: deliveryNoticePaths(strings.Split(conflicts, "\x00"))}, ErrConflict
+		}
 	}
-	if !validCommit.MatchString(tree) {
+	if !validCommit.MatchString(tree) || !repair && conflicts != "" {
 		return PreparedDelivery{}, errors.New("invalid prospective result tree")
 	}
 	diff, err := exactDeliveryDiff(ctx, tmp, target, tree)
 	if err != nil {
 		return PreparedDelivery{}, err
 	}
-	result, err := deliveryGit(ctx, tmp, []byte("Merge reviewed Sous delivery\n"), "commit-tree", tree, "-p", target, "-p", e.CandidateOID)
+	message := "Merge reviewed Sous delivery\n"
+	if repair {
+		allowed := pathsOfDiff(sourceDiff)
+		for _, p := range pathsOfDiff(diff) {
+			if _, ok := slices.BinarySearch(allowed, p); !ok {
+				return PreparedDelivery{}, botchat.ErrScopeConflict
+			}
+		}
+		for _, p := range strings.Split(conflicts, "\x00") {
+			if _, ok := slices.BinarySearch(allowed, p); p != "" && !ok {
+				return PreparedDelivery{}, botchat.ErrScopeConflict
+			}
+		}
+		message = "Sous conflict repair input (not verified for delivery)\n"
+	}
+	result, err := deliveryGit(ctx, tmp, []byte(message), "commit-tree", tree, "-p", target, "-p", e.CandidateOID)
 	if err != nil {
 		return PreparedDelivery{}, err
 	}
@@ -762,6 +787,10 @@ func prepareGitDelivery(ctx context.Context, dir string, e DeliveryEntry, publis
 	return p, nil
 }
 
+var conflictMarker = regexp.MustCompile(`(?m)^(<{7,} |>{7,} |={7,}\r?$)`)
+
+func unresolvedConflictMarkers(body []byte) bool { return conflictMarker.Match(body) }
+
 // BuildGitCandidate builds the immutable prospective branch tip from a
 // verified private-copy result and its saved base. Only Git objects are
 // written. The caller must persist branch_intended before publishing the ref.
@@ -770,6 +799,10 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 		return e, errors.New("verified task result and explicit pinned Git base required")
 	}
 	rpt, err := s.manifest(r)
+	if err != nil {
+		return e, err
+	}
+	repairPaths, err := s.conflictRepairPaths(ctx, dir, e.TaskID)
 	if err != nil {
 		return e, err
 	}
@@ -798,11 +831,16 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 		return e, err
 	}
 	seen := map[string]bool{}
+	lineCounts := newDeliveryLineCounter()
 	for i, c := range rpt.Changes {
+		var prior []byte
 		if !safeRepoPath(c.Path) || seen[scopeKey(c.Path)] {
 			return e, errors.New("duplicate or untrusted result path")
 		}
 		seen[scopeKey(c.Path)] = true
+		if repairPaths != nil && !repairPaths[c.Path] {
+			return e, botchat.ErrScopeConflict
+		}
 		line, err := deliveryGit(ctx, dir, nil, "ls-tree", "-z", e.SourceBaseOID, "--", c.Path)
 		if err != nil {
 			return e, err
@@ -820,7 +858,7 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 				return e, errors.New("unexpected base file type in result")
 			}
 			mode = parts[0]
-			prior, err := readArtifact(root, r.Directory, i, c.BeforeFile, c.Before, "before")
+			prior, err = readArtifact(root, r.Directory, i, c.BeforeFile, c.Before, "before")
 			if err != nil {
 				return e, err
 			}
@@ -838,11 +876,15 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 			if _, err = index(nil, "update-index", "--force-remove", "--", c.Path); err != nil {
 				return e, err
 			}
+			lineCounts.add(prior, nil)
 			continue
 		}
 		after, err := readArtifact(root, r.Directory, i, c.AfterFile, c.After, "after")
 		if err != nil {
 			return e, err
+		}
+		if repairPaths != nil && unresolvedConflictMarkers(after) {
+			return e, ErrConflict
 		}
 		oid, err := deliveryGit(ctx, dir, after, "hash-object", "-w", "--stdin", "--no-filters")
 		if err != nil {
@@ -855,6 +897,7 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 		if _, err = index(row, "update-index", "-z", "--index-info"); err != nil {
 			return e, err
 		}
+		lineCounts.add(prior, after)
 	}
 	tree, err := index(nil, "write-tree")
 	if err != nil {
@@ -880,7 +923,7 @@ func (s *Service) BuildGitCandidate(ctx context.Context, dir, title string, e De
 	if !validCandidateBranchRef(e.BranchRef) || !validCommit.MatchString(e.CandidateOID) {
 		return e, errors.New("invalid candidate branch reference")
 	}
-	e.State = "branch_intended"
+	e.State, e.TextLines = "branch_intended", lineCounts.result()
 	return e, nil
 }
 
@@ -1241,6 +1284,14 @@ func (s *Service) PreparePlainDelivery(r guestwork.Result) (PlainDeliveryPlan, e
 
 func (p PlainDeliveryPlan) ManifestDigest() string { return p.manifest }
 func (p PlainDeliveryPlan) Paths() []string        { return slices.Clone(p.paths) }
+
+func (p PlainDeliveryPlan) TextLineCounts() *store.DeliveryLineCounts {
+	counts := newDeliveryLineCounter()
+	for _, f := range p.files {
+		counts.add(f.before, f.after)
+	}
+	return counts.result()
+}
 
 func plainOriginal(root *os.Root, name string) (os.FileInfo, error) {
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {

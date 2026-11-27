@@ -147,12 +147,22 @@ func TestBotDeepScenarioS8ReportWakeIsCompact(t *testing.T) {
 	})
 	f := deepNewDelivery(t, s, "", func(home, project string) *autowork.Config {
 		c := p3MergeRunner(t, home, project)
-		deepPatchDeliveryRunner(t, c, `"summary":"Edited README"`, `"summary":"Edited README\n`+sentinel+`"`)
+		deepPatchDeliveryRunner(t, c, `"transcript_tail":"ACP process text"`, `"transcript_tail":"ACP process text\n`+sentinel+`"`)
 		return c
 	})
 	deepDeliveryHandoff(t, f, body)
 	task := deepDeliveryTask(t, f, title)
-	report, _ := deepReport(t, f, task, sentinel)
+	report, _ := deepReport(t, f, task, "执行已验证")
+	var detail json.RawMessage
+	f.call("GET", "/api/v1/auto-tasks/"+task, "", 200, &detail)
+	if !strings.Contains(string(detail), sentinel) {
+		t.Fatalf("authorized task detail missing transcript: %s", detail)
+	}
+	var tasks json.RawMessage
+	f.call("GET", "/api/v1/auto-tasks", "", 200, &tasks)
+	if strings.Contains(string(tasks), sentinel) || strings.Contains(string(tasks), "transcript_tail") {
+		t.Fatalf("task list leaked transcript: %s", tasks)
+	}
 	for {
 		parts := deepReceive(t, requests, "provider request containing report wake "+report)
 		all := strings.Join(parts, "\n")
@@ -182,11 +192,13 @@ func TestBotDeepScenarioS9MessageFlagSummaries(t *testing.T) {
 	body := "# **" + first + "**\n\n第二行不应进入摘要。"
 	const title = "summary fixture"
 	f := deepNewDelivery(t, deepDeliveryScript(body, title, nil), "", func(home, project string) *autowork.Config {
-		return p3MergeRunner(t, home, project)
+		c := p3MergeRunner(t, home, project)
+		deepPatchDeliveryRunner(t, c, "if [ -f emit-fixture-report ]; then", "if true; then")
+		return c
 	})
 	root, _ := deepDeliveryHandoff(t, f, body)
 	task := deepDeliveryTask(t, f, title)
-	report, _ := deepReport(t, f, task, "Edited README")
+	report, _ := deepReport(t, f, task, "执行已验证")
 	sup, err := f.Store.BotMainConversation(f.ctx, event.BotSupervisorID)
 	if err != nil {
 		t.Fatal(err)
@@ -199,8 +211,12 @@ func TestBotDeepScenarioS9MessageFlagSummaries(t *testing.T) {
 	for _, tc := range checks {
 		var id string
 		var persisted sql.NullString
-		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT b.id,json_extract(b.flags,'$.summary') FROM bot_messages b
-			WHERE b.conversation_id=? AND `+tc.predicate, tc.conversation, tc.key).Scan(&id, &persisted); err != nil {
+		field := "$.summary"
+		if tc.name == "report" {
+			field = "$.result_summary"
+		}
+		if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT b.id,json_extract(b.flags,?) FROM bot_messages b
+			WHERE b.conversation_id=? AND `+tc.predicate, field, tc.conversation, tc.key).Scan(&id, &persisted); err != nil {
 			t.Errorf("find %s message: %v", tc.name, err)
 			continue
 		}
@@ -213,15 +229,23 @@ func TestBotDeepScenarioS9MessageFlagSummaries(t *testing.T) {
 
 		var page struct {
 			Messages []struct {
-				ID      string `json:"id"`
-				Summary string `json:"summary"`
+				ID            string `json:"id"`
+				Summary       string `json:"summary"`
+				ResultSummary string `json:"result_summary"`
 			} `json:"messages"`
 		}
 		f.call("GET", "/api/v1/conversations/"+tc.conversation+"/messages?around="+url.QueryEscape(id), "", 200, &page)
 		found := false
 		for _, m := range page.Messages {
 			if m.ID == id {
-				checkSummary("API top-level summary", m.Summary)
+				if tc.name == "report" {
+					checkSummary("API result_summary", m.ResultSummary)
+					if m.Summary != "" {
+						t.Errorf("ACP text exposed as legacy summary: %q", m.Summary)
+					}
+				} else {
+					checkSummary("API top-level summary", m.Summary)
+				}
 				found = true
 				break
 			}
@@ -340,6 +364,17 @@ func TestBotDeepScenarioS11HandoffToWriteback(t *testing.T) {
 			if detail.State != autowork.StateDone || !detail.VerificationPerformed || detail.VerifyExit != 0 || !strings.Contains(detail.Phase, "等待改动审查") {
 				t.Errorf("preapproval task lacks verified review state: %+v", detail)
 			}
+			var todoPage struct {
+				Todos []botchat.Todo `json:"todos"`
+			}
+			f.call("GET", "/api/v1/todos?kind=blocked_change&bot_id="+f.lead.BotID, "", 200, &todoPage)
+			if len(todoPage.Todos) != 1 || todoPage.Todos[0].SourceID != task || todoPage.Todos[0].ReasonCode != "needs_review" || todoPage.Todos[0].Title != "审查已通过，等你确认合并" {
+				t.Fatalf("approval todo does not expose the current review wording: %+v", todoPage.Todos)
+			}
+			if candidate := todoPage.Todos[0].MergeTodo; candidate == nil || candidate.TaskID != task ||
+				candidate.Revision != approval.CandidateRev || candidate.Reason != "needs_review" || !candidate.Approval {
+				t.Fatalf("approval todo does not expose its current candidate: %+v", candidate)
+			}
 			entries, err := f.Store.MergeCandidates(f.ctx, "project-one", 10)
 			if err != nil || len(entries) != 1 || entries[0].TaskID != task || entries[0].SourceBaseOID != base || (mode == "git" && (entries[0].TargetRef != ref || approval.TargetOID != base)) || (mode == "plain" && entries[0].TargetRef != "") {
 				t.Fatalf("candidate has wrong review/base/target: %+v, selection=%+v (%v)", entries, approval, err)
@@ -352,9 +387,23 @@ func TestBotDeepScenarioS11HandoffToWriteback(t *testing.T) {
 				}
 			}
 			assertBytes("original\n")
-			deepReport(t, f, task, "Edited README")
+			deepReport(t, f, task, "执行已验证")
 			f.approve(task, approval)
 			f.wait("approved writeback", func() bool { m := f.merge(task); return m != nil && m.State == "merged" })
+			var team struct {
+				Items []struct {
+					TaskID string `json:"task_id"`
+					State  string `json:"state"`
+				}
+			}
+			f.call("GET", "/api/v1/bots/"+f.lead.BotID+"/team?include_finished=1", "", 200, &team)
+			foundMerged := false
+			for _, item := range team.Items {
+				foundMerged = foundMerged || item.TaskID == task && item.State == autowork.StateMerged
+			}
+			if !foundMerged {
+				t.Errorf("merged delivery did not project as merged for the task card: %+v", team.Items)
+			}
 			assertBytes("x\n")
 			if mode == "git" {
 				if p3MergeGit(t, project, "symbolic-ref", "HEAD") != ref || p3MergeGit(t, project, "rev-parse", ref+"^1") != base || p3MergeGit(t, project, "rev-parse", "refs/heads/main") != main || p3MergeGit(t, project, "show", ref+":README.md") != "x" {
@@ -378,7 +427,7 @@ func TestBotDeepScenarioS11HandoffToWriteback(t *testing.T) {
 				WHERE b.conversation_id=? AND b.sender=? AND m.content=?`, f.lead.ID, "bot:"+f.lead.BotID, leadReport).Scan(&replies); err != nil || replies != 1 {
 				t.Errorf("lead writeback replies=%d, want one (%v)", replies, err)
 			}
-			for _, marker := range []string{"Edited README", outcome} {
+			for _, marker := range []string{"执行已验证", outcome} {
 				var reports int
 				if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_messages b JOIN messages m ON m.id=b.id
 					WHERE b.conversation_id=? AND b.kind='report' AND instr(m.content,?)>0 AND `+deepTaskAbout, f.lead.ID, marker, task).Scan(&reports); err != nil || reports != 1 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -168,6 +169,7 @@ type ToolSpec struct {
 
 type schema struct {
 	Type                 string             `json:"type"`
+	Description          string             `json:"description,omitempty"`
 	Properties           map[string]*schema `json:"properties,omitempty"`
 	Required             []string           `json:"required,omitempty"`
 	AdditionalProperties *bool              `json:"additionalProperties,omitempty"`
@@ -237,6 +239,8 @@ var toolDefinitions = newToolDefinitions()
 func newToolDefinitions() map[string]toolDefinition {
 	id := text(maxIDRunes)
 	id.check = validID
+	reviewTaskID := *id
+	reviewTaskID.Description = "仅复审未合并成果且 kind 为 review 时填写原任务 ID；dev 或其他 kind 必须完全省略此字段，不填 null、空串或占位值。"
 	body := text(maxBodyRunes)
 	refs := array(id, 0, maxRefs)
 	boolean := &schema{Type: "boolean"}
@@ -267,7 +271,7 @@ func newToolDefinitions() map[string]toolDefinition {
 		}), object([]string{"helper", "authorization_id", "brief", "scope", "deadline", "title", "acceptance"}, map[string]*schema{
 			"helper": id, "authorization_id": id, "quote_id": id, "brief": text(10000), "scope": scope, "deadline": deadline,
 			"title": text(320), "acceptance": text(4000), "kind": enum("dev", "review", "research", "repro", "proto"),
-			"verify": text(4000), "depends_on": refs, "review_task_id": id, "topic_id": id, "plan_id": id,
+			"verify": text(4000), "depends_on": refs, "review_task_id": &reviewTaskID, "topic_id": id, "plan_id": id,
 		}), func() any { return new(DelegateArgs) }},
 		"steer": {"向既有负责人委派追加说明；仅能缩小范围或提前期限。", object([]string{"delegation_id", "body"}, map[string]*schema{
 			"delegation_id": id, "body": body, "scope": scope, "deadline": deadline, "refs": refs,
@@ -313,7 +317,7 @@ func (d toolDefinition) spec(role Role, name string) ToolSpec {
 	}
 	description := d.description
 	if role == RoleLead && name == "delegate" {
-		description += " authorization_id 使用本轮列出的授权来源 ID；直接派给助手时省略 quote_id。helper 填工作机支持的助手 ID（如 codex，不是显示名称）；verify 只能填可在 Linux 隔离环境执行的 shell 命令；自然语言验收条件填 acceptance。复审未合并成果时，kind 填 review，review_task_id 填原任务 ID；不要用普通 depends_on 代替待审成果绑定。不确定命令时省略 verify，lite 除外。scope.objects 须含当前项目（type 为 project，id 为项目 ID），scope.operations 填 [\"execute\"]，不要自行添加委派或合并权限。deadline 是未来的 Unix 毫秒时间戳。"
+		description += " authorization_id 使用本轮列出的授权来源 ID；直接派给助手时省略 quote_id。helper 填工作机支持的助手 ID（如 codex，不是显示名称）；verify 只能填可在 Linux 隔离环境执行的 shell 命令；自然语言验收条件填 acceptance。仅复审未合并成果时，kind 填 review，review_task_id 填原任务 ID；不要用普通 depends_on 代替待审成果绑定。dev 等非 review 委派必须完全省略 review_task_id，不填 null、空串或占位值。不确定命令时省略 verify，lite 除外。scope.objects 须含当前项目（type 为 project，id 为项目 ID），scope.operations 填 [\"execute\"]，不要自行添加委派或合并权限。deadline 必须是未来的 Unix 毫秒整数（不是秒）；可选字段不用就省略，不填 null。"
 	}
 	return ToolSpec{Name: name, Description: description, Schema: raw}
 }
@@ -357,12 +361,34 @@ func parseToolArgs(role Role, name string, raw json.RawMessage, now time.Time) (
 			return nil, ErrInvalid
 		}
 	case *DelegateArgs:
-		if !future(v.Deadline) || !scopeShape(v.Scope) || !unique(v.Refs) || !unique(v.DependsOn) || (v.ReviewTaskID != "" && v.Kind != "review") {
-			return nil, ErrInvalid
+		switch {
+		case !future(v.Deadline):
+			return nil, &ArgumentError{"/deadline", "future_deadline", "Use a future Unix timestamp in whole milliseconds, not seconds; check current_time if needed."}
+		case !unique(v.Refs):
+			return nil, &ArgumentError{"/refs", "uniqueItems", "Array items must be unique; remove duplicates."}
+		case !unique(v.DependsOn):
+			return nil, &ArgumentError{"/depends_on", "uniqueItems", "Array items must be unique; remove duplicates."}
+		case !unique(v.Scope.Objects):
+			return nil, &ArgumentError{"/scope/objects", "uniqueItems", "Array items must be unique; remove duplicates."}
+		case !unique(v.Scope.Operations):
+			return nil, &ArgumentError{"/scope/operations", "uniqueItems", "Array items must be unique; remove duplicates."}
+		case !unique(v.Scope.Paths):
+			return nil, &ArgumentError{"/scope/paths", "uniqueItems", "Array items must be unique; remove duplicates."}
+		case !scopeShape(v.Scope):
+			return nil, &ArgumentError{"/scope", "scope_shape", "Use declared objects and operations and clean project-relative paths."}
+		case v.ReviewTaskID != "" && v.Kind != "review":
+			return nil, &ArgumentError{"/review_task_id", "review_kind", "Omit this field unless kind is review."}
 		}
 		// AutoWork checks UTF-8 bytes in addition to the schema's rune limits.
-		if v.Helper != "" && (len(v.Title) > 320 || len(v.Brief) > 10000 || len(v.Acceptance) > 4000) {
-			return nil, ErrInvalid
+		if v.Helper != "" {
+			switch {
+			case len(v.Title) > 320:
+				return nil, &ArgumentError{"/title", "max_bytes", "Use at most 320 UTF-8 bytes."}
+			case len(v.Brief) > 10000:
+				return nil, &ArgumentError{"/brief", "max_bytes", "Use at most 10000 UTF-8 bytes."}
+			case len(v.Acceptance) > 4000:
+				return nil, &ArgumentError{"/acceptance", "max_bytes", "Use at most 4000 UTF-8 bytes."}
+			}
 		}
 	case *StopArgs:
 		if (v.TaskID == "") == (v.DelegationID == "") {
@@ -390,14 +416,23 @@ func ValidateRetainedArgs(spec, raw json.RawMessage) error {
 	return s.validate(raw)
 }
 
+// ArgumentError identifies a check without retaining an argument value or an
+// undeclared property name. The empty pointer identifies the root object.
+type ArgumentError struct {
+	Pointer, Rule, Expectation string
+}
+
+func (*ArgumentError) Error() string { return ErrInvalid.Error() }
+func (*ArgumentError) Unwrap() error { return ErrInvalid }
+
 func (s *schema) validate(raw json.RawMessage) error {
 	if len(raw) > maxToolBytes || !utf8.Valid(raw) {
 		return ErrInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if !s.accept(dec) {
-		return ErrInvalid
+	if issue := s.accept(dec, ""); issue != nil {
+		return issue
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return ErrInvalid
@@ -405,39 +440,59 @@ func (s *schema) validate(raw json.RawMessage) error {
 	return nil
 }
 
+func schemaPointer(parent, field string) string {
+	if len(parent)+1+len(field) > 128 {
+		return parent
+	}
+	for _, c := range field {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return parent
+		}
+	}
+	return parent + "/" + field
+}
+
 // accept uses the same definitions as the emitted schema. Token parsing keeps
 // exact field names and detects duplicates before Go's struct decoder can
 // collapse them or accept case-insensitive field matches.
-func (s *schema) accept(d *json.Decoder) bool {
+func (s *schema) accept(d *json.Decoder, pointer string) *ArgumentError {
 	token, err := d.Token()
 	if err != nil {
-		return false
+		return &ArgumentError{pointer, "json", "Send valid JSON."}
 	}
 	switch s.Type {
 	case "object":
 		if token != json.Delim('{') {
-			return false
+			return &ArgumentError{pointer, "type", "Use a JSON object, or omit it if optional."}
 		}
 		seen := make(map[string]bool, len(s.Properties))
 		for d.More() {
 			field, err := d.Token()
 			key, ok := field.(string)
 			child := s.Properties[key]
-			if err != nil || !ok || child == nil || seen[key] || !child.accept(d) {
-				return false
+			if err != nil || !ok || child == nil {
+				return &ArgumentError{pointer, "properties", "Use only the declared field names."}
+			}
+			p := schemaPointer(pointer, key)
+			if seen[key] {
+				return &ArgumentError{p, "duplicate_key", "Include this field only once."}
+			}
+			if issue := child.accept(d, p); issue != nil {
+				return issue
 			}
 			seen[key] = true
 		}
 		for _, key := range s.Required {
 			if !seen[key] {
-				return false
+				return &ArgumentError{schemaPointer(pointer, key), "required", "Include this required field."}
 			}
 		}
-		end, err := d.Token()
-		return err == nil && end == json.Delim('}')
+		if end, err := d.Token(); err == nil && end == json.Delim('}') {
+			return nil
+		}
 	case "array":
 		if token != json.Delim('[') || s.Items == nil {
-			return false
+			return &ArgumentError{pointer, "type", "Use a JSON array, or omit it if optional."}
 		}
 		limit := s.MaxItems
 		if limit == 0 {
@@ -445,37 +500,55 @@ func (s *schema) accept(d *json.Decoder) bool {
 		}
 		var count int
 		for d.More() {
-			count++
-			if count > limit || !s.Items.accept(d) {
-				return false
+			if count >= limit {
+				return &ArgumentError{pointer, "maxItems", "Stay within the declared array size limit."}
 			}
+			if issue := s.Items.accept(d, schemaPointer(pointer, strconv.Itoa(count))); issue != nil {
+				return issue
+			}
+			count++
 		}
-		end, err := d.Token()
-		return err == nil && end == json.Delim(']') && count >= s.MinItems
+		if end, err := d.Token(); err == nil && end == json.Delim(']') {
+			if count < s.MinItems {
+				return &ArgumentError{pointer, "minItems", "Include the minimum number of items declared by the schema."}
+			}
+			return nil
+		}
 	case "string":
 		v, ok := token.(string)
 		if !ok {
-			return false
+			return &ArgumentError{pointer, "type", "Use a JSON string, or omit it if optional."}
 		}
 		if len(s.Enum) > 0 {
-			return slices.Contains(s.Enum, v)
+			if slices.Contains(s.Enum, v) {
+				return nil
+			}
+			return &ArgumentError{pointer, "enum", "Use one of the declared choices."}
 		}
 		limit := s.MaxLength
 		if limit == 0 {
 			limit = maxBodyRunes
 		}
-		return utf8.RuneCountInString(v) <= limit && !strings.ContainsRune(v, 0) &&
-			(s.MinLength == 0 || validText(v, limit)) && (s.check == nil || s.check(v))
-	case "integer":
-		v, ok := token.(json.Number)
-		if !ok {
-			return false
+		if utf8.RuneCountInString(v) <= limit && !strings.ContainsRune(v, 0) &&
+			(s.MinLength == 0 || validText(v, limit)) && (s.check == nil || s.check(v)) {
+			return nil
 		}
-		i, err := v.Int64()
-		return err == nil && (s.Minimum == nil || i >= *s.Minimum) && (s.Maximum == nil || i <= *s.Maximum)
+		return &ArgumentError{pointer, "string", "Match the declared format and length limits."}
+	case "integer":
+		if v, ok := token.(json.Number); ok {
+			if i, err := v.Int64(); err == nil && (s.Minimum == nil || i >= *s.Minimum) && (s.Maximum == nil || i <= *s.Maximum) {
+				return nil
+			}
+		}
+		if pointer == "/deadline" {
+			return &ArgumentError{pointer, "integer", "Use a future Unix timestamp in whole milliseconds, without a decimal point or exponent."}
+		}
+		return &ArgumentError{pointer, "integer", "Use a whole JSON integer in the declared range, without a decimal point or exponent."}
 	case "boolean":
-		_, ok := token.(bool)
-		return ok
+		if _, ok := token.(bool); ok {
+			return nil
+		}
+		return &ArgumentError{pointer, "type", "Use a JSON boolean, or omit it if optional."}
 	}
-	return false
+	return &ArgumentError{pointer, "json", "Match the declared JSON argument schema."}
 }

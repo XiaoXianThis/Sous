@@ -80,7 +80,7 @@ func (s *Service) FinishAgentWorkNoChanges(ctx context.Context, w *store.Writer,
 	}
 	if unchanged {
 		r := *result
-		r.Directory = ""
+		r.Directory, r.Summary = "", ""
 		if j.Kind == "review" {
 			if err := s.persistWorkState(ctx, w, j, StateBlocked, store.BlockedWorkReviewDecision, &r, false); err != nil {
 				return err

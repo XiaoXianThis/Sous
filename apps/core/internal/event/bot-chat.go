@@ -13,6 +13,7 @@ const (
 	BotMessageRouted       Type = "bot.message.routed"
 	BotDelegationPut       Type = "bot.delegation.put"
 	BotTurnStarted         Type = "bot.turn.started"
+	BotTurnRetryRequested  Type = "bot.turn.retry_requested"
 	BotTurnFinished        Type = "bot.turn.finished"
 	BotTurnStep            Type = "bot.turn.step"
 	BotInboxProcessed      Type = "bot.inbox.processed"
@@ -220,12 +221,21 @@ type BotTurnStartedPayload struct {
 	AutoStreak     int             `json:"auto_streak"`
 }
 
+type BotTurnRetryPayload struct {
+	ConversationID string `json:"conversation_id"`
+	MessageID      string `json:"message_id"`
+	TurnNo         int64  `json:"turn_no"`
+}
+
 type BotTurnStatePayload struct {
 	BotID          string `json:"bot_id"`
 	ConversationID string `json:"conversation_id"`
 	TurnNo         int64  `json:"turn_no"`
 	State          string `json:"state"`
 	ReasonCode     string `json:"reason_code,omitempty"`
+	// Cause and HTTPStatus refine model_failed with provider.FailureCause.
+	Cause      string `json:"cause,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
 }
 
 type BotTurnStepPayload struct {

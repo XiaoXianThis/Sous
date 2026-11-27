@@ -94,6 +94,7 @@ type AgentLedger interface {
 	AgentPromptByKey(string, string) (store.PromptIntent, error)
 	BeginAgentPrompt(store.PromptIntent) (store.PromptIntent, error)
 	SetAgentPromptState(agentID string, turnNo, runtimeEpoch, expectedVersion int64, state string) error
+	CompleteProcessedAgentPrompt(store.PromptIntent) error
 	ClaimAgentDeliveries(store.DeliveryClaim) error
 	RecordAgentDelivery(store.DeliveryEvidence) error
 	// RecordAgentReplyReference rechecks ownership, prior delivery and the

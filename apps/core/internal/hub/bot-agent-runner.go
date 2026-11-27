@@ -93,6 +93,9 @@ func (r agentRunner) copyArgs(ctx context.Context, command string, spec localrun
 	if command == "agent-session" && spec.ReviewTargetOID != "" {
 		args = append(args, "--review-target-oid", spec.ReviewTargetOID)
 	}
+	if command == "agent-session" && spec.ConflictInputOID != "" {
+		args = append(args, "--conflict-input-oid", spec.ConflictInputOID)
+	}
 	if command != "agent-fence" {
 		args = append(args, "--source", spec.Source, "--source-identity", spec.SourceIdentity)
 	}

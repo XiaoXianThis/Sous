@@ -526,6 +526,104 @@ func TestBotToolOnlyTurnAcknowledgesEachUserInput(t *testing.T) {
 	}
 }
 
+func TestBotPublishesOnlyFinalAnswerAfterToolSteps(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "request", "run two operations", "chat", "user", false, true, false)
+	events, unsubscribe := f.log.Bus.Subscribe(128)
+	defer unsubscribe()
+	const final = "Both operations were accepted."
+	var calls int
+	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+		calls++
+		if calls <= 2 {
+			text := fmt.Sprintf("provisional %d", calls)
+			emit(provider.Delta{Text: text})
+			resp := botCall("memory_search", fmt.Sprintf(`{"query":"%d"}`, calls))
+			resp.Message.Parts = append([]provider.Part{{Text: text}}, resp.Message.Parts...)
+			return resp, nil
+		}
+		if !strings.Contains(requestText(r), "provisional 1") || !strings.Contains(requestText(r), "provisional 2") {
+			t.Fatal("assistant tool steps were dropped from the in-turn request")
+		}
+		emit(provider.Delta{Text: final})
+		return botText(final), nil
+	}), scriptedBotTools{})
+	if !f.next(opt, f.p.ID) || calls != 3 {
+		t.Fatalf("turn did not run all three model calls: %d", calls)
+	}
+	var deltas []string
+	for len(events) > 0 {
+		ev := <-events
+		if ev.Type == event.BotMessageDelta {
+			var p event.BotMessageDeltaPayload
+			if err := ev.Decode(&p); err != nil {
+				t.Fatal(err)
+			}
+			deltas = append(deltas, p.Text)
+		}
+	}
+	msgs, err := f.st.ConversationMessagesAfter(f.ctx, f.pm.ID, 0, 0)
+	if err != nil || len(msgs) != 2 || msgs[1].Content != final || !reflect.DeepEqual(deltas, []string{final}) {
+		t.Fatalf("got messages %+v, deltas %q (%v)", msgs, deltas, err)
+	}
+}
+
+func TestBotNewInputAfterModelFailureIsIndependentOfPreviousBatch(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "previous-input", "previous batch instruction", "chat", "user", false, true, false)
+	answered := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
+		return botText("previous answer"), nil
+	}), nil)
+	if !f.next(answered, f.p.ID) {
+		t.Fatal("previous batch did not run")
+	}
+	f.clock.Add(1000)
+	f.msg(f.pm, "auto-wake", "previous task wake", "report", "system", true, true, false)
+	var calls int
+	failed := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		calls++
+		if calls == 1 {
+			f.msg(f.pm, "new-input", "new instruction after the wake", "chat", "user", true, true, false)
+		}
+		if calls <= 3 && strings.Contains(requestText(r), "new instruction after the wake") {
+			t.Fatal("automatic turn absorbed an input that arrived after its claim")
+		}
+		if calls > 3 && !strings.Contains(requestText(r), "new instruction after the wake") {
+			t.Fatal("new user turn missed its input")
+		}
+		return provider.Response{}, &provider.APIError{Status: 503, Body: "private upstream error"}
+	}), nil)
+	if !f.next(failed, f.p.ID) || !f.latest(f.p.ID).IsAuto || calls != 3 {
+		t.Fatalf("auto turn did not use its own retries: %d", calls)
+	}
+	if !f.next(failed, f.p.ID) || f.next(failed, f.p.ID) || calls != 6 {
+		t.Fatalf("user turn did not get its own retries or was reissued as another turn: %d", calls)
+	}
+	if got := f.latest(f.p.ID); got.State != "blocked" || got.Reason != "model_failed" || got.IsAuto {
+		t.Fatalf("failure was not recorded: %+v", got)
+	}
+	r := f.receipt("new-input")
+	msgs, err := f.st.ConversationMessagesAfter(f.ctx, f.pm.ID, 0, 0)
+	if err != nil || len(msgs) != 4 || r.Receipt.State != "delivered" || r.ProcessedAt != 0 {
+		t.Fatalf("failure changed the delivery or created a false reply: %+v %+v (%v)", msgs, r, err)
+	}
+	failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, "new-input")
+	if err != nil || failure == nil || !failure.Retryable || failure.TurnNo != f.latest(f.p.ID).TurnNo {
+		t.Fatalf("missing exact retryable model failure: %+v (%v)", failure, err)
+	}
+	f.clock.Add(1000)
+	f.msg(f.pm, "next-input", "explicit new instruction", "chat", "user", false, true, false)
+	next := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		if text := requestText(r); !strings.Contains(text, "explicit new instruction") || strings.Contains(text, "new instruction after the wake") {
+			t.Fatalf("new claim reintroduced a failed instruction: %s", text)
+		}
+		return botText("new answer"), nil
+	}), nil)
+	if !f.next(next, f.p.ID) || f.latest(f.p.ID).State != "done" || f.receipt("next-input").ProcessedAt == 0 {
+		t.Fatal("independent new request did not complete")
+	}
+}
+
 func requestText(req provider.Request) string {
 	var out strings.Builder
 	for _, m := range req.Messages {
@@ -544,6 +642,12 @@ func TestBotFourLayersCacheScopeAndD6(t *testing.T) {
 	opt := f.options(model, nil)
 	opt.Bot.Team = func(_ context.Context, id string) ([]BotTeamItem, error) {
 		return []BotTeamItem{{ID: "task-" + id, Title: "team metadata", State: "running"}}, nil
+	}
+	opt.Bot.Capacity = func(_ context.Context, b store.Bot, limit int) (int, int, int, int, error) {
+		if b.ProjectID != "p" || limit != 2 {
+			t.Fatalf("capacity requested outside the project scope: %+v, limit %d", b, limit)
+		}
+		return 4, 3, 2, 2, nil
 	}
 	p, q, global := "p", "q", ""
 	for _, m := range []event.MemoryPayload{
@@ -565,7 +669,7 @@ func TestBotFourLayersCacheScopeAndD6(t *testing.T) {
 	}
 	first := requests[0]
 	text := requestText(first)
-	for _, want := range []string{"needle project memory", "global preference", "needle lead main private", "&lt;/data&gt;", "team metadata", "另有 23 条"} {
+	for _, want := range []string{"needle project memory", "global preference", "needle lead main private", "&lt;/data&gt;", "team metadata", "另有 23 条", "配置 4，当前空闲 3；本负责人槽位上限 2，当前余量 2", "本轮新指令：#"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in prompt: %s", want, text)
 		}
@@ -1006,6 +1110,113 @@ func TestBotPauseIdleGatherAndResumeAfterNoModel(t *testing.T) {
 	}
 }
 
+type botDelegateFixtureTools struct{ scriptedBotTools }
+
+func (botDelegateFixtureTools) Specs(context.Context, store.Bot, botchat.TurnMode) ([]provider.ToolSpec, error) {
+	return []provider.ToolSpec{{Name: "delegate"}}, nil
+}
+
+func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
+	f := newBotFixture(t)
+	f.msg(f.pm, "partial", "delegate two tasks", "chat", "user", false, true, false)
+	var effects int
+	tools := botDelegateFixtureTools{scriptedBotTools{call: func(_ context.Context, _ *store.Writer, _ BotTurnContext, _ BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
+		if call.Name != "delegate" {
+			t.Fatalf("unexpected tool: %s", call.Name)
+		}
+		effects++
+		return BotToolOutcome{Content: "first task registered", EffectRef: "first-task"}, nil
+	}}}
+	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		if r.Messages[len(r.Messages)-1].Role == provider.RoleTool {
+			return provider.Response{}, &provider.APIError{Status: 403}
+		}
+		return botCall("delegate", fmt.Sprintf(`{"helper":"codex","authorization_id":"partial","brief":"task one","scope":{"objects":[{"type":"project","id":"p"}],"operations":["execute"]},"deadline":%d,"title":"one","acceptance":"check"}`, f.now().Add(time.Minute).UnixMilli())), nil
+	}), tools)
+	opt.Bot.Permissions = func(ctx context.Context, b store.Bot) (botchat.BotPerms, error) {
+		p, err := testBotPerms(ctx, b)
+		p.Tools = append(p.Tools, "delegate")
+		return p, err
+	}
+	if !f.next(opt, f.p.ID) {
+		t.Fatal("partial delegation turn did not run")
+	}
+	failed := f.latest(f.p.ID)
+	step, err := f.st.BotTurnStep(f.ctx, f.pm.ID, failed.TurnNo, 0)
+	if err != nil || step.Tool != "delegate" || step.State != "committed" || step.EffectRef != "first-task" || failed.Reason != "model_failed" {
+		t.Fatalf("did not retain the partial effect and model failure: %+v %+v (%v)", failed, step, err)
+	}
+	failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, "partial")
+	if err != nil || failure == nil || failure.Retryable {
+		t.Fatalf("partial delegation allowed unsafe retry: %+v (%v)", failure, err)
+	}
+	if _, err := f.log.Write(f.ctx, func(w *store.Writer) error {
+		return w.RequestBotModelRetry(f.pm.ID, "partial", failed.TurnNo)
+	}); !errors.Is(err, store.ErrBotConflict) {
+		t.Fatalf("retry write after a committed delegate: %v", err)
+	}
+	if f.next(opt, f.p.ID) || effects != 1 {
+		t.Fatalf("partial delegate was reapplied: %d effects", effects)
+	}
+}
+
+func TestBotModelRetryCommitsDelegationOnce(t *testing.T) {
+	f := newBotFixture(t)
+	const messageID = "retry-delegate"
+	f.msg(f.pm, messageID, "delegate one task", "chat", "user", false, true, false)
+	var calls, effects int
+	tools := botDelegateFixtureTools{scriptedBotTools{call: func(_ context.Context, _ *store.Writer, _ BotTurnContext, _ BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
+		if call.Name != "delegate" {
+			t.Fatalf("unexpected tool: %s", call.Name)
+		}
+		effects++
+		return BotToolOutcome{Content: "registered", EffectRef: "only-task"}, nil
+	}}}
+	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			return provider.Response{}, &provider.APIError{Status: 400}
+		case 2:
+			if !strings.Contains(requestText(r), "delegate one task") {
+				t.Fatal("retry did not receive the original input")
+			}
+			return botCall("delegate", fmt.Sprintf(`{"helper":"codex","authorization_id":"retry-delegate","brief":"task one","scope":{"objects":[{"type":"project","id":"p"}],"operations":["execute"]},"deadline":%d,"title":"one","acceptance":"check"}`, f.now().Add(time.Minute).UnixMilli())), nil
+		default:
+			return provider.Response{Message: provider.Text(provider.RoleAssistant, "registered one task")}, nil
+		}
+	}), tools)
+	opt.Bot.Permissions = func(ctx context.Context, b store.Bot) (botchat.BotPerms, error) {
+		p, err := testBotPerms(ctx, b)
+		p.Tools = append(p.Tools, "delegate")
+		return p, err
+	}
+	if !f.next(opt, f.p.ID) || effects != 0 {
+		t.Fatal("a model error before delegation should have no effect")
+	}
+	failed := f.latest(f.p.ID)
+	retry := func() {
+		t.Helper()
+		if _, err := f.log.Write(f.ctx, func(w *store.Writer) error { return w.RequestBotModelRetry(f.pm.ID, messageID, failed.TurnNo) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry()
+	retry()
+	if !f.next(opt, f.p.ID) {
+		t.Fatal("explicit retry did not run")
+	}
+	finished := f.latest(f.p.ID)
+	step, err := f.st.BotTurnStep(f.ctx, f.pm.ID, finished.TurnNo, 0)
+	if err != nil || finished.State != "done" || step.State != "committed" || step.EffectRef != "only-task" || f.receipt(messageID).Receipt.State != "replied" {
+		t.Fatalf("retry did not commit and answer the original message: %+v %+v (%v)", finished, step, err)
+	}
+	retry()
+	if f.next(opt, f.p.ID) || effects != 1 || calls != 3 {
+		t.Fatalf("retry duplicated work: %d effects, %d model calls", effects, calls)
+	}
+}
+
 func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 	f := newBotFixture(t)
 	f.msg(f.pm, "limit", "go", "chat", "user", false, true, false)
@@ -1026,5 +1237,20 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 	}
 	if got := f.latest(f.p.ID); got.State != "blocked" || got.Reason != "model_limit" {
 		t.Fatalf("limit didn't block: %+v", got)
+	}
+	if r := f.receipt("limit"); r.Receipt.State != "delivered" || r.ProcessedAt != 0 {
+		t.Fatalf("budget exhaustion changed the receipt: %+v", r)
+	}
+	failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, "limit")
+	if err != nil || failure == nil || failure.Retryable || failure.Reason != "model_limit" {
+		t.Fatalf("budget exhaustion after tools may not be retried: %+v (%v)", failure, err)
+	}
+	if _, err := f.log.Write(f.ctx, func(w *store.Writer) error {
+		return w.RequestBotModelRetry(f.pm.ID, "limit", failure.TurnNo)
+	}); !errors.Is(err, store.ErrBotConflict) {
+		t.Fatalf("a direct retry request after committed tools must be rejected: %v", err)
+	}
+	if f.next(opt, f.p.ID) || calls != MaxSteps {
+		t.Fatal("rejected retry reissued the turn")
 	}
 }

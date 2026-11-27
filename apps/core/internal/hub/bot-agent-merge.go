@@ -34,6 +34,9 @@ func (d agentMergeStore) ReadMergeQueue(ctx context.Context, project string) (ou
 			if intent.ProjectID != e.ProjectID || intent.TaskID != e.TaskID || intent.RuntimeEpoch != e.RuntimeEpoch || intent.Revision != e.Revision {
 				return store.ErrBotConflict
 			}
+			if intent.Version <= e.ManualReviewAfter {
+				continue
+			}
 			// A manual intent uses the approval ID, but an intent is not an
 			// approval. Never reinterpret a missing approval as automatic.
 			e.ManualApprovalID = intent.ID

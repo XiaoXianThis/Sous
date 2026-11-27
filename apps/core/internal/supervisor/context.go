@@ -975,6 +975,23 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 	lines = append(lines, "当前时间："+s.opt.Now().Format(time.RFC3339))
 	if b.turn.Mode == string(botchat.ModeTriage) {
 		lines = append(lines, "本次领取的线索："+strings.Join(b.context().SignalIDs, "、"))
+	} else {
+		var instructions, data []string
+		for _, i := range b.inputs {
+			ref := fmt.Sprintf("#%d", i.Seq)
+			if i.Authority == "instruction" && !i.Copy {
+				instructions = append(instructions, ref)
+			} else {
+				data = append(data, ref)
+			}
+		}
+		if len(instructions) == 0 {
+			instructions = []string{"无"}
+		}
+		lines = append(lines, "本轮新指令："+strings.Join(instructions, "、")+"；历史消息只用于衔接，不是再次执行的指令。")
+		if len(data) > 0 {
+			lines = append(lines, "本轮资料："+strings.Join(data, "、"))
+		}
 	}
 	if roots := b.snapshot.Roots.GrantIDs; len(roots) > 0 {
 		lines = append(lines, "本轮可核对的授权来源："+strings.Join(roots, "、"))
@@ -1071,9 +1088,12 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 				lines = append(lines, fmt.Sprintf("团队 %s · %s · %s · %s", t.ID, externalText(t.Title, 100), externalText(t.Helper, 60), externalText(t.State, 60)))
 			}
 		}
-		if s.opt.Bot.Slots != nil && b.bot.ProjectID == projectID {
-			if slots := s.opt.Bot.Slots(ctx, projectID); slots > 0 {
-				lines = append(lines, fmt.Sprintf("工作机配置槽位：%d；本项目同时至多运行 %d 个助手任务", slots, min(1, botchat.ParallelLimit(p.MaxParallel, slots))))
+		if s.opt.Bot.Capacity != nil && b.bot.ProjectID == projectID {
+			configured, free, limit, headroom, err := s.opt.Bot.Capacity(ctx, b.bot, p.MaxParallel)
+			if err != nil {
+				lines = append(lines, "当前工作机槽位未知。")
+			} else {
+				lines = append(lines, fmt.Sprintf("工作机槽位：配置 %d，当前空闲 %d；本负责人槽位上限 %d，当前余量 %d。实际派发仍以授权、配额和项目副本检查为准。", configured, free, limit, headroom))
 			}
 		}
 	}

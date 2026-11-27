@@ -101,10 +101,6 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 			v.FailureCategory = v.Reason
 		}
 		v.Reason = store.BlockedWorkText(v.Reason)
-		var blocked guestwork.Result
-		if len(raw) != 0 && json.Unmarshal(raw, &blocked) == nil && blocked.Directory == "" && blocked.Changes == 0 {
-			v.Summary = blocked.Summary
-		}
 		return
 	}
 	if err != nil || len(raw) == 0 {
@@ -118,6 +114,8 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 			r.BaselineExit < 0 || r.BaselineExit > 255 || r.Changes < 0 || len(r.Summary) > 4096 {
 			return v, r, errUnavailableResult
 		}
+		// File and change-metadata routes have no need for ACP text.
+		r.Summary, r.TranscriptTail = "", ""
 		if r.Changes > 0 {
 			r, err = s.resolveAgentResult(ctx, id, project, r, candidate)
 			if err != nil {
@@ -127,7 +125,9 @@ func (s *Service) lookup(ctx context.Context, id string) (v resultView, r guestw
 	} else if !validResult(&r) {
 		return v, r, errUnavailableResult
 	}
-	v.Summary = r.Summary
+	if protocol != store.BotAgentWorkProtocol {
+		v.Summary = r.Summary
+	}
 	if verify != "" {
 		v.BaselineExit, v.VerifyExit = &r.BaselineExit, &r.VerifyExit
 	}
@@ -143,12 +143,12 @@ func (s *Service) resolveAgentResult(ctx context.Context, task, project string, 
 		return guestwork.Result{}, errUnavailableResult
 	}
 	result, err := s.bot.options.ResolveAgentResult(ctx, DeliveryEntry{MergeCandidate: c})
-	// The Hub commits the ACP summary; the native copy receipt only attests to the artifact.
-	result.Summary = stored.Summary
-	if err != nil || !validResult(&result) {
+	// The native copy receipt attests to the artifact, not Hub-only detail.
+	if err != nil || !validResultMetadata(&result) {
 		return guestwork.Result{}, errors.Join(errUnavailableResult, err)
 	}
 	stored.Directory = result.Directory
+	result.Summary, result.TranscriptTail = "", ""
 	if stored != result {
 		return guestwork.Result{}, errUnavailableResult
 	}

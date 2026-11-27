@@ -350,7 +350,7 @@ func projectAgentPromptBegin(w *Writer, ev event.Event, p PromptIntent) error {
 		return err
 	}
 	if !agentKey(p.Key) || !agentKey(p.Kind) || !agentKey(p.IntentHash) || p.State != "intended" || p.TurnNo != 0 || p.SummarySeq < 0 || p.InterruptionSeq < 0 ||
-		p.Key == agentLaunchAnchorKey || p.Kind == agentLaunchAnchorKey || a.ACPSessionID == "" ||
+		p.ResultSummary != "" || p.Key == agentLaunchAnchorKey || p.Kind == agentLaunchAnchorKey || a.ACPSessionID == "" ||
 		a.RuntimeEpoch != p.RuntimeEpoch || a.SessionIncarnation != p.SessionIncarnation ||
 		(p.CreatedEpoch != 0 && p.CreatedEpoch != a.RuntimeEpoch) ||
 		agentOneOf(a.State, "stopped", "blocked", "ended", "closed", "interrupted", "draining") {
@@ -405,6 +405,7 @@ type agentPromptUpdate struct {
 	TurnNo, RuntimeEpoch, ExpectedVersion int64
 	State                                 string
 	Reconcile                             bool `json:",omitempty"`
+	Processed                             bool `json:",omitempty"`
 	LaunchAnchor                          bool `json:",omitempty"`
 }
 
@@ -412,6 +413,36 @@ func (w *Writer) SetAgentPromptState(agentID string, turnNo, runtimeEpoch, expec
 	p := agentPromptUpdate{AgentID: agentID, TurnNo: turnNo, RuntimeEpoch: runtimeEpoch, ExpectedVersion: expectedVersion, State: state}
 	_, err := w.appendAgentFact(event.BotAgentPromptState, "", 0, p)
 	return err
+}
+
+// CompleteProcessedAgentPrompt seals report evidence with a normal ACP terminal.
+func (w *Writer) CompleteProcessedAgentPrompt(t PromptIntent) error {
+	p := agentPromptUpdate{AgentID: t.AgentID, TurnNo: t.TurnNo, RuntimeEpoch: t.RuntimeEpoch, ExpectedVersion: t.Version, State: "done", Processed: true}
+	_, err := w.appendAgentFact(event.BotAgentPromptState, "", 0, p)
+	return err
+}
+
+// AgentResultSummary uses only the latest turn of the current execution. A
+// restart/interrupt does not promote a provisional report from a prior turn.
+func (w *Writer) AgentResultSummary(taskID string) (string, error) {
+	a, err := w.AgentForTask(taskID)
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	t, err := readAgentPrompt(w.ctx, w.tx, `agent_id=? ORDER BY turn_no DESC LIMIT 1`, a.ID)
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if t.State != "done" || t.RuntimeEpoch != a.RuntimeEpoch || t.SessionIncarnation != a.SessionIncarnation {
+		return "", nil
+	}
+	return t.ResultSummary, nil
 }
 
 // ReconcileAgentPrompt closes a turn created before the caller acquired the
@@ -428,7 +459,7 @@ func projectAgentLaunchAnchor(w *Writer, ev event.Event, p agentPromptUpdate) er
 		return err
 	}
 	if a.TaskID != ev.TaskID || a.RuntimeEpoch != p.RuntimeEpoch || a.SessionIncarnation != 0 || a.State != "starting" ||
-		p.TurnNo != 1 || p.State != "interrupted" || p.Reconcile || p.ExpectedVersion != 0 {
+		p.TurnNo != 1 || p.State != "interrupted" || p.Reconcile || p.Processed || p.ExpectedVersion != 0 {
 		return ErrBotConflict
 	}
 	if err := w.agentExecutionLease(a.TaskID, a.RuntimeEpoch); err != nil {
@@ -454,7 +485,7 @@ func projectAgentPromptState(w *Writer, ev event.Event, p agentPromptUpdate) err
 	if err != nil {
 		return err
 	}
-	if a.RuntimeEpoch != p.RuntimeEpoch || t.Version != p.ExpectedVersion || t.Kind == agentLaunchAnchorKey {
+	if p.Processed && (p.State != "done" || p.Reconcile) || a.RuntimeEpoch != p.RuntimeEpoch || t.Version != p.ExpectedVersion || t.Kind == agentLaunchAnchorKey {
 		return ErrBotConflict
 	}
 	terminal := agentOneOf(p.State, "cancelled", "interrupted", "blocked", "failed", "stopped")
@@ -479,6 +510,16 @@ func projectAgentPromptState(w *Writer, ev event.Event, p agentPromptUpdate) err
 	}
 	if !valid {
 		return ErrBotConflict
+	}
+	if p.Processed && t.State != "cancelling" {
+		// Select only confirmed reports in this exact turn, in durable order.
+		err := w.tx.QueryRowContext(w.ctx, `SELECT COALESCE((SELECT json_extract(record,'$.ReportSummary') FROM bot_agent_calls
+ WHERE agent_id=? AND turn_no=? AND json_extract(record,'$.RuntimeEpoch')=? AND json_extract(record,'$.Tool')='report'
+ AND json_extract(record,'$.State')='committed' AND json_extract(record,'$.ReportReceipt')<>''
+ ORDER BY json_extract(record,'$.Version') DESC LIMIT 1),'')`, t.AgentID, t.TurnNo, t.RuntimeEpoch).Scan(&t.ResultSummary)
+		if err != nil {
+			return err
+		}
 	}
 	t.State, t.Version = p.State, ev.Seq
 	return w.agentExec(`UPDATE bot_agent_turns SET record=? WHERE agent_id=? AND turn_no=?`, agentRecordJSON(t), p.AgentID, p.TurnNo)

@@ -19,22 +19,24 @@ import (
 
 func (s *Server) botRoutes() {
 	for pattern, h := range map[string]http.HandlerFunc{
-		"GET /api/v1/bots":                         s.listBots,
-		"GET /api/v1/bots/{id}":                    s.getBot,
-		"PATCH /api/v1/bots/{id}":                  s.patchBot,
-		"GET /api/v1/bots/{id}/permissions":        s.getBotPermissions,
-		"PATCH /api/v1/bots/{id}/permissions":      s.patchBotPermissions,
-		"GET /api/v1/bots/{id}/team":               s.getBotTeam,
-		"GET /api/v1/bots/{id}/work-warnings":      s.getWorkWarnings,
-		"GET /api/v1/quota-pools":                  s.getQuotaPools,
-		"PATCH /api/v1/quota-pools/{id}":           s.patchQuotaPool,
-		"GET /api/v1/bots/{id}/memories":           s.listBotMemories,
-		"GET /api/v1/conversations":                s.listConversations,
-		"GET /api/v1/conversations/{id}":           s.getConversation,
-		"GET /api/v1/conversations/{id}/messages":  s.listBotMessages,
-		"POST /api/v1/conversations/{id}/messages": s.postBotMessage,
-		"POST /api/v1/conversations/{id}/read":     s.readBotConversation,
-		"GET /api/v1/todos":                        s.listBotTodos,
+		"GET /api/v1/bots":                                           s.listBots,
+		"GET /api/v1/bots/{id}":                                      s.getBot,
+		"PATCH /api/v1/bots/{id}":                                    s.patchBot,
+		"GET /api/v1/bots/{id}/permissions":                          s.getBotPermissions,
+		"PATCH /api/v1/bots/{id}/permissions":                        s.patchBotPermissions,
+		"GET /api/v1/bots/{id}/team":                                 s.getBotTeam,
+		"GET /api/v1/bots/{id}/work-warnings":                        s.getWorkWarnings,
+		"GET /api/v1/quota-pools":                                    s.getQuotaPools,
+		"PATCH /api/v1/quota-pools/{id}":                             s.patchQuotaPool,
+		"GET /api/v1/bots/{id}/memories":                             s.listBotMemories,
+		"GET /api/v1/conversations":                                  s.listConversations,
+		"GET /api/v1/conversations/{id}":                             s.getConversation,
+		"GET /api/v1/conversations/{id}/messages":                    s.listBotMessages,
+		"POST /api/v1/conversations/{id}/messages":                   s.postBotMessage,
+		"POST /api/v1/conversations/{id}/messages/{messageId}/retry": s.retryBotMessage,
+		"POST /api/v1/conversations/{id}/read":                       s.readBotConversation,
+		"GET /api/v1/todos":                                          s.listBotTodos,
+		"POST /api/v1/auto-tasks/{id}/delivery-action":               s.postDeliveryAction,
 	} {
 		protected := s.auth.Require(h)
 		s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -308,6 +310,24 @@ func (s *Server) postBotMessage(w http.ResponseWriter, r *http.Request) {
 		s.BotInboxChanged(posted.ConversationID)
 	}
 	writeJSON(w, 202, posted)
+}
+
+func (s *Server) retryBotMessage(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TurnNo int64 `json:"turn_no"`
+	}
+	if err := decodeBotRequest(r, &req); err != nil || req.TurnNo <= 0 {
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	_, err := s.log.Write(r.Context(), func(w *store.Writer) error {
+		return w.RequestBotModelRetry(r.PathValue("id"), r.PathValue("messageId"), req.TurnNo)
+	})
+	if err != nil {
+		botError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]int64{"turn_no": req.TurnNo})
 }
 
 func (s *Server) readBotConversation(w http.ResponseWriter, r *http.Request) {

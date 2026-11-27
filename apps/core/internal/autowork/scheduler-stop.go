@@ -113,7 +113,10 @@ func agentDelegation(w *store.Writer, j job, now time.Time) (allowed, stopped bo
 	if j.Protocol != store.BotAgentWorkProtocol || j.Bot == "" || j.Project == "" || j.Delegation == "" {
 		return false, false, store.ErrBotConflict
 	}
-	allowed = true
+	allowed, stopped, err = conflictDelegation(w, j, now)
+	if err != nil || !allowed {
+		return allowed, stopped, err
+	}
 	id := j.Delegation
 	for depth := 0; depth < 64 && id != ""; depth++ {
 		d, err := w.BotDelegation(id)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 )
@@ -304,6 +306,10 @@ func projectAgentCall(w *Writer, ev event.Event, p agentChange[AgentCall]) error
 		!agentOneOf(c.State, "intended", "committed", "rejected", "uncertain") || len(c.ResultMessageIDs) > 200 || len(c.ResultRef) > 256 {
 		return ErrBotConflict
 	}
+	if c.ReportSummary != "" && (c.Tool != "report" || c.ResultRef == "" || utf8.RuneCountInString(c.ReportSummary) > 120 ||
+		strings.Join(strings.Fields(c.ReportSummary), " ") != c.ReportSummary) || c.ReportReceipt != "" && !agentKey(c.ReportReceipt) {
+		return ErrBotConflict
+	}
 	old, err := w.AgentCall(c.AgentID, c.RequestID)
 	if err := agentVersion(p.ExpectedVersion, old.Version, err); err != nil {
 		return err
@@ -318,7 +324,19 @@ func projectAgentCall(w *Writer, ev event.Event, p agentChange[AgentCall]) error
 	}
 	if a.RuntimeEpoch != c.RuntimeEpoch || t.RuntimeEpoch != c.RuntimeEpoch || a.SessionIncarnation != t.SessionIncarnation ||
 		!agentOneOf(t.State, "intended", "accepted", "running", "cancelling") ||
-		old.Version > 0 && (old.State != "intended" || old.Tool != c.Tool || old.ArgsHash != c.ArgsHash || old.TurnNo != c.TurnNo || old.RuntimeEpoch != c.RuntimeEpoch || old.ResultRef != c.ResultRef) {
+		old.Version > 0 && (old.Tool != c.Tool || old.ArgsHash != c.ArgsHash || old.TurnNo != c.TurnNo || old.RuntimeEpoch != c.RuntimeEpoch || old.ResultRef != c.ResultRef || old.ReportSummary != c.ReportSummary) {
+		return ErrBotConflict
+	}
+	if c.ReportReceipt != "" {
+		if old.State != "committed" || c.State != "committed" || old.ReportReceipt != "" || c.ReportSummary == "" || t.State == "cancelling" ||
+			!slices.Equal(old.ResultMessageIDs, c.ResultMessageIDs) || old.ResultHasMore != c.ResultHasMore {
+			return ErrBotConflict
+		}
+		// The trusted return proof does not resend or reclaim inbox entries.
+		c.Version = ev.Seq
+		return w.agentExec(`UPDATE bot_agent_calls SET record=? WHERE agent_id=? AND request_id=?`, agentRecordJSON(c), c.AgentID, c.RequestID)
+	}
+	if old.Version > 0 && old.State != "intended" {
 		return ErrBotConflict
 	}
 	if err := w.checkAgentDelegation(a.DelegationID, a.BotID, a.ProjectID, ev.TS); err != nil {
@@ -326,8 +344,10 @@ func projectAgentCall(w *Writer, ev event.Event, p agentChange[AgentCall]) error
 	}
 	if c.ResultRef != "" {
 		var exists bool
-		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages WHERE id=? AND conversation_id=? AND origin='agent' AND sender=?)`,
-			c.ResultRef, a.ConversationID, "agent:"+a.ID).Scan(&exists); err != nil || !exists {
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages b JOIN messages m ON m.id=b.id
+ WHERE b.id=? AND b.conversation_id=? AND b.origin='agent' AND b.sender=?
+ AND (?='' OR (b.kind='report' AND COALESCE(m.bot_reply_id,'')='')))`,
+			c.ResultRef, a.ConversationID, "agent:"+a.ID, c.ReportSummary).Scan(&exists); err != nil || !exists {
 			return errOrConflict(err)
 		}
 	}

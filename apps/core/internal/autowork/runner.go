@@ -269,7 +269,11 @@ func (s *Service) execute(ctx context.Context, j job, g grant, m Model) (answer 
 }
 
 func validResult(r *guestwork.Result) bool {
-	return r != nil && resultName.MatchString(r.Directory) && r.VerifyExit >= 0 && r.VerifyExit <= 255 && r.BaselineExit >= 0 && r.BaselineExit <= 255 && r.Changes >= 0 && r.Changes <= 2048 && len(r.Summary) <= 4096 && strings.TrimSpace(r.Summary) != ""
+	return validResultMetadata(r) && len(r.Summary) <= 4096 && strings.TrimSpace(r.Summary) != "" && r.TranscriptTail == ""
+}
+
+func validResultMetadata(r *guestwork.Result) bool {
+	return r != nil && resultName.MatchString(r.Directory) && r.VerifyExit >= 0 && r.VerifyExit <= 255 && r.BaselineExit >= 0 && r.BaselineExit <= 255 && r.Changes >= 0 && r.Changes <= 2048
 }
 
 func readReport(base *os.Root, name string) (out localrun.Report, err error) {

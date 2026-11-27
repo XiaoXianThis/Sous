@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/redact"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
@@ -161,6 +163,9 @@ func (r *Router) agentMCPStep(ctx context.Context, b AgentBinding, turnNo int64,
 			switch input.Tool {
 			case "report":
 				call.ResultRef, err = r.appendAgentReport(ctx, w, db, c, a, args, now)
+				if args.ReplyToID == "" {
+					call.ReportSummary = resultReportLine(args.Summary)
+				}
 			case "ask":
 				call.ResultRef, err = r.appendAgentAsk(ctx, w, db, c, a, args, now, deadline)
 			case "inbox":
@@ -374,9 +379,35 @@ func (r *Router) ConfirmAgentMCP(ctx context.Context, b AgentBinding, turnNo int
 				return err
 			}
 		}
+		// Late evidence can settle delivery but cannot select a result for a
+		// turn already ended, superseded or being cancelled.
+		if c.ReportSummary != "" && c.ReportReceipt == "" && c.State == "committed" {
+			active, err := db.ActiveAgentPrompt(b.AgentID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if active.TurnNo == turnNo && active.RuntimeEpoch == b.RuntimeEpoch && active.SessionIncarnation == b.SessionIncarnation && active.State != "cancelling" {
+				c.ReportReceipt = evidenceID
+				return db.PutAgentCall(c, c.Version, c.ResultHasMore)
+			}
+		}
 		return nil
 	})
 	return err
+}
+
+func resultReportLine(text string) string {
+	body, _ := SplitHelperOutput(redact.Mask(text))
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.Join(strings.Fields(line), " ")
+	const limit = 120
+	if utf8.RuneCountInString(line) > limit {
+		line = string([]rune(line)[:limit])
+	}
+	return line
 }
 
 func (r *Router) ackAgentInbox(db AgentLedger, turn store.PromptIntent, requestID string, ids []string, at int64) error {

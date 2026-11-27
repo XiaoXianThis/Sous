@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,12 +23,14 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/hub"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/leadagent"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
 const p3MergeRequest = "Edit README for fixture "
+const p3ConflictResolution = "If these edits conflict, preserve both intents by writing z to README.md."
 
 type p3MergeScript struct {
 	independent bool
@@ -41,6 +44,24 @@ func (s *p3MergeScript) Stream(_ context.Context, req provider.Request, _ func(p
 		return provider.Response{Message: provider.Text(provider.RoleAssistant, body)}, nil
 	}
 	if req.MaxTokens == 800 && len(req.Tools) == 0 {
+		if strings.Contains(req.System, "This is a conflict repair.") {
+			prompt := html.UnescapeString(req.Messages[0].PlainText())
+			for _, required := range []string{p3ConflictResolution, p3MergeRequest + "x", p3MergeRequest + "y", "Diff:"} {
+				if !strings.Contains(prompt, required) {
+					return provider.Response{}, fmt.Errorf("repair review is missing %q", required)
+				}
+			}
+			if s.verify != "" && !strings.Contains(prompt, "exited 0.") {
+				return provider.Response{}, fmt.Errorf("repair review is missing trusted verification")
+			}
+			if strings.Contains(prompt, "\n+ z\n") {
+				return text(`{"merge":true,"confidence":"high","reason":"combined result"}`)
+			}
+			if strings.Contains(prompt, "\n+ y\n") {
+				return text(`{"merge":false,"confidence":"high","reason":"candidate dropped target-side intent"}`)
+			}
+			return provider.Response{}, fmt.Errorf("repair review is missing the fixture diff")
+		}
 		return text(fmt.Sprintf(`{"merge":%t,"confidence":"high","reason":"scripted review"}`, s.independent))
 	}
 	var input, edit string
@@ -125,8 +146,15 @@ func p3MergeRunner(t *testing.T, home, project string) *autowork.Config {
 		data, _ := json.Marshal(id)
 		write(loc.name, data, 0o600)
 	}
-	for _, edit := range []string{"x", "y"} {
+	for _, edit := range []string{"x", "y", "z", "one-side"} {
 		before, after := "original\n", edit+"\n"
+		if edit == "z" || edit == "one-side" {
+			before = "x\n"
+		}
+		if edit == "one-side" {
+			after = "y\n"
+		}
+		write("before-"+edit, []byte(before), 0o600)
 		manifest, err := json.Marshal(localrun.Report{Version: 1, RunID: "merge-fixture-" + edit, Changes: []localrun.Change{{
 			Path: "README.md", Operation: "modified", Before: fmt.Sprintf("%x", sha256.Sum256([]byte(before))),
 			After: fmt.Sprintf("%x", sha256.Sum256([]byte(after))), BeforeFile: "change-0001-before", AfterFile: "change-0001-after",
@@ -146,14 +174,17 @@ identify)
   case "$2" in */.git) exec cat repository-identity ;; *) exec cat checkout-identity ;; esac ;;
 agent-protocol) printf '%s\n' '{"version":1}'; exit 0 ;;
 agent-fence) exit 0 ;;
+agent-checkpoint) [ -f hold-repair ]; exec cat checkpoint-y ;;
 agent-session) shift ;;
 *) exec ./runner "$@" ;;
 esac
-ref= base= key= out= verify=
+ref= base= key= out= verify= seed= manifest=
 while [ "$#" -gt 1 ]; do
   case "$1" in
   --target-ref) ref=$2 ;;
   --base-oid) base=$2 ;;
+  --base-manifest) manifest=$2 ;;
+  --conflict-input-oid) seed=$2 ;;
   --physical-key) key=$2 ;;
   --output) out=$2 ;;
   --verify) verify=$2 ;;
@@ -167,11 +198,22 @@ else
   [ "$ref" = refs/heads/main ] && [ -n "$base" ] || exit 6
 fi
 printf '{"PhysicalKey":"%s","TargetRef":"%s","BaseOID":"%s","ManifestDigest":"fixture-base"}\n' "$key" "$ref" "$base" > "$out/copy-ready.json"
+if [ -n "$seed" ]; then
+  printf '%s\n' "$seed" > repair-input
+  cp checkpoint-y "$out/copy-seeded.json"
+fi
 read -r start
 case "$start" in *'"type":"start"'*'"helper":"codex"'*) ;; *) exit 2 ;; esac
-printf '%s\n' '{"version":1,"type":"ready","id":1,"payload":{"session_id":"merge-fixture"}}'
+session=merge-fixture
+if [ -n "$manifest" ]; then session=merge-fixture-resumed; fi
+printf '{"version":1,"type":"ready","id":1,"payload":{"session_id":"%s"}}\n' "$session"
 read -r prompt
 case "$prompt" in
+*'原候选'*)
+  [ -n "$seed$manifest" ]; edit=z; name=sous-result-zzzzzzzzzzzz
+  case "$prompt" in *'If these edits conflict, preserve both intents by writing z to README.md.'*'Edit README for fixture y'*'Edit README for fixture x'*) ;; *) exit 8 ;; esac
+  if [ -f one-sided-repair ]; then edit=one-side; fi ;;
+
 *'Edit README for fixture y'*) edit=y; name=sous-result-yyyyyyyyyyyy ;;
 *'Edit README for fixture x'*) edit=x; name=sous-result-xxxxxxxxxxxx ;;
 *) exit 3 ;;
@@ -179,7 +221,11 @@ esac
 trace="merge-runner-$edit.trace"
 printf '%s\n' prompt_received >> "$trace"
 hold=
-if [ "$edit" = y ]; then
+if [ "$edit" = z ] && [ -f hold-repair ] && [ -n "$seed" ]; then
+  : > first-repair-prompt
+  while IFS= read -r ignored; do :; done
+  exit 0
+elif [ "$edit" = y ]; then
   printf '%s\n' "$base" > second-copy-base
   mv second-copy-base second-copy-ready
   hold=release-second
@@ -195,14 +241,20 @@ if [ -n "$hold" ]; then
     sleep 0.05
   done
 fi
-printf '%s\n' '{"version":1,"type":"turn_end","id":2,"payload":{"outcome":"normal_end","stop_reason":"end_turn","summary":"Edited README","evidence":"acp_response"}}'
+if [ -f emit-fixture-report ]; then
+  printf '%s\n' '{"version":1,"type":"mcp_call","id":1,"payload":{"prompt_id":2,"call":{"name":"report","arguments":{"request_id":"fixture-report","summary":"Edited README"}}}}'
+  read -r mcp
+  case "$mcp" in *'"type":"mcp_result"'*'"result":'*) ;; *) exit 7 ;; esac
+  printf '%s\n' '{"version":1,"type":"mcp_returned","payload":{"prompt_id":2,"call_id":1,"request_id":"fixture-report","evidence":"acp_tool_result"}}'
+fi
+printf '%s\n' '{"version":1,"type":"turn_end","id":2,"payload":{"outcome":"normal_end","stop_reason":"end_turn","transcript_tail":"ACP process text","evidence":"acp_response"}}'
 printf '%s\n' turn_end_sent >> "$trace"
 read -r stop
 case "$stop" in *'"type":"control"'*'"action":"stop"'*) ;; *) printf '%s\n' unexpected_control >> "$trace"; exit 4 ;; esac
 printf '%s\n' stop_received >> "$trace"
 mkdir -m 700 "$out/$name"
 cp "manifest-$edit" "$out/$name/manifest.json"
-cp original "$out/$name/change-0001-before"
+cp "before-$edit" "$out/$name/change-0001-before"
 cp "bytes-$edit" "$out/$name/change-0001-after"
 if [ -n "$verify" ]; then test -s "$out/$name/change-0001-after"; fi
 printf '{"directory":"%s","changes":1,"verify_exit":0}\n' "$name" > "$out/copy-result.json"
@@ -277,7 +329,11 @@ func (f *p3MergeE2E) wait(what string, ready func() bool) {
 
 func (f *p3MergeE2E) launch(edit string) string {
 	f.t.Helper()
-	body, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "merge-fixture-" + edit, Body: p3MergeRequest + edit})
+	input := p3MergeRequest + edit
+	if edit == "y" {
+		input += "\n" + p3ConflictResolution
+	}
+	body, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "merge-fixture-" + edit, Body: input})
 	f.call("POST", "/api/v1/conversations/"+f.lead.ID+"/messages", string(body), 202, nil)
 	var taskID string
 	f.wait("task for edit "+edit, func() bool {
@@ -353,6 +409,18 @@ func (f *p3MergeE2E) waitFrame(typ event.Type, match func(event.Event) bool) eve
 	}
 }
 
+func (f *p3MergeE2E) assertCandidateLineCounts(task string, added, removed int) {
+	f.t.Helper()
+	var team struct{ Items []httpapi.AgentTeamItem }
+	f.call("GET", "/api/v1/bots/"+f.lead.BotID+"/team?include_finished=1", "", 200, &team)
+	for _, item := range team.Items {
+		if item.TaskID == task && item.LinesAdded != nil && *item.LinesAdded == added && item.LinesRemoved != nil && *item.LinesRemoved == removed {
+			return
+		}
+	}
+	f.t.Fatalf("team omitted exact +%d −%d for %s: %+v", added, removed, task, team.Items)
+}
+
 func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
 	project := botAgentProjectDir(t)
 	readme := filepath.Join(project, "README.md")
@@ -367,6 +435,7 @@ func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
 		VerifyExit            int  `json:"verify_exit"`
 	}
 	f.approval(task)
+	f.assertCandidateLineCounts(task, 1, 1)
 	f.call("GET", "/api/v1/auto-tasks/"+task, "", 200, &status)
 	if status.State != autowork.StateDone || !strings.Contains(status.Phase, "等待改动审查") || !status.VerificationPerformed || status.VerifyExit != 0 {
 		t.Fatalf("verified plain work was not settled for review: %+v", status)
@@ -384,15 +453,58 @@ func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
 	}
 }
 
+func (f *p3MergeE2E) assertTaskStatusViews(task string, expected store.TaskStatus) {
+	f.t.Helper()
+	var team struct{ Items []httpapi.AgentTeamItem }
+	teamPath := "/api/v1/bots/" + f.lead.BotID + "/team"
+	if !expected.HasTodo {
+		teamPath += "?include_finished=1"
+	}
+	f.call("GET", teamPath, "", 200, &team)
+	idx := slices.IndexFunc(team.Items, func(item httpapi.AgentTeamItem) bool { return item.TaskID == task })
+	if idx < 0 {
+		f.t.Fatalf("team omitted task %s: %+v", task, team.Items)
+	}
+	item := team.Items[idx]
+	if got := (store.TaskStatus{State: item.State, Phase: item.Phase, HasTodo: item.HasTodo}); got != expected {
+		f.t.Fatalf("team task status = %+v, want %+v", got, expected)
+	}
+	var detail struct {
+		Conversation struct {
+			Agent *httpapi.AgentConversationView
+		}
+	}
+	f.call("GET", "/api/v1/conversations/"+item.ConversationID, "", 200, &detail)
+	if a := detail.Conversation.Agent; a == nil || a.TaskID != task || a.State != expected.State || a.Phase != expected.Phase || a.HasTodo != expected.HasTodo {
+		f.t.Fatalf("child status = %+v, want %+v", a, expected)
+	}
+	var list struct {
+		Conversations []struct {
+			ID         string
+			TaskStates []store.TaskStatus `json:"task_states"`
+		}
+	}
+	f.call("GET", "/api/v1/conversations", "", 200, &list)
+	for _, row := range list.Conversations {
+		if row.ID == f.lead.ID && slices.Equal(row.TaskStates, []store.TaskStatus{expected}) {
+			return
+		}
+	}
+	f.t.Fatalf("lead task status list = %+v, want %+v", list.Conversations, expected)
+}
+
 func TestP3E2EMergeManualWriteback(t *testing.T) {
 	f := newP3MergeE2E(t, &p3MergeScript{})
 	task := f.launch("x")
 	approval := f.approval(task)
+	f.assertTaskStatusViews(task, store.TaskStatus{State: "done", Phase: "delivery_blocked", HasTodo: true})
 	if actual := p3MergeGit(t, f.project, "rev-parse", "refs/heads/main"); approval.TargetOID != actual {
 		t.Fatalf("HTTP approval target %q is not the live target %q", approval.TargetOID, actual)
 	}
 	id := f.approve(task, approval)
 	f.merged(task, approval.CandidateTreeOID)
+	f.assertTaskStatusViews(task, store.TaskStatus{State: "merged"})
+	f.assertCandidateLineCounts(task, 1, 1)
 	var completions int
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_messages b JOIN messages m ON m.id=b.id
 		JOIN bot_todos t ON t.conversation_id=b.conversation_id JOIN messages prior ON prior.id=t.message_id
@@ -443,7 +555,7 @@ func TestP3E2EAgentArtifactReadyAndEvidenceMismatch(t *testing.T) {
 			Changes        []localrun.Change
 		}
 	}
-	if err := json.Unmarshal(raw, &result); err != nil || result.Work.State != "done" || result.Work.Summary != "Edited README" ||
+	if err := json.Unmarshal(raw, &result); err != nil || result.Work.State != "done" || result.Work.Summary != "" || strings.Contains(string(raw), "ACP process text") ||
 		!slices.Equal(result.Work.Changes, []localrun.Change{{Path: "README.md", Operation: "modified"}}) {
 		t.Fatalf("public work result does not match the transferred artifact: %s, err=%v", raw, err)
 	}
@@ -518,10 +630,52 @@ func TestP3E2EMergeRejectsMovedTargetWithSameTree(t *testing.T) {
 	if denied.Error.Code != "needs_review" && denied.Error.Code != "stale_version" {
 		t.Fatalf("stale request returned %q", denied.Error.Code)
 	}
+	f.deliveryAction(task, "requeue", approval.CandidateRev+1, 409)
+	f.deliveryAction(task, "requeue", approval.CandidateRev, 202)
+	fresh := f.approval(task)
+	if fresh.TargetOID != moved || fresh.CandidateRev != approval.CandidateRev || fresh.CandidateOID != approval.CandidateOID ||
+		p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != moved {
+		t.Fatalf("requeue did not retain the candidate and prepare a fresh result without write-back: %+v", fresh)
+	}
+	f.deliveryAction(task, "requeue", fresh.CandidateRev, 409)
+	var page struct {
+		Todos []struct {
+			SourceID  string `json:"source_id"`
+			MergeTodo struct {
+				ApprovalPin *httpapi.MergeSelection `json:"approval_pin"`
+			} `json:"merge_todo"`
+		}
+	}
+	f.call("GET", "/api/v1/todos?kind=blocked_change", "", 200, &page)
+	if len(page.Todos) != 1 || page.Todos[0].SourceID != task || page.Todos[0].MergeTodo.ApprovalPin == nil || *page.Todos[0].MergeTodo.ApprovalPin != fresh {
+		t.Fatalf("todo approval pin does not match fresh target and tree: %+v", page.Todos)
+	}
+	f.call("POST", "/api/v1/auto-tasks/"+task+"/merge", string(body), 409, &denied)
+	if newID := f.approve(task, fresh); newID == id {
+		t.Fatal("requeue reused stale approval")
+	}
+	f.merged(task, fresh.CandidateTreeOID)
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT consumed_by FROM bot_merge_approvals WHERE id=?`, id).Scan(&consumed); err != nil || consumed != "" {
+		t.Fatalf("original approval was consumed after a new review: %q (%v)", consumed, err)
+	}
 }
 
-func TestP3E2EMergeConflictKeepsMainAndOpensTodo(t *testing.T) {
-	f := newP3MergeE2E(t, &p3MergeScript{})
+func (f *p3MergeE2E) deliveryAction(task, action string, revision int64, want int) {
+	f.t.Helper()
+	body, err := json.Marshal(map[string]any{"action": action, "candidate_rev": revision})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var result struct{ Seq int64 }
+	f.call("POST", "/api/v1/auto-tasks/"+task+"/delivery-action", string(body), want, &result)
+	if want == 202 && result.Seq == 0 {
+		f.t.Fatal("accepted delivery action without a journal sequence")
+	}
+}
+
+func (f *p3MergeE2E) makeConflict() (string, *httpapi.TaskMergeView, string) {
+	t := f.t
+	t.Helper()
 	first := f.launch("x")
 	approval := f.approval(first)
 	release := filepath.Join(f.Cfg.DataDir, "release-second")
@@ -555,6 +709,178 @@ func TestP3E2EMergeConflictKeepsMainAndOpensTodo(t *testing.T) {
 		t.Fatalf("conflict changed main or advertised an approval: %+v", conflict)
 	}
 	f.mergeTodo(second, "conflict")
+	return second, conflict, main
+}
+
+func TestP3E2EMergeConflictKeepsMainAndOpensTodo(t *testing.T) {
+	f := newP3MergeE2E(t, &p3MergeScript{})
+	second, conflict, main := f.makeConflict()
+	candidate, err := f.Store.MergeBranchIntent(f.ctx, second, conflict.CandidateRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deliveryAction(second, "requeue", conflict.CandidateRev, 409)
+	f.deliveryAction(second, "discard", conflict.CandidateRev, 202)
+	if merge := f.merge(second); merge == nil || merge.State != "rejected" || merge.Approval != nil {
+		t.Fatalf("discard did not close the candidate: %+v", merge)
+	}
+	if tip := p3MergeGit(t, f.project, "rev-parse", candidate.BranchRef); tip != candidate.CandidateOID ||
+		p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != main {
+		t.Fatalf("discard moved the target or the retained candidate: tip=%q, candidate=%+v", tip, candidate)
+	}
+	var page struct{ Todos []store.BotTodo }
+	f.call("GET", "/api/v1/todos?kind=blocked_change", "", 200, &page)
+	if slices.ContainsFunc(page.Todos, func(todo store.BotTodo) bool { return todo.SourceID == second }) {
+		t.Fatalf("discard left an open todo: %+v", page.Todos)
+	}
+	var detail struct{ State string }
+	f.call("GET", "/api/v1/auto-tasks/"+second, "", 200, &detail)
+	if detail.State != autowork.StateDiscarded {
+		t.Fatalf("discarded task detail state=%q", detail.State)
+	}
+	f.deliveryAction(second, "discard", conflict.CandidateRev, 409)
+}
+
+func TestP3E2EMergeConflictFollowup(t *testing.T) {
+	f := newP3MergeE2E(t, &p3MergeScript{})
+	old, conflict, latest := f.makeConflict()
+	oldAgent, err := f.Store.AgentForTask(f.ctx, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := json.Marshal(map[string]any{"action": "resolve_conflict", "candidate_rev": conflict.CandidateRev})
+	type accepted struct {
+		Seq    int64  `json:"seq"`
+		TaskID string `json:"task_id"`
+	}
+	var first, replay accepted
+	path := "/api/v1/auto-tasks/" + old + "/delivery-action"
+	f.call("POST", path, string(request), 202, &first)
+	f.call("POST", path, string(request), 202, &replay)
+	if first != replay || first.Seq <= 0 || first.TaskID == "" || first.TaskID == old {
+		t.Fatalf("bad durable follow-up: %+v %+v", first, replay)
+	}
+	fresh := f.approval(first.TaskID)
+	var detail struct{ Follows string }
+	f.call("GET", "/api/v1/auto-tasks/"+first.TaskID, "", 200, &detail)
+	current := f.merge(old)
+	if detail.Follows != old || current.State != "conflict" || current.ContinuationTaskID != first.TaskID || current.BranchRef == "" || fresh.TargetOID != latest {
+		t.Fatalf("wrong relationship or target before review: %+v / %+v / %+v", detail, current, fresh)
+	}
+	var team struct{ Items []httpapi.AgentTeamItem }
+	f.call("GET", "/api/v1/bots/"+f.lead.BotID+"/team?include_finished=1", "", 200, &team)
+	if !slices.ContainsFunc(team.Items, func(item httpapi.AgentTeamItem) bool { return item.TaskID == first.TaskID && item.Follows == old }) {
+		t.Fatalf("team missing follow-up: %+v", team.Items)
+	}
+	newAgent, err := f.Store.AgentForTask(f.ctx, first.TaskID)
+	if err != nil || newAgent.CopyID == oldAgent.CopyID {
+		t.Fatalf("follow-up did not use a fresh copy: %+v (%v)", newAgent, err)
+	}
+	seed, err := os.ReadFile(filepath.Join(f.Cfg.DataDir, "repair-input"))
+	if err != nil || !strings.Contains(p3MergeGit(t, f.project, "show", strings.TrimSpace(string(seed))+":README.md"), "<<<<<<<") {
+		t.Fatalf("follow-up was not seeded with the conflicted content: %s (%v)", seed, err)
+	}
+	branchTip := p3MergeGit(t, f.project, "rev-parse", current.BranchRef)
+	f.approve(first.TaskID, fresh)
+	f.merged(first.TaskID, fresh.CandidateTreeOID)
+	preserved, err := f.Store.AgentForTask(f.ctx, old)
+	if err != nil || preserved != oldAgent || deepTaskState(t, f.botE2EHub, old) != autowork.StateDone {
+		t.Fatalf("original task was resurrected: %+v (%v)", preserved, err)
+	}
+	if done := f.merge(old); done.State != "superseded" || done.ContinuationTaskID != first.TaskID ||
+		p3MergeGit(t, f.project, "rev-parse", done.BranchRef) != branchTip || p3MergeGit(t, f.project, "show", "HEAD:README.md") != "z" {
+		t.Fatalf("repair did not merge or preserve original candidate: %+v", done)
+	}
+}
+
+func TestP3E2EMergeConflictFollowupRejectsOneSidedRepair(t *testing.T) {
+	f := newP3MergeE2E(t, &p3MergeScript{verify: "test -s README.md"})
+	old, conflict, target := f.makeConflict()
+	deepFile(t, filepath.Join(f.Cfg.DataDir, "one-sided-repair"), "")
+	var follow struct {
+		TaskID string `json:"task_id"`
+	}
+	f.call("POST", "/api/v1/auto-tasks/"+old+"/delivery-action",
+		fmt.Sprintf(`{"action":"resolve_conflict","candidate_rev":%d}`, conflict.CandidateRev), 202, &follow)
+	var blocked *httpapi.TaskMergeView
+	f.wait("one-sided repair blocked by review", func() bool {
+		var code string
+		err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(record,'$.BlockedCode') FROM bot_merge_entries
+		 WHERE task_id=? AND state='blocked' ORDER BY candidate_rev DESC LIMIT 1`, follow.TaskID).Scan(&code)
+		if err != nil || code != "review_failed" {
+			return false
+		}
+		blocked = f.merge(follow.TaskID)
+		return blocked != nil && blocked.State == "blocked"
+	})
+	var hard, verified, independent, required bool
+	var reason string
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(payload,'$.hard_gate_ok'),json_extract(payload,'$.verified'),
+	 json_extract(payload,'$.independent_ok'),json_extract(payload,'$.require_independent'),json_extract(payload,'$.reason')
+	 FROM events WHERE type=? AND task_id=? ORDER BY seq DESC LIMIT 1`, event.TaskReviewed, follow.TaskID).
+		Scan(&hard, &verified, &independent, &required, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if !hard || !verified || independent || !required || !strings.Contains(reason, "candidate dropped target-side intent") {
+		t.Fatalf("review did not reject the one-sided result: hard=%v verified=%v independent=%v required=%v, reason=%q", hard, verified, independent, required, reason)
+	}
+	if blocked.Approval != nil || f.merge(old).State != "conflict" || p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != target {
+		t.Fatalf("failed review exposed an approval or changed target: %+v", blocked)
+	}
+}
+
+func TestP3E2EMergeConflictFollowupResumesAfterRestart(t *testing.T) {
+	t.Setenv("SOUS_BOT_AGENTS", "1")
+	t.Setenv("SOUS_BOT_CHAT", "1")
+	home, project := t.TempDir(), botAgentGitFixture(t)
+	t.Setenv("SOUS_HOME", home)
+	deepFile(t, filepath.Join(home, "hold-repair"), "")
+	script := &p3MergeScript{}
+	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: true, BotAgents: true, AutoWork: p3MergeRunner(t, home, project),
+		AgentProbeTimeout: 30 * time.Second,
+		AutoModel: func(identity string) (autowork.Model, bool) {
+			return autowork.Model{ID: "scripted-helper", Identity: identity, Provider: script}, identity != ""
+		},
+		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
+			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "scripted-v1", Provider: script}})
+		}}}
+	deepProfiles(&catalog, script)
+	initial, stop := deepRestartHub(t, home, catalog, func(ctx context.Context, h *hub.Hub) error {
+		if _, err := h.Log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: "project-one", Name: "project-one"})); err != nil {
+			return err
+		}
+		return h.AutoWork.Bind(ctx, "project-one", project)
+	})
+	// Hub startup can precede protocol attestation; don't enqueue a P2 task.
+	deepWait(t, "P3 activation before first dispatch", initial.Store.BotAgentsEnabled)
+	f := &p3MergeE2E{botE2EHub: initial, t: t, project: project}
+	old, conflict, tip := f.makeConflict()
+	var result struct {
+		TaskID string `json:"task_id"`
+	}
+	f.call("POST", "/api/v1/auto-tasks/"+old+"/delivery-action", fmt.Sprintf(`{"action":"resolve_conflict","candidate_rev":%d}`, conflict.CandidateRev), 202, &result)
+	deepWait(t, "first repair prompt", func() bool { _, err := os.Stat(filepath.Join(home, "first-repair-prompt")); return err == nil })
+	before, err := f.Store.AgentForTask(f.ctx, result.TaskID)
+	if err != nil || before.SessionIncarnation != 1 {
+		t.Fatalf("initial repair owner: %+v (%v)", before, err)
+	}
+	stop()
+	restarted, _ := deepRestartHub(t, home, catalog, nil)
+	deepWait(t, "P3 activation after restart", restarted.Store.BotAgentsEnabled)
+	f.botE2EHub = restarted
+	fresh := f.approval(result.TaskID)
+	after, err := f.Store.AgentForTask(f.ctx, result.TaskID)
+	if err != nil || after.ID != before.ID || after.CopyID != before.CopyID || after.RuntimeEpoch <= before.RuntimeEpoch || after.SessionIncarnation != 2 || fresh.TargetOID != tip {
+		t.Fatalf("repair did not safely resume on the seeded copy: %+v -> %+v, %+v (%v)", before, after, fresh, err)
+	}
+	if original := f.merge(old); original.State != "conflict" || original.ContinuationTaskID != result.TaskID {
+		t.Fatalf("original delivery did not survive restart: %+v", original)
+	}
+	f.approve(result.TaskID, fresh)
+	f.merged(result.TaskID, fresh.CandidateTreeOID)
+	if original := f.merge(old); original.State != "superseded" {
+		t.Fatalf("original not superseded after recovered merge: %+v", original)
+	}
 }
 
 func (f *p3MergeE2E) mergeTodo(task, reason string) {
@@ -568,13 +894,20 @@ func (f *p3MergeE2E) mergeTodo(task, reason string) {
 		f.t.Fatalf("task %s lacks an anchored merge todo: %+v", task, page.Todos)
 	}
 	todo := page.Todos[i]
-	// The public page exposes the todo anchor; the linked message's Store
-	// projection preserves the machine-readable reason.
+	if todo.MergeTodo == nil || todo.MergeTodo.TaskID != task || todo.MergeTodo.Reason != reason || todo.MergeTodo.Approval != (reason == "needs_review") {
+		f.t.Fatalf("todo did not expose the trusted candidate for %s: %+v", reason, todo.MergeTodo)
+	}
+	if reason == "conflict" && (todo.MergeTodo.PathCount != 1 || !slices.Equal(todo.MergeTodo.Paths, []string{"README.md"})) {
+		f.t.Fatalf("todo did not expose the conflict paths: %+v", todo.MergeTodo)
+	}
 	stored, err := f.Store.BotTodos(f.ctx, todo.Kind, todo.BotID, 10)
 	if err != nil || !slices.ContainsFunc(stored, func(entry store.BotTodo) bool {
 		return entry.ID == todo.ID && entry.MessageID == todo.MessageID && entry.MergeTodo != nil && entry.MergeTodo.Reason == reason
 	}) {
 		f.t.Fatalf("anchored todo lacks persisted reason=%s: %+v, err=%v", reason, stored, err)
+	}
+	if f.ws == nil {
+		return
 	}
 	f.waitFrame(event.BotTodoChanged, func(frame event.Event) bool {
 		var p event.BotTodoChangedPayload

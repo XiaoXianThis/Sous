@@ -830,6 +830,11 @@ ALTER TABLE bot_agent_deliveries_next RENAME TO bot_agent_deliveries;
 CREATE INDEX bot_inbox_ready ON bot_inbox(recipient,ready_at,message_seq) WHERE processed_at IS NULL;
 CREATE INDEX bot_inbox_unread ON bot_inbox(recipient,message_seq) WHERE copy=0 AND state IN ('sending','delivered');
 CREATE INDEX bot_agent_delivery_turn ON bot_agent_deliveries(agent_id,turn_no);`,
+	// 40: durable conflict follow-up identity, indexed in both directions.
+	`CREATE UNIQUE INDEX bot_conflict_followup_child ON events(json_extract(payload,'$.followup_task_id'))
+	 WHERE type='bot.agent.merge.owner_action' AND actor='user' AND json_extract(payload,'$.action')='resolve_conflict';
+	 CREATE UNIQUE INDEX bot_conflict_followup_source ON events(task_id,json_extract(payload,'$.candidate_rev'))
+	 WHERE type='bot.agent.merge.owner_action' AND actor='user' AND json_extract(payload,'$.action')='resolve_conflict';`,
 }
 
 // Apply a candidate's schema as a single commit. The running Hub never

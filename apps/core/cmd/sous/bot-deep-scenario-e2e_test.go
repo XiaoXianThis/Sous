@@ -544,6 +544,8 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 	})
 	work := botAgentAskRunner(t, home, project)
 	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: true, BotAgents: true, AutoWork: work,
+		// Replay needs the same P3 permissions and tools before the bot starts.
+		AgentProbeTimeout: 30 * time.Second,
 		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
 			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "deep-restart-v1", Provider: s}})
 		}},
@@ -555,6 +557,9 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 		}
 		return h.AutoWork.Bind(ctx, "project-one", project)
 	})
+	if !f.Store.BotAgentsEnabled() {
+		t.Fatal("P3 runner must attest before initial dispatch")
+	}
 	post := deepPost(t, f, f.lead, "deep-restart", "deep restart request")
 	deepReceive(t, entered, "provider request in flight")
 	turn, err := f.Store.ActiveBotTurn(f.ctx, f.lead.BotID)
@@ -569,6 +574,10 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 	}
 	stop()
 	f, _ = deepRestartHub(t, home, catalog, nil)
+	// Polling would hide startup in P2, which can already block replay.
+	if !f.Store.BotAgentsEnabled() {
+		t.Fatal("P3 runner must attest before restart recovery")
+	}
 	defer func() {
 		if t.Failed() {
 			var state, reason string
@@ -585,6 +594,86 @@ func TestBotDeepScenarioS6RestartInFlightDeduplicatesEffects(t *testing.T) {
 	}
 	if attempts.Load() < 2 || replies != 1 || tasks != 1 || retainedTask != task {
 		t.Fatalf("restart attempts=%d replies=%d tasks=%d original=%q retained=%q", attempts.Load(), replies, tasks, task, retainedTask)
+	}
+}
+
+func TestDesktopAgentRestartsDuringLaunchTurn(t *testing.T) {
+	t.Run("transient fence failure recovers", func(t *testing.T) {
+		testDesktopAgentRestartsDuringLaunchTurn(t, "transient-startup-fence")
+	})
+	t.Run("persistent fence failure retains lease", func(t *testing.T) {
+		testDesktopAgentRestartsDuringLaunchTurn(t, "unproven-fence-fixture")
+	})
+}
+
+func testDesktopAgentRestartsDuringLaunchTurn(t *testing.T, fixture string) {
+	t.Helper()
+	t.Setenv("SOUS_BOT_AGENTS", "1")
+	home := t.TempDir()
+	t.Setenv("SOUS_HOME", home)
+	project := botAgentGitFixture(t)
+	deepFile(t, filepath.Join(home, "restart-fixture"), "")
+	s := &botWorkScript{p3: true}
+	catalog := hub.LocalAgents{Default: leadagent.Name, BotChat: true, BotAgents: true, AutoWork: botAgentAskRunner(t, home, project),
+		Choices: map[string]hub.AgentFactory{leadagent.Name: func(d hub.AgentDeps) (hub.AgentModule, error) {
+			return desktopLead(d, leadagent.Options{Model: leadagent.Model{ID: "scripted", Identity: "deep-execution-restart-v1", Provider: s}})
+		}},
+	}
+	deepProfiles(&catalog, s)
+	f, stop := deepRestartHub(t, home, catalog, func(ctx context.Context, h *hub.Hub) error {
+		if _, err := h.Log.Append(ctx, event.New(event.ProjectPut, event.ActorUser, "", event.ProjectPayload{ProjectID: "project-one", Name: "project-one"})); err != nil {
+			return err
+		}
+		return h.AutoWork.Bind(ctx, "project-one", project)
+	})
+	deepPost(t, f, f.lead, "deep-execution-restart", botAgentCheck)
+	var taskID string
+	deepWait(t, "live launch prompt at runner", func() bool {
+		_, err := os.Stat(filepath.Join(home, "initial-prompt.json"))
+		return err == nil && f.Store.DB().QueryRowContext(f.ctx, `SELECT id FROM auto_work WHERE state='running'`).Scan(&taskID) == nil
+	})
+	owner, err := f.Store.AgentForTask(f.ctx, taskID)
+	if err != nil || owner.SessionIncarnation != 1 {
+		t.Fatalf("missing original owner: %+v (%v)", owner, err)
+	}
+	assertDesktopLaunchPrompt(t, f, owner.ID)
+	stop()
+	deepFile(t, filepath.Join(home, fixture), "")
+	f, _ = deepRestartHub(t, home, catalog, nil)
+	var ask, state, reason string
+	deepWait(t, "recovered prompt or blocked task", func() bool {
+		_ = f.Store.DB().QueryRowContext(f.ctx, `SELECT state,reason FROM auto_work WHERE id=?`, taskID).Scan(&state, &reason)
+		return state == autowork.StateBlocked || f.Store.DB().QueryRowContext(f.ctx, `SELECT message_id FROM bot_agent_asks WHERE agent_id=? AND state='open'`, owner.ID).Scan(&ask) == nil
+	})
+	if fixture == "unproven-fence-fixture" {
+		if ask != "" || state != autowork.StateBlocked || reason != "recovery_evidence_incomplete" {
+			t.Fatalf("unproven fence did not stop recovery: %s (%s), ask=%q", state, reason, ask)
+		}
+		assertUnprovenDesktopFence(t, f, taskID, false)
+		task, err := f.Store.Task(f.ctx, taskID)
+		if err != nil || !strings.Contains(task.StatusReason, "本任务不会自动续跑") || !strings.Contains(task.StatusReason, "退出并重开客户端") {
+			t.Fatalf("missing actionable failure reason: %q (%v)", task.StatusReason, err)
+		}
+		return
+	}
+	if ask == "" {
+		t.Fatalf("restart did not continue the launch turn: %s (%s)", state, reason)
+	}
+	if _, err := os.Stat(filepath.Join(home, "transient-startup-fence-seen")); err != nil {
+		t.Fatalf("startup did not encounter the transient fence failure: %v", err)
+	}
+	recovered, err := f.Store.AgentForTask(f.ctx, taskID)
+	if err != nil || recovered.ID != owner.ID || recovered.CopyID != owner.CopyID || recovered.RuntimeEpoch != owner.RuntimeEpoch+1 || recovered.SessionIncarnation != owner.SessionIncarnation+1 {
+		t.Fatalf("recovery did not retain the owner and copy under one new incarnation: %+v (%v)", recovered, err)
+	}
+	raw, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "restart-answer", Body: "fixture answer", ReplyToID: ask})
+	f.call("POST", "/api/v1/conversations/"+recovered.ConversationID+"/messages", string(raw), 202, nil)
+	deepWait(t, "recovered task completion", func() bool {
+		return f.Store.DB().QueryRowContext(f.ctx, `SELECT state FROM auto_work WHERE id=?`, taskID).Scan(&state) == nil && state == autowork.StateDone
+	})
+	var attempts int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_agent_recoveries WHERE agent_id=?`, owner.ID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("expected one recovery attempt, got %d (%v)", attempts, err)
 	}
 }
 

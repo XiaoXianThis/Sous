@@ -1149,6 +1149,10 @@ func (d fakeAgentLedger) SetAgentPromptState(id string, n, epoch, version int64,
 	return nil
 }
 
+func (d fakeAgentLedger) CompleteProcessedAgentPrompt(t store.PromptIntent) error {
+	return d.SetAgentPromptState(t.AgentID, t.TurnNo, t.RuntimeEpoch, t.Version, "done")
+}
+
 func (d fakeAgentLedger) ClaimAgentDeliveries(c store.DeliveryClaim) error {
 	for _, id := range c.MessageIDs {
 		if _, ok := d.claims[id]; ok || d.uncertain[id] {

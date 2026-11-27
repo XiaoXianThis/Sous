@@ -324,7 +324,7 @@ func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.Ag
 		}
 		return r.blockAgentTerminal(finalize, claim, ref, reason, final.drain)
 	}
-	final.result.Summary = out.output.Summary
+	final.result.TranscriptTail = out.output.TranscriptTail
 	if final.result.Changes == 0 {
 		return finishAgentWithoutChanges(finalize, r.queue.log, r.queue.service, claim, ref, final)
 	}

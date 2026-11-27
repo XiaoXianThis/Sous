@@ -191,6 +191,7 @@ type PromptIntent struct {
 	InputIDs           []string
 	SummarySeq         int64
 	InterruptionSeq    int64
+	ResultSummary      string `json:",omitempty"` // sealed by a matching processed turn
 	IntentHash         string
 	Version            int64
 }
@@ -232,6 +233,8 @@ type AgentCall struct {
 	ArgsHash         string
 	State            string
 	ResultRef        string
+	ReportSummary    string `json:",omitempty"`
+	ReportReceipt    string `json:",omitempty"`
 	ResultMessageIDs []string
 	ResultHasMore    bool // Stored with the exact committed MCP page, even if empty.
 	Version          int64
@@ -285,6 +288,7 @@ type MergeCandidate struct {
 	RuntimeEpoch        int64  // Generation that produced the immutable candidate.
 	SourceCheckpointSeq int64  // Committed copy checkpoint used to build this candidate.
 	ManifestDigest      string
+	TextLines           *DeliveryLineCounts `json:",omitempty"` // Host-counted exact text changes, not authority.
 	ExpectedTargetOID   string
 	ExpectedResultOID   string
 	PolicyVersion       int64
@@ -294,7 +298,12 @@ type MergeCandidate struct {
 	Dependencies        []MergeDependency
 	State               string
 	BlockedCode         string `json:",omitempty"` // Trusted queue code, only while blocked.
+	ManualReviewAfter   int64  `json:",omitempty"` // Owner requeue invalidates earlier intents and requires manual approval.
 	Version             int64
+}
+
+type DeliveryLineCounts struct {
+	Added, Removed int
 }
 
 // PublishEvidence records the host's observation for a previously persisted

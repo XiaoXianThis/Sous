@@ -111,6 +111,30 @@ func TestAgentVerificationSlotWaitsForDrainingExecutionNotInference(t *testing.T
 	}
 }
 
+func TestBotSlotCapacityUsesSchedulerOccupancy(t *testing.T) {
+	f := newAgentStopFixture(t, false)
+	f.s.agents = &agentScheduleHooks{}
+	f.s.Slots = 4
+	botID, projectID := f.lease.BotID, f.lease.ProjectID
+	check := func(cap int, want [4]int) {
+		t.Helper()
+		configured, free, limit, headroom, err := f.s.BotSlotCapacity(f.ctx, botID, projectID, cap)
+		if got := [4]int{configured, free, limit, headroom}; err != nil || got != want {
+			t.Fatalf("configured/free/limit/headroom = %v, want %v (%v)", got, want, err)
+		}
+	}
+	check(10, [4]int{4, 3, 4, 3})
+	check(2, [4]int{4, 3, 2, 1})
+	if err := f.s.WithAgentVerificationSlot(f.ctx, func() error {
+		check(10, [4]int{4, 2, 4, 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.s.agents = nil
+	check(10, [4]int{4, 3, 1, 0})
+}
+
 func assertVerificationWaitsForCapacity(t *testing.T, s *Service, ctx context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)

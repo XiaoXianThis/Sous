@@ -27,9 +27,6 @@ const (
 	botGather = 3 * time.Second
 	botSweep  = time.Second
 	botBatch  = 32
-	// The upper range of the step ledger meters actual provider requests, not
-	// logical responses. Tool ordinals start at zero and never enter this range.
-	botModelOrdinal = 1 << 30
 )
 
 // BotOptions are only supplied by the opted-in desktop binding. Provider and
@@ -53,8 +50,8 @@ type BotOptions struct {
 	// Team returns bounded task/team metadata for exactly one allowed project.
 	// Do not return paths, instructions, helper messages, or a synthetic pool.
 	Team func(context.Context, string) ([]BotTeamItem, error)
-	// Slots returns known machine capacity for the permitted project, or zero.
-	Slots func(context.Context, string) int
+	// Capacity samples scheduler slot limits and occupancy for the allowed project.
+	Capacity func(context.Context, store.Bot, int) (configured, free, limit, headroom int, err error)
 
 	// Zero selects production defaults. Gather controls persisted raw signals;
 	// chat info uses the delivery route's durable ReadyAt. Negative Gather
@@ -159,10 +156,12 @@ type botCandidate struct {
 	human, urgent bool
 	gather        bool
 	control       bool
+	retryOf       int64
 }
 
 type botSnapshot struct {
 	ProfileVersion  int64            `json:"profile_version"`
+	RetryOf         int64            `json:"retry_of,omitempty"`
 	SegmentSeq      int64            `json:"segment_seq,omitempty"`
 	Through         int64            `json:"through"`
 	Tail            string           `json:"tail"`
@@ -183,6 +182,9 @@ type botWork struct {
 	req             provider.Request
 	head, protected int
 	memoryIDs       []string
+	// cause and httpStatus are set only for a model_failed end.
+	cause      string
+	httpStatus int
 }
 
 func (b botWork) context() BotTurnContext {
@@ -218,7 +220,7 @@ func (s *Supervisor) startBots(ctx context.Context) {
 			return
 		}
 		switch ev.Type {
-		case event.BotMessageCreated, event.BotChanged, event.BotDelegationPut, event.SignalReceived, event.SignalTriaged:
+		case event.BotMessageCreated, event.BotChanged, event.BotDelegationPut, event.BotTurnRetryRequested, event.SignalReceived, event.SignalTriaged:
 			s.wakeBots()
 		case event.BotMessageReceipt:
 			var p event.BotMessageReceiptPayload
@@ -419,13 +421,25 @@ func (s *Supervisor) botCandidates(ctx context.Context, bot store.Bot, now int64
 	if len(out) != 0 {
 		_, _, err = st.Write(ctx, func(w *store.Writer) error {
 			held, err = heldBotInputs(ctx, w, bot.ID)
-			return err
+			if err != nil {
+				return err
+			}
+			for i := range out {
+				c := &out[i]
+				if c.human && held[c.botInput] {
+					c.retryOf, err = w.PendingBotModelRetry(c.conv, c.ID)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			return nil, next, err
 		}
 	}
-	out = slices.DeleteFunc(out, func(c botCandidate) bool { return held[c.botInput] })
+	out = slices.DeleteFunc(out, func(c botCandidate) bool { return held[c.botInput] && c.retryOf == 0 })
 	slices.SortStableFunc(out, func(a, b botCandidate) int {
 		if a.control != b.control {
 			if a.control {
@@ -546,12 +560,15 @@ func (s *Supervisor) claimBotWork(ctx context.Context, bot store.Bot, latest sto
 	if pick.Signal {
 		b.turn.Mode = string(botchat.ModeTriage)
 	}
+	b.snapshot.RetryOf = pick.retryOf
 	for _, c := range candidates {
-		if c.conv == pick.conv && c.Signal == pick.Signal && len(b.inputs) < botBatch {
-			b.inputs = append(b.inputs, c.botInput)
-			b.turn.InputSeq = max(b.turn.InputSeq, c.Seq)
-			b.turn.IsAuto = b.turn.IsAuto && !c.human
+		if c.conv != pick.conv || c.Signal != pick.Signal || len(b.inputs) >= botBatch ||
+			(pick.retryOf != 0 && c.ID != pick.ID) || c.retryOf != pick.retryOf {
+			continue
 		}
+		b.inputs = append(b.inputs, c.botInput)
+		b.turn.InputSeq = max(b.turn.InputSeq, c.Seq)
+		b.turn.IsAuto = b.turn.IsAuto && !c.human
 	}
 	if b.turn.IsAuto {
 		b.turn.AutoStreak = latest.AutoStreak + 1
@@ -687,6 +704,15 @@ func (s *Supervisor) checkBotStart(ctx context.Context, w *store.Writer, b botWo
 	if newer {
 		return store.ErrBotConflict
 	}
+	if b.snapshot.RetryOf != 0 {
+		from, err := w.PendingBotModelRetry(b.conv.ID, b.inputs[0].ID)
+		if err != nil {
+			return err
+		}
+		if from != b.snapshot.RetryOf {
+			return store.ErrBotConflict
+		}
+	}
 	for _, i := range b.inputs {
 		if !i.Signal {
 			continue
@@ -708,6 +734,7 @@ var (
 	errBotDrift     = errors.New("bot tool call changed during replay")
 	errBotUncertain = errors.New("bot tool outcome is uncertain")
 	errBotBudget    = errors.New("bot model call budget exhausted")
+	errBotArguments = errors.New("bot repeatedly sent invalid tool arguments")
 	// errBotSilent ends a turn that chose stay_silent; it is not a failure.
 	errBotSilent = errors.New("bot turn stayed silent")
 )
@@ -793,6 +820,14 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 		err = nil
 	}
 	state, reason := botEndState(err)
+	var modelErr *botModelError
+	if errors.As(err, &modelErr) {
+		// Provider messages can contain upstream response bodies. Record only
+		// structural diagnostics; never put them in the conversation or logs.
+		b.cause, b.httpStatus = provider.FailureCause(modelErr.cause)
+		slog.Warn("supervisor: bot model response failed", "bot", b.bot.ID, "turn", b.turn.TurnNo,
+			"model_calls", modelErr.attempts, "http_status", b.httpStatus, "cause", b.cause, "transient", provider.Transient(modelErr.cause))
+	}
 	if !silent && state == "done" && strings.TrimSpace(text) == "" && b.hasUserInput() {
 		// Tool-only turns (steer, delegate) still acknowledge each human input.
 		text = botReceiptText
@@ -810,7 +845,15 @@ func (s *Supervisor) processBotWork(ctx context.Context, b botWork) (bool, time.
 	return true, 0, nil
 }
 
+type botModelError struct {
+	cause    error
+	attempts int
+}
+
+func (*botModelError) Error() string { return "bot model response failed" }
+
 func botEndState(err error) (state, reason string) {
+	var modelErr *botModelError
 	switch {
 	case err == nil:
 		return "done", ""
@@ -822,6 +865,10 @@ func botEndState(err error) (state, reason string) {
 		return "blocked", "uncertain_effect"
 	case errors.Is(err, errBotBudget):
 		return "blocked", "model_limit"
+	case errors.Is(err, errBotArguments):
+		return "blocked", "tool_arguments"
+	case errors.As(err, &modelErr):
+		return "blocked", "model_failed"
 	default:
 		return "blocked", "execution_failed"
 	}
@@ -831,7 +878,7 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 	var n int
 	st := s.opt.Log.Store
 	for ; n < MaxSteps; n++ {
-		_, err := st.BotTurnStep(ctx, b.conv.ID, b.turn.TurnNo, botModelOrdinal+n)
+		_, err := st.BotTurnStep(ctx, b.conv.ID, b.turn.TurnNo, store.BotModelOrdinal+n)
 		if errors.Is(err, store.ErrNotFound) {
 			break
 		}
@@ -840,19 +887,11 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 		}
 	}
 	req := b.req
-	ordinal, retry, deltaIndex, reported := 0, 0, 0, 0
-	var texts []string
+	ordinal, retry, reported := 0, 0, 0
 	seen := map[string]int{}
+	argumentStreaks := map[string]int{}
 	asked := false
 	var overflow bool
-	emit := func(text string) {
-		if text == "" || ctx.Err() != nil {
-			return
-		}
-		s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
-			BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, DeltaIndex: deltaIndex, Text: text}))
-		deltaIndex++
-	}
 	for ; n < MaxSteps; n++ {
 		if err := s.meterBotCall(ctx, b, n); err != nil {
 			return "", ordinal, err
@@ -861,10 +900,12 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 		s.active[b.bot.ID].Step = n
 		s.mu.Unlock()
 		streamed := false
-		resp, err := s.opt.Provider.Stream(ctx, req, func(d provider.Delta) {
+		modelReq := req.WithToolArgumentErrors()
+		if b.bot.Kind == string(botchat.RoleLead) {
+			modelReq = modelReq.WithNonStrictResponsesTool("delegate")
+		}
+		resp, err := s.opt.Provider.Stream(ctx, modelReq, func(d provider.Delta) {
 			streamed = streamed || d.Text != "" || d.Thinking != ""
-			// Thinking is not the draft reply. Only model text is emitted.
-			emit(d.Text)
 		})
 		if err != nil {
 			if !streamed && !overflow && ordinal == 0 && isOverflow(err) {
@@ -879,24 +920,26 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 				retry++
 				continue
 			}
-			return "", ordinal, err
+			return "", ordinal, &botModelError{cause: err, attempts: n + 1}
 		}
 		retry = 0
 		s.record(b.conv.ThreadID, b.bot.Kind, provider.ModelOf(resp, s.opt.Model), s.opt.Provider, resp)
 		calls, text := resp.Message.ToolCalls(), resp.Message.PlainText()
-		if text != "" {
-			if !streamed {
-				emit(text)
-			}
-			texts = append(texts, text)
-		}
 		if len(calls) == 0 {
-			return strings.Join(texts, "\n\n"), ordinal, nil
+			// A stream can emit prose before asking for tools; only after
+			// completion do we know this is the final, user-facing answer.
+			text = boundBotReply(text)
+			if strings.TrimSpace(text) != "" && ctx.Err() == nil {
+				s.opt.Log.Emit(botEvent(event.BotMessageDelta, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotMessageDeltaPayload{
+					BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, MessageID: b.snapshot.DraftID, Text: text}))
+			}
+			return text, ordinal, nil
 		}
 		if n == MaxSteps-1 || len(calls) > 128 {
 			break
 		}
 		results := provider.Message{Role: provider.RoleTool}
+		rejected := map[string]bool{}
 		for _, call := range calls {
 			s.mu.Lock()
 			s.active[b.bot.ID].Tool = call.Name
@@ -904,12 +947,14 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 			hash := botArgsHash(call.Args)
 			key := call.Name + "\x00" + hash
 			seen[key]++
-			silent := call.Name == silentSpec.Name && len(calls) == 1 && len(texts) == 0
+			silent := call.Name == silentSpec.Name && len(calls) == 1 && strings.TrimSpace(text) == ""
 			result, err := s.runBotTool(ctx, b, ordinal, call, hash, reported, silent, asked, seen[key])
 			if err != nil {
 				return "", ordinal, err
 			}
 			ordinal++
+			previous, seenThisRound := rejected[call.Name]
+			rejected[call.Name] = (previous || !seenThisRound) && result.ArgumentRejection != nil
 			asked = asked || call.Name == "ask" && !result.IsError
 			reported += result.NewMessages
 			if silent && !result.IsError {
@@ -930,6 +975,21 @@ func (s *Supervisor) runBotModel(ctx context.Context, b botWork) (string, int, e
 		s.mu.Lock()
 		s.active[b.bot.ID].Tool = ""
 		s.mu.Unlock()
+		// One strike per tool per completed model round, not per call in a
+		// batch. A missing tool or a different result breaks its streak.
+		for name := range argumentStreaks {
+			if !rejected[name] {
+				delete(argumentStreaks, name)
+			}
+		}
+		for name, invalid := range rejected {
+			if invalid {
+				argumentStreaks[name]++
+				if argumentStreaks[name] >= 3 {
+					return "", ordinal, errBotArguments
+				}
+			}
+		}
 		if n == MaxSteps-2 {
 			results.Parts[len(results.Parts)-1].ToolResult.Content += wrapUpNote
 		}
@@ -971,7 +1031,7 @@ func (s *Supervisor) meterBotCall(ctx context.Context, b botWork, n int) error {
 			return err
 		}
 		_, err := w.Append(botEvent(event.BotTurnStep, b.conv.ThreadID, s.opt.Now().UnixMilli(), event.BotTurnStepPayload{
-			ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, Ordinal: botModelOrdinal + n, Tool: "@model", ArgsHash: b.snapshot.RequestHash, State: "committed"}))
+			ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, Ordinal: store.BotModelOrdinal + n, Tool: "@model", ArgsHash: b.snapshot.RequestHash, State: "committed"}))
 		return err
 	})
 	return err
@@ -995,9 +1055,27 @@ func botArgsHash(raw json.RawMessage) string {
 }
 
 type botResult struct {
-	Content     string `json:"content"`
-	IsError     bool   `json:"error,omitempty"`
-	NewMessages int    `json:"new_messages,omitempty"`
+	Content           string                `json:"content"`
+	IsError           bool                  `json:"error,omitempty"`
+	NewMessages       int                   `json:"new_messages,omitempty"`
+	ArgumentRejection *botArgumentRejection `json:"argument_rejection,omitempty"`
+}
+
+// Persist only the safe field pointer, rule and expectation, beside the
+// step's existing argument hash. Never retain arguments or validator text.
+type botArgumentRejection struct {
+	Version int    `json:"version"`
+	Source  string `json:"source"`
+	Bytes   int    `json:"bytes"`
+	provider.ArgumentIssue
+}
+
+func botParserArgumentIssue(err error) provider.ArgumentIssue {
+	var issue *botchat.ArgumentError
+	if errors.As(err, &issue) {
+		return provider.ArgumentIssue{Pointer: issue.Pointer, Rule: issue.Rule, Expectation: issue.Expectation}
+	}
+	return provider.ArgumentIssue{Rule: "parser", Expectation: "Match the declared argument schema and tool constraints."}
 }
 
 func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, call provider.ToolCall, hash string, reported int, silent, asked bool, count int) (botResult, error) {
@@ -1029,6 +1107,15 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 			return errBotUncertain
 		}
 		var refusal string
+		var rejection *botArgumentRejection
+		argumentRefusal := func(source string, issue provider.ArgumentIssue) {
+			rejection = &botArgumentRejection{Version: 1, Source: source, Bytes: len(call.Args), ArgumentIssue: issue}
+			refusal = "invalid_arguments"
+			if issue.Pointer != "" {
+				refusal += " at " + issue.Pointer
+			}
+			refusal += ": " + issue.Expectation
+		}
 		role, mode := botchat.Role(b.bot.Kind), botchat.TurnMode(b.turn.Mode)
 		adapter := s.opt.Bot.Tools
 		p2 := botchat.ToolAllowed(role, mode, call.Name)
@@ -1038,16 +1125,23 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 		}
 		if (!p2 && !p3) || !slices.ContainsFunc(b.req.Tools, func(t provider.ToolSpec) bool { return t.Name == call.Name }) {
 			refusal = "tool_not_allowed"
-		} else if call.Name == "stay_silent" && !silent || call.Name == "ask" && asked || count > maxSameCall {
+		} else if issue, invalid := call.ArgumentIssue(); invalid {
+			argumentRefusal("responses_schema", issue)
+		} else if call.Name == "stay_silent" && !silent || call.Name == "ask" && asked {
 			refusal = "tool_limit"
 		} else if call.Name == "current_time" {
 			if err := botchat.ValidateRetainedArgs(botTimeSpec().Schema, call.Args); err != nil {
-				refusal = "invalid_arguments"
+				argumentRefusal("bot_parser", botParserArgumentIssue(err))
 			}
 		} else if !p3 && slices.ContainsFunc(botchat.ToolSpecs(role, mode), func(t botchat.ToolSpec) bool { return t.Name == call.Name }) {
-			if _, err := botchat.ParseTool(role, mode, call.Name, call.Args, s.opt.Now()); err != nil {
-				refusal = "invalid_arguments"
+			if _, err := botchat.ParseTool(role, mode, call.Name, call.Args, s.opt.Now()); errors.Is(err, botchat.ErrInvalid) {
+				argumentRefusal("bot_parser", botParserArgumentIssue(err))
+			} else if err != nil {
+				refusal = botchat.ToolRefusalResult(err)
 			}
+		}
+		if refusal == "" && count > maxSameCall {
+			refusal = "tool_limit"
 		}
 		tc := b.context()
 		stepKey := BotStepKey{b.conv.ID, b.turn.TurnNo, ordinal}
@@ -1094,6 +1188,7 @@ func (s *Supervisor) runBotTool(ctx context.Context, b botWork, ordinal int, cal
 			return json.Unmarshal([]byte(old.Result), &result)
 		case refusal != "":
 			p.State, result.Content, result.IsError = "rejected", refusal, true
+			result.ArgumentRejection = rejection
 		default:
 			p.State = "intended"
 			if _, err := w.Append(botEvent(event.BotTurnStep, b.conv.ThreadID, at, p)); err != nil {
@@ -1148,16 +1243,17 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 				return err
 			}
 			if strings.TrimSpace(text) != "" {
-				if runes := []rune(text); len(runes) > 20000 {
-					text = string(runes[:19999]) + "…"
-				}
-				if err := s.appendBotTurnReplies(ctx, w, b, text, at); err != nil {
+				if err := s.appendBotTurnReplies(ctx, w, b, boundBotReply(text), at); err != nil {
 					return err
 				}
 			}
 		}
-		if _, err := w.Append(botEvent(event.BotTurnFinished, b.conv.ThreadID, at, event.BotTurnStatePayload{
-			BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, State: state, ReasonCode: reason})); err != nil {
+		finished := event.BotTurnStatePayload{
+			BotID: b.bot.ID, ConversationID: b.conv.ID, TurnNo: b.turn.TurnNo, State: state, ReasonCode: reason}
+		if reason == "model_failed" {
+			finished.Cause, finished.HTTPStatus = b.cause, b.httpStatus
+		}
+		if _, err := w.Append(botEvent(event.BotTurnFinished, b.conv.ThreadID, at, finished)); err != nil {
 			return err
 		}
 		if state == "done" {
@@ -1176,13 +1272,35 @@ func (s *Supervisor) endBotTurn(ctx context.Context, b botWork, state, reason, t
 	return err
 }
 
+func boundBotReply(text string) string {
+	if runes := []rune(text); len(runes) > 20000 {
+		return string(runes[:19999]) + "…"
+	}
+	return text
+}
+
 func (s *Supervisor) appendBotTurnReplies(ctx context.Context, w *store.Writer, b botWork, text string, at int64) error {
 	var inputs []store.ConversationMessage
+	moved := false
 	for _, m := range b.messages {
 		i := slices.IndexFunc(b.inputs, func(i botInput) bool { return i.ID == m.ID })
-		if i >= 0 && !b.inputs[i].Copy && (m.Origin == "user" || m.Origin == "bot" && m.BotKind == "ask") {
-			inputs = append(inputs, m)
+		if i < 0 || b.inputs[i].Copy || !(m.Origin == "user" || m.Origin == "bot" && m.BotKind == "ask") {
+			continue
 		}
+		// A moved message is answered by the lead; the supervisor's turn text
+		// must not mark it replied or restate it in the user's conversation.
+		handedOff, err := w.BotTurnHandedOff(b.conv.ID, b.turn.TurnNo, m.ID)
+		if err != nil {
+			return err
+		}
+		if handedOff {
+			moved = true
+			continue
+		}
+		inputs = append(inputs, m)
+	}
+	if moved && len(inputs) == 0 {
+		return nil // the handoff row and the lead's reply already show the outcome
 	}
 	appendReply := s.appendBotReply
 	if s.opt.Bot.Replies != nil {
@@ -1207,8 +1325,7 @@ func (s *Supervisor) appendBotTurnReplies(ctx context.Context, w *store.Writer, 
 		r := reply
 		r.To, r.ReplyToID, r.ReplyToSeq = m.From, m.ID, m.Seq
 		if !last {
-			// Keep the model's text attached to its original anchor. Earlier
-			// inputs get a receipt, not a copy that may answer a different input.
+			// Earlier inputs get a receipt, not a copy of the answer.
 			r.MessageID, r.Text = newID(), botReceiptText
 		}
 		if err := appendReply(ctx, w, r); err != nil {

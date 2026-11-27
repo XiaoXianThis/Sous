@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -22,15 +23,16 @@ type messageExcerpt struct {
 
 type conversationView struct {
 	store.Conversation
-	ProjectID string                 `json:"project_id,omitempty"`
-	Title     string                 `json:"title"`
-	Archived  bool                   `json:"archived"`
-	ReadOnly  bool                   `json:"read_only"`
-	Unread    int                    `json:"unread_count"`
-	NeedsUser int                    `json:"needs_user_count"`
-	Running   int                    `json:"running_count"`
-	Last      *messageExcerpt        `json:"last_message,omitempty"`
-	Agent     *AgentConversationView `json:"agent,omitempty"`
+	ProjectID  string                 `json:"project_id,omitempty"`
+	Title      string                 `json:"title"`
+	Archived   bool                   `json:"archived"`
+	ReadOnly   bool                   `json:"read_only"`
+	Unread     int                    `json:"unread_count"`
+	NeedsUser  int                    `json:"needs_user_count"`
+	Running    int                    `json:"running_count"`
+	Last       *messageExcerpt        `json:"last_message,omitempty"`
+	Agent      *AgentConversationView `json:"agent,omitempty"`
+	TaskStates []store.TaskStatus     `json:"task_states,omitempty"`
 }
 
 func excerpt(body string) string {
@@ -78,18 +80,11 @@ func (s *Server) conversationView(ctx context.Context, c store.Conversation, b s
 	}
 	if len(msgs) > 0 {
 		m := msgs[0]
-		body := m.Content
-		if m.BotKind == string(botchat.KindReport) {
-			if m.TaskReportNotice() != "" {
-				var flags botchat.MessageFlags
-				if err := decodeFlags(m.Flags, &flags); err != nil {
-					return v, err
-				}
-				body = flags.Summary
-			}
-			body = reportExcerpt(body)
+		body, err := browserMessageExcerpt(ctx, st.DB(), m)
+		if err != nil {
+			return v, err
 		}
-		v.Last = &messageExcerpt{ID: m.ID, Seq: m.Seq, Kind: m.BotKind, Body: excerpt(body), At: m.CreatedAt}
+		v.Last = &messageExcerpt{ID: m.ID, Seq: m.Seq, Kind: m.BotKind, Body: body, At: m.CreatedAt}
 		if v.LastSeq == 0 {
 			v.LastSeq, v.UpdatedAt = m.Seq, m.CreatedAt
 		}
@@ -134,8 +129,8 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.kind,c.bot_id,c.created_at,c.updated_at,MAX(c.archived_at,b.archived_at),
 		COALESCE(b.project_id,''),b.name,COALESCE(p.name,''),COALESCE(m.id,''),COALESCE(m.event_seq,0),
-		COALESCE(bm.kind,'chat'),CASE WHEN bm.kind='report' AND bm.origin='system' AND json_extract(bm.flags,'$.report_notice') IS NOT NULL
-		 THEN COALESCE(json_extract(bm.flags,'$.summary'),'') ELSE COALESCE(root.content,m.content,'') END,COALESCE(m.created_at,0),
+		COALESCE(bm.kind,'chat'),COALESCE(root.content,m.content,''),COALESCE(m.created_at,0),
+		COALESCE(bm.sender,''),COALESCE(bm.origin,''),COALESCE(bm.about,'[]'),COALESCE(bm.flags,'{}'),
 		(SELECT count(*) FROM bot_inbox i JOIN bot_messages x ON x.id=i.message_id
 		 WHERE x.conversation_id=c.id AND i.recipient='user' AND i.copy=0 AND i.state IN ('sending','delivered')),
 		(SELECT count(*) FROM bot_todos t WHERE t.conversation_id=c.id AND t.closed_at=0),
@@ -161,9 +156,11 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		var v conversationView
 		var projectName string
 		var last messageExcerpt
+		var message store.ConversationMessage
+		var about, flags string
 		if err := rows.Scan(&v.ID, &v.Kind, &v.BotID, &v.CreatedAt, &v.UpdatedAt, &v.ArchivedAt,
 			&v.ProjectID, &v.Title, &projectName, &last.ID, &last.Seq, &last.Kind, &last.Body, &last.At,
-			&v.Unread, &v.NeedsUser, &v.Running); err != nil {
+			&message.From, &message.Origin, &about, &flags, &v.Unread, &v.NeedsUser, &v.Running); err != nil {
 			botError(w, err)
 			return
 		}
@@ -172,14 +169,22 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Archived, v.ReadOnly = v.ArchivedAt != 0, v.ArchivedAt != 0
 		if last.ID != "" {
-			if last.Kind == string(botchat.KindReport) {
-				last.Body = reportExcerpt(last.Body)
-			} else {
-				last.Body = excerpt(last.Body)
-			}
 			v.Last, v.LastSeq, v.UpdatedAt = &last, last.Seq, last.At
 		}
 		if cursor.ID == "" || cursor.before(cursorOf(v)) {
+			if v.Last != nil {
+				message.ConversationID, message.ID, message.Seq = v.ID, last.ID, last.Seq
+				message.BotKind, message.Content, message.Flags = last.Kind, last.Body, json.RawMessage(flags)
+				if err := json.Unmarshal([]byte(about), &message.About); err != nil {
+					botError(w, err)
+					return
+				}
+				last.Body, err = browserMessageExcerpt(ctx, tx, message)
+				if err != nil {
+					botError(w, err)
+					return
+				}
+			}
 			out = append(out, v)
 			if len(out) > limit {
 				break
@@ -191,17 +196,53 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows.Close()
-	if err := tx.Commit(); err != nil {
-		botError(w, err)
-		return
-	}
 	res := map[string]any{"last_seq": seq}
 	if len(out) > limit {
 		res["next_cursor"] = botCursor(cursorOf(out[limit-1]))
 		out = out[:limit]
 	}
+	for i := range out {
+		v := &out[i]
+		if v.ProjectID == "" {
+			continue
+		}
+		v.TaskStates, err = leadTaskStates(ctx, tx, v.BotID, v.ProjectID)
+		if err != nil {
+			botError(w, err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		botError(w, err)
+		return
+	}
 	res["conversations"] = out
 	writeJSON(w, 200, res)
+}
+
+func leadTaskStates(ctx context.Context, tx *sql.Tx, botID, projectID string) ([]store.TaskStatus, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT a.state,COALESCE(json_extract(s.record,'$.State'),''),`+store.TaskStatusFacts+`
+	 FROM auto_work a LEFT JOIN bot_agent_sessions s ON s.task_id=a.id AND s.bot_id=a.bot_id
+	 WHERE a.bot_id=? AND a.project_id=?`, botID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.TaskStatus
+	seen := map[store.TaskStatus]bool{}
+	for rows.Next() {
+		var work, session, delivery, lease string
+		var prompt, ask, todo bool
+		if err := rows.Scan(&work, &session, &delivery, &lease, &prompt, &ask, &todo); err != nil {
+			return nil, err
+		}
+		status := store.PublicTaskStatus(work, delivery, session, lease, prompt, ask, todo)
+		if !seen[status] {
+			out = append(out, status)
+			seen[status] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 func cursorOf(c conversationView) conversationCursor {
@@ -285,20 +326,117 @@ type botMessageView struct {
 	Delivery       string               `json:"delivery,omitempty"`
 	Handoff        *botchat.HandoffLink `json:"handoff,omitempty"`
 	Summary        string               `json:"summary,omitempty"`
-	RunLog         string               `json:"run_log,omitempty"`
-	NoteID         string               `json:"note_id,omitempty"`
-	Options        []string             `json:"options,omitempty"`
-	Presentation   string               `json:"presentation"`
-	Legacy         bool                 `json:"legacy"`
-	Receipts       []event.BotReceipt   `json:"receipts"`
-	CreatedAt      int64                `json:"created_at"`
-	DelegationID   string               `json:"delegation_id,omitempty"`
-	ClientKey      string               `json:"client_message_id,omitempty"`
+	store.TaskReportInfo
+	ResultSummary string                 `json:"result_summary,omitempty"`
+	RunLog        string                 `json:"run_log,omitempty"`
+	NoteID        string                 `json:"note_id,omitempty"`
+	Options       []string               `json:"options,omitempty"`
+	Presentation  string                 `json:"presentation"`
+	Legacy        bool                   `json:"legacy"`
+	Receipts      []event.BotReceipt     `json:"receipts"`
+	ModelFailure  *store.BotModelFailure `json:"model_failure,omitempty"`
+	Relay         *store.BotHandoffRelay `json:"relay,omitempty"` // the lead side of a moved user message
+	CreatedAt     int64                  `json:"created_at"`
+	DelegationID  string                 `json:"delegation_id,omitempty"`
+	ClientKey     string                 `json:"client_message_id,omitempty"`
+}
+
+func browserBotMessageBody(m store.ConversationMessage) string {
+	if !m.Legacy && m.From == "system" && m.Origin == "system" {
+		if title := store.MergeReviewTitle(string(m.Flags)); title != "" {
+			return title
+		}
+	}
+	return m.Content
+}
+
+type reportView struct {
+	store.TaskReportInfo
+	Summary       string `json:"summary"`
+	ResultSummary string `json:"result_summary"`
+	Version       int    `json:"report_version"`
+	body          string
+}
+
+type reportQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func browserTaskReport(ctx context.Context, q reportQuerier, m store.ConversationMessage, taskID string) (reportView, error) {
+	r := reportView{body: m.Content}
+	if len(m.Flags) != 0 {
+		if err := json.Unmarshal(m.Flags, &r); err != nil {
+			return r, err
+		}
+	}
+	switch r.Kind {
+	case store.TaskReportResult:
+		r.Summary = ""
+		if r.Version != store.TaskReportACPSeparated {
+			r.body, r.ResultSummary = "", "" // Earlier typed ACP text is not an explicit result.
+		}
+		return r, nil
+	case store.TaskReportApproval, store.TaskReportStatus, store.TaskReportDelivery:
+		r.Summary, r.ResultSummary = "", ""
+		return r, nil
+	}
+	r.TaskReportInfo, r.ResultSummary = store.TaskReportInfo{}, ""
+	// The old producers share a report state/key. The predecessor of an
+	// approval report, if present, is the merge todo upsert written with it.
+	// Use that typed event, never the body or summary, to recognize approvals.
+	previousSeq := int64(0)
+	if m.TaskReportStateKey(taskID, store.TaskReportReviewRequired) {
+		previousSeq = m.Seq - 1
+	}
+	var protocol, todo string
+	err := q.QueryRowContext(ctx, `SELECT
+	 COALESCE((SELECT x.execution_protocol FROM auto_work x JOIN conversations c ON c.bot_id=x.bot_id
+	  WHERE x.id=? AND c.id=?),''),
+	 COALESCE((SELECT b.flags FROM events e JOIN bot_messages b ON b.id=json_extract(e.payload,'$.message_id')
+	  WHERE e.seq=? AND e.type=? AND e.actor=? AND b.conversation_id=? AND b.sender='system' AND b.origin='system' AND b.kind='info'
+	  AND json_extract(e.payload,'$.kind')='blocked_change' AND json_extract(e.payload,'$.action')='upsert'
+	  AND json_extract(e.payload,'$.source_id')=? AND json_extract(e.payload,'$.conversation_id')=b.conversation_id),'')`,
+		taskID, m.ConversationID, previousSeq, event.BotTodoChanged, event.ActorSystem, m.ConversationID, taskID).Scan(&protocol, &todo)
+	if err != nil {
+		return r, err
+	}
+	if protocol == store.BotAgentWorkProtocol {
+		// Historical P3 cards may embed unsegmented ACP commentary in both
+		// fields. Keep the immutable events, not these browser fields.
+		r.Summary, r.body = "", ""
+		if t := store.MergeTodoFromNotice(todo); t != nil && t.TaskID == taskID && t.Reason == "needs_review" && t.Approval {
+			r.TaskReportInfo = store.TaskReportInfo{Kind: store.TaskReportApproval, State: store.TaskReportReviewRequired}
+			r.body = store.MergeReviewTitle(todo)
+		}
+	}
+	return r, nil
+}
+
+func browserMessageExcerpt(ctx context.Context, q reportQuerier, m store.ConversationMessage) (string, error) {
+	body := browserBotMessageBody(m)
+	if m.BotKind != string(botchat.KindReport) {
+		return excerpt(body), nil
+	}
+	if taskID := m.TaskReportTask(); taskID != "" {
+		r, err := browserTaskReport(ctx, q, m, taskID)
+		if err != nil {
+			return "", err
+		}
+		switch r.Kind {
+		case store.TaskReportApproval, store.TaskReportStatus, store.TaskReportDelivery:
+			body = r.body
+		case store.TaskReportResult:
+			body = r.ResultSummary
+		default:
+			body = r.Summary
+		}
+	}
+	return reportExcerpt(body), nil
 }
 
 func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m store.ConversationMessage) (botMessageView, error) {
 	v := botMessageView{ID: m.ID, Seq: m.Seq, ConversationID: c.ID, From: m.From,
-		Kind: m.BotKind, Authority: "data", Body: m.Content, Attachments: botArray(m.Attachments), Refs: botArray(m.Refs), ReplyToID: m.ReplyToID,
+		Kind: m.BotKind, Authority: "data", Body: browserBotMessageBody(m), Attachments: botArray(m.Attachments), Refs: botArray(m.Refs), ReplyToID: m.ReplyToID,
 		About: botArray(m.About), Urgent: m.Urgent, Wait: m.Wait, Deadline: m.Deadline, OnExpire: m.ExpiresAction, Delivery: m.Delivery,
 		Options: m.Options, Legacy: m.Legacy, Presentation: "bubble", CreatedAt: m.CreatedAt, DelegationID: m.DelegationID, ClientKey: m.ClientKey,
 		To: []string{}, Copies: []string{}, Receipts: []event.BotReceipt{}}
@@ -318,6 +456,14 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 	}
 	v.Handoff, v.Summary = flags.Handoff, flags.Summary
 	if v.Kind == string(botchat.KindReport) {
+		if taskID := m.TaskReportTask(); taskID != "" {
+			r, err := browserTaskReport(ctx, s.log.Store.DB(), m, taskID)
+			if err != nil {
+				return v, err
+			}
+			v.TaskReportInfo, v.Summary, v.Body = r.TaskReportInfo, r.Summary, r.body
+			v.ResultSummary = r.ResultSummary
+		}
 		v.Summary, _ = botchat.SplitHelperOutput(v.Summary)
 		v.Body, _ = botchat.SplitHelperOutput(v.Body)
 	}
@@ -340,6 +486,17 @@ func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m sto
 		return v, err
 	}
 	v.Receipts, v.Copies = receipts, copies
+	if m.Origin == "user" && (c.Kind == "main" || c.Kind == "topic") {
+		v.ModelFailure, err = s.log.Store.BotModelFailure(ctx, c.ID, m.ID)
+		if err != nil {
+			return v, err
+		}
+		if c.BotID == event.BotSupervisorID && m.OriginalMessageID == "" {
+			if v.Relay, err = s.log.Store.BotHandoffRelay(ctx, m.ID); err != nil {
+				return v, err
+			}
+		}
+	}
 	v.ExpiryOutcome, v.ClosedReason, err = s.agentAskOutcome(ctx, c, m)
 	if err != nil {
 		return v, err

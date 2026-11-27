@@ -169,6 +169,12 @@ func (r agentRunner) openInitialAgent(ctx context.Context, router *botchat.Route
 	if observed.ManifestDigest == "" || observed.PhysicalKey != plan.Copy.PhysicalKey || observed.TargetRef != plan.Copy.TargetRef || observed.BaseOID != plan.Copy.BaseOID {
 		return proc, nil, localrun.ErrAgentCopyPinDrift
 	}
+	seed := agentCheckpointReceipt{ManifestDigest: observed.ManifestDigest}
+	if plan.Copy.ConflictInputOID != "" {
+		if err := proc.receipt("copy-seeded.json", &seed); err != nil || seed.ManifestDigest == "" {
+			return proc, nil, errors.Join(localrun.ErrAgentCopyPinDrift, err)
+		}
+	}
 	var opened store.AgentRef
 	_, err = router.Log.Write(ctx, func(w *store.Writer) error {
 		copy, err := checkInitialAgentLaunch(ctx, w, a.bridge, claim, plan)
@@ -180,7 +186,7 @@ func (r agentRunner) openInitialAgent(ctx context.Context, router *botchat.Route
 			return err
 		}
 		if _, err := w.RecordCheckpoint(store.Checkpoint{CopyID: copy.ID, RuntimeEpoch: copy.RuntimeEpoch, CandidateRev: copy.CandidateRev,
-			ManifestDigest: observed.ManifestDigest, ObservedAt: time.Now().UnixMilli()}); err != nil {
+			ManifestDigest: seed.ManifestDigest, Paths: seed.Paths, ObservedAt: time.Now().UnixMilli()}); err != nil {
 			return err
 		}
 		ref.ACPSessionID, ref.SessionIncarnation, ref.State = ready.SessionID, 1, "ready"
