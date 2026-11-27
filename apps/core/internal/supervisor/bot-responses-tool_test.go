@@ -84,6 +84,7 @@ func TestBotResponsesDelegatePreservesReviewFieldOmission(t *testing.T) {
 		default:
 			t.Error("unexpected model request")
 		}
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\"}\n\n")
 	}))
 	defer server.Close()
 	model, err := provider.New(provider.Config{Kind: "openai-responses", BaseURL: server.URL})
@@ -223,6 +224,7 @@ func TestBotResponsesReturnsToolArgumentErrorAndContinues(t *testing.T) {
 		default:
 			t.Error("unexpected model request")
 		}
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\"}\n\n")
 	}))
 	defer server.Close()
 	model, err := provider.New(provider.Config{Kind: "openai-responses", BaseURL: server.URL})
