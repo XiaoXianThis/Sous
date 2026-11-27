@@ -478,6 +478,171 @@ func TestBotAutomaticStreakSurvivesRebuildAndIncludesTriage(t *testing.T) {
 	}
 }
 
+func TestBotCollaborationHourlyBudgetSurvivesReopen(t *testing.T) {
+	const limit = 2
+	path := filepath.Join(t.TempDir(), "collaboration-budget.db")
+	f := &botFixture{t: t, ctx: context.Background()}
+	base := time.Now().Truncate(time.Millisecond)
+	f.clock.Store(base.UnixMilli())
+	f.open(path)
+	f.seed()
+	var calls int
+	model := scriptedBot(func(_ context.Context, _ provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		calls++
+		return botText("scripted reply"), nil
+	})
+	setup := func() (*botchat.Router, Options) {
+		r := &botchat.Router{Log: f.log, Now: f.now, CollaborationHourlyLimit: limit}
+		opt := f.options(model, nil)
+		opt.Bot.CollaborationHourlyLimit = limit
+		opt.Bot.Inbox = r
+		return r, opt
+	}
+	r, opt := setup()
+	var id string
+	write := func(fn func(*store.Writer) error) {
+		t.Helper()
+		if _, err := f.log.Write(f.ctx, fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(func(w *store.Writer) error {
+		c, err := w.CreateCollaboration(f.q.ID, f.p.ID, "Shared quota", f.now())
+		id = c.ID
+		return err
+	})
+	send := func(body string) {
+		t.Helper()
+		write(func(w *store.Writer) error {
+			_, _, err := r.RunCollaborationTool(f.ctx, w, f.q, &botchat.CollaborationSendArgs{
+				ID: id, To: f.p.ID, Intent: "tell", Priority: "interrupt", Body: body, Summary: "Check quota accounting", TTLSeconds: 7200,
+			}, true)
+			return err
+		})
+	}
+	check := func(at time.Duration, paused bool) {
+		t.Helper()
+		f.clock.Store(base.Add(at).UnixMilli())
+		if err := r.TickCollaborations(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		c, err := f.st.Collaboration(f.ctx, id)
+		if err != nil || c.ReadOnly || (paused && (c.PausedReason != "hourly_quota" || c.ResumeAt == nil || *c.ResumeAt != base.Add(time.Hour).UnixMilli())) || (!paused && (c.PausedReason != "" || c.ResumeAt != nil)) {
+			t.Fatalf("at %v: collaboration = %+v, %v; want paused=%t", at, c, err, paused)
+		}
+	}
+	send("first collaboration input")
+	if !f.next(opt, f.p.ID) || !f.latest(f.p.ID).IsAuto {
+		t.Fatal("first collaboration turn did not run automatically")
+	}
+	if c, err := f.st.Collaboration(f.ctx, id); err != nil || c.Rounds != 1 {
+		t.Fatalf("first turn was not recorded in the collaboration ledger: %+v, %v", c, err)
+	}
+	f.clock.Add((time.Minute).Milliseconds())
+	f.msg(f.pm, "ordinary-auto", "Automatic input outside collaboration", "report", "system", true, true, false)
+	if !f.next(opt, f.p.ID) || !f.latest(f.p.ID).IsAuto {
+		t.Fatal("collaboration turn consumed both slots; ordinary automatic turn was blocked")
+	}
+	send("second collaboration input")
+	check(time.Minute, true)
+	if err := f.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open(path)
+	if err := f.log.EnableBotChat(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, opt = setup()
+	check(time.Hour-time.Millisecond, true)
+	before := calls
+	if f.next(opt, f.p.ID) || calls != before {
+		t.Fatal("automatic work ran before the rolling hour expired")
+	}
+	user, err := r.PostUser(f.ctx, f.pm.ID, botchat.UserMessage{ClientMessageID: "during-pause", Body: "User input during the pause"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := f.next(opt, f.p.ID)
+	turn, receipt := f.latest(f.p.ID), f.receipt(user.MessageID)
+	if !ran || calls <= before || turn.IsAuto || turn.State != "done" || receipt.ProcessedAt == 0 {
+		t.Fatalf("user input during pause: ran=%t, model calls=%d, auto=%t, state=%s, receipt=%+v", ran, calls-before, turn.IsAuto, turn.State, receipt)
+	}
+	check(time.Hour-time.Millisecond, true)
+	check(time.Hour, false)
+	if !f.next(opt, f.p.ID) || !f.latest(f.p.ID).IsAuto {
+		t.Fatal("collaboration did not resume at the exact hour; the user turn may have consumed an automatic slot")
+	}
+	if c, err := f.st.Collaboration(f.ctx, id); err != nil || c.Rounds != 2 {
+		t.Fatalf("queued collaboration turn was not processed: %+v, %v", c, err)
+	}
+}
+
+func TestBotPeerInterruptCannotStopUnrelatedTurn(t *testing.T) {
+	for _, otherCollaboration := range []bool{false, true} {
+		name := "user turn"
+		if otherCollaboration {
+			name = "different collaboration"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newBotFixture(t)
+			r := &botchat.Router{Log: f.log, Now: f.now}
+			open := func(topic string) string {
+				t.Helper()
+				var id string
+				if _, err := f.log.Write(f.ctx, func(w *store.Writer) error {
+					c, err := w.CreateCollaboration(f.q.ID, f.p.ID, topic, f.now())
+					id = c.ID
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			send := func(id, body string) error {
+				_, err := f.log.Write(f.ctx, func(w *store.Writer) error {
+					_, _, err := r.RunCollaborationTool(f.ctx, w, f.q, &botchat.CollaborationSendArgs{
+						ID: id, To: f.p.ID, Intent: "tell", Priority: "interrupt", Body: body, Summary: "Narrow the scope",
+					}, true)
+					return err
+				})
+				return err
+			}
+			interruptID := open("interrupt target")
+			if otherCollaboration {
+				if err := send(open("in-flight collaboration"), "Start the other collaboration"); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := r.PostUser(f.ctx, f.pm.ID, botchat.UserMessage{ClientMessageID: "user", Body: "Independent user work"}); err != nil {
+				t.Fatal(err)
+			}
+			var interruptErr error
+			opt := f.options(scriptedBot(func(ctx context.Context, _ provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+				turn, err := f.st.ActiveBotTurn(ctx, f.p.ID)
+				if err != nil || turn.IsAuto != otherCollaboration {
+					interruptErr = fmt.Errorf("unexpected active turn: auto=%t, err=%v", turn.IsAuto, err)
+					return provider.Response{}, interruptErr
+				}
+				if interruptErr = send(interruptID, "Please yield this collaboration"); interruptErr != nil {
+					return provider.Response{}, interruptErr
+				}
+				if after, err := f.st.ActiveBotTurn(ctx, f.p.ID); err != nil || after.TurnNo != turn.TurnNo || after.ConversationID != turn.ConversationID {
+					interruptErr = fmt.Errorf("peer interrupted unrelated generation %d: %v", turn.TurnNo, err)
+					return provider.Response{}, interruptErr
+				}
+				return botText("unrelated turn completed"), nil
+			}), nil)
+			opt.Bot.Inbox = r
+			ran := f.next(opt, f.p.ID)
+			if turn := f.latest(f.p.ID); !ran || interruptErr != nil || turn.State != "done" {
+				t.Fatalf("unrelated turn did not finish: ran=%t, state=%s, reason=%s, interrupt err=%v", ran, turn.State, turn.Reason, interruptErr)
+			}
+			if q, err := f.st.CollaborationQueueFor(f.ctx, f.p.ID, interruptID, f.now()); err != nil || len(q.Pending) != 1 || q.Pending[0].Authority != "data" {
+				t.Fatalf("interrupt should remain queued as data: %+v, %v", q, err)
+			}
+		})
+	}
+}
+
 // A turn that only steers or delegates still answers every human input, while
 // stay_silent stays silent.
 func TestBotToolOnlyTurnAcknowledgesEachUserInput(t *testing.T) {
@@ -585,18 +750,18 @@ func TestBotNewInputAfterModelFailureIsIndependentOfPreviousBatch(t *testing.T) 
 		if calls == 1 {
 			f.msg(f.pm, "new-input", "new instruction after the wake", "chat", "user", true, true, false)
 		}
-		if calls <= 3 && strings.Contains(requestText(r), "new instruction after the wake") {
+		if calls <= 4 && strings.Contains(requestText(r), "new instruction after the wake") {
 			t.Fatal("automatic turn absorbed an input that arrived after its claim")
 		}
-		if calls > 3 && !strings.Contains(requestText(r), "new instruction after the wake") {
+		if calls > 4 && !strings.Contains(requestText(r), "new instruction after the wake") {
 			t.Fatal("new user turn missed its input")
 		}
 		return provider.Response{}, &provider.APIError{Status: 503, Body: "private upstream error"}
 	}), nil)
-	if !f.next(failed, f.p.ID) || !f.latest(f.p.ID).IsAuto || calls != 3 {
+	if !f.next(failed, f.p.ID) || !f.latest(f.p.ID).IsAuto || calls != 4 {
 		t.Fatalf("auto turn did not use its own retries: %d", calls)
 	}
-	if !f.next(failed, f.p.ID) || f.next(failed, f.p.ID) || calls != 6 {
+	if !f.next(failed, f.p.ID) || f.next(failed, f.p.ID) || calls != 8 {
 		t.Fatalf("user turn did not get its own retries or was reissued as another turn: %d", calls)
 	}
 	if got := f.latest(f.p.ID); got.State != "blocked" || got.Reason != "model_failed" || got.IsAuto {
@@ -842,11 +1007,11 @@ func TestBotRecoveryStepLedgerAndAtomicReply(t *testing.T) {
 						return botText("final evidence"), nil
 					}
 					cancel()
-					return provider.Response{}, context.Canceled
+					return botText("confirmed upstream result before shutdown"), nil
 				}
 				if !tc.afterStep {
 					cancel()
-					return provider.Response{}, context.Canceled
+					return botText("confirmed upstream result before shutdown"), nil
 				}
 				return botCall("memory_search", `{"query":"unchanged"}`), nil
 			}), tools)
@@ -949,7 +1114,7 @@ func TestBotUncertainIntentAndBindingChangeNeverRepeatEffect(t *testing.T) {
 			defer cancel()
 			opt := f.options(scriptedBot(func(context.Context, provider.Request, func(provider.Delta)) (provider.Response, error) {
 				cancel()
-				return provider.Response{}, context.Canceled
+				return botText("confirmed upstream result before shutdown"), nil
 			}), scriptedBotTools{})
 			if err := durableBotRun(ctx, opt, f.p.ID); !errors.Is(err, context.Canceled) {
 				t.Fatalf("didn't interrupt: %v", err)
@@ -1064,6 +1229,95 @@ func TestBotRevocationCommittedWhileModelThinkingFencesTool(t *testing.T) {
 	}
 }
 
+func TestBotControlCancelsActiveStream(t *testing.T) {
+	for _, role := range []string{"supervisor", "lead"} {
+		for _, kind := range []botchat.MessageKind{botchat.KindStop, botchat.KindSteer} {
+			t.Run(role+"/"+string(kind), func(t *testing.T) {
+				f := newBotFixture(t)
+				c := f.pm
+				if role == "supervisor" {
+					c = f.sm
+				}
+				f.msg(c, "first", "begin", "chat", "user", false, true, false)
+				entered, cancelled, next := make(chan struct{}), make(chan error, 1), make(chan string, 1)
+				var calls, effects atomic.Int64
+				s := New(f.options(scriptedBot(func(ctx context.Context, req provider.Request, emit func(provider.Delta)) (provider.Response, error) {
+					switch calls.Add(1) {
+					case 1:
+						return botCall("memory_search", `{"query":"before stop"}`), nil
+					case 2:
+						close(entered)
+						<-ctx.Done()
+						emit(provider.Delta{Text: "stale output"})
+						cancelled <- context.Cause(ctx)
+						return botText("stale output"), nil // a late successful response still loses
+					default:
+						select {
+						case next <- requestText(req):
+						default:
+						}
+						return botCall("stay_silent", `{}`), nil
+					}
+				}), scriptedBotTools{call: func(ctx context.Context, w *store.Writer, turn BotTurnContext, key BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
+					effects.Add(1)
+					return BotToolOutcome{Content: "durable result", EffectRef: "effect-1"}, nil
+				}}))
+				events, unsubscribe := f.log.Bus.Subscribe(128)
+				defer unsubscribe()
+				ctx, cancel := context.WithCancel(f.ctx)
+				s.Start(ctx)
+				defer func() { cancel(); s.Wait() }()
+				recvBot(t, entered)
+				turn := f.latest(c.BotID)
+				router := &botchat.Router{Log: f.log, Now: f.now}
+				const instruction = "use the corrected instruction"
+				req := botchat.UserMessage{ClientMessageID: "control", Body: instruction, Kind: kind, ExpectedTurnNo: turn.TurnNo + 1}
+				if _, err := router.PostUser(f.ctx, c.ID, req); !errors.Is(err, botchat.ErrStaleVersion) {
+					t.Fatalf("wrong generation: %v", err)
+				}
+				req.ExpectedTurnNo = turn.TurnNo
+				posted, err := router.PostUser(f.ctx, c.ID, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replay, err := router.PostUser(f.ctx, c.ID, req); err != nil || !replay.Replayed || replay.MessageID != posted.MessageID {
+					t.Fatalf("control replay: %+v %v", replay, err)
+				}
+				if err := recvBot(t, cancelled); !errors.Is(err, errBotStopped) {
+					t.Fatalf("model cancel: %v", err)
+				}
+				if kind == botchat.KindSteer {
+					if r := recvBot(t, next); !strings.Contains(r, instruction) {
+						t.Fatalf("replacement command not in next turn: %s", r)
+					}
+				}
+				deadline := time.Now().Add(4 * time.Second)
+				for s.Active(c.BotID) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if s.Active(c.BotID) || effects.Load() != 1 || f.receipt("first").Receipt.State != "delivered" {
+					t.Fatalf("cancel did not drain, effect replayed or receipt advanced: busy=%v effects=%d", s.Active(c.BotID), effects.Load())
+				}
+				if kind == botchat.KindStop && (calls.Load() != 2 || f.latest(c.BotID).State != "stopped") {
+					t.Fatalf("stop started a replacement or failed to stop: calls=%d", calls.Load())
+				}
+				if kind == botchat.KindSteer && f.receipt(posted.MessageID).Receipt.State != "read" {
+					t.Fatal("replacement command was not processed")
+				}
+				msgs, err := f.st.ConversationMessagesAfter(f.ctx, c.ID, 0, 0)
+				if err != nil || len(msgs) != 2 {
+					t.Fatalf("cancelled model published a reply: %+v %v", msgs, err)
+				}
+				for len(events) > 0 {
+					if ev := <-events; ev.Type == event.BotMessageDelta {
+						t.Fatalf("cancelled model published a draft: %+v", ev)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestBotPauseIdleGatherAndResumeAfterNoModel(t *testing.T) {
 	f := newBotFixture(t)
 	f.msg(f.pm, "pending", "durable while detached", "info", "system", false, true, false)
@@ -1119,7 +1373,7 @@ func (botDelegateFixtureTools) Specs(context.Context, store.Bot, botchat.TurnMod
 func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 	f := newBotFixture(t)
 	f.msg(f.pm, "partial", "delegate two tasks", "chat", "user", false, true, false)
-	var effects int
+	var effects, calls int
 	tools := botDelegateFixtureTools{scriptedBotTools{call: func(_ context.Context, _ *store.Writer, _ BotTurnContext, _ BotStepKey, call provider.ToolCall) (BotToolOutcome, error) {
 		if call.Name != "delegate" {
 			t.Fatalf("unexpected tool: %s", call.Name)
@@ -1128,8 +1382,9 @@ func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 		return BotToolOutcome{Content: "first task registered", EffectRef: "first-task"}, nil
 	}}}
 	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
+		calls++
 		if r.Messages[len(r.Messages)-1].Role == provider.RoleTool {
-			return provider.Response{}, &provider.APIError{Status: 403}
+			return provider.Response{}, &provider.APIError{Status: 502}
 		}
 		return botCall("delegate", fmt.Sprintf(`{"helper":"codex","authorization_id":"partial","brief":"task one","scope":{"objects":[{"type":"project","id":"p"}],"operations":["execute"]},"deadline":%d,"title":"one","acceptance":"check"}`, f.now().Add(time.Minute).UnixMilli())), nil
 	}), tools)
@@ -1155,7 +1410,7 @@ func TestBotModelRetryRefusesPartialDelegation(t *testing.T) {
 	}); !errors.Is(err, store.ErrBotConflict) {
 		t.Fatalf("retry write after a committed delegate: %v", err)
 	}
-	if f.next(opt, f.p.ID) || effects != 1 {
+	if f.next(opt, f.p.ID) || effects != 1 || calls != 2 {
 		t.Fatalf("partial delegate was reapplied: %d effects", effects)
 	}
 }
@@ -1175,9 +1430,9 @@ func TestBotModelRetryCommitsDelegationOnce(t *testing.T) {
 	opt := f.options(scriptedBot(func(_ context.Context, r provider.Request, _ func(provider.Delta)) (provider.Response, error) {
 		calls++
 		switch calls {
-		case 1:
-			return provider.Response{}, &provider.APIError{Status: 400}
-		case 2:
+		case 1, 2, 3, 4:
+			return provider.Response{}, &provider.APIError{Status: 502}
+		case 5:
 			if !strings.Contains(requestText(r), "delegate one task") {
 				t.Fatal("retry did not receive the original input")
 			}
@@ -1212,7 +1467,7 @@ func TestBotModelRetryCommitsDelegationOnce(t *testing.T) {
 		t.Fatalf("retry did not commit and answer the original message: %+v %+v (%v)", finished, step, err)
 	}
 	retry()
-	if f.next(opt, f.p.ID) || effects != 1 || calls != 3 {
+	if f.next(opt, f.p.ID) || effects != 1 || calls != 6 {
 		t.Fatalf("retry duplicated work: %d effects, %d model calls", effects, calls)
 	}
 }
@@ -1226,8 +1481,6 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 		switch calls {
 		case 1:
 			return provider.Response{}, &provider.APIError{Status: 429}
-		case 2:
-			return provider.Response{}, &provider.APIError{Status: 413}
 		default:
 			return botCall("memory_search", fmt.Sprintf(`{"query":"%d"}`, calls)), nil
 		}
@@ -1252,5 +1505,17 @@ func TestBotModelCallLimitIncludesRetries(t *testing.T) {
 	}
 	if f.next(opt, f.p.ID) || calls != MaxSteps {
 		t.Fatal("rejected retry reissued the turn")
+	}
+}
+
+func TestBotToolExecutorRejectsCall51(t *testing.T) {
+	// The limit must be enforced before a writer or adapter is touched, not
+	// by model providers or by checking only the number of model responses.
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	e := &turnExecutor{s: &Supervisor{active: map[string]*activity{"": {}}}, ctx: ctx, cancel: cancel, ordinal: MaxSteps}
+	_, err := e.Execute(ctx, TurnToolBatch{Calls: []provider.ToolCall{{}}})
+	if !errors.Is(err, errBotToolBudget) {
+		t.Fatalf("call 51 got %v", err)
 	}
 }

@@ -80,13 +80,17 @@ const blockedWorkReasons = new Map(Object.entries({
   model_protocol_mismatch: '子 agent 的模型接口类型不匹配',
 }))
 
+export function retryInstallLabel(todo?: BotTodo) {
+  if (todo?.kind === 'blocked_work' && todo.detail && todo.action?.kind === 'retry_install') return todo.action.label
+}
+
 export function botTodos(todos: BotTodo[], all: Conversation[]): Todo[] {
   return todos.map((remote) => {
     const [group, icon] = todoKinds[remote.kind]
     const code = remote.kind === 'blocked_work' ? remote.reason_code : undefined
     const reason = code ? blockedWorkReasons.get(code) : undefined
     const title = remote.title?.trim() ? remote.title : remote.kind === 'blocked_work' ? reason ?? '需要处理' : ''
-    const tip = remote.kind === 'blocked_work' ? reason ?? (code ? `需要处理（${code}）` : '需要处理') : undefined
+    const tip = remote.kind === 'blocked_work' && !retryInstallLabel(remote) ? reason ?? (code ? `需要处理（${code}）` : '需要处理') : undefined
     return { id: remote.id, title, tip, at: remote.created_at, project: all.find((c) => c.remote?.bot_id === remote.bot_id)?.id ?? '', group, icon, remote }
   })
 }

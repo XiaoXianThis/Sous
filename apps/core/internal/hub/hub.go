@@ -234,7 +234,7 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 		h.botPolicy = &botReadPolicy{work: h.AutoWork != nil, agentEnabled: st.BotAgentsEnabled}
 		deps.BotPermissions = h.botPolicy.resolve
 		deps.beforeBind = h.enableBotChat
-		h.botRouter = &botchat.Router{Log: h.Log}
+		h.botRouter = &botchat.Router{Log: h.Log, CollaborationQuestions: true, CollaborationHourlyLimit: cfg.CollaborationHourlyLimit}
 		deps.BotRouter = h.botRouter
 		if h.AutoWork != nil {
 			h.botAgents = h.desktopAgentCandidate(catalog)

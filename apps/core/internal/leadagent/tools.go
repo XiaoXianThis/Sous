@@ -227,6 +227,7 @@ func NewBotTools(d hub.AgentDeps, opts BotToolOptions) supervisor.BotTools {
 		spec := t.Spec()
 		b.retained[spec.Name] = spec
 	}
+	b.retained[botchat.ToolMergeStatus] = mergeStatusSpec
 	b.retained[ToolProjectList] = provider.ToolSpec{Name: ToolProjectList, Description: "列出有权查看的项目和团队状态；主管可用 lead_to 作为 handoff 的 to。", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 	if d.Plans != nil {
 		for _, spec := range d.Plans.BotToolSpecs(opts.Plan) {
@@ -268,6 +269,9 @@ func (b *botTools) Specs(ctx context.Context, row store.Bot, mode botchat.TurnMo
 }
 
 func (b *botTools) hasHandler(name string) bool {
+	if botchat.IsCollaborationTool(name) {
+		return b.deps.BotRouter != nil
+	}
 	switch name {
 	case "thread_read", "thread_search", "stay_silent":
 		return true
@@ -345,6 +349,8 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 			if execute {
 				res.Content, err = botProjectMetadata(ctx, w, p)
 			}
+		case botchat.ToolMergeStatus:
+			res.Content, err = botMergeStatus(w, bt.Perms, c.Args, execute)
 		case "current_time":
 			if execute {
 				res.Content = b.opt.Now().Format(time.RFC3339)
@@ -360,6 +366,29 @@ func (b *botTools) run(ctx context.Context, w *store.Writer, t supervisor.BotTur
 	args, err := botchat.ParseTool(botchat.Role(row.Kind), bt.Policy.Mode, c.Name, c.Args, b.opt.Now())
 	if err != nil {
 		return res, err
+	}
+	if botchat.IsCollaborationTool(c.Name) {
+		if !execute {
+			_, _, err = b.deps.BotRouter.RunCollaborationTool(ctx, w, row, args, false)
+			return res, err
+		}
+		err = w.WithCollaborationMutation(func() error {
+			var err error
+			res.Content, res.EffectRef, err = b.deps.BotRouter.RunCollaborationTool(ctx, w, row, args, true)
+			return err
+		})
+		switch {
+		case store.IsDatabaseError(err):
+			return res, err
+		case errors.Is(err, store.ErrCollaborationQueueFull):
+			res.Content, res.EffectRef, res.IsError = "collaboration_queue_full", "", true
+			return res, nil
+		case errors.Is(err, store.ErrCollaborationDenied), errors.Is(err, store.ErrCollaborationInvalid), errors.Is(err, store.ErrCollaborationClosed), errors.Is(err, store.ErrNotFound), errors.Is(err, botchat.ErrStaleVersion):
+			res.Content, res.EffectRef, res.IsError = botchat.ToolRefusalResult(err), "", true
+			return res, nil
+		default:
+			return res, err
+		}
 	}
 	switch c.Name {
 	case "thread_read", "thread_search":

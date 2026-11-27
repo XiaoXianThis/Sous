@@ -411,8 +411,11 @@ func projectAgentAsk(w *Writer, ev event.Event, p agentChange[AskState]) error {
 		var exists bool
 		err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages b JOIN messages m ON m.id=b.id JOIN bot_inbox i ON i.message_id=b.id
  WHERE b.id=? AND b.conversation_id=? AND b.kind='ask' AND b.origin='agent' AND b.sender=? AND b.wait=? AND b.deadline=? AND b.expires_action=?
- AND i.recipient='user' AND i.copy=0 AND i.authority='data' AND b.deadline<=m.created_at+1200000)`,
-			q.MessageID, a.ConversationID, "agent:"+a.ID, q.Wait, q.Deadline, q.OnExpire).Scan(&exists)
+ AND i.authority='data' AND (
+ (i.recipient='user' AND i.copy=0 AND b.deadline<=m.created_at+1200000) OR
+ (i.recipient='bot:'||? AND i.copy=1 AND EXISTS(SELECT 1 FROM bot_collaboration_questions cq
+  WHERE cq.source_id=b.id AND cq.conversation_id=b.conversation_id AND cq.owner_bot=? AND cq.sender=b.sender AND cq.state='open'))))`,
+			q.MessageID, a.ConversationID, "agent:"+a.ID, q.Wait, q.Deadline, q.OnExpire, a.BotID, a.BotID).Scan(&exists)
 		if err != nil || !exists || q.State != "open" || q.AnswerMessageID != "" || q.Deadline <= ev.TS {
 			return errOrConflict(err)
 		}
@@ -452,11 +455,13 @@ func (w *Writer) agentAskAnswerSender(a AgentRef, q AskState) (string, error) {
 	err := w.tx.QueryRowContext(w.ctx, `SELECT b.sender FROM bot_messages b JOIN messages m ON m.id=b.id JOIN bot_inbox i ON i.message_id=b.id
  WHERE b.id=? AND b.conversation_id=? AND m.created_at<? AND i.recipient=? AND i.copy=0 AND (
  (m.bot_reply_id=? AND b.sender='user' AND b.origin='user') OR
- (m.bot_reply_id IS NULL AND b.sender=? AND b.origin='bot' AND b.kind='chat' AND i.authority='data'
+ (m.bot_reply_id IS NULL AND b.sender=COALESCE((SELECT CASE WHEN q4.state='open' AND q4.holder<>'user' THEN 'bot:'||q4.holder ELSE '' END
+  FROM bot_collaboration_questions q4 WHERE q4.source_id=? AND q4.conversation_id=b.conversation_id),?)
+ AND b.origin='bot' AND b.kind='chat' AND i.authority='data'
  AND json_extract(b.flags,'$.agent_ask_id')=?
  AND EXISTS(SELECT 1 FROM json_each(m.ref_ids) WHERE type='text' AND value=?)
  AND NOT EXISTS(SELECT 1 FROM bot_inbox x WHERE x.message_id=b.id AND x.copy=0 AND x.recipient<>i.recipient)))`,
-		q.AnswerMessageID, a.ConversationID, q.Deadline, "agent:"+a.ID, q.MessageID, "bot:"+a.BotID, q.MessageID, q.MessageID).Scan(&sender)
+		q.AnswerMessageID, a.ConversationID, q.Deadline, "agent:"+a.ID, q.MessageID, q.MessageID, "bot:"+a.BotID, q.MessageID, q.MessageID).Scan(&sender)
 	return sender, errOrConflictUnlessDB(botNotFound(err))
 }
 

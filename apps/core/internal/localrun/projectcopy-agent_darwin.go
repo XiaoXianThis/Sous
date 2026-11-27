@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"golang.org/x/sys/unix"
@@ -122,6 +123,62 @@ func checkedOutCopyRef(ctx context.Context, source string) (string, error) {
 		return "", ErrAgentDetachedHead
 	}
 	return "", err
+}
+
+// AgentCheckoutHeadFile resolves the worktree-specific HEAD location at
+// preflight, including for linked worktrees and separate Git directories.
+func AgentCheckoutHeadFile(ctx context.Context, source string) (string, error) {
+	file, err := copyGitValue(ctx, source, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(file) || filepath.Base(file) != "HEAD" {
+		return "", ErrAgentCopyPinDrift
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(file))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, "HEAD"), nil
+}
+
+// CheckAgentCheckoutHead samples the pinned worktree's small, regular HEAD
+// file without reading repository contents. Reftable has a sentinel file
+// instead of a real HEAD, so only for that backend consult Git directly.
+// The runner must still verify the full copy pin before publication.
+func CheckAgentCheckoutHead(ctx context.Context, source, file string) error {
+	parent, name, err := openParent(file)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	f, st, err := openChecked(int(parent.Fd()), name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	const maxHead = 4096
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxHead {
+		return ErrAgentCopyPinDrift
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxHead+1))
+	if err != nil {
+		return err
+	}
+	head := strings.TrimSpace(string(b))
+	if head == "ref: refs/heads/.invalid" {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		_, err := checkedOutCopyRef(ctx, source)
+		return err
+	}
+	if gitOIDPattern.MatchString(head) {
+		return ErrAgentDetachedHead
+	}
+	if len(b) > maxHead || !strings.HasPrefix(head, "ref: refs/") || strings.ContainsAny(strings.TrimPrefix(head, "ref: "), "\x00\r\n\t ") {
+		return ErrAgentCopyPinDrift
+	}
+	return nil
 }
 
 func pinnedCopyRef(ctx context.Context, source, ref string) (string, error) {

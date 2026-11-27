@@ -656,6 +656,12 @@ func (s *Supervisor) prepareBotRequest(ctx context.Context, b *botWork, perms bo
 
 func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botchat.BotPerms, recovery, allowCompact bool) error {
 	mode := botchat.TurnMode(b.turn.Mode)
+	b.input.Inbox = makeDriverInbox(*b)
+	b.input.History = nil
+	b.input.References = make(map[string]InboxReferences, len(b.messages))
+	for _, m := range b.messages {
+		b.input.References[m.ID] = inboxReferences(m)
+	}
 	if !botchat.CanRead(perms, botchat.ReadTarget{Kind: botchat.ReadConversation, BotID: b.bot.ID, ProjectID: b.bot.ProjectID, Visible: true}) {
 		return errBotStale
 	}
@@ -674,6 +680,7 @@ func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botc
 			return errBotStale
 		}
 		b.snapshot.SegmentSeq = seg.Seq
+		b.input.SegmentSummary = seg.Summary
 		prefix, err := s.botSegmentHead(ctx, b, seg)
 		if err != nil {
 			return err
@@ -689,6 +696,10 @@ func (s *Supervisor) buildBotRequest(ctx context.Context, b *botWork, perms botc
 		protected = -1
 		shown := map[string]bool{}
 		for _, m := range history {
+			if !m.claimed {
+				b.input.History = append(b.input.History, driverInboxMessage(m.ConversationMessage, string(botchat.Data), false))
+				b.input.References[m.ID] = inboxReferences(m.ConversationMessage)
+			}
 			if m.claimed && protected < 0 {
 				protected = len(req.Messages)
 			}
@@ -996,6 +1007,34 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 	if roots := b.snapshot.Roots.GrantIDs; len(roots) > 0 {
 		lines = append(lines, "本轮可核对的授权来源："+strings.Join(roots, "、"))
 	}
+	if b.bot.ID == event.BotSupervisorID {
+		items, err := st.CollaborationSummaries(ctx, 0, -50)
+		if err != nil {
+			return "", err
+		}
+		for _, it := range items {
+			lines = append(lines, botchat.RenderData("collaboration_summary", fmt.Sprintf("%s %s (%s): %s", it.Actor, it.Intent, it.CollaborationID, it.Summary)))
+		}
+	}
+
+	for _, m := range b.messages {
+		if m.Origin != "system" || m.From != "system" || m.BotKind != "info" || !m.Urgent {
+			continue
+		}
+		var f botchat.MessageFlags
+		if json.Unmarshal(m.Flags, &f) != nil || f.CollaborationQuestion == "" {
+			continue
+		}
+		body, err := st.CollaborationQuestionContent(ctx, b.bot.ID, f.CollaborationQuestion)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, botchat.RenderData("collaboration_question", fmt.Sprintf("问题 %s：%s。能答用 collaboration_answer，不能答用 collaboration_escalate。", f.CollaborationQuestion, body)))
+	}
+
 	// ReadyInbox supplies details only for claimable rows. Keep other pending
 	// deliveries count-only rather than reimplementing D's inbox scan.
 	pending, err := s.opt.Bot.Inbox.PendingForBot(ctx, b.bot.ID, 0)
@@ -1017,6 +1056,9 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 			}
 		}
 		return "收件箱：\n" + strings.Join(inbox, "\n")
+	}
+	if b.snapshot.Environment != nil {
+		b.snapshot.Environment.Pending = max(0, pending) + len(candidates)
 	}
 	inbox, extra := botInboxSummary(candidates)
 	inboxIndex := len(lines)
@@ -1056,7 +1098,8 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 		if err != nil {
 			return "", err
 		}
-		lines = append(lines, fmt.Sprintf("项目 %s（%s）", externalText(project.Name, 120), projectID))
+		view := EnvironmentProject{ID: projectID, Name: externalText(project.Name, 120)}
+		lines = append(lines, fmt.Sprintf("项目 %s（%s）", view.Name, projectID))
 		if b.bot.ID == event.BotSupervisorID && projectID != "misc" {
 			lead, err := st.BotForProject(ctx, projectID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -1072,11 +1115,15 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 					return "", err
 				}
 				if seg.Summary != "" {
-					lines = append(lines, "负责人段摘要："+externalText(seg.Summary, 600))
+					view.Summary = externalText(seg.Summary, 600)
+					lines = append(lines, "负责人段摘要："+view.Summary)
 				}
 			}
 		}
 		if !botchat.CanRead(p, botchat.ReadTarget{Kind: botchat.ReadTeam, ProjectID: projectID, Visible: true}) {
+			if b.snapshot.Environment != nil {
+				b.snapshot.Environment.Projects = append(b.snapshot.Environment.Projects, view)
+			}
 			continue
 		}
 		if s.opt.Bot.Team != nil {
@@ -1085,7 +1132,9 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 				return "", err
 			}
 			for _, t := range team[:min(len(team), 10)] {
-				lines = append(lines, fmt.Sprintf("团队 %s · %s · %s · %s", t.ID, externalText(t.Title, 100), externalText(t.Helper, 60), externalText(t.State, 60)))
+				item := BotTeamItem{ID: t.ID, Title: externalText(t.Title, 100), Helper: externalText(t.Helper, 60), State: externalText(t.State, 60)}
+				view.Team = append(view.Team, item)
+				lines = append(lines, fmt.Sprintf("团队 %s · %s · %s · %s", item.ID, item.Title, item.Helper, item.State))
 			}
 		}
 		if s.opt.Bot.Capacity != nil && b.bot.ProjectID == projectID {
@@ -1093,8 +1142,12 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 			if err != nil {
 				lines = append(lines, "当前工作机槽位未知。")
 			} else {
+				view.Capacity = &EnvironmentCapacity{Configured: configured, Free: free, Limit: limit, Headroom: headroom}
 				lines = append(lines, fmt.Sprintf("工作机槽位：配置 %d，当前空闲 %d；本负责人槽位上限 %d，当前余量 %d。实际派发仍以授权、配额和项目副本检查为准。", configured, free, limit, headroom))
 			}
+		}
+		if b.snapshot.Environment != nil {
+			b.snapshot.Environment.Projects = append(b.snapshot.Environment.Projects, view)
 		}
 	}
 	todos, err := st.BotTodos(ctx, "", b.bot.ID, 10)
@@ -1102,6 +1155,9 @@ func (s *Supervisor) botTail(ctx context.Context, b botWork, p botchat.BotPerms,
 		return "", err
 	}
 	for _, t := range todos {
+		if b.snapshot.Environment != nil {
+			b.snapshot.Environment.Todos = append(b.snapshot.Environment.Todos, EnvironmentTodo{ID: t.ID, Kind: t.Kind, ConversationID: t.ConversationID, MessageID: t.MessageID})
+		}
 		lines = append(lines, fmt.Sprintf("待答/待办 %s · %s · %s", t.Kind, t.ConversationID, t.MessageID))
 	}
 	base := botchat.RenderData("environment", strings.Join(lines, "\n"))

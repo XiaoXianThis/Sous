@@ -164,6 +164,75 @@ func TestNPMInstallReusesOnlyMatchingPinnedCopy(t *testing.T) {
 	}
 }
 
+func TestCodexInstallRequiresBothExactVersionPins(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("workstation installer uses Python 3")
+	}
+	a, _ := AgentByID("codex")
+	if !slices.Equal(a.npmPackages, []string{codexPackage + "@" + CodexAdapterVersion, codexCLIPackage + "@" + CodexCLIVersion}) {
+		t.Fatalf("unpinned Codex install: %v", a.npmPackages)
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, a.ID)
+	write := func(name, body string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	launcher := "lib/node_modules/" + codexCLIPackage + "/bin/codex.js"
+	adapterManifest := "lib/node_modules/" + codexPackage + "/package.json"
+	cliManifest := "lib/node_modules/" + codexCLIPackage + "/package.json"
+	manifest := func(name, version string) string {
+		b, _ := json.Marshal(map[string]string{"name": name, "version": version})
+		return string(b)
+	}
+	write("bin/codex-acp", "test\n")
+	write(".sous-binary-size", "5\n")
+	write(launcher, "test launcher\n")
+	if err := os.Symlink("../"+launcher, filepath.Join(dir, "bin", "codex")); err != nil {
+		t.Fatal(err)
+	}
+	write(adapterManifest, manifest(codexPackage, CodexAdapterVersion))
+	write(cliManifest, manifest(codexCLIPackage, CodexCLIVersion))
+	status := func(wantOK bool) {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", installStatusCommand(root, []Agent{a})).CombinedOutput()
+		var got InstallStatus
+		if err != nil || json.Unmarshal(out, &got) != nil || slices.Contains(got.Installed, a.ID) != wantOK || slices.Contains(got.NeedsReinstall, a.ID) == wantOK {
+			t.Fatalf("install status: %s (%v), expected ok=%v", out, err, wantOK)
+		}
+	}
+	status(true)
+	write(cliManifest, manifest(codexCLIPackage, "0.171.1"))
+	status(false)
+	write(cliManifest, manifest(codexCLIPackage, CodexCLIVersion))
+	write(adapterManifest, manifest(codexPackage, "2.10.1"))
+	status(false)
+}
+
+func TestNPMInstallProbeRetainsBoundedRedactedStderr(t *testing.T) {
+	a, root, fixture, run := fakeNPMInstaller(t)
+	fixture(`printf '%s\n' 'useful failure marker' 'OPENAI_API_KEY=never-display-this' 'Authorization: Bearer fake-bearer-secret' 'config /Users/private/With Space/secret.json' 'path C:\Users\private\repo' >&2
+/usr/bin/yes extra-diagnostic | /usr/bin/head -n 10000 >&2
+exit 8
+`)
+	out, err := run(a.npmInstall(root, 5*time.Second))
+	text := string(out)
+	if err == nil || !strings.Contains(text, "ACP initialize 探测失败") || !strings.Contains(text, "useful failure marker") || !strings.Contains(text, "<路径>") || len(out) > 1250 {
+		t.Fatalf("missing or oversized failure diagnostic: %v, %q", err, text)
+	}
+	for _, secret := range []string{"never-display-this", "fake-bearer-secret", "/Users/private", "With Space", `C:\Users\private`} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("unredacted diagnostic: %q", text)
+		}
+	}
+}
+
 func TestNPMInstallRejectedProbeKeepsOriginal(t *testing.T) {
 	a, root, fixture, run := fakeNPMInstaller(t)
 	final, stage := filepath.Join(root, a.ID), filepath.Join(root, a.ID+".new")

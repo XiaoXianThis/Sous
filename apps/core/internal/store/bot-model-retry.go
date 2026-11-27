@@ -19,9 +19,11 @@ type BotModelFailure struct {
 	Reason    string `json:"reason,omitempty"`
 	// Cause is one of the provider.Cause* codes for a model_failed turn.
 	// Turns finished before causes were recorded have none.
-	Cause      string `json:"cause,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	requested  bool
+	Cause          string `json:"cause,omitempty"`
+	HTTPStatus     int    `json:"http_status,omitempty"`
+	RetryAttempt   int    `json:"retry_attempt,omitempty"`
+	RetryExhausted bool   `json:"retry_exhausted,omitempty"`
+	requested      bool
 }
 
 func (s *Store) BotModelFailure(ctx context.Context, conversationID, messageID string) (*BotModelFailure, error) {
@@ -35,6 +37,8 @@ func (s *Store) BotModelFailure(ctx context.Context, conversationID, messageID s
 func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageID string) (*BotModelFailure, error) {
 	var f BotModelFailure
 	var state, reason, finished string
+	var retryAttempt int
+	var waiting, lastRetryConfirmed bool
 	// Look at the latest claim, not the latest failure: an active or completed
 	// successor must hide the older failure, even though its event is retained.
 	err := q.QueryRowContext(ctx, `SELECT t.turn_no,t.state,t.reason,
@@ -45,7 +49,17 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 		`+modelRetryExists+`,
 		COALESCE((SELECT e.payload FROM events e WHERE e.thread_id=c.thread_id AND e.type='bot.turn.finished'
 		 AND json_extract(e.payload,'$.conversation_id')=c.id AND json_extract(e.payload,'$.turn_no')=t.turn_no
-		 ORDER BY e.seq DESC LIMIT 1),'{}')
+		 ORDER BY e.seq DESC LIMIT 1),'{}'),
+		COALESCE((SELECT json_extract(e.payload,'$.attempt') FROM events e WHERE `+botModelAutoRetryEvent+`
+		 ORDER BY e.seq DESC LIMIT 1),0),
+		COALESCE((SELECT NOT EXISTS(SELECT 1 FROM bot_turn_steps s WHERE s.conversation_id=c.id AND s.turn_no=t.turn_no
+		 AND s.ordinal=?+json_extract(e.payload,'$.after_request')) FROM events e WHERE `+botModelAutoRetryEvent+`
+		 ORDER BY e.seq DESC LIMIT 1),0),
+		EXISTS(SELECT 1 FROM events u WHERE u.thread_id=c.thread_id AND u.type='usage.recorded'
+		 AND json_extract(u.payload,'$.conversation_id')=c.id AND json_extract(u.payload,'$.turn_no')=t.turn_no
+		 AND json_extract(u.payload,'$.outcome_confirmed')=1 AND json_extract(u.payload,'$.request_no')=(
+		  SELECT 1+json_extract(e.payload,'$.after_request') FROM events e WHERE `+botModelAutoRetryEvent+`
+		  ORDER BY e.seq DESC LIMIT 1))
 	 FROM conversations c JOIN bots b ON b.id=c.bot_id
 	 JOIN bot_messages m ON m.id=? AND m.conversation_id=c.id AND m.origin='user' AND m.sender='user'
 	 JOIN messages original ON original.id=m.id
@@ -55,11 +69,14 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 	 AND EXISTS(SELECT 1 FROM json_each(t.inputs) j WHERE j.type='object' AND json_extract(j.value,'$.id')=m.id
 		AND json_extract(j.value,'$.seq')=i.message_seq AND json_extract(j.value,'$.authority')='instruction'
 		AND COALESCE(json_extract(j.value,'$.signal'),0)=0 AND COALESCE(json_extract(j.value,'$.copy'),0)=0)
-	 ORDER BY t.turn_no DESC LIMIT 1`, messageID, conversationID).Scan(&f.TurnNo, &state, &reason, &f.Retryable, &f.requested, &finished)
-	if err = botNotFound(err); errors.Is(err, ErrNotFound) || err == nil && (state != "blocked" || reason != "model_failed" && reason != "model_limit" && reason != "tool_arguments") {
+	 ORDER BY t.turn_no DESC LIMIT 1`, BotModelOrdinal, messageID, conversationID).Scan(&f.TurnNo, &state, &reason, &f.Retryable, &f.requested, &finished, &retryAttempt, &waiting, &lastRetryConfirmed)
+	if err == nil && state == "started" && waiting && retryAttempt > 0 {
+		return &BotModelFailure{TurnNo: f.TurnNo, RetryAttempt: retryAttempt}, nil
+	}
+	if err = botNotFound(err); errors.Is(err, ErrNotFound) || err == nil && (state != "blocked" || reason != "model_failed" && reason != "model_limit" && reason != "tool_arguments" && reason != "model_unconfirmed") {
 		return nil, nil
 	}
-	if reason == "tool_arguments" || reason == "model_limit" {
+	if reason != "model_failed" {
 		f.Reason = reason
 	}
 	var p event.BotTurnStatePayload
@@ -69,7 +86,56 @@ func botModelFailure(ctx context.Context, q botQuerier, conversationID, messageI
 			f.HTTPStatus = p.HTTPStatus
 		}
 	}
+	if reason == "model_unconfirmed" || reason == "model_limit" || f.HTTPStatus == 408 || f.Cause == provider.CauseAuth || f.Cause == provider.CauseQuota || f.Cause == provider.CauseBadRequest ||
+		f.Cause == provider.CauseModelUnavailable || f.Cause == provider.CauseContextLength {
+		f.Retryable = false
+	}
+	f.RetryExhausted = reason == "model_failed" && f.Retryable && retryAttempt == 3 && lastRetryConfirmed
 	return &f, err
+}
+
+const botModelAutoRetryEvent = `e.thread_id=c.thread_id AND e.type='bot.turn.model_retry'
+ AND json_extract(e.payload,'$.conversation_id')=c.id AND json_extract(e.payload,'$.turn_no')=t.turn_no`
+
+func (w *Writer) LatestBotModelAutoRetry(conversationID string, turnNo int64) (event.BotTurnModelRetryPayload, error) {
+	var p event.BotTurnModelRetryPayload
+	var body string
+	err := w.tx.QueryRowContext(w.ctx, `SELECT e.payload FROM events e JOIN conversations c ON c.id=?
+	 JOIN bot_turns t ON t.conversation_id=c.id AND t.turn_no=? WHERE `+botModelAutoRetryEvent+` ORDER BY e.seq DESC LIMIT 1`,
+		conversationID, turnNo).Scan(&body)
+	if err = botNotFound(err); errors.Is(err, ErrNotFound) {
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	err = json.Unmarshal([]byte(body), &p)
+	return p, err
+}
+
+// BotModelAdmissionUnconfirmed detects the write-ahead window between a model
+// admission and its outcome. Require usage plus either an affirmative outcome
+// or a durable retry schedule proving this admission reached a known failure.
+func (w *Writer) BotModelAdmissionUnconfirmed(conversationID string, turnNo int64) (bool, error) {
+	var unknown bool
+	err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_turn_steps s
+	 JOIN conversations c ON c.id=s.conversation_id
+	 WHERE c.id=? AND s.turn_no=? AND (`+botModelStep+`) AND NOT EXISTS(SELECT 1 FROM events e
+	 WHERE e.thread_id=c.thread_id AND e.type='usage.recorded' AND json_extract(e.payload,'$.conversation_id')=c.id
+	 AND json_extract(e.payload,'$.turn_no')=s.turn_no AND json_extract(e.payload,'$.request_no')=s.ordinal-?+1
+	 AND (json_extract(e.payload,'$.outcome_confirmed')=1 OR EXISTS(SELECT 1 FROM events r
+	 WHERE r.thread_id=c.thread_id AND r.type='bot.turn.model_retry' AND json_extract(r.payload,'$.conversation_id')=c.id
+	 AND json_extract(r.payload,'$.turn_no')=s.turn_no AND json_extract(r.payload,'$.after_request')=json_extract(e.payload,'$.request_no')))))`, conversationID, turnNo, BotModelOrdinal).Scan(&unknown)
+	return unknown, err
+}
+
+// BotTurnModelOnly is conservative: even a rejected or intended non-model
+// step means an automatic retry cannot establish that nothing happened.
+func (w *Writer) BotTurnModelOnly(conversationID string, turnNo int64) (bool, error) {
+	var safe bool
+	err := w.tx.QueryRowContext(w.ctx, `SELECT NOT EXISTS(SELECT 1 FROM bot_turn_steps s
+	 WHERE s.conversation_id=? AND s.turn_no=? AND NOT (`+botModelStep+`))`, conversationID, turnNo).Scan(&safe)
+	return safe, err
 }
 
 // botModelCauses is the closed set a client may show; anything else stored in

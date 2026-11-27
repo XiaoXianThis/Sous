@@ -23,6 +23,7 @@ type agentWireOutcome struct {
 	throttleID       string
 	modelOK          bool
 	protocolMismatch bool
+	interrupted      bool // verified turn_end and ordered control_result
 }
 
 type agentWireTurn struct {
@@ -59,18 +60,27 @@ func (s *agentSession) sendControl(ctx context.Context, action string, intent *b
 		s.mu.Unlock()
 		return guestwork.ControlOutput{}, botchat.ErrStaleVersion
 	}
-	if s.wireID != 0 && s.active != nil && intent == nil {
-		s.active.cancel() // Stop: cancel blocked side calls without losing wire correlation.
+	done, err := s.beginControlLocked(action, intent)
+	s.mu.Unlock()
+	if err != nil {
+		return guestwork.ControlOutput{}, err
+	}
+	return s.awaitControl(ctx, done)
+}
+
+func (s *agentSession) beginControlLocked(action string, intent *botchat.AgentInterruptIntent) (<-chan guestwork.ControlOutput, error) {
+	if s.wireID != 0 && s.active != nil {
+		s.active.cancel() // Cancel blocked side calls without losing wire correlation.
 	}
 	done := make(chan guestwork.ControlOutput, 1)
 	_, err := s.peer.BeginBound(guestwork.Control, guestwork.ControlInput{Action: action, PromptID: s.wireID}, func(id uint64) error {
 		s.control[id] = agentControl{intent: intent, done: done}
 		return nil
 	})
-	s.mu.Unlock()
-	if err != nil {
-		return guestwork.ControlOutput{}, err
-	}
+	return done, err
+}
+
+func (s *agentSession) awaitControl(ctx context.Context, done <-chan guestwork.ControlOutput) (guestwork.ControlOutput, error) {
 	select {
 	case out := <-done:
 		return out, nil
@@ -86,6 +96,40 @@ func (s *agentSession) sendControl(ctx context.Context, action string, intent *b
 	case <-ctx.Done():
 		return guestwork.ControlOutput{}, ctx.Err()
 	}
+}
+
+// Hold session ownership through the durable intent and synchronous wire bind.
+// TurnEnd cannot clear or replace the prompt between those two operations.
+func (s *agentSession) tryInterrupt(ctx context.Context, active *agentWireTurn) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	s.mu.Lock()
+	if s.active != active || s.wireID == 0 {
+		s.mu.Unlock()
+		return false, nil
+	}
+	intent, fresh, err := s.mcp.Router.PrepareAgentInterrupt(ctx, s.mcp.Binding)
+	if err != nil || !fresh {
+		s.mu.Unlock()
+		return false, err
+	}
+	if intent.TurnNo != s.turn.TurnNo {
+		s.mu.Unlock()
+		return false, botchat.ErrStaleVersion
+	}
+	done, err := s.beginControlLocked("cancel", &intent)
+	s.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	out, err := s.awaitControl(ctx, done)
+	if err != nil {
+		return false, err
+	}
+	if !out.Drained {
+		return false, errors.New("agent interrupt did not drain")
+	}
+	return true, nil
 }
 
 func (s *agentSession) observeControl(ctx context.Context, id uint64, out guestwork.ControlOutput) error {

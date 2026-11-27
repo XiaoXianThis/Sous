@@ -189,11 +189,17 @@ func (w *World) PutPause(paused bool) {
 	}
 }
 
+// DomainKey is one fixture epoch and its plaintext test-only key.
+type DomainKey struct {
+	Epoch int64
+	Key   []byte
+}
+
 // PutDomain makes a new domain epoch wrapped to the user and every brain.
 func (w *World) PutDomain() []byte {
 	w.T.Helper()
 	key := trust.RandomBytes(32)
-	w.putDomain(key, 0)
+	w.PutDomainEpochs(DomainKey{Key: key})
 	return key
 }
 
@@ -201,27 +207,45 @@ func (w *World) PutDomain() []byte {
 // adding a standby that must read a snapshot already published in that epoch.
 func (w *World) RewrapDomain(key []byte, epoch int64) {
 	w.T.Helper()
-	w.putDomain(key, epoch)
+	w.PutDomainEpochs(DomainKey{Epoch: epoch, Key: key})
 }
 
-func (w *World) putDomain(key []byte, epoch int64) {
+// PutDomainEpochs publishes keys newest first. Multiple epochs model the
+// overlap needed while migrating the newest snapshot to a rotated key.
+func (w *World) PutDomainEpochs(keys ...DomainKey) {
 	w.T.Helper()
 	w.mu.Lock()
 	w.domV++
 	v := w.domV
 	r := w.Roster
 	w.mu.Unlock()
-	if epoch == 0 {
-		epoch = v
+	epochs := make([]trust.DomainEpoch, 0, len(keys))
+	for _, k := range keys {
+		if k.Epoch == 0 {
+			k.Epoch = v
+		}
+		wraps := map[string]string{}
+		wrap := func(member string, pub []byte) {
+			value, err := trust.WrapDomainKey(k.Key, k.Epoch, member, pub)
+			if err != nil {
+				w.T.Fatal("wrap domain:", err)
+			}
+			wraps[member] = value
+		}
+		wrap("user", w.IDKEM.Public())
+		for _, n := range r.Brains() {
+			pub, err := trust.B64.DecodeString(n.KEMPub)
+			if err != nil {
+				w.T.Fatal("brain KEM key:", err)
+			}
+			wrap(n.ID, pub)
+		}
+		epochs = append(epochs, trust.DomainEpoch{Epoch: k.Epoch, Wraps: wraps})
 	}
-	wraps := map[string]string{}
-	wraps["user"], _ = trust.WrapDomainKey(key, epoch, "user", w.IDKEM.Public())
-	for _, n := range r.Brains() {
-		pub, _ := trust.B64.DecodeString(n.KEMPub)
-		wraps[n.ID], _ = trust.WrapDomainKey(key, epoch, n.ID, pub)
+	doc, err := trust.Sign(w.ID, trust.TDomain, trust.DomainKeys{T: trust.TDomain, V: v, IAT: time.Now().Unix(), Epochs: epochs})
+	if err != nil {
+		w.T.Fatal("sign domain:", err)
 	}
-	doc, _ := trust.Sign(w.ID, trust.TDomain, trust.DomainKeys{T: trust.TDomain, V: v, IAT: time.Now().Unix(),
-		Epochs: []trust.DomainEpoch{{Epoch: epoch, Wraps: wraps}}})
 	if err := w.Session().Put(context.Background(), "domain", doc); err != nil {
 		w.T.Fatal("domain:", err)
 	}

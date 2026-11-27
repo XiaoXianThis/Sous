@@ -82,7 +82,7 @@ export interface BotMessage {
   note_id?: string
   legacy: boolean
   receipts: BotReceipt[]
-  model_failure?: { turn_no: number; retryable: boolean; reason?: 'tool_arguments' | 'model_limit'; cause?: ModelFailureCause; http_status?: number }
+  model_failure?: { turn_no: number; retryable: boolean; reason?: 'tool_arguments' | 'model_limit' | 'model_unconfirmed'; cause?: ModelFailureCause; http_status?: number; retry_attempt?: number; retry_exhausted?: boolean }
   /** On a user message the supervisor moved: the lead's copy, its receipt and its actual reply. */
   relay?: BotRelay
   created_at: number
@@ -237,13 +237,14 @@ export interface BotTodo {
   conversation_id?: string
   message_id?: string
   title?: string
+  detail?: string
   created_at: number
   deadline?: number
   expired_outcome?: BotExpiredOutcome
   merge_todo?: BotMergeTodo
   revision?: number
   reason_code?: string
-  action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task'; object_id: string }
+  action?: { type: 'review_plan' | 'reply' | 'review_change' | 'open_access' | 'open_task' | 'open_helper_settings'; object_id: string; kind?: 'retry_install'; label?: string }
 }
 export type BotTodoChange = Pick<BotTodo, 'kind' | 'source_id' | 'conversation_id' | 'message_id' | 'reason_code'> & {
   todo_id: string; action: 'upsert' | 'remove'
@@ -269,8 +270,65 @@ export interface BotAccepted {
   replayed: boolean
 }
 
+export interface BotCollaboration {
+  id: string
+  participants: string[]
+  topic: string
+  started_at?: number
+  ended_at?: number
+  read_only: boolean
+  legacy_thread_id?: string
+  stop_reason?: string
+  paused_reason?: 'hourly_quota'
+  resume_at?: number
+}
+export interface BotCollaborationMessage {
+  id: string
+  seq: number
+  collaboration_id: string
+  sender: string
+  recipient: string
+  intent: 'ask' | 'tell'
+  body: string
+  summary: string
+  created_at: number
+  state: string
+}
+export type BotQuestionLayer = 'lead' | 'supervisor' | 'user' | 'subagent'
+export interface BotCollaborationQuestion {
+  id: string
+  conversation_id: string
+  collaboration_id?: string
+  from: string
+  to: string
+  holder_layer: BotQuestionLayer
+  deadline: number | null
+  status: string
+  summary?: string
+  created_at: number
+  updated_at: number
+  user_message_id?: string
+}
+export interface BotCollaborationEscalation {
+  question_id: string
+  conversation_id: string
+  collaboration_id?: string
+  from_layer: BotQuestionLayer
+  to_layer: BotQuestionLayer
+  waited_minutes: number
+  at: number
+  automatic: boolean
+}
+export interface BotCollaborationDetail {
+  collaboration: BotCollaboration
+  messages: BotCollaborationMessage[]
+  events: { seq: number; ts: number; type: string; payload: unknown }[]
+}
+export type BotCollaborationChange = { collaboration_id: string; reason: string }
+export type BotCollaborationQueueChange = BotCollaborationChange & { bot_id: string }
+
 interface Watermark { last_seq: number }
-export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string }
+export type BotMessagesPage = Watermark & { messages: BotMessage[]; parts: BotPart[]; next_before?: string; question_events?: BotCollaborationEscalation[] }
 type BotTodoCountKind = Exclude<BotTodoKind, 'blocked_work'> | 'blocked'
 export type BotTodoPage = Watermark & { todos: BotTodo[]; counts: Record<Exclude<BotTodoCountKind, 'blocked'>, number> & { blocked?: number }; counts_truncated?: BotTodoCountKind[]; next_cursor?: string }
 export type BotConversationPage = Watermark & { conversations: BotConversation[]; next_cursor?: string }
@@ -288,7 +346,15 @@ function path(base: string, params: Record<string, string | undefined> = {}) {
 const botPath = (id: string) => `bots/${encodeURIComponent(id)}`
 const conversationPath = (id: string) => `conversations/${encodeURIComponent(id)}`
 
+const collaborationsPath = 'bot/collaborations'
+const collaborationPath = (id: string) => `${collaborationsPath}/${encodeURIComponent(id)}`
+
 export const botApi = {
+  collaborations: (bot_id?: string) => request<{ items: BotCollaboration[] }>('GET', path(collaborationsPath, { bot_id })),
+  collaboration: (id: string) => request<BotCollaborationDetail>('GET', path(collaborationPath(id))),
+  collaborationQueue: (bot_id: string) => request<{ total: number }>('GET', path(`${collaborationsPath}/queue`, { bot_id })),
+  collaborationQuestions: (id: string) => request<{ items: BotCollaborationQuestion[] }>('GET', path(`${collaborationPath(id)}/questions`)),
+  openQuestions: () => request<{ items: BotCollaborationQuestion[] }>('GET', path('bot/questions', { status: 'open' })),
   conversations: (params?: { cursor?: string; q?: string; include_archived?: '1' }) => request<BotConversationPage>('GET', path('conversations', params)),
   conversation: (id: string) => request<BotConversationDetail>('GET', path(conversationPath(id))),
   messages: (id: string, params?: { before?: string; around?: string; q?: string }) => request<BotMessagesPage>('GET', path(`${conversationPath(id)}/messages`, params)),
@@ -309,5 +375,7 @@ export const botApi = {
     request<unknown>('PATCH', path(`quota-pools/${encodeURIComponent(id)}`), body),
   workWarnings: (id: string, params?: { cursor?: string; limit?: string; active?: '1' }) => request<BotWarningPage>('GET', path(`${botPath(id)}/work-warnings`, params)),
   memories: (id: string, params?: { limit?: string; cursor?: string }) => request<BotMemoryPage>('GET', path(`${botPath(id)}/memories`, params)),
+  retryInstall: (source: string, revision: number) => request<{ installed: boolean }>('POST',
+    path(`helper-install-todos/${encodeURIComponent(source)}/retry`), { revision }),
   todos: (params?: { cursor?: string; kind?: BotTodoKind; bot_id?: string }) => request<BotTodoPage>('GET', path('todos', params)),
 }

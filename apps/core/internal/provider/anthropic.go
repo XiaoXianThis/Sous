@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
+	"io"
 )
 
 // anthropicMessages speaks the Anthropic Messages API. base_url is the host
@@ -118,7 +118,8 @@ func (p *anthropicMessages) Stream(ctx context.Context, req Request, onDelta fun
 	blocks := map[int]*block{}
 	var order []int
 	var out Response
-	err = readSSE(resp.Body, func(ev sseEvent) error {
+	finished := false
+	_, err = readSSE(resp.Body, func(ev sseEvent) error {
 		var e struct {
 			Type         string `json:"type"`
 			Index        int    `json:"index"`
@@ -143,9 +144,7 @@ func (p *anthropicMessages) Stream(ctx context.Context, req Request, onDelta fun
 			Usage struct {
 				OutputTokens int `json:"output_tokens"`
 			} `json:"usage"`
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
+			Error modelStreamError `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(ev.Data), &e); err != nil {
 			return err
@@ -182,13 +181,18 @@ func (p *anthropicMessages) Stream(ctx context.Context, req Request, onDelta fun
 			}
 		case "message_delta":
 			out.Usage.OutputTokens = e.Usage.OutputTokens
+		case "message_stop":
+			finished = true
 		case "error":
-			return errors.New(e.Error.Message)
+			return &e.Error
 		}
 		return nil
 	})
 	if err != nil {
-		return Response{}, err
+		return out, err
+	}
+	if req.requireCompleteStream && !finished {
+		return out, io.ErrUnexpectedEOF
 	}
 	out.Message = Message{Role: RoleAssistant}
 	for _, i := range order {

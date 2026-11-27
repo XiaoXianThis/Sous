@@ -27,10 +27,11 @@ type Hub struct {
 	CloudIdleTimeout     time.Duration       `yaml:"-" json:"-"`
 	ExternalMCPClients   []ExternalMCPClient `yaml:"-" json:"-"`
 	// LocalSandboxDispatch is set only for the desktop's private pipe protocol.
-	LocalDesktopDebug    bool           `yaml:"-"` // isolated debug assembly, not dev-login
-	LocalDesktopAuth     bool           `yaml:"-"` // native desktop login via inherited pipes only
-	LocalSandboxDispatch bool           `yaml:"-"`
-	ApprovalPolicy       ApprovalPolicy `yaml:"approval_policy"`
+	LocalDesktopDebug        bool           `yaml:"-"` // isolated debug assembly, not dev-login
+	LocalDesktopAuth         bool           `yaml:"-"` // native desktop login via inherited pipes only
+	LocalSandboxDispatch     bool           `yaml:"-"`
+	ApprovalPolicy           ApprovalPolicy `yaml:"approval_policy"`
+	CollaborationHourlyLimit int            `yaml:"collaboration_hourly_limit"`
 	// Listen is the address the HTTP server binds, e.g. 127.0.0.1:8787.
 	Listen string `yaml:"listen"`
 	// PublicURL is the origin users open, e.g. https://agent.wxian.cc. It is

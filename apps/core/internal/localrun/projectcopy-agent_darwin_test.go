@@ -221,6 +221,44 @@ func TestAgentCopyRejectsDetachedHeadBeforePinOrPublication(t *testing.T) {
 	}
 }
 
+func TestAgentCheckoutHeadRechecksCachedLinkedWorktree(t *testing.T) {
+	spec := agentCopyTestRepo(t)
+	linked := filepath.Join(realTemp(t), "linked")
+	agentCopyGit(t, spec.Source, "worktree", "add", "-b", "linked", linked)
+	file, err := AgentCheckoutHeadFile(t.Context(), linked)
+	if err != nil || CheckAgentCheckoutHead(t.Context(), linked, file) != nil {
+		t.Fatalf("attached linked checkout HEAD: %q (%v)", file, err)
+	}
+	agentCopyGit(t, linked, "switch", "--detach", spec.BaseOID)
+	if err := CheckAgentCheckoutHead(t.Context(), linked, file); !errors.Is(err, ErrAgentDetachedHead) {
+		t.Fatalf("cached linked checkout did not detect detachment: %v", err)
+	}
+	main, err := AgentCheckoutHeadFile(t.Context(), spec.Source)
+	if err != nil || main == file || CheckAgentCheckoutHead(t.Context(), spec.Source, main) != nil {
+		t.Fatalf("main checkout should remain attached: %q (%v)", main, err)
+	}
+}
+
+func TestAgentCheckoutHeadRechecksReftable(t *testing.T) {
+	dir := realTemp(t)
+	out, err := exec.Command("git", "-C", dir, "init", "-q", "-b", "main", "--ref-format=reftable").CombinedOutput()
+	if err != nil {
+		if strings.Contains(string(out), "unknown option") || strings.Contains(string(out), "invalid ref storage format") {
+			return // This Git cannot create this backend. Linked-worktree coverage still runs.
+		}
+		t.Fatalf("git init reftable: %v %s", err, out)
+	}
+	agentCopyGit(t, dir, "commit", "--allow-empty", "-qm", "base")
+	file, err := AgentCheckoutHeadFile(t.Context(), dir)
+	if err != nil || CheckAgentCheckoutHead(t.Context(), dir, file) != nil {
+		t.Fatalf("attached reftable checkout: %q (%v)", file, err)
+	}
+	agentCopyGit(t, dir, "switch", "--detach", "HEAD")
+	if err := CheckAgentCheckoutHead(t.Context(), dir, file); !errors.Is(err, ErrAgentDetachedHead) {
+		t.Fatalf("cached reftable checkout did not detect detachment: %v", err)
+	}
+}
+
 func TestAgentCopiesPinGitTreesAndDoNotResyncOnResume(t *testing.T) {
 	s := agentCopyTestRepo(t)
 	putCopyFile(t, s.Source, "a.txt", "user dirty\n")

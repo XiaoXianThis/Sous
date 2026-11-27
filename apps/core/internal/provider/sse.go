@@ -18,8 +18,9 @@ type sseEvent struct {
 }
 
 // readSSE calls fn for each event in r until EOF, a "[DONE]" data line, or fn
-// returns an error.
-func readSSE(r io.Reader, fn func(sseEvent) error) error {
+// returns an error. The boolean distinguishes [DONE] from a clean EOF.
+func readSSE(r io.Reader, fn func(sseEvent) error) (bool, error) {
+	var done bool
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	var ev sseEvent
@@ -32,6 +33,7 @@ func readSSE(r io.Reader, fn func(sseEvent) error) error {
 		ev.Data = strings.Join(data, "\n")
 		data = data[:0]
 		if ev.Data == "[DONE]" {
+			done = true
 			return io.EOF
 		}
 		err := fn(ev)
@@ -43,10 +45,10 @@ func readSSE(r io.Reader, fn func(sseEvent) error) error {
 		switch {
 		case line == "":
 			if err := flush(); err != nil {
-				if err == io.EOF {
-					return nil
+				if done {
+					return true, nil
 				}
-				return err
+				return false, err
 			}
 		case strings.HasPrefix(line, ":"):
 		case strings.HasPrefix(line, "event:"):
@@ -56,12 +58,13 @@ func readSSE(r io.Reader, fn func(sseEvent) error) error {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return err
+		return false, err
 	}
-	if err := flush(); err != nil && err != io.EOF {
-		return err
+	err := flush()
+	if done {
+		return true, nil
 	}
-	return nil
+	return false, err
 }
 
 // postStream sends a JSON body and returns the streaming response, or an

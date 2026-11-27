@@ -135,9 +135,9 @@ func TestDelegateArmsAreExclusive(t *testing.T) {
 func TestToolSchemaAndHardAllowlist(t *testing.T) {
 	for _, role := range []Role{RoleSupervisor, RoleLead} {
 		specs := ToolSpecs(role, ModeChat)
-		wantCount := 7
+		wantCount := 14
 		if role == RoleSupervisor {
-			wantCount = 10
+			wantCount = 13
 		}
 		if len(specs) != wantCount {
 			t.Fatalf("%s: got %d specs, want %d", role, len(specs), wantCount)

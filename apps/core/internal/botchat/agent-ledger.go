@@ -18,6 +18,11 @@ func (w writerAgentLedger) PendingAgentDeliveries(id string, mode store.Delivery
 	return agentDeliveryView(rows), err
 }
 
+func (w writerAgentLedger) PendingAgentPromptDeliveries(id string, limit int) ([]AgentDelivery, error) {
+	rows, err := w.Writer.PendingAgentPromptDeliveries(id, limit)
+	return agentDeliveryView(rows), err
+}
+
 func (w writerAgentLedger) AgentTurnDeliveries(turn store.PromptIntent) ([]AgentDelivery, error) {
 	rows, err := w.Writer.AgentTurnDeliveries(turn)
 	return agentDeliveryView(rows), err
@@ -26,7 +31,7 @@ func (w writerAgentLedger) AgentTurnDeliveries(turn store.PromptIntent) ([]Agent
 func agentDeliveryView(rows []store.AgentDelivery) []AgentDelivery {
 	out := make([]AgentDelivery, len(rows))
 	for i, d := range rows {
-		out[i] = AgentDelivery{MessageID: d.MessageID, RequestID: d.RequestID, Accepted: d.Accepted, Replayed: d.Replayed}
+		out[i] = AgentDelivery{MessageID: d.MessageID, RequestID: d.RequestID, Accepted: d.Accepted, Replayed: d.Replayed, Passive: d.Passive}
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { ApiError, verifyWorkspaceIdentity } from './api'
 import { botApi, type Bot, type BotAccepted, type BotConversation, type BotConversationDetail, type BotMessage, type BotMessagesPage, type BotPermissions, type BotQuotaPool, type BotReceipt, type BotSend, type BotTeamChange, type BotTeamState, type BotTodoChange, type BotTodoPage, type BotWorkWarning } from './bot-api'
+import type { BotCollaboration, BotCollaborationChange, BotCollaborationDetail, BotCollaborationQueueChange, BotCollaborationQuestion } from './bot-api'
 import { machineQuota, quotaPools, workWarnings } from './bot-work-view'
 import type { Attachment, HubEvent } from './types'
 
@@ -21,9 +22,21 @@ const freshState = () => ({
   permissions: {} as Record<string, BotPermissions>,
   live: {} as Record<string, LiveReply>,
   turns: {} as Record<string, number>,
+  retryingTurns: {} as Record<string, number>,
   todos: undefined as BotTodoPage | undefined,
   stoppedAsks: {} as Record<string, Set<string>>,
+  collaborations: [] as BotCollaboration[],
+  collaborationDetails: {} as Record<string, BotCollaborationDetail>,
+  collaborationQueues: {} as Record<string, number>,
+  collaborationQuestions: {} as Record<string, BotCollaborationQuestion[]>,
+  openQuestions: undefined as BotCollaborationQuestion[] | undefined,
 })
+
+export function isBotThinking(state: ReturnType<typeof freshState>, conversationId: string): boolean {
+  const turn = state.turns[conversationId]
+  return !!turn && state.retryingTurns[conversationId] !== turn &&
+    !state.messages[conversationId]?.messages.some(({ model_failure }) => model_failure?.turn_no === turn && !!model_failure.retry_attempt)
+}
 
 const distinct = <T extends { id: string }>(items: T[]) => [...new Map(items.map((item) => [item.id, item])).values()]
 const receiptStates = ['sending', 'undelivered', 'delivered', 'read', 'replied']
@@ -250,7 +263,11 @@ export class BotSession {
       const page = await botApi.messages(id)
       if (!alive() || this.timelineRequest.get(id) !== request) return
       const old = this.state.messages[id]
-      if (old?.around) return
+      if (old?.around) {
+        // Source question events cover the whole conversation, not just this page.
+        if (page.question_events) this.setPage(id, { ...old, question_events: page.question_events })
+        return
+      }
       const first = page.messages[0]?.id
       const prefix = old?.messages.findIndex((m) => m.id === first) ?? -1
       const pending = old?.messages.filter((m) => m.seq > page.last_seq) ?? []
@@ -400,11 +417,50 @@ export class BotSession {
     this.emit()
   }
 
+  collaborations(invalidate = false) {
+    return this.refresh('collaborations', async (alive) => {
+      const { items } = await botApi.collaborations()
+      if (alive()) this.state.collaborations = items
+    }, invalidate)
+  }
+
+  collaboration(id: string, invalidate = false) {
+    return this.refresh(`collaboration:${id}`, async (alive) => {
+      const result = await botApi.collaboration(id)
+      if (alive()) this.state.collaborationDetails[id] = result
+    }, invalidate)
+  }
+
+  collaborationQuestions(id: string, invalidate = false) {
+    return this.refresh(`collaboration-questions:${id}`, async (alive) => {
+      const { items } = await botApi.collaborationQuestions(id)
+      if (alive()) this.state.collaborationQuestions[id] = items
+    }, invalidate)
+  }
+
+  openQuestions(invalidate = false) {
+    return this.refresh('open-questions', async (alive) => {
+      const { items } = await botApi.openQuestions()
+      if (alive()) this.state.openQuestions = items
+    }, invalidate)
+  }
+
+  collaborationQueue(id: string, invalidate = false) {
+    return this.refresh(`collaboration-queue:${id}`, async (alive) => {
+      const { total } = await botApi.collaborationQueue(id)
+      if (alive()) this.state.collaborationQueues[id] = total
+    }, invalidate)
+  }
+
   reconnected() {
     const pending = [this.list(true), this.todos(false, true), this.quota(true), ...Object.keys(this.state.teams).map((id) => this.team(id, true)),
       ...Object.keys(this.state.warnings).map((id) => this.warnings(id, true)),
       ...Object.keys(this.state.teamsWithResults).map((id) => this.teamWithResults(id, true)),
       ...Object.keys(this.state.permissions).map((id) => this.permissions(id, true)),
+      this.collaborations(true), this.openQuestions(true),
+      ...Object.keys(this.state.collaborationDetails).map((id) => this.collaboration(id, true)),
+      ...Object.keys(this.state.collaborationQuestions).map((id) => this.collaborationQuestions(id, true)),
+      ...Object.keys(this.state.collaborationQueues).map((id) => this.collaborationQueue(id, true)),
       ...Object.keys(this.state.bots).map((id) => this.profile(id, true)),
       ...[...this.watching].flatMap((id) => [this.latest(id, true), this.detail(id, true)])]
     void Promise.allSettled(pending)
@@ -427,6 +483,24 @@ export class BotSession {
     const id: string = p.conversation_id
     const ignore = (promise: Promise<void>) => { void promise.catch(() => {}) }
     switch (ev.type) {
+      case 'bot.collaboration.changed': {
+        const { collaboration_id: cid } = p as BotCollaborationChange
+        if (!cid) break
+        ignore(this.collaborations(true))
+        if (this.state.openQuestions || this.jobs.has('open-questions')) ignore(this.openQuestions(true))
+        if (this.state.collaborationDetails[cid] || this.jobs.has(`collaboration:${cid}`)) ignore(this.collaboration(cid, true))
+        if (this.state.collaborationQuestions[cid] || this.jobs.has(`collaboration-questions:${cid}`)) ignore(this.collaborationQuestions(cid, true))
+        break
+      }
+      case 'bot.collaboration.question.changed':
+        ignore(this.openQuestions(true))
+        if (id && (this.watching.has(id) || this.state.messages[id])) ignore(this.latest(id, true))
+        break
+      case 'bot.collaboration.queue.changed': {
+        const { bot_id: bot } = p as BotCollaborationQueueChange
+        if (bot && (bot in this.state.collaborationQueues || this.jobs.has(`collaboration-queue:${bot}`))) ignore(this.collaborationQueue(bot, true))
+        break
+      }
       case 'bot.changed':
         ignore(this.profile(p.bot_id, true)); ignore(this.list(true))
         if (this.state.permissions[p.bot_id] || this.jobs.has(`permissions:${p.bot_id}`)) ignore(this.permissions(p.bot_id, true))
@@ -439,6 +513,7 @@ export class BotSession {
         break
       case 'bot.message.created':
         ignore(this.list(true))
+        if (p.kind === 'ask' && (this.state.openQuestions || this.jobs.has('open-questions'))) ignore(this.openQuestions(true))
         if (this.watching.has(id)) ignore(this.latest(id, true))
         if (id) this.invalidateRelays(id)
         break
@@ -494,6 +569,7 @@ export class BotSession {
         break
       case 'bot.todo.changed': {
         const change = p as BotTodoChange
+        if (change.kind === 'ask' && (this.state.openQuestions || this.jobs.has('open-questions'))) ignore(this.openQuestions(true))
         if (change.action === 'remove') {
           const page = this.state.todos
           if (page) this.state.todos = { ...page, todos: page.todos.filter((todo) => todo.id !== change.todo_id) }
@@ -518,14 +594,19 @@ export class BotSession {
         // the lead's reply or failure, not of the supervisor's own inbox.
         if (id) this.invalidateRelays(id)
         const page = this.state.messages[id]
-        if (this.watching.has(id) && (p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'tool_arguments' ||
+        if (this.watching.has(id) && (p.state === 'resumed' || p.reason_code === 'model_failed' || p.reason_code === 'model_limit' || p.reason_code === 'model_unconfirmed' || p.reason_code === 'tool_arguments' ||
           page?.messages.some((m) => m.model_failure))) {
           if (page?.around) ignore(this.refreshModelFailure(id, page.around))
-          else if (p.state === 'started') ignore(this.latest(id, true))
+          else if (p.state === 'started' || p.state === 'retrying' || p.state === 'resumed') ignore(this.latest(id, true))
         }
-        if (p.state === 'started') this.state.turns[id] = p.turn_no
-        else if ((this.state.turns[id] ?? 0) <= p.turn_no) {
+        if ((this.state.turns[id] ?? 0) > p.turn_no) break
+        if (p.state === 'started' || p.state === 'retrying' || p.state === 'resumed') {
+          this.state.turns[id] = p.turn_no
+          if (p.state === 'retrying') this.state.retryingTurns[id] = p.turn_no
+          else delete this.state.retryingTurns[id]
+        } else {
           delete this.state.turns[id]
+          delete this.state.retryingTurns[id]
           const generation = this.generation
           const finish = () => {
             if (generation === this.generation && this.state.live[id]?.turn <= p.turn_no) {

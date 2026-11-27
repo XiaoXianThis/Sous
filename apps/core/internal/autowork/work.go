@@ -824,6 +824,10 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 			stop()
 		}
 		return nil
+	case StateBlocked:
+		if j.Reason == guestwork.FailureProxyFakeIP {
+			return s.transition(ctx, j, StateCancelled, "已取消，没有开始。", nil)
+		}
 	case StateQueued, StateWaitingDeps, StateAwaitingConfirm:
 		return s.transition(ctx, j, StateCancelled, "已取消，没有开始。", nil)
 	}
@@ -877,7 +881,7 @@ func (s *Service) query(ctx context.Context, where string, args ...any) ([]TaskV
 		if err := rows.Scan(&v.ID, &v.ProjectID, &v.ThreadID, &v.TopicID, &v.PlanID, &v.Kind, &v.Title, &v.State, &reason, &raw, &v.Branch, &v.Helper, &deps, &v.CreatedAt, &v.UpdatedAt, &v.ExecutionStage, &v.LastActivityAt, &protocol, &verify); err != nil {
 			return nil, err
 		}
-		if protocol == store.BotAgentWorkProtocol && v.State == StateBlocked {
+		if v.State == StateBlocked && (protocol == store.BotAgentWorkProtocol || reason == guestwork.FailureProxyFakeIP) {
 			reason = store.BlockedWorkText(reason)
 		}
 		v.Phase = RunningPhase(protocol, v.State, reason, v.ExecutionStage)
@@ -973,7 +977,16 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 	}()
 	result, err := s.runner(run, j, g, m)
 	if err != nil && run.Err() == nil {
-		slog.Warn("auto-work: isolated run failed", "category", guestwork.FailureCode(err))
+		var fake *guestwork.ProxyFakeIPError
+		var probe *installProbeError
+		switch {
+		case errors.As(err, &fake):
+			slog.Warn("auto-work: helper installation blocked", "category", guestwork.FailureProxyFakeIP, "host", fake.Host)
+		case errors.As(err, &probe):
+			slog.Warn("auto-work: helper installation failed", "category", guestwork.FailureAgentInstall, "diagnostic", probe.Error())
+		default:
+			slog.Warn("auto-work: isolated run failed", "category", guestwork.FailureCode(err))
+		}
 	}
 	timedOut := errors.Is(run.Err(), context.DeadlineExceeded)
 	stopped := run.Err() != nil
@@ -1055,6 +1068,11 @@ func (s *Service) handle(ctx, task context.Context, j job) error {
 }
 
 func friendly(err error) string {
+	var fake *guestwork.ProxyFakeIPError
+	var probe *installProbeError
+	if errors.As(err, &fake) || errors.As(err, &probe) {
+		return err.Error()
+	}
 	return guestwork.FailureText(guestwork.FailureCode(err))
 }
 
@@ -1128,7 +1146,7 @@ func (s *Service) persistWorkState(ctx context.Context, w *store.Writer, j job, 
 	// reports describe the same observation in language meant for people.
 	agentBlocked := j.Protocol == store.BotAgentWorkProtocol && state == StateBlocked
 	displayReason := reason
-	if agentBlocked {
+	if agentBlocked || state == StateBlocked && reason == guestwork.FailureProxyFakeIP {
 		displayReason = store.BlockedWorkText(reason)
 	}
 	if from != event.TaskCancelled && (from != to || agentBlocked && statusReason != displayReason) {

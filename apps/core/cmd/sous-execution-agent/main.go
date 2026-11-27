@@ -35,6 +35,10 @@ func main() {
 		err = serveSession(context.Background(), peer)
 	case len(os.Args) == 2 && os.Args[1] == "--guest-mcp":
 		err = runGuestMCP(context.Background())
+	case len(os.Args) == 2 && os.Args[1] == "--bot-driver":
+		err = serveBotDriver(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "--bot-mcp":
+		err = runBotMCP(context.Background(), os.Stdin, os.Stdout)
 	default:
 		os.Exit(2)
 	}

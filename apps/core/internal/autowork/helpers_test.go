@@ -171,9 +171,13 @@ base=${0%/*}
 case "$1 $2" in
 "ws status") cat "$base/helper-status" ;;
 "ws install")
+  if [ -e "$base/fake-ip" ]; then
+    printf '%s\n' 'proxy_fake_ip:registry.npmjs.org' >&2
+    exit 76
+  fi
   printf '%s\n' "$3" >> "$base/helper-installs"
   if [ -e "$base/fail-probe" ]; then
-    printf '%s\n' 'ACP initialize 探测失败' >&2
+    printf '%s\n' 'ACP initialize 探测失败：missing guest module' >&2
     exit 1
   fi
   printf '{"installed":["%s"]}\n' "$3" > "$base/helper-status.new"

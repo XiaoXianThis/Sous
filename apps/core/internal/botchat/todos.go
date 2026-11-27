@@ -3,11 +3,13 @@ package botchat
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
@@ -25,6 +27,7 @@ const (
 type Todo struct {
 	store.BotTodo
 	Title    string     `json:"title"`
+	Detail   string     `json:"detail,omitempty"`
 	Deadline int64      `json:"deadline,omitempty"`
 	Action   TodoAction `json:"action"`
 }
@@ -32,6 +35,8 @@ type Todo struct {
 type TodoAction struct {
 	Type     string `json:"type"`
 	ObjectID string `json:"object_id"`
+	Kind     string `json:"kind,omitempty"`
+	Label    string `json:"label,omitempty"`
 }
 
 // SyncPlanTodo must run in the same writer as the plan submission or decision.
@@ -249,7 +254,7 @@ func (r *Router) ExpireQuestions(ctx context.Context) error {
 	_, err := r.Log.Write(ctx, func(w *store.Writer) error {
 		now := r.now()
 		rows, err := w.Tx().QueryContext(ctx, `SELECT t.source_id FROM bot_todos t JOIN bot_messages b ON b.id=t.source_id
-			WHERE t.kind='ask' AND t.closed_at=0 AND b.kind='ask' AND b.deadline<=? ORDER BY b.deadline,t.id`, now.UnixMilli())
+			WHERE t.kind='ask' AND t.closed_at=0 AND b.kind='ask' AND b.deadline<=? AND NOT EXISTS(SELECT 1 FROM bot_collaboration_questions q WHERE q.user_message_id=b.id) ORDER BY b.deadline,t.id`, now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -446,11 +451,7 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 	}
 	agents := r.Log.Store.BotAgentsEnabled()
 	switch kind {
-	case "", TodoPlan, TodoAsk, TodoBlockedChange, TodoAccess:
-	case TodoBlockedWork:
-		if !agents {
-			return nil, ErrInvalid
-		}
+	case "", TodoPlan, TodoAsk, TodoBlockedChange, TodoBlockedWork, TodoAccess:
 	default:
 		return nil, ErrInvalid
 	}
@@ -463,11 +464,11 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 	now := r.now().UnixMilli()
 	rows, err := q.QueryContext(ctx, `SELECT t.id,t.kind,t.source_id,c.bot_id,t.conversation_id,t.message_id,t.created_at,
 		CASE WHEN t.kind='blocked_work' THEN m.content ELSE COALESCE(p.title,a.title,j.title,NULLIF(json_extract(e.payload,'$.quote'),''),q.content,m.content) END,
-		COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0),
+		CASE WHEN cq.source_id IS NOT NULL THEN 0 ELSE COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,0) END,
 		CASE WHEN e.type='trigger.fired' THEN e.run_id ELSE t.source_id END,t.reason_code,t.revision,COALESCE(notice.flags,'{}'),
 		COALESCE(candidate.candidate_rev,0)
 		FROM bot_todos t JOIN conversations c ON c.id=t.conversation_id JOIN messages m ON m.id=t.message_id
-		LEFT JOIN bot_messages notice ON t.kind='blocked_change' AND notice.id=m.id AND notice.sender='system' AND notice.origin='system'
+		LEFT JOIN bot_messages notice ON t.kind IN ('blocked_change','blocked_work') AND notice.id=m.id AND notice.sender='system' AND notice.origin='system'
 		LEFT JOIN messages src ON t.kind='ask' AND src.id=t.source_id LEFT JOIN events e ON e.seq=src.event_seq
 		LEFT JOIN plans p ON t.kind='plan' AND p.id=t.source_id
 		LEFT JOIN approvals a ON t.kind='access' AND a.id=t.source_id
@@ -475,14 +476,15 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 		LEFT JOIN bot_merge_entries candidate ON t.kind='blocked_change' AND candidate.task_id=j.id AND candidate.project_id=j.project_id
 			AND candidate.candidate_rev=(SELECT MAX(latest.candidate_rev) FROM bot_merge_entries latest WHERE latest.task_id=j.id)
 		LEFT JOIN bot_messages b ON t.kind='ask' AND b.id=t.source_id
+  LEFT JOIN bot_collaboration_questions cq ON t.kind='ask' AND cq.user_message_id=t.source_id AND cq.holder='user' AND cq.state='open'
 		LEFT JOIN messages q ON q.id=m.original_message_id
 		WHERE t.closed_at=0 AND c.archived_at=0 AND (?='' OR t.kind=?) AND (?='' OR c.bot_id=?)
-		AND COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,?)>?
+		AND (cq.source_id IS NOT NULL OR COALESCE(b.deadline,CASE WHEN e.type='trigger.fired' THEN e.ts+1200000 END,?)>?)
 		AND (t.kind<>'plan' OR p.status='pending')
 		AND (t.kind<>'access' OR a.status='pending' AND a.review='user' OR j.state='awaiting_confirm')
 		AND (t.kind<>'blocked_change' OR j.state='done' AND COALESCE(json_extract(CAST(j.result AS TEXT),'$.changes'),0)>0)
 		AND (candidate.candidate_rev IS NULL OR candidate.state IN ('blocked','conflict','uncertain'))
-		AND (t.kind<>'blocked_work' OR ? AND j.state='blocked' AND j.execution_protocol=? AND j.bot_id=c.bot_id)
+		AND (t.kind<>'blocked_work' OR t.source_id GLOB 'helper-install:*' OR ? AND j.state='blocked' AND j.execution_protocol=? AND j.bot_id=c.bot_id)
 		AND (e.type IS NULL OR e.type<>'trigger.fired' OR EXISTS(SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.status='running' AND r.paused=0 AND r.archived=0
 			AND NOT EXISTS(SELECT 1 FROM run_messages a WHERE a.run_id=r.id AND a.delivered=1 AND a.created_at>=e.ts)))
 		ORDER BY t.created_at DESC,t.id LIMIT ?`, kind, kind, botID, botID, now+1, now, agents, store.BotAgentWorkProtocol, limit)
@@ -509,6 +511,19 @@ func (r *Router) readTodos(ctx context.Context, q todoReader, kind TodoKind, bot
 			}
 		}
 		t.Action.Type = map[string]string{"plan": "review_plan", "ask": "reply", "blocked_change": "review_change", "blocked_work": "open_task", "access": "open_access"}[t.Kind]
+		if a, ok := store.HelperInstallTodoAgent(t.SourceID); ok && t.Kind == string(TodoBlockedWork) {
+			var flags struct {
+				Install store.HelperInstallNotice `json:"helper_install"`
+			}
+			if err := json.Unmarshal([]byte(noticeFlags), &flags); err != nil {
+				return nil, err
+			}
+			t.Title, t.Detail = guestwork.ProxyFakeIPTitle, t.Title
+			t.Action = TodoAction{Type: "open_helper_settings", ObjectID: a.ID, Kind: "retry_install", Label: "重试"}
+			if flags.Install.Task != "" {
+				t.Action.Type, t.Action.ObjectID = "open_task", flags.Install.Task
+			}
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()

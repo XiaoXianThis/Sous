@@ -26,6 +26,7 @@ func TestBotModelFailureRecordsCause(t *testing.T) {
 		status int
 	}{
 		{"bad gateway", &provider.APIError{Status: 502, Body: "<html>upstream https://api.example/v1 sk-secret</html>"}, provider.CauseUpstream, 502},
+		{"invalid request in gateway error", &provider.APIError{Status: 502, Body: `{"error":{"code":"invalid_request","message":"private provider diagnostic"}}`}, provider.CauseBadRequest, 502},
 		{"gateway timeout", &provider.APIError{Status: 504}, provider.CauseTimeout, 504},
 		{"rate limited", &provider.APIError{Status: 429}, provider.CauseRateLimited, 429},
 		{"quota", &provider.APIError{Status: 429, Body: `{"error":{"code":"insufficient_quota","message":"key sk-secret"}}`}, provider.CauseQuota, 429},
@@ -53,7 +54,7 @@ func TestBotModelFailureRecordsCause(t *testing.T) {
 				t.Fatalf("turn = %+v", got)
 			}
 			failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, "cause")
-			if err != nil || failure == nil || !failure.Retryable || failure.Reason != "" ||
+			if err != nil || failure == nil || failure.Retryable != recoverableBotModelError(tc.err) || failure.Reason != "" ||
 				failure.Cause != tc.cause || failure.HTTPStatus != tc.status {
 				t.Fatalf("failure = %+v (%v), want cause %q status %d", failure, err, tc.cause, tc.status)
 			}
@@ -67,7 +68,7 @@ func TestBotModelFailureRecordsCause(t *testing.T) {
 					t.Fatalf("finished event leaked %q: %s", secret, payload)
 				}
 			}
-			if transient := provider.Transient(tc.err); transient && calls != 3 || !transient && calls != 1 {
+			if transient := recoverableBotModelError(tc.err); transient && calls != 4 || !transient && calls != 1 {
 				t.Fatalf("automatic retry policy changed: %d calls (transient=%v)", calls, transient)
 			}
 		})
@@ -115,9 +116,11 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 
 	t.Run("rapid repeated clicks start one successor", func(t *testing.T) {
 		f, calls, opt, fail := setup(t, ":memory:")
-		fail(&provider.APIError{Status: 400})
-		if !f.next(opt, f.p.ID) || *calls != 1 {
-			t.Fatal("first turn did not fail once")
+		for range 4 {
+			fail(&provider.APIError{Status: 502})
+		}
+		if !f.next(opt, f.p.ID) || *calls != 4 {
+			t.Fatal("first turn did not exhaust three retries")
 		}
 		failed := f.latest(f.p.ID)
 		for range 5 {
@@ -132,8 +135,8 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 		if failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, id); err != nil || failure != nil {
 			t.Fatalf("queued retry still shows the failure: %+v (%v)", failure, err)
 		}
-		if !f.next(opt, f.p.ID) || f.next(opt, f.p.ID) || *calls != 2 {
-			t.Fatalf("retry ran %d model calls, want 2", *calls)
+		if !f.next(opt, f.p.ID) || f.next(opt, f.p.ID) || *calls != 5 {
+			t.Fatalf("retry ran %d model calls, want 5", *calls)
 		}
 		if r := f.receipt(id); r.Receipt.State != "replied" || r.ProcessedAt == 0 || userMessages(f) != 1 {
 			t.Fatalf("retry did not answer the same message once: %+v, %d user messages", r, userMessages(f))
@@ -142,7 +145,9 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 
 	t.Run("click while the successor is running", func(t *testing.T) {
 		f, _, opt, fail := setup(t, ":memory:")
-		fail(&provider.APIError{Status: 400})
+		for range 4 {
+			fail(&provider.APIError{Status: 502})
+		}
 		f.next(opt, f.p.ID)
 		failed := f.latest(f.p.ID)
 		if err := request(f, failed.TurnNo); err != nil {
@@ -169,9 +174,11 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 		}
 	})
 
-	t.Run("retry fails again and is retried with its own turn", func(t *testing.T) {
+	t.Run("retry rejected by provider is not retried again", func(t *testing.T) {
 		f, calls, opt, fail := setup(t, ":memory:")
-		fail(&provider.APIError{Status: 400})
+		for range 4 {
+			fail(&provider.APIError{Status: 502})
+		}
 		fail(&provider.APIError{Status: 401})
 		f.next(opt, f.p.ID)
 		first := f.latest(f.p.ID)
@@ -181,30 +188,24 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 		f.next(opt, f.p.ID)
 		second := f.latest(f.p.ID)
 		failure, err := f.st.BotModelFailure(f.ctx, f.pm.ID, id)
-		if err != nil || failure == nil || failure.TurnNo != second.TurnNo || failure.Cause != provider.CauseAuth || !failure.Retryable {
+		if err != nil || failure == nil || failure.TurnNo != second.TurnNo || failure.Cause != provider.CauseAuth || failure.Retryable {
 			t.Fatalf("second failure = %+v (%v)", failure, err)
 		}
 		if err := request(f, first.TurnNo); err != nil { // replayed old click: accepted, no effect
 			t.Fatal(err)
 		}
-		if f.next(opt, f.p.ID) || *calls != 2 {
+		if f.next(opt, f.p.ID) || *calls != 5 {
 			t.Fatal("a stale retry restarted the turn")
 		}
-		if err := request(f, second.TurnNo); err != nil {
-			t.Fatal(err)
-		}
-		if !f.next(opt, f.p.ID) || *calls != 3 || f.receipt(id).Receipt.State != "replied" || retryEvents(f) != 2 {
-			t.Fatalf("second retry: %d calls, %d requests", *calls, retryEvents(f))
-		}
-		if failure, _ := f.st.BotModelFailure(f.ctx, f.pm.ID, id); failure != nil {
-			t.Fatalf("answered message kept a failure: %+v", failure)
+		if err := request(f, second.TurnNo); !errors.Is(err, store.ErrBotConflict) {
+			t.Fatalf("retry of auth failure: %v", err)
 		}
 	})
 
 	t.Run("state survives a restart", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "workspace.db")
 		f, calls, opt, fail := setup(t, path)
-		for range 3 { // exhaust the automatic retries
+		for range 4 { // exhaust the automatic retries
 			fail(&provider.APIError{Status: 502})
 		}
 		f.next(opt, f.p.ID)
@@ -235,7 +236,7 @@ func TestBotModelRetryIdempotence(t *testing.T) {
 		if err := request(f, failed.TurnNo); err != nil || retryEvents(f) != 1 {
 			t.Fatalf("click after restart: %v, %d requests", err, retryEvents(f))
 		}
-		if !f.next(opt, f.p.ID) || f.next(opt, f.p.ID) || *calls != 4 || f.receipt(id).Receipt.State != "replied" {
+		if !f.next(opt, f.p.ID) || f.next(opt, f.p.ID) || *calls != 5 || f.receipt(id).Receipt.State != "replied" {
 			t.Fatalf("retry after restart: %d calls", *calls)
 		}
 		reopen()

@@ -51,10 +51,10 @@ type Brain struct {
 	streams  map[string]context.CancelFunc
 	snapSeq  int64
 	lastEv   int64
-	// onRelay holds the snapshot chunk names known to be on the relay (the
-	// newest manifest's), so an upload sends only the chunks that changed.
-	onRelay   map[string]bool
-	snapNames []string
+	// snapMu serializes periodic and final uploads. published is the
+	// last accepted manifest, including each stored ciphertext's digest.
+	snapMu    sync.Mutex
+	published trust.SnapshotManifest
 	kick      chan struct{}
 	runDone   chan struct{}
 	noLease   time.Time

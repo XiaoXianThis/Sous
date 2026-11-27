@@ -120,14 +120,17 @@ type Options struct {
 }
 
 type activity struct {
-	Topic      string
-	ThreadID   string // in bot mode the activity map is keyed by bot, not thread
-	Step       int
-	Tool       string
-	Since      time.Time
-	Compacting bool
-	Cancel     context.CancelFunc
-	ReplyTo    int64
+	Topic           string
+	ThreadID        string // in bot mode the activity map is keyed by bot, not thread
+	Step            int
+	Tool            string
+	Since           time.Time
+	Compacting      bool
+	Cancel          context.CancelFunc
+	ReplyTo         int64
+	BotConversation string
+	BotTurnNo       int64
+	BotCancel       context.CancelCauseFunc
 }
 
 type Supervisor struct {
@@ -139,13 +142,14 @@ type Supervisor struct {
 	botWake   chan struct{}
 	botTimers map[string]*time.Timer
 
-	mu       sync.Mutex
-	paused   bool // pause is an idle-only barrier for detaching this instance
-	queues   map[string]chan struct{}
-	ops      map[string][]func() // run by a thread's worker after its turn
-	failures map[string]int      // failed compactions in a row, by thread
-	batches  map[string]bool     // threads with task news waiting to be taken up
-	gathers  map[string]bool     // idle threads waiting for more user messages
+	mu            sync.Mutex
+	modelCooldown time.Time // upstream 429 deadline shared by this model binding
+	paused        bool      // pause is an idle-only barrier for detaching this instance
+	queues        map[string]chan struct{}
+	ops           map[string][]func() // run by a thread's worker after its turn
+	failures      map[string]int      // failed compactions in a row, by thread
+	batches       map[string]bool     // threads with task news waiting to be taken up
+	gathers       map[string]bool     // idle threads waiting for more user messages
 }
 
 func New(opt Options) *Supervisor {

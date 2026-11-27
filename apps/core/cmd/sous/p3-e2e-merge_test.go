@@ -30,6 +30,7 @@ import (
 )
 
 const p3MergeRequest = "Edit README for fixture "
+const p3MergeStatusQuestion = "README.md 合并了没？"
 const p3ConflictResolution = "If these edits conflict, preserve both intents by writing z to README.md."
 
 type p3MergeScript struct {
@@ -64,9 +65,34 @@ func (s *p3MergeScript) Stream(_ context.Context, req provider.Request, _ func(p
 		}
 		return text(fmt.Sprintf(`{"merge":%t,"confidence":"high","reason":"scripted review"}`, s.independent))
 	}
+	last := req.Messages[len(req.Messages)-1]
+	for _, part := range last.Parts {
+		if r := part.ToolResult; r != nil && r.CallID == "check-merge-status" {
+			const prefix = `<data from="tool:merge_status" trust="data">`
+			body, ok := strings.CutPrefix(r.Content, prefix)
+			body, closed := strings.CutSuffix(body, "</data>")
+			var result store.MergeStatusResult
+			if r.IsError || !ok || !closed || json.Unmarshal([]byte(html.UnescapeString(body)), &result) != nil || len(result.Matches) != 1 {
+				return provider.Response{}, fmt.Errorf("missing wrapped merge facts: %s", r.Content)
+			}
+			c := result.Matches[0].Candidate
+			if c == nil || c.State != "merged" || c.TargetBranch != "main" || c.MergedAt == "" || len(c.MergeCommit) != 40 || !slices.Contains(c.Files, "README.md") {
+				return provider.Response{}, fmt.Errorf("incomplete merge facts: %+v", c)
+			}
+			return text("已合并到 main，提交 " + c.MergeCommit[:7])
+		}
+	}
 	var input, edit string
 	for _, message := range slices.Backward(req.Messages) {
 		for _, part := range message.Parts {
+			if strings.Contains(part.Text, p3MergeStatusQuestion) {
+				if !strings.Contains(req.System, "先用 merge_status") || !slices.ContainsFunc(req.Tools, func(spec provider.ToolSpec) bool { return spec.Name == botchat.ToolMergeStatus }) {
+					return provider.Response{}, fmt.Errorf("lead lacks the merge status instruction or tool")
+				}
+				return provider.Response{Message: provider.Message{Role: provider.RoleAssistant, Parts: []provider.Part{{
+					ToolCall: &provider.ToolCall{ID: "check-merge-status", Name: botchat.ToolMergeStatus, Args: json.RawMessage(`{"by":"path","value":"README.md"}`)},
+				}}}}, nil
+			}
 			if _, label, ok := strings.Cut(part.Text, " · "); ok && strings.Contains(part.Text, "消息 #") {
 				input, _, _ = strings.Cut(label, "<")
 				input, _, _ = strings.Cut(input, " ")
@@ -525,6 +551,27 @@ func TestP3E2EMergeManualWriteback(t *testing.T) {
 		FROM bot_merge_approvals a JOIN events e ON e.seq=a.approval_seq WHERE a.id=?`, event.BotAgentMergeApprovalUsed, id).
 		Scan(&target, &consumed, &writes); err != nil || target != approval.TargetOID || consumed == "" || writes != 1 {
 		t.Fatalf("manual approval not consumed exactly once for target %q: target=%q consumed=%q events=%d err=%v", approval.TargetOID, target, consumed, writes, err)
+	}
+	path := "/api/v1/conversations/" + f.lead.ID + "/messages"
+	body, _ := json.Marshal(botchat.UserMessage{ClientMessageID: "verify-merge-status", Body: p3MergeStatusQuestion})
+	var accepted botchat.PostedMessage
+	f.call("POST", path, string(body), 202, &accepted)
+	var replyID string
+	f.waitFrame(event.BotMessageReceipt, func(frame event.Event) bool {
+		var p event.BotMessageReceiptPayload
+		if frame.Decode(&p) != nil || p.MessageID != accepted.MessageID || p.Receipt.Recipient != "bot:"+f.lead.BotID || p.Receipt.State != "replied" {
+			return false
+		}
+		replyID = p.Receipt.ReplyMessageID
+		return replyID != ""
+	})
+	var page struct{ Messages []struct{ ID, Body string } }
+	f.call("GET", path, "", 200, &page)
+	actual := p3MergeGit(t, f.project, "rev-parse", "refs/heads/main")
+	if want := "已合并到 main，提交 " + actual[:7]; !slices.ContainsFunc(page.Messages, func(m struct{ ID, Body string }) bool {
+		return m.ID == replyID && m.Body == want
+	}) {
+		t.Fatalf("reply %s does not contain the actual merge commit %s: %+v", replyID, actual[:7], page.Messages)
 	}
 }
 

@@ -29,6 +29,8 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 | build-cloud-worker | GOOS=linux CGO_ENABLED=1 go build -trimpath -tags sous_linux_worker -ldflags "-s -w" -o "$WOK_OUT/linux-worker/sous" ./cmd/sous | echo build-cloud-worker requires Linux amd64 or arm64 and a C compiler for the target |
 | build-ec2-driver | GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver | set GOOS=linux&& set GOARCH=amd64&& set CGO_ENABLED=0&& go build -trimpath -o "$WOK_OUT/linux-amd64/sous-ec2-driver" ./cmd/sous-ec2-driver |
 
+P4 bot 协作的滚动小时自动轮默认 30；`hub.yaml` 的 `collaboration_hourly_limit` 可设正整数。小时额度用尽只暂停自动轮，不阻止用户手动消息；`resume_at` 使用 Unix 毫秒。Hub 持有 `store.InboxItem`、协作 claim 和回执；驱动不能改写授权或计数。
+
 ## Conventions
 
 - 桌面本机专用登录只在 `sous hub --app-managed --desktop-native-auth` 启用；登录授权来自继承管道并在回环同源交换为内存会话。与命令行 Passkey、云 Hub、Relay 和沙盒审批分开，见 `docs/api/core-hub-http.md`。
@@ -100,3 +102,4 @@ Commands run in `apps/core/`. Leave a command empty to use what `wok` detects; `
 - 本机助手（决策 0037，`docs/api/core-desktop-auto-work.md`）：一台常驻工作机（`localrun/workstation_darwin_arm64.go`，运行时目录 `SOUS_HOME/vm`），每个项目一个 Linux 用户；项目副本由宿主 APFS 克隆同步（`localrun/projectcopy_darwin.go`），宿主不跟随副本里的链接、不在副本上运行 git。助手登记在 `guestwork/agents.go`（第一批 7 个，版本固定，新增时实测安装和 ACP 握手），Guest 驱动 `cmd/sous-execution-agent` 用 `internal/acp` 驱动它们；`sous` 来源经 `provider.ServeHTTPBody` 转发（含 Anthropic Messages，`provider/messages_server.go`）。设置、Key、安装和登录会话在 `autowork/helpers.go`（`/api/v1/helpers*`），独立审查和硬规则在 `autowork/review.go`；负责人没有合并工具。`sous-sandbox ws status|install|uninstall|login|stop` 供 Hub 调用。真实环境测试：`localrun` 的 `TestLiveWorkstation`、`autowork` 的 `TestLiveHelperInRealGuest`（`SOUS_TEST_LIVE_CODEX=scripted` 不需要真实模型）。
 - P3 私有副本有 `.sous/toolchains` 声明时使用独立 Guest；工具链由宿主校验归档，使用内置镜像固定的 `mke2fs` 在无挂载、禁外网的构建 Guest 生成 ext4，再以 `ro,nosuid,nodev` 挂载。不得扩大 `.sous` 导入范围或让恢复替换原 Guest。约定见 `docs/api/core-desktop-auto-work.md`；实机测试为 `TestLiveToolchainPinnedImages` 和 `TestLiveScopedToolchainRecovery`。
 - P3 Guest 的独立 `sous-execution-agent --session` 入口使用 `internal/guestwork.SessionPeer`；`--guest-mcp` 是 ACP 自举的私有 stdio shim，不复用旧 `sous mcp`。帧契约、能力登记及调用约定见 [P3 Guest 帧协议](../../work/specs/bot-chat/p3-guest-protocol.md)。无参数入口保持旧协议。
+- Bot 外部驱动的独立 `sous-execution-agent --bot-driver` / `--bot-mcp` 入口只用于无项目挂载、无外网的独立 Guest，不复用 P3 工作机或其工具。桌面通过私有 `sous-sandbox bot-guest` 启动与回收。Codex ACP 与底层 CLI 都精确锁版；仅通过本轮 Hub 租约的代理调用模型和执行工具。实际 Guest canary 和外部驱动登记规则见 [Bot 驱动验证](cmd/sous-execution-agent/bot-driver-qualification.md)。

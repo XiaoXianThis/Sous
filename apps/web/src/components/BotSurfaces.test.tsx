@@ -501,7 +501,7 @@ describe('model failure receipt', () => {
   const message: BotMessage = { ...report, from: 'user', kind: 'chat', about: [], to: ['bot:lead'],
     receipts: [{ recipient: 'bot:lead', authority: 'instruction', state: 'delivered' }] }
   const failure = { recipient: 'bot:lead', turnNo: 2, retryable: true }
-  const draw = (modelFailure: typeof failure & { reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; onRetry?: () => Promise<void>; onTeam?: () => void }, remote = message) =>
+  const draw = (modelFailure: typeof failure & { reason?: NonNullable<BotMessage['model_failure']>['reason']; cause?: ModelFailureCause; httpStatus?: number; retryAttempt?: number; retryExhausted?: boolean; onRetry?: () => Promise<void>; onTeam?: () => void; onModelSettings?: () => void }, remote = message) =>
     render(<BotTimelineMessage message={toTimelineMessage(remote)} remote={remote} grouped={false} readOnly={false}
       modelFailure={modelFailure} onPlan={vi.fn()} onApprove={vi.fn()} onResult={vi.fn()} />)
 
@@ -530,6 +530,20 @@ describe('model failure receipt', () => {
     expect(el.textContent).not.toContain('模型调用失败')
   })
 
+  it('shows an unconfirmed model outcome without any replay action', async () => {
+    await draw({ ...failure, reason: 'model_unconfirmed', retryable: false, onRetry: vi.fn(), onTeam: vi.fn() })
+    const receipt = el.querySelector('.bc-model-failure')!
+    expect(receipt.querySelector('span')!.textContent).toBe('上次模型请求的结果未确认，未自动重试。')
+    expect(receipt.querySelector('button')).toBeNull()
+  })
+
+  it('does not say retries were exhausted when a rate-limit wait was interrupted', async () => {
+    await draw({ ...failure, cause: 'rate_limited', httpStatus: 429, onRetry: vi.fn() })
+    act(() => el.querySelector<HTMLButtonElement>('.bc-model-failure-toggle')!.click())
+    expect(el.querySelector('.bc-model-failure-detail')!.textContent).toContain('模型服务限制了请求速度')
+    expect(el.textContent).not.toContain('已自动重试仍未成功')
+  })
+
   it('distinguishes the per-turn limit from a model service failure', async () => {
     await draw({ ...failure, reason: 'model_limit', onRetry: vi.fn() })
     expect(el.textContent).toContain('未回复 · 本轮模型调用达到上限')
@@ -541,8 +555,6 @@ describe('model failure receipt', () => {
     ['timeout', 504, '模型调用失败 · 请求超时（504）'],
     ['timeout', undefined, '模型调用失败 · 请求超时'],
     ['rate_limited', 429, '模型调用失败 · 请求过于频繁'],
-    ['quota_exhausted', 429, '模型调用失败 · 额度已用完'],
-    ['auth_failed', 401, '模型调用失败 · 鉴权失败（401）'],
     ['model_unavailable', 404, '模型调用失败 · 模型不可用'],
     ['context_too_long', 400, '模型调用失败 · 内容超出模型上限'],
     ['bad_request', 400, '模型调用失败 · 请求被拒绝（400）'],
@@ -585,10 +597,30 @@ describe('model failure receipt', () => {
     expect(el.textContent).not.toContain('502')
   })
 
-  it('shows the cause for an unsafe replay and offers only the team', async () => {
-    await draw({ ...failure, retryable: false, cause: 'quota_exhausted', httpStatus: 429, onTeam: vi.fn(), onRetry: vi.fn() })
-    expect(el.querySelector('.bc-model-failure > span')!.textContent).toBe('未回复 · 模型调用失败 · 额度已用完 · 可能已部分执行')
-    expect(el.querySelector('.bc-model-failure button:not(.bc-model-failure-toggle)')!.textContent).toBe('查看团队')
+  it.each(['auth_failed', 'quota_exhausted'] as const)('opens model settings for %s instead of retrying', async cause => {
+    const onModelSettings = vi.fn(), onRetry = vi.fn()
+    await draw({ ...failure, retryable: false, cause, onModelSettings, onRetry })
+    const receipt = el.querySelector('.bc-model-failure')!
+    expect(receipt.querySelector('span')!.textContent).toBe('未回复 · 模型拒绝了请求')
+    const buttons = receipt.querySelectorAll('button')
+    expect(buttons).toHaveLength(1)
+    expect(buttons[0].textContent).toBe('打开模型设置')
+    act(() => buttons[0].click())
+    expect(onModelSettings).toHaveBeenCalledOnce()
+    expect(onRetry).not.toHaveBeenCalled()
+  })
+
+  it('shows retry progress without controls, then a reason and one retry action', async () => {
+    const onRetry = vi.fn()
+    await draw({ ...failure, retryable: false, retryAttempt: 2, onRetry })
+    const receipt = () => el.querySelector('.bc-model-failure')!
+    expect(receipt().querySelector('span')!.textContent).toBe('模型暂时没响应，正在重试（2/3）')
+    expect(receipt().querySelector('button')).toBeNull()
+    await draw({ ...failure, retryExhausted: true, cause: 'upstream_error', httpStatus: 502, onRetry })
+    expect(receipt().querySelector('span')!.textContent).toBe('未回复 · 模型调用失败')
+    expect(receipt().querySelector('p')!.textContent).toBe('上游返回 502。')
+    expect(receipt().querySelectorAll('button')).toHaveLength(1)
+    expect(receipt().querySelector('button')!.textContent).toBe('重试')
   })
 
   it('lets a retry be tried again after the request itself fails', async () => {

@@ -3,7 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"io"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -123,7 +123,8 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 	var text string
 	var calls []ToolCall
 	var out Response
-	err = readSSE(resp.Body, func(ev sseEvent) error {
+	finished := false
+	_, err = readSSE(resp.Body, func(ev sseEvent) error {
 		var e struct {
 			Type  string `json:"type"`
 			Delta string `json:"delta"`
@@ -142,11 +143,10 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 						CachedTokens int `json:"cached_tokens"`
 					} `json:"input_tokens_details"`
 				} `json:"usage"`
-				Error *struct {
-					Message string `json:"message"`
-				} `json:"error"`
+				Error *modelStreamError `json:"error"`
 			} `json:"response"`
 			Message string `json:"message"`
+			Code    string `json:"code"`
 		}
 		if err := json.Unmarshal([]byte(ev.Data), &e); err != nil {
 			return err
@@ -170,21 +170,24 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 				calls = append(calls, ToolCall{ID: e.Item.CallID, Name: e.Item.Name, Args: args, responsesCustom: true})
 			}
 		case "response.completed", "response.incomplete":
+			finished = true
 			u := e.Response.Usage
 			out.Usage = Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CachedTokens: u.InputTokensDetails.CachedTokens}
 		case "response.failed":
-			msg := "response failed"
 			if e.Response.Error != nil {
-				msg = e.Response.Error.Message
+				return e.Response.Error
 			}
-			return errors.New(msg)
+			return &modelStreamError{Message: "response failed"}
 		case "error":
-			return errors.New(e.Message)
+			return &modelStreamError{Message: e.Message, Code: e.Code}
 		}
 		return nil
 	})
 	if err != nil {
-		return Response{}, err
+		return out, err
+	}
+	if req.requireCompleteStream && !finished {
+		return out, io.ErrUnexpectedEOF
 	}
 	out.Message = Message{Role: RoleAssistant}
 	if text != "" {

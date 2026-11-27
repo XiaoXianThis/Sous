@@ -63,6 +63,10 @@ func (w *Writer) EnableBotChat() error {
 			return err
 		}
 	}
+	if _, err := w.tx.ExecContext(w.ctx, botCollaborationLegacyMembers); err != nil {
+		return err
+	}
+
 	var through int64
 	if err := w.tx.QueryRowContext(w.ctx, `SELECT COALESCE(max(seq),0) FROM events WHERE type NOT GLOB 'bot.*'`).Scan(&through); err != nil {
 		return err
@@ -99,6 +103,8 @@ func (w *Writer) orphanBots() ([]Bot, error) {
 func (w *Writer) syncBotLifecycle(ev event.Event) error {
 	var projectID string
 	switch ev.Type {
+	case event.BotTurnFinished:
+		return w.syncCollaborationTurn(ev)
 	case event.ProjectPut, event.ProjectDeleted:
 		var p event.ProjectPayload
 		if err := ev.Decode(&p); err != nil {

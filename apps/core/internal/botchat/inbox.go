@@ -17,7 +17,9 @@ const InfoGather = 3 * time.Second
 const openAgentAskNotice = `(COALESCE(json_extract(b.flags,'$.agent_ask_notice'),0)=0 OR (? AND (
 	COALESCE(json_extract(b.flags,'$.agent_ask_remind'),0)=1 OR EXISTS(
 	SELECT 1 FROM bot_todos t JOIN bot_messages q ON q.id=t.source_id WHERE t.kind='ask'
-	AND q.id=json_extract(b.flags,'$.agent_ask_id') AND t.closed_at=0 AND q.deadline>?))))`
+	AND q.id=json_extract(b.flags,'$.agent_ask_id') AND t.closed_at=0 AND q.deadline>? AND NOT EXISTS(SELECT 1 FROM bot_collaboration_questions p4 WHERE p4.source_id=q.id)) OR EXISTS(
+ SELECT 1 FROM bot_collaboration_questions p4 WHERE p4.source_id=json_extract(b.flags,'$.agent_ask_id') AND p4.state='open'
+ AND i.recipient='bot:'||p4.holder))))`
 
 func inboxRoute(actor, to Actor, route Route, kind MessageKind, urgent bool, at time.Time, parent Actor) event.BotRoute {
 	ready := at

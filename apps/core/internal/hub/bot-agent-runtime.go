@@ -3,12 +3,14 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -105,6 +107,21 @@ func (r *desktopAgentRuntime) unregister(w *agentWorker) {
 }
 
 func (w *agentWorker) prompt(ctx context.Context, intent store.PromptIntent, fresh bool, text string, briefBytes int) (agentWireOutcome, error) {
+	wake := make(chan struct{}, 1)
+	wake <- struct{}{} // also check deliveries committed before subscription
+	unlisten := w.actor.mcp.Router.Log.Listen(func(ev event.Event) {
+		if ev.Type != event.BotMessageCreated {
+			return
+		}
+		var m event.BotMessageCreatedPayload
+		if ev.Decode(&m) == nil && m.ConversationID == w.actor.ref.ConversationID {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unlisten()
 	a, err := w.actor.beginPrompt(ctx, intent, fresh, text, briefBytes)
 	if err != nil {
 		return agentWireOutcome{}, err
@@ -118,6 +135,24 @@ func (w *agentWorker) prompt(ctx context.Context, intent store.PromptIntent, fre
 		select {
 		case <-tick.C:
 			w.actor.observeStall(ctx, a)
+		case <-wake:
+			drained, err := w.actor.tryInterrupt(ctx, a)
+			if err != nil {
+				return agentWireOutcome{}, errors.Join(errAgentWireLost, err)
+			}
+			if drained {
+				// The ordered Guest observer has already committed both TurnEnd
+				// and the correlated ControlResult before acknowledging the drain.
+				select {
+				case out := <-a.done:
+					if out.output.Outcome == guestwork.TurnCancelDrained && out.output.Cancelled {
+						out.interrupted = true
+						return out, nil
+					}
+				default:
+				}
+				return agentWireOutcome{}, errors.Join(errAgentWireLost, errors.New("missing cancelled turn evidence"))
+			}
 		case out := <-a.done:
 			return out, nil
 		case <-w.done:
@@ -271,40 +306,59 @@ func (r *desktopAgentRuntime) blockAgentTerminal(ctx context.Context, claim auto
 
 func (r *desktopAgentRuntime) runPrepared(ctx context.Context, claim autowork.AgentClaim, w *agentWorker, work agentQueuedWork,
 	intent store.PromptIntent, fresh bool, text string) error {
-	// Only the sealed launch starts with the brief; the Guest adds its work
-	// instructions after it. Recovery and quota texts carry no brief.
-	briefBytes := 0
-	if intent.Kind == "launch" && work.brief != "" && strings.HasPrefix(text, work.brief) {
-		briefBytes = len(work.brief)
-	}
-	out, err := w.prompt(ctx, intent, fresh, text, briefBytes)
-	if ctx.Err() == nil && out.protocolMismatch && out.upstream == nil && out.output.Outcome != guestwork.TurnCancelDrained {
-		return r.blockAgentModelProtocol(ctx, w, claim)
-	}
-	if err != nil {
-		return err
-	}
-	if out.upstream != nil {
-		if w.proc.quota != nil {
-			return r.pauseQuota(ctx, w, claim, out)
-		}
-		// A legacy host only cools the pool. The idle ACP stream is not a
-		// quiescence receipt, so it still holds the exact execution lease.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.done:
-			return w.err
-		}
-	}
-	if out.output.Outcome != guestwork.TurnNormalEnd || out.output.StopReason != "end_turn" || out.output.Evidence != "acp_response" {
-		return errors.New("agent turn completion was not verified")
-	}
 	ref := w.actor.ref
-	if out.modelOK {
-		if err := r.queue.service.RecordAgentQuotaSuccess(ctx, ref, claim, intent.Key); err != nil {
+	var out agentWireOutcome
+	for {
+		// Only the sealed launch starts with the brief; the Guest adds its work
+		// instructions after it. Recovery and quota texts carry no brief.
+		briefBytes := 0
+		if intent.Kind == "launch" && work.brief != "" && strings.HasPrefix(text, work.brief) {
+			briefBytes = len(work.brief)
+		}
+		var err error
+		out, err = w.prompt(ctx, intent, fresh, text, briefBytes)
+		if ctx.Err() == nil && out.protocolMismatch && out.upstream == nil && out.output.Outcome != guestwork.TurnCancelDrained {
+			return r.blockAgentModelProtocol(ctx, w, claim)
+		}
+		if err != nil {
 			return err
 		}
+		if out.upstream != nil {
+			if w.proc.quota != nil {
+				return r.pauseQuota(ctx, w, claim, out)
+			}
+			// A legacy host only cools the pool. The idle ACP stream is not a
+			// quiescence receipt, so it still holds the exact execution lease.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-w.done:
+				return w.err
+			}
+		}
+		if !out.interrupted && (out.output.Outcome != guestwork.TurnNormalEnd || out.output.StopReason != "end_turn" || out.output.Evidence != "acp_response") {
+			return errors.New("agent turn completion was not verified")
+		}
+		if out.modelOK && !out.interrupted {
+			if err := r.queue.service.RecordAgentQuotaSuccess(ctx, ref, claim, intent.Key); err != nil {
+				return err
+			}
+		}
+		// The verified end is an idle boundary, not an automatic stop. Claim
+		// pending messages (including piggyback fallback) on this same leased
+		// session, or settle the work if the inbox is empty at this boundary.
+		key := fmt.Sprintf("messages:%d", intent.TurnNo)
+		next, freshNext, err := r.router.PrepareAgentPrompt(ctx, w.actor.mcp.Binding, key)
+		if err != nil {
+			return err
+		}
+		if !freshNext {
+			if out.interrupted || next.Intent.Key != "" {
+				return errors.Join(errAgentWireLost, errors.New("no fresh continuation after agent prompt"))
+			}
+			break
+		}
+		intent, fresh, text = next.Intent, true, next.Text
 	}
 	finalize, end := context.WithTimeout(ctx, 2*time.Minute)
 	defer end()

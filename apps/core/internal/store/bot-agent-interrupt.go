@@ -156,7 +156,7 @@ func projectAgentInterrupt(w *Writer, ev event.Event, p agentInterruptChange) er
 		if err := w.checkAgentDelegation(a.DelegationID, a.BotID, a.ProjectID, ev.TS); err != nil {
 			return err
 		}
-		pending, err := w.pendingAgentDeliveries(a, DeliveryInterrupt, ev.TS, 1)
+		pending, err := w.pendingAgentDeliveries(a, DeliveryInterrupt, ev.TS, 1, false)
 		if err != nil {
 			return err
 		}

@@ -22,8 +22,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
 )
 
 const helpersKey = "helpers.config"
@@ -222,6 +224,10 @@ func (s *Service) installedAgents() (map[string]bool, bool) {
 // ensureInstalled installs the agent when the workstation does not have it.
 // It runs before a task, so the default helper works without setup.
 func (s *Service) ensureInstalled(ctx context.Context, id string) error {
+	return s.ensureInstalledForTask(ctx, id, "")
+}
+
+func (s *Service) ensureInstalledForTask(ctx context.Context, id, task string) error {
 	if id == guestwork.HelperLite {
 		return nil
 	}
@@ -239,23 +245,69 @@ func (s *Service) ensureInstalled(ctx context.Context, id string) error {
 	if slices.Contains(status.Installed, id) {
 		return nil
 	}
-	return s.runInstall(ctx, id, false)
+	return s.runInstallJob(ctx, id, task, false, 0)
 }
 
 // runInstall runs one install or uninstall; one per agent at a time.
 func (s *Service) runInstall(ctx context.Context, id string, remove bool) error {
+	return s.runInstallJob(ctx, id, "", remove, 0)
+}
+
+func (s *Service) runInstallJob(ctx context.Context, id, task string, remove bool, retryRev int64) error {
 	op := "install"
 	if remove {
 		op = "uninstall"
 	}
 	s.mu.Lock()
-	if j := s.jobs[id]; j != nil && !j.Done {
+	previous := s.jobs[id]
+	if previous != nil && !previous.Done {
 		s.mu.Unlock()
-		return errors.New("这个助手正在安装或卸载")
+		return errInstallBusy
 	}
 	j := &agentJob{Op: op}
 	s.jobs[id] = j
 	s.mu.Unlock()
+	if retryRev > 0 {
+		if err := s.checkInstallRetry(ctx, id, retryRev); err != nil {
+			s.mu.Lock()
+			s.jobs[id] = previous
+			s.mu.Unlock()
+			if !errors.Is(err, errInstallStale) {
+				return errors.Join(errInstallNotice, err)
+			}
+			return err
+		}
+	}
+	err := s.invokeInstall(ctx, id, op, j)
+	if !remove && (err == nil || ctx.Err() == nil) {
+		settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if noticeErr := s.recordInstallOutcome(settle, id, task, err); noticeErr != nil {
+			slog.Warn("auto-work: cannot settle helper install notice", "agent", id, "err", noticeErr)
+			err = errors.Join(err, errInstallNotice)
+		}
+	}
+	s.mu.Lock()
+	j.Done = true
+	s.checked = time.Time{}
+	if err != nil {
+		j.Error = err.Error()
+		var fake *guestwork.ProxyFakeIPError
+		if errors.As(err, &fake) {
+			j.Log = []byte(fake.Error())
+		}
+	}
+	s.mu.Unlock()
+	var fake *guestwork.ProxyFakeIPError
+	if retryRev == 0 && !errors.As(err, &fake) {
+		if rerr := s.refreshInstalled(context.WithoutCancel(ctx)); rerr != nil {
+			slog.Warn("auto-work: cannot refresh agents", "err", rerr)
+		}
+	}
+	return err
+}
+
+func (s *Service) invokeInstall(ctx context.Context, id, op string, j *agentJob) error {
 	args, err := s.wsArgs(ctx)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(ctx, 25*time.Minute)
@@ -265,18 +317,8 @@ func (s *Service) runInstall(ctx context.Context, id string, remove bool) error 
 		cmd.Stdout, cmd.Stderr = w, w
 		err = cmd.Run()
 		if err != nil {
-			err = errors.New(firstLine(lastLines(j, 3), "安装失败"))
+			return readInstallFailure(id, op, err, lastLines(j, 4))
 		}
-	}
-	s.mu.Lock()
-	j.Done = true
-	s.checked = time.Time{}
-	if err != nil {
-		j.Error = err.Error()
-	}
-	s.mu.Unlock()
-	if rerr := s.refreshInstalled(context.WithoutCancel(ctx)); rerr != nil {
-		slog.Warn("auto-work: cannot refresh agents", "err", rerr)
 	}
 	return err
 }
@@ -448,6 +490,35 @@ func decode(r *http.Request, v any) error {
 }
 
 func (s *Service) helperRoutes(protect func(string, http.HandlerFunc)) {
+	protect("POST /api/v1/helper-install-todos/{source}/retry", func(w http.ResponseWriter, r *http.Request) {
+		if _, tunnel := auth.TunnelOf(r.Context()); tunnel {
+			fail(w, 404, "not_found", "没有这条安装待办")
+			return
+		}
+		a, ok := store.HelperInstallTodoAgent(r.PathValue("source"))
+		if !ok {
+			fail(w, 404, "not_found", "没有这条安装待办")
+			return
+		}
+		var in struct {
+			Revision int64 `json:"revision"`
+		}
+		if err := decode(r, &in); err != nil || in.Revision <= 0 {
+			fail(w, 400, "invalid", "请求无效")
+			return
+		}
+		err := s.runInstallJob(r.Context(), a.ID, "", false, in.Revision)
+		switch {
+		case errors.Is(err, errInstallBusy), errors.Is(err, errInstallStale):
+			fail(w, 409, "state", err.Error())
+		case errors.Is(err, errInstallNotice):
+			fail(w, 500, "unknown", errInstallNotice.Error())
+		default:
+			// An attempted install publishes its authoritative outcome via
+			// bot.todo.changed. Keep the renderer on that same read path.
+			respond(w, 200, map[string]bool{"installed": err == nil})
+		}
+	})
 	protect("GET /api/v1/helpers", func(w http.ResponseWriter, r *http.Request) {
 		v := s.helpersView(r.Context())
 		if r.URL.Query().Get("refresh") == "1" || !v.Known {

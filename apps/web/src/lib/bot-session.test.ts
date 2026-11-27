@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from './api'
 import { botApi, type Bot, type BotConversation, type BotMessage, type BotMessagesPage, type BotReceipt } from './bot-api'
-import { BotSession } from './bot-session'
+import { BotSession, isBotThinking } from './bot-session'
 import type { HubEvent } from './types'
 
 const lead: Bot = { id: 'lead', kind: 'lead', project_id: 'project', name: '官网', avatar: { kind: 'initial', value: '官' }, persona: '', profile_version: 7, perm_version: 7 }
@@ -41,6 +41,38 @@ describe('Bot source selection', () => {
     expect(session.state.conversations.map((r) => r.id)).toEqual([id, 'other'])
     expect(session.seq).toBe(7)
   })
+})
+
+it('refreshes collaboration and question projections from HTTP rather than WS payload data', async () => {
+  const cid = 'collab'
+  const first = { id: cid, participants: [lead.id, 'peer'], topic: '导航', started_at: 1, read_only: false }
+  const ended = { ...first, read_only: true, ended_at: 2, stop_reason: 'closed' }
+  const list = vi.spyOn(botApi, 'collaborations').mockResolvedValueOnce({ items: [first] }).mockResolvedValue({ items: [ended] })
+  vi.spyOn(botApi, 'collaboration').mockResolvedValueOnce({ collaboration: first, events: [], messages: [] })
+    .mockResolvedValue({ collaboration: ended, events: [], messages: [] })
+  const queue = vi.spyOn(botApi, 'collaborationQueue').mockResolvedValueOnce({ total: 41 }).mockResolvedValue({ total: 0 })
+  const escalation = { question_id: 'ask', conversation_id: id, from_layer: 'lead', to_layer: 'supervisor', waited_minutes: 10, at: 10, automatic: true } as const
+  const messages = vi.spyOn(botApi, 'messages').mockResolvedValueOnce({ ...page([msg('ask', 1, 'agent:helper')]), question_events: [] })
+    .mockResolvedValue({ ...page([msg('ask', 1, 'agent:helper')]), question_events: [escalation] })
+  const questions = vi.spyOn(botApi, 'openQuestions').mockResolvedValue({ items: [] })
+  await session.start()
+  await Promise.all([session.collaborations(), session.collaboration(cid), session.collaborationQueue(lead.id), session.page(id, 'around', 'ask')])
+  const unwatch = session.watch(id)
+  session.event(event('bot.collaboration.changed', 8, { collaboration_id: cid, read_only: false }))
+  session.event(event('bot.collaboration.queue.changed', 9, { collaboration_id: cid, total: 49 }))
+  session.event(event('bot.collaboration.question.changed', 10, { waited_minutes: 99 }))
+  await vi.waitFor(() => {
+    expect(session.state.collaborationDetails[cid].collaboration).toEqual(ended)
+    expect(session.state.collaborationQueues[lead.id]).toBe(0)
+    expect(session.state.messages[id].question_events).toEqual([escalation])
+    expect(session.state.openQuestions).toEqual([])
+  })
+  expect(session.state.messages[id].around).toBe('ask')
+  expect(list).toHaveBeenCalledTimes(2)
+  expect(queue).toHaveBeenCalledTimes(2)
+  expect(messages).toHaveBeenCalledTimes(2)
+  expect(questions).toHaveBeenCalledOnce()
+  unwatch()
 })
 
 describe('Bot result teams', () => {
@@ -146,7 +178,34 @@ describe('Bot model retry', () => {
   const failed = (turn_no: number, retryable = true) => ({ ...original, model_failure: { turn_no, retryable } })
   const current = () => session.state.messages[id].messages.find((m) => m.id === original.id)!
 
-  it.each(['model_failed', 'model_limit'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
+  it('shows only the receipt while its turn waits and restores thinking only for the live turn', async () => {
+    const waiting = { ...original, model_failure: { turn_no: 1, retryable: false, retry_attempt: 2 } }
+    const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original]))
+    await session.start(); session.watch(id)
+    await session.latest(id)
+    const transition = (seq: number, turn_no: number, state: string, conversation_id = id) =>
+      session.event(event('bot.turn.state', seq, { turn_no, state, conversation_id, reason_code: state === 'retrying' ? 'model_failed' : '' }))
+    const thinking = () => isBotThinking(session.state, id)
+    transition(8, 1, 'started')
+    transition(9, 1, 'started', 'other')
+    expect(thinking()).toBe(true)
+    messages.mockResolvedValue(page([waiting], undefined, 10))
+    transition(10, 1, 'retrying')
+    expect(thinking()).toBe(false)
+    expect(isBotThinking(session.state, 'other')).toBe(true)
+    await vi.waitFor(() => expect(current()).toEqual(waiting))
+    messages.mockResolvedValue(page([original], undefined, 11))
+    transition(11, 1, 'resumed')
+    expect(thinking()).toBe(false) // do not briefly show thinking beside the stale waiting receipt
+    await vi.waitFor(() => expect(thinking()).toBe(true))
+    messages.mockResolvedValue(page([waiting], undefined, 12))
+    transition(12, 2, 'started')
+    transition(13, 1, 'retrying') // a delayed transition cannot hide a newer turn
+    expect(thinking()).toBe(true)
+    expect(isBotThinking(session.state, 'other')).toBe(true)
+  })
+
+  it.each(['model_failed', 'model_limit', 'model_unconfirmed'])('reads a %s failure from Core without attributing it to a later input', async (reason_code) => {
     const later = msg('later', 9, 'user', [receipt('delivered')])
     const messages = vi.spyOn(botApi, 'messages').mockResolvedValue(page([original, later], undefined, 9))
     await session.start(); session.watch(id)

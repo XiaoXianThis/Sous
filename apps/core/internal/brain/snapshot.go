@@ -79,20 +79,26 @@ func (b *Brain) lastEvent(ctx context.Context) int64 {
 
 // snapshot uploads the state when it changed (or always when force).
 func (b *Brain) snapshot(ctx context.Context, force bool) error {
+	b.snapMu.Lock()
+	defer b.snapMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	h := b.Hub()
 	if h == nil {
 		return errNotLeading
 	}
-	last := b.lastEvent(ctx)
-	b.mu.Lock()
-	unchanged := last == b.lastEv && b.snapSeq > 0
-	b.mu.Unlock()
-	if unchanged && !force {
-		return nil
-	}
 	epoch, key, err := b.domainKey(0)
 	if err != nil {
 		return err
+	}
+	last := b.lastEvent(ctx)
+	b.mu.Lock()
+	seq, published := b.snapSeq, b.published
+	unchanged := last == b.lastEv && seq > 0 && published.Epoch == epoch
+	b.mu.Unlock()
+	if unchanged && !force {
+		return nil
 	}
 	tmp, err := os.MkdirTemp(Dir(b.Root), "snap-")
 	if err != nil {
@@ -106,38 +112,40 @@ func (b *Brain) snapshot(ctx context.Context, force bool) error {
 	if err := packDir(&buf, DataDir(b.Root), filepath.Join(tmp, "hub.db")); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	seq := b.snapSeq
-	onRelay := b.onRelay
-	prev := b.snapNames
-	b.mu.Unlock()
-	if m, ok := b.C.Snapshot(); ok && m.Seq > seq {
-		seq = m.Seq
+	if m, ok := b.C.Snapshot(); ok && m.Seq > published.Seq {
+		published = m // Another holder or a previous process left this behind.
 	}
-	if m, ok := b.C.Snapshot(); ok && m.V >= snapshotV2 && m.Epoch == epoch && onRelay == nil {
-		// Another brain (or this one before a restart) left these behind.
-		onRelay, prev = setOf(m.Names), m.Names
-	}
-	seq++
+	seq = max(seq, published.Seq) + 1
 	data := buf.Bytes()
 	var names, sums []string
+	stored := make(map[string]string)
+	if published.V >= snapshotV2 && published.Epoch == epoch && len(published.Names) == len(published.Chunks) {
+		for i, name := range published.Names {
+			stored[name] = published.Chunks[i]
+		}
+	}
 	sent, sentBytes := 0, 0
 	for _, chunk := range cdcSplit(data) {
 		name := chunkName(key, chunk)
-		ct, err := sealChunk(key, name, chunk)
-		if err != nil {
-			return err
-		}
-		if !onRelay[name] {
+		sum := stored[name]
+		if sum == "" {
+			// The nonce is random: a new seal would produce a different
+			// digest even for the same plaintext. Only seal on first upload.
+			ct, err := sealChunk(key, name, chunk)
+			if err != nil {
+				return err
+			}
 			if err := b.C.BlobPut(ctx, name, ct); err != nil {
 				return err
 			}
+			digest := sha256.Sum256(ct)
+			sum = trust.B64.EncodeToString(digest[:])
+			stored[name] = sum // The same chunk may occur twice in this snapshot.
 			sent++
 			sentBytes += len(ct)
 		}
-		sum := sha256.Sum256(ct)
 		names = append(names, name)
-		sums = append(sums, trust.B64.EncodeToString(sum[:]))
+		sums = append(sums, sum)
 	}
 	b.mu.Lock()
 	term := b.term
@@ -152,16 +160,13 @@ func (b *Brain) snapshot(ctx context.Context, force bool) error {
 	}
 	// Keep this manifest's chunks and the previous one's (a brain may be
 	// restoring from it right now); everything else under snapshot/ goes.
-	if err := b.C.BlobKeep(ctx, "snapshot/", append(append([]string{}, names...), prev...)); err != nil {
+	if err := b.C.BlobKeep(ctx, "snapshot/", append(append([]string{}, names...), published.Names...)); err != nil {
 		slog.Warn("brain: dropping old snapshot chunks failed", "err", err)
 	}
 	b.mu.Lock()
-	b.onRelay, b.snapNames = setOf(names), names
+	b.published, b.snapSeq, b.lastEv = m, seq, last
 	b.mu.Unlock()
 	slog.Debug("brain: snapshot uploaded", "seq", seq, "bytes", len(data), "chunks", len(names), "sent", sent, "sent_bytes", sentBytes)
-	b.mu.Lock()
-	b.snapSeq, b.lastEv = seq, last
-	b.mu.Unlock()
 	writeLocalSeq(b.Root, seq)
 	return nil
 }
@@ -202,14 +207,6 @@ func openChunk(key []byte, name string, ct []byte) ([]byte, error) {
 		return nil, err
 	}
 	return io.ReadAll(io.LimitReader(r, cdcMax+1))
-}
-
-func setOf(names []string) map[string]bool {
-	m := make(map[string]bool, len(names))
-	for _, n := range names {
-		m[n] = true
-	}
-	return m
 }
 
 // restore replaces the local data with the newest snapshot when it is newer.
@@ -277,10 +274,7 @@ func (b *Brain) restore(ctx context.Context) error {
 		return err
 	}
 	b.mu.Lock()
-	b.snapSeq = m.Seq
-	if m.V >= snapshotV2 {
-		b.onRelay, b.snapNames = setOf(m.Names), m.Names
-	}
+	b.snapSeq, b.published = m.Seq, m
 	b.mu.Unlock()
 	writeLocalSeq(b.Root, m.Seq)
 	slog.Info("brain: restored the newest state", "seq", m.Seq, "from", m.Holder)

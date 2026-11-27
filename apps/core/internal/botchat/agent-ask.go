@@ -15,10 +15,16 @@ func (r *Router) appendAgentAsk(ctx context.Context, w *store.Writer, db AgentLe
 	if !validExpiry(deadline, args.OnExpire, now.UnixMilli()) {
 		return "", ErrInvalid
 	}
+	p4 := r.CollaborationQuestions
+	if p4 {
+		deadline = grantDeadline.UnixMilli()
+	}
 	if args.Wait {
 		var blocked bool
-		if err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages b JOIN bot_todos t ON t.source_id=b.id
-			WHERE b.conversation_id=? AND b.sender=? AND b.kind='ask' AND b.wait=1 AND t.kind='ask' AND t.closed_at=0)`, c.ID, "agent:"+a.ID).Scan(&blocked); err != nil {
+		if err := w.Tx().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages b
+   WHERE b.conversation_id=? AND b.sender=? AND b.kind='ask' AND b.wait=1 AND (
+   EXISTS(SELECT 1 FROM bot_todos t WHERE t.source_id=b.id AND t.kind='ask' AND t.closed_at=0) OR
+   EXISTS(SELECT 1 FROM bot_collaboration_questions q WHERE q.source_id=b.id AND q.state='open')))`, c.ID, "agent:"+a.ID).Scan(&blocked); err != nil {
 			return "", err
 		}
 		if blocked {
@@ -26,19 +32,27 @@ func (r *Router) appendAgentAsk(ctx context.Context, w *store.Writer, db AgentLe
 		}
 	}
 	agent, owner, bot := Actor{Kind: ActorAgent, ID: a.ID}, Actor{Kind: ActorUser, ID: "user"}, Actor{Kind: ActorBot, ID: a.BotID}
+	routes := []event.BotRoute{inboxRoute(agent, bot, RouteCC, KindAsk, false, now, Actor{})}
+	if !p4 {
+		routes = append(routes, inboxRoute(agent, owner, RouteDirect, KindAsk, false, now, Actor{}))
+	}
 	out, err := appendMessage(ctx, w, now, c, agent, event.MessagePayload{Content: args.Question, Options: args.Options, Notify: true}, event.BotMessageRoutedPayload{
 		MessageID: ids.New(), Kind: string(KindAsk), Refs: args.Refs, Wait: args.Wait, Deadline: deadline, ExpiresAction: args.OnExpire,
-		Flags: encodeFlags(MessageFlags{Presentation: "todo"}), Routes: []event.BotRoute{
-			inboxRoute(agent, owner, RouteDirect, KindAsk, false, now, Actor{}), inboxRoute(agent, bot, RouteCC, KindAsk, false, now, Actor{}),
-		},
+		Flags: encodeFlags(MessageFlags{Presentation: "todo"}), Routes: routes,
 	})
 	if err != nil {
 		return "", err
+	}
+	if p4 {
+		if _, err := w.BeginCollaborationQuestion(out.MessageID, c, "", participant(agent), true, now); err != nil {
+			return "", err
+		}
 	}
 	ask := store.AskState{AgentID: a.ID, MessageID: out.MessageID, Wait: args.Wait, Deadline: deadline, OnExpire: args.OnExpire, State: "open"}
 	if err := db.PutAgentAsk(ask, 0); err != nil {
 		return "", err
 	}
+
 	return out.MessageID, notifyAgentAsk(ctx, w, now, c, out.MessageID, false)
 }
 
@@ -78,6 +92,16 @@ func (r *Router) finishAgentAsk(ctx context.Context, w *store.Writer, db AgentLe
 	if err := db.PutAgentAsk(ask, ask.Version); err != nil {
 		return err
 	}
+	if q, err := w.CollaborationQuestion(ask.MessageID); err == nil {
+		if q.State == "open" {
+			if err := w.FinishCollaborationQuestion(q.SourceID, q.OwnerBot, "closed", now); err != nil {
+				return err
+			}
+		}
+		return closeTodoWithReason(ctx, w, now, TodoAsk, ask.MessageID, reason)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	if err := closeTodoWithReason(ctx, w, now, TodoAsk, ask.MessageID, reason); err != nil {
 		return err
 	}
@@ -93,7 +117,7 @@ func (r *Router) finishAgentAsk(ctx context.Context, w *store.Writer, db AgentLe
 
 // closeAgentAsks is for a stop/revocation, not a transient disconnection.
 func (r *Router) closeAgentAsks(ctx context.Context, w *store.Writer, db AgentLedger, c store.Conversation, agentID, reason string, now time.Time) error {
-	rows, err := w.Tx().QueryContext(ctx, `SELECT source_id FROM bot_todos WHERE conversation_id=? AND kind='ask' AND closed_at=0 ORDER BY id`, c.ID)
+	rows, err := w.Tx().QueryContext(ctx, `SELECT source_id FROM bot_todos WHERE conversation_id=? AND kind='ask' AND closed_at=0 UNION SELECT source_id FROM bot_collaboration_questions WHERE conversation_id=? AND state='open' ORDER BY source_id`, c.ID, c.ID)
 	if err != nil {
 		return err
 	}

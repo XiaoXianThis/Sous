@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 )
 
@@ -23,6 +24,12 @@ func main() {
 	err := run(ctx, os.Args[1:])
 	cancel()
 	if err != nil {
+		var fake *guestwork.ProxyFakeIPError
+		if errors.As(err, &fake) {
+			fmt.Fprintln(os.Stderr, guestwork.FailureProxyFakeIP+":"+fake.Host)
+			fmt.Fprintln(os.Stderr, fake)
+			os.Exit(guestwork.ProxyFakeIPExitCode)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -46,6 +53,8 @@ func run(ctx context.Context, args []string) error {
 			return json.NewEncoder(os.Stdout).Encode(struct {
 				Version int `json:"version"`
 			}{localrun.AgentQuotaProtocol})
+		case "bot-guest":
+			return runBotGuest(ctx, args[1:])
 		case "agent-verify":
 			return runAgentVerify(ctx, args[1:])
 		case "agent-verify-fence":

@@ -1,10 +1,12 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"runtime/pprof"
 	"strings"
 	"testing"
 
@@ -44,6 +46,15 @@ func TestLongThread(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")
 	}
+	defer func() {
+		if t.Failed() {
+			var stacks bytes.Buffer
+			// Dump on the test goroutine, before setupWith's cleanup cancels
+			// workers and turns their original failure into context.Canceled.
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			t.Logf("goroutines before supervisor cleanup:\n%s", &stacks)
+		}
+	}()
 	const window, turns = 9000, 300
 	sup := &answering{fn: reply("好")}
 	comp := &answering{fn: carryOver}

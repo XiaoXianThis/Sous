@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { api } from '../lib/api'
 import { go, followHash, loadInbox, loadOverview, loadThread, ui, useChat, useSeen, useUi, useWb } from '../lib/app'
-import { botConversation, botTodos, conversations, isSupervisor, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
-import { botApi, type BotConversation, type BotMachine, type BotQuotaPool } from '../lib/bot-api'
+import { botConversation, botTodos, conversations, isSupervisor, retryInstallLabel, todosOf, TODO_GROUPS, useConversationsData, type Conversation, type Todo } from '../lib/bot-chat'
+import { botApi, type BotCollaborationQuestion, type BotConversation, type BotMachine, type BotQuotaPool, type BotTodo } from '../lib/bot-api'
+import { collaborationPeerId, isCurrentLead } from '../lib/bot-collaboration'
+import { CollaborationQuestionTimer, CollaborationThread, collaborationSummaryAnchor } from './BotCollaboration'
 import { QuotaTable } from './BotWorkParts'
 import { highestTaskCategory, statusCategory } from '../lib/bot-work-view'
 import { botSession, useBotSession } from '../lib/bot-session'
@@ -92,6 +94,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const todos = bot.enabled ? botTodos(bot.todos?.todos ?? [], all) : todosOf(all, chat.messages, plans, wb.inbox, wb.data)
   const [project, setProject] = useState('')
   const [helper, setHelper] = useState('')
+  const [collaboration, setCollaboration] = useState<{ id: string; owner: string; parent: string; route: string; summaryId?: string; locate?: { id: string; nonce: number } }>()
   const [phoneList, setPhoneList] = useState(true)
   const [team, setTeam] = useState<boolean>()
   const [mobileTeam, setMobileTeam] = useState(false)
@@ -103,6 +106,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const [taskClosed, setTaskClosed] = useState('')
   const [botError, setBotError] = useState('')
   const [todoLoading, setTodoLoading] = useState(false)
+  const [installRetries, setInstallRetries] = useState<Record<string, { pending: boolean; failedRevision?: number }>>({})
   const [searchResult, setSearchResult] = useState<{ query: string; rows: BotConversation[] }>()
   const route = state.route
   const page: Page = route.view === 'system' ? 'scene' : route.view === 'inbox' ? 'todo' : 'chat'
@@ -126,6 +130,25 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     return { id: row.id, name: lead?.name ?? row.title, avatar: lead?.avatar, running: row.running_count, limit: bot.teams[row.bot_id]?.max_parallel }
   })
   const busyLeads = leadRows.filter((row) => row.running_count > 0).map((row) => row.bot_id).sort().join(',')
+  const botName = (id: string) => bot.bots[id]?.name ?? all.find((row) => row.remote?.bot_id === id)?.name ?? id
+  const leadMain = (id: string) => all.find((row) => row.remote?.bot_id === id && row.remote.kind === 'main')
+  const currentCollaboration = collaboration?.route === `${route.view}:${route.id}` && collaboration.parent === c.id ? collaboration : undefined
+  const collaborationDetail = currentCollaboration && bot.collaborationDetails[currentCollaboration.id]
+  const collaborationItem = collaborationDetail?.collaboration ?? bot.collaborations.find((item) => item.id === currentCollaboration?.id)
+  const candidateOwner = currentCollaboration && leadMain(currentCollaboration.owner)
+  const collaborationOwner = currentCollaboration && candidateOwner && !candidateOwner.remote?.archived &&
+    isCurrentLead(currentCollaboration.owner, bot.bots) ? candidateOwner : undefined
+  const collaborationPeer = collaborationItem && currentCollaboration && collaborationPeerId(collaborationItem, currentCollaboration.owner, bot.bots)
+  const supervisorCollaborationIds = supervisor && page === 'chat' ? bot.collaborations.filter((item) => !item.legacy_thread_id).map((item) => item.id).join(',') : ''
+  const queueIds = bot.collaborations.length && (teamOpen || mobileTeam) ? [...new Set([botId, ...leadRows.map((row) => row.bot_id)])].filter(Boolean).join(',') : ''
+  const collaborationTodos: (Todo & { question: BotCollaborationQuestion })[] = page === 'todo' ? (bot.openQuestions ?? []).flatMap((listed) => {
+    const scoped = listed.collaboration_id ? bot.collaborationQuestions[listed.collaboration_id]?.find((row) => row.id === listed.id) : undefined
+    const question = scoped && scoped.updated_at > listed.updated_at ? scoped : listed
+    if (question.status !== 'open' || question.holder_layer === 'user' || todos.some(({ remote }) => remote?.kind === 'ask' &&
+      (remote.source_id === question.id || remote.message_id === question.id || (question.user_message_id && remote.message_id === question.user_message_id)))) return []
+    const source = bot.conversations.find((row) => row.id === question.conversation_id) ?? bot.details[question.conversation_id]?.conversation
+    return [{ id: `collaboration-ask:${question.id}`, title: question.summary || '提问', question, group: '提问' as const, icon: 'ask', at: question.created_at, project: leadMain(source?.bot_id ?? question.from)?.id ?? '' }]
+  }).sort((a, b) => b.at - a.at) : []
   const unread = all.reduce((n, row) => n + row.unread, 0)
   const search = query.trim()
   const searchRows = bot.enabled && search && searchResult?.query === search ? searchResult.rows : []
@@ -137,6 +160,16 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     void botSession.detail(remoteId).catch((e: Error) => { if (live) setBotError(e.message) })
     return () => { live = false }
   }, [remoteId, !!remote])
+  useEffect(() => { if (bot.enabled) void botSession.collaborations().catch(() => {}) }, [bot.enabled])
+  useEffect(() => {
+    for (const id of supervisorCollaborationIds.split(',').filter(Boolean)) {
+      if (!botSession.state.collaborationDetails[id]) void botSession.collaboration(id).catch(() => {})
+    }
+  }, [supervisorCollaborationIds])
+  useEffect(() => { if (bot.enabled && page === 'todo') void botSession.openQuestions().catch(() => {}) }, [bot.enabled, page])
+  useEffect(() => {
+    for (const id of queueIds.split(',').filter(Boolean)) void botSession.collaborationQueue(id).catch(() => {})
+  }, [queueIds])
   const extendedTeam = !!(botTeam?.machine || botTeam?.waiting_counts || botTeam?.items.some((item) => item.agent_id))
   useEffect(() => {
     if (botId) void botSession.team(botId).catch((e: Error) => setBotError(e.message))
@@ -233,11 +266,13 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   }, [state.openTopic, state.meeting, chat.lastSeq, chat.messages])
 
   function showPage(next: Page) {
+    setCollaboration(undefined)
     setHelper(''); setStartTask(0); setPhoneList(true); setMobileTeam(false); setLocate(undefined)
     if (ui.state.settings || ui.state.meeting) { ui.state.settings = ''; ui.state.meeting = ''; ui.emit() }
     go(next === 'chat' ? home : { view: next === 'todo' ? 'inbox' : 'system', id: '' })
   }
   function showConversation(id: string, message?: string, highlightEvent?: boolean) {
+    setCollaboration(undefined)
     setProject(id); setHelper(''); setStartTask(0); setPhoneList(false); setMobileTeam(false); setBotError('')
     setLocate(message ? { id: message, nonce: Date.now(), highlightEvent } : undefined)
     if (ui.state.meeting) { ui.state.meeting = ''; ui.emit() }
@@ -256,11 +291,29 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
       }).catch((e: Error) => setBotError(e.message))
     }
   }
+  function showCollaboration(id: string, owner: string, { message, summaryId }: { message?: string; summaryId?: string } = {}) {
+    setCollaboration({ id, owner, parent: c.id, route: `${route.view}:${route.id}`, summaryId, locate: message ? { id: message, nonce: Date.now() } : undefined })
+    setPhoneList(false); setMobileTeam(false)
+    void botSession.collaboration(id).catch(() => {})
+    const item = bot.collaborations.find((row) => row.id === id)
+    if (!item?.legacy_thread_id) void botSession.collaborationQuestions(id).catch(() => {})
+  }
   const todoNavigation = useRef(0)
-  async function openTodo(item: Todo) {
+  async function openTodo(item: Todo & { question?: BotCollaborationQuestion }) {
     const navigation = ++todoNavigation.current
+    if (item.question) {
+      const { collaboration_id, conversation_id, from, id } = item.question
+      if (collaboration_id) showCollaboration(collaboration_id, from, { message: id })
+      else {
+        setCollaboration(undefined); setProject(conversation_id); setHelper(''); setStartTask(0); setPhoneList(false); setBotError('')
+        setLocate({ id, nonce: Date.now() })
+      }
+      return
+    }
+    setCollaboration(undefined)
     const remoteTodo = item.remote
     if (remoteTodo?.kind === 'blocked_work') {
+      if (remoteTodo.action?.type === 'open_helper_settings') { openSettings('model:helpers'); return }
       if (remoteTodo.action?.type !== 'open_task') { showPage('chat'); return }
       if (remoteTodo.conversation_id && remoteTodo.message_id) {
         showConversation(remoteTodo.conversation_id, remoteTodo.message_id, true)
@@ -293,6 +346,18 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
     }
     setMobileTeam(false); setPhoneList(false); setHelper(id); setStartTask(0); setLocate(undefined)
     void loadHelper(id)
+  }
+  async function retryInstall(todo: BotTodo) {
+    if (!todo.revision || installRetries[todo.id]?.pending) return
+    const revision = todo.revision
+    setInstallRetries((current) => ({ ...current, [todo.id]: { pending: true } }))
+    let failedRevision: number | undefined
+    try { await botApi.retryInstall(todo.source_id, revision) }
+    catch {
+      failedRevision = revision
+      void botSession.todos(false, true).catch(() => {})
+    }
+    finally { setInstallRetries((current) => ({ ...current, [todo.id]: { pending: false, failedRevision } })) }
   }
   const close = () => setModal(null)
   const profile = () => {
@@ -332,6 +397,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
   const teamProps = {
     name: c.bot?.name ?? c.name, supervisor, avatar: c.bot?.avatar, tasks: teamTasks, data: bot.enabled ? null : wb.data, limit, running: botTeam?.running_count,
     pools: botTeam?.pools, machine: botTeam?.machine, finished: completedTasks, todos: bot.todos?.todos,
+    collaborationQueues: queueIds.split(',').filter(Boolean).map((id) => ({ id, name: botName(id), count: bot.collaborationQueues[id] ?? 0 })),
     onClose: () => phone ? setMobileTeam(false) : setTeam(false), onTask: showHelper, onProfile: profile, remote: bot.enabled, leads, onLead: showConversation,
     onNew: bot.enabled && !extendedTeam ? undefined : () => {
       if (c.remote?.kind === 'agent' && c.remote.parent_id) showConversation(c.remote.parent_id)
@@ -400,16 +466,30 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
                 {pinned && <div className="bc-pinned-rule" />}
               </div>
             }) : TODO_GROUPS.map((group) => {
-              const items = todos.filter((t) => t.group === group)
+              const items: (Todo & { question?: BotCollaborationQuestion })[] = [
+                ...todos.filter((t) => t.group === group), ...(group === '提问' ? collaborationTodos : []),
+              ]
               return items.length > 0 && <section key={group}><h3 className="bc-todo-group bc-aux">{group}</h3>
                 {items.map((item) => {
                   const remote = item.remote
                   const candidate = remote?.merge_todo
-                  const button = <button type="button" className="bc-row" key={item.id} data-bot-row={candidate ? undefined : item.id} data-tip={item.tip} aria-current={!phone && locate?.id === (remote?.message_id ?? item.id)} onClick={() => void openTodo(item)}>
+                  const selected = item.question?.collaboration_id ? currentCollaboration?.locate?.id : locate?.id
+                  const retry = retryInstallLabel(remote)
+                  const install = installRetries[item.id]
+                  const error = install?.failedRevision !== undefined && install.failedRevision === remote?.revision
+                  const button = <button type="button" className="bc-row" key={item.id} data-bot-row={candidate || retry ? undefined : item.id} data-tip={item.tip} aria-current={!phone && selected === (remote?.message_id ?? item.question?.id ?? item.id)} onClick={() => void openTodo(item)}>
                     <span className="bc-avatar bc-list-size"><Icon name={item.icon} size={20} /></span><span className="bc-row-copy">
-                      <strong className="bc-ell block">{firstText(item.title)}</strong><small className="bc-aux bc-ell block">来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</small>
+                      <strong className={retry ? 'block' : 'bc-ell block'}>{firstText(item.title)}</strong>{item.question && <CollaborationQuestionTimer question={item.question} />}
+                      <small className={retry ? 'bc-aux bc-install-detail block' : 'bc-aux bc-ell block'}>{retry ? (error ? '无法重试安装，请再试一次。' : remote?.detail)
+                        : <>来自 {all.find((r) => r.id === item.project)?.name ?? '主管'} · {clock(item.at, true)}</>}</small>
                     </span>
                   </button>
+                  if (retry && remote) return <div key={item.id} data-bot-row={item.id} className="bc-install-todo" aria-busy={!!install?.pending}>
+                    {button}
+                    <button type="button" className="bc-btn bc-install-retry" disabled={!!install?.pending} onClick={(e) => {
+                      e.stopPropagation(); void retryInstall(remote)
+                    }}>{install?.pending ? '重试中…' : retry}</button>
+                  </div>
                   return candidate && remote ? <MergeTodoRow key={item.id} todo={remote} candidate={candidate}
                     onDetails={(review) => reviewTodo(candidate.task_id, remote.bot_id, review)}>{button}</MergeTodoRow> : button
                 })}
@@ -419,14 +499,22 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
               onClick={() => setModal({ kind: 'profile', project: p.id, tab: 'bio' })}>
               <BotAvatar name={p.name} size="list-size" /><span className="bc-row-copy"><strong className="bc-ell block">{p.name}</strong><small className="bc-fine block">已归档</small></span>
             </button>)}
-            {page === 'todo' && !todoCount && <p className="bc-fine px-2.5 py-3">暂无待办</p>}
+            {page === 'todo' && !todoCount && !collaborationTodos.length && <p className="bc-fine px-2.5 py-3">暂无待办</p>}
             {page === 'todo' && bot.todos?.next_cursor && <button type="button" className="bc-btn mx-2.5 my-2" disabled={todoLoading} onClick={() => {
               setTodoLoading(true); void botSession.todos(true).catch((e: Error) => setBotError(e.message)).finally(() => setTodoLoading(false))
             }}>加载更多待办</button>}
           </ReorderRows>
         </aside>}
         {!mobileList && <main className="bc-main" aria-label="聊天" data-page={phone ? '' : undefined}>
-          {bot.enabled && (pendingConversation || !c.remote) ? <p className="bc-fine px-4 py-3">{botError ? '无法读取会话' : '正在读取会话…'}</p>
+          {currentCollaboration && collaborationItem && (collaborationPeer || collaborationItem.legacy_thread_id) ? <CollaborationThread key={collaborationItem.id} item={collaborationItem} detail={collaborationDetail}
+            owner={{ name: collaborationOwner?.name ?? botName(currentCollaboration.owner), conversationId: collaborationOwner?.id ?? '' }} peer={collaborationPeer ? botName(collaborationPeer) : undefined} bots={bot.bots} locate={currentCollaboration.locate}
+            backLabel={page === 'todo' ? '返回待办' : `返回${c.name}`}
+            onBack={() => {
+              setCollaboration(undefined)
+              if (currentCollaboration.summaryId) setLocate({ id: collaborationSummaryAnchor(currentCollaboration.summaryId), nonce: Date.now(), highlightEvent: true })
+              if (page === 'todo') setPhoneList(true)
+            }} onOwner={() => { if (collaborationOwner) showConversation(collaborationOwner.id) }} />
+          : bot.enabled && (pendingConversation || !c.remote) ? <p className="bc-fine px-4 py-3">{botError ? '无法读取会话' : '正在读取会话…'}</p>
           : selectedHelper && !bot.enabled ? <BotThread key={selectedHelper.id} task={selectedHelper} name={c.name} supervisor={supervisor}
             onBack={() => setHelper('')} onTeam={showTeam} onResult={() => showResult(selectedHelper.id)} />
           : <ChatPanel key={c.id} conversation={c} tasks={teamTasks} limit={limit} running={botTeam?.running_count} teamOpen={teamOpen} onTeam={showTeam} onBack={() => {
@@ -435,7 +523,7 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
               else showPage('chat')
             }}
             onProfile={profile} onTask={showHelper} onPlan={showPlan} onResult={showResult} onArchive={() => showPage('chat')}
-            onJump={showConversation} onAccess={showAccess} resendDraft={resendDraft?.id === c.id ? resendDraft : undefined}
+            onJump={showConversation} onCollaboration={(id, owner, summaryId) => showCollaboration(id, owner, { summaryId })} onAccess={showAccess} resendDraft={resendDraft?.id === c.id ? resendDraft : undefined}
             onResend={(id, text) => { showConversation(id); setResendDraft({ id, text, consume: () => setResendDraft(undefined) }) }}
             onLocate={(id) => setLocate({ id, nonce: Date.now() })} plans={plans} todos={todos} locate={locate} focusInput={startTask}
             onApprove={async (plan, via) => {

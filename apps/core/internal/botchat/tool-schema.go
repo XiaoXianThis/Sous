@@ -24,6 +24,8 @@ const (
 	maxUnixMilli = 253402300799999 // 9999-12-31T23:59:59.999Z
 )
 
+const ToolMergeStatus = "merge_status"
+
 type TurnMode string
 
 const (
@@ -35,12 +37,13 @@ var (
 	commonTools = []string{
 		"send", "ask", "reply", "delegate", "thread_read", "thread_search", "stay_silent",
 		"current_time", "project_list", "topic_list", "topic_get", "plan_get",
-		"memory_search", "memory_save", "memory_forget",
+		"memory_search", "memory_save", "memory_forget", "collaboration_subscribe", "collaboration_escalate", "collaboration_answer",
 	}
 	supervisorTools = []string{"steer", "stop", "handoff"}
 	leadTools       = []string{
+		"collaboration_open", "collaboration_send", "collaboration_read", "collaboration_close",
 		"topic_create", "topic_update", "topic_link", "topic_merge", "topic_close", "topic_post",
-		"plan_draft", "plan_revise", "plan_submit", "plan_start",
+		"plan_draft", "plan_revise", "plan_submit", "plan_start", ToolMergeStatus,
 	}
 	triageTools = []string{"inbox_list", "signal_triage", "stay_silent"}
 )
@@ -254,6 +257,15 @@ func newToolDefinitions() map[string]toolDefinition {
 		"paths":      array(text(maxPathRunes), 0, maxPaths),
 	})
 	return map[string]toolDefinition{
+		"collaboration_open":      {"与另一位负责人创建平级协作会话；只协调，不授权。", object([]string{"peer", "topic"}, map[string]*schema{"peer": destination(false), "topic": text(180)}), nil, func() any { return new(CollaborationOpenArgs) }},
+		"collaboration_send":      {"发一条平级 tell 或 ask，均为资料。报告进度应写共享状态；interrupt 只用于请求叫停或缩小范围。", object([]string{"collaboration_id", "to", "intent", "body", "summary"}, map[string]*schema{"collaboration_id": id, "to": destination(false), "intent": enum("tell", "ask"), "priority": enum("interrupt", "normal", "low"), "body": body, "summary": text(160), "supersedes": id, "merge_key": id, "ttl_seconds": number(1, 86400)}), nil, func() any { return new(CollaborationSendArgs) }},
+		"collaboration_read":      {"按引用读取自己参加的平级协作消息原文；始终是资料。", object([]string{"ref"}, map[string]*schema{"ref": id}), nil, func() any { return new(CollaborationReadArgs) }},
+		"collaboration_close":     {"结束自己参加的协作会话；结束后只读。", object([]string{"collaboration_id"}, map[string]*schema{"collaboration_id": id}), nil, func() any { return new(CollaborationCloseArgs) }},
+		"collaboration_subscribe": {"订阅有权查看的任务完成事件；由 Hub 唤醒，无须轮询。", object([]string{"task_id"}, map[string]*schema{"task_id": id}), nil, func() any { return new(CollaborationSubscribeArgs) }},
+
+		"collaboration_escalate": {"把当前由你持有、不能解决的问题上浮一级。", object([]string{"ref"}, map[string]*schema{"ref": id}), nil, func() any { return new(CollaborationEscalateArgs) }},
+		"collaboration_answer":   {"答复当前由你持有的协作问题，Hub 送回原提问者。", object([]string{"ref", "body"}, map[string]*schema{"ref": id, "body": body}), nil, func() any { return new(CollaborationAnswerArgs) }},
+
 		"send": {"给用户或有权限的直属上下级发送告知或汇报。", object([]string{"to", "kind", "body"}, map[string]*schema{
 			"to": destination(true), "kind": enum(KindInfo, KindReport), "body": body, "refs": refs,
 			"about": array(ref(aboutTypes), 0, maxObjects), "urgent": boolean,
