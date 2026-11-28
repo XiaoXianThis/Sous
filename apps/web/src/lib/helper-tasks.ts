@@ -21,6 +21,12 @@ export interface MergeSelection {
   manifest_digest?: string | null
 }
 
+export interface MergeReviewRefresh {
+  candidate_rev: number
+  manifest_digest: string
+  invalidation_generation: number
+}
+
 export interface HelperTask {
   id: string
   project_id: string
@@ -32,7 +38,7 @@ export interface HelperTask {
   state: HelperState | string
   phase?: string
   follows?: string
-  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection }
+  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection; review_refresh?: MergeReviewRefresh; review_refresh_pending?: string }
   summary?: string
   transcript_tail?: string
   branch?: string
@@ -146,6 +152,10 @@ export const helperApi = {
   act: (id: string, action: HelperAction) => request<{ task: HelperTask }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/${action}`, {}),
   deliveryAction: (id: string, action: DeliveryAction, candidate_rev: number) =>
     request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action, candidate_rev }),
+  refreshReview: (id: string, { candidate_rev, manifest_digest, invalidation_generation }: MergeReviewRefresh) =>
+    request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, {
+      action: 'refresh_review', candidate_rev, manifest_digest, invalidation_generation,
+    }),
   approveMerge: (id: string, approval: MergeSelection & { approval_version: string }) =>
     request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }
@@ -171,6 +181,30 @@ function emit() {
 export function useHelpers(): HelperStore {
   useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l) }, () => version)
   return store
+}
+
+const candidateActions = new Map<string, symbol>()
+const candidateKey = (id: string, revision: number) => JSON.stringify([id, revision])
+
+export function useCandidateActionPending(id: string, revision: number | undefined) {
+  return useSyncExternalStore(
+    (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+    () => revision !== undefined && candidateActions.has(candidateKey(id, revision)),
+  )
+}
+
+/** Reserve synchronously so concurrent clicks cannot submit competing candidate mutations. */
+export function lockCandidateAction(id: string, revision: number) {
+  const key = candidateKey(id, revision)
+  if (candidateActions.has(key)) return undefined
+  const owner = Symbol()
+  candidateActions.set(key, owner)
+  emit()
+  return () => {
+    if (candidateActions.get(key) !== owner) return
+    candidateActions.delete(key)
+    emit()
+  }
 }
 
 export function helperState(): HelperStore {
@@ -240,6 +274,7 @@ export async function actOnHelper(id: string, action: HelperAction): Promise<voi
 
 /** Drops everything (logout, tests). */
 export function resetHelpers() {
+  candidateActions.clear()
   store.tasks = {}
   store.unavailable = false
   store.missing = {}

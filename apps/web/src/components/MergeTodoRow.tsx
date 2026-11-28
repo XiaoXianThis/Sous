@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import type { BotTodo, BotMergeTodo } from '../lib/bot-api'
 import { botSession } from '../lib/bot-session'
-import { helperApi, type DeliveryAction } from '../lib/helper-tasks'
+import { helperApi, lockCandidateAction, useCandidateActionPending, type DeliveryAction } from '../lib/helper-tasks'
 import { mergeReason } from '../lib/bot-work-view'
 import { Ring } from './BotParts'
 import { PathListPopup } from './BotWorkParts'
@@ -16,6 +16,7 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   const { reason, revision, task_id: id, approval, approval_pin: pin } = candidate
   const approved = reason === 'needs_review' && approval && pin?.candidate_rev === revision
   const review = reason === 'needs_review'
+  const candidatePending = useCandidateActionPending(id, revision)
   const refresh = () => { void botSession.todos(false, true).catch(() => {}) }
   async function run(label: string, apply: () => Promise<unknown>, confirmed = false) {
     if (active.current) return
@@ -30,11 +31,13 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
     finally { active.current = false; setPending('') }
   }
   const mutate = (label: string, action: DeliveryAction) => run(label, async () => {
+    const release = lockCandidateAction(id, revision)
+    if (!release) return
     try { await helperApi.deliveryAction(id, action, revision) }
-    finally { refresh() }
+    finally { refresh(); release() }
   }, action === 'discard')
   const button = (label: string, action?: () => void, primary = false) => <button type="button"
-    className={`bc-btn bc-todo-action${primary ? ' bc-primary' : ''}`} disabled={!!pending} onClick={action}>
+    className={`bc-btn bc-todo-action${primary ? ' bc-primary' : ''}`} disabled={!!pending || candidatePending} onClick={action}>
     {pending === label && <Ring />}{label}
   </button>
   const detail = review ? '查看改动' : '查看详情'

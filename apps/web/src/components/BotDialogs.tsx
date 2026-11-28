@@ -5,7 +5,8 @@ import type { Bot, BotPermissions } from '../lib/bot-api'
 import { botSession, useBotSession } from '../lib/bot-session'
 import { loadOverview, onHubEvent, useWb } from '../lib/app'
 import { autoFile, type AutoFile } from '../lib/auto-work'
-import { actionsFor, actionError, actOnHelper, helperApi, helperStateText, mergeStateStatus, refreshHelper, type HelperAction, type HelperTask } from '../lib/helper-tasks'
+import { actionsFor, actionError, actOnHelper, helperApi, helperStateText, lockCandidateAction, mergeStateStatus, refreshHelper, useCandidateActionPending, type HelperAction, type HelperTask, type MergeReviewRefresh } from '../lib/helper-tasks'
+import { mergeReason } from '../lib/bot-work-view'
 import { isArchived, locationsOf } from '../lib/workbench'
 import { setArchived } from '../lib/projects'
 import { modeText } from '../lib/tasks'
@@ -317,7 +318,10 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
     let live = true
     const unsubscribe = onHubEvent((ev) => {
       const change = ev.payload
-      if (ev.type !== 'bot.team.changed' || !change || (change.task_id ? change.task_id !== task.id : !botId || change.bot_id !== botId)) return
+      if (!change) return
+      const teamChanged = ev.type === 'bot.team.changed' && (change.task_id ? change.task_id === task.id : !!botId && change.bot_id === botId)
+      const todoChanged = ev.type === 'bot.todo.changed' && change.kind === 'blocked_change' && change.source_id === task.id
+      if (!teamChanged && !todoChanged) return
       void refreshHelper(task.id).then(() => { if (live) setMissingProjection(false) }, () => { if (live) setMissingProjection(true) })
     })
     return () => { live = false; unsubscribe() }
@@ -329,18 +333,35 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
     catch (e) { setError(actionError(e, action)) }
     finally { setBusy(false) }
   }
-  const committing = useRef(false)
+  const liveMerge = missingProjection ? undefined : liveTask.merge
+  const reviewRefresh = liveMerge?.review_refresh
+  const refreshPhase = liveMerge?.review_refresh_pending
+  const refreshStatus = refreshPhase === 'queued' ? '已排队重新审查' : refreshPhase === 'reviewing' ? '正在重新审查' : undefined
+  const [observedRefresh, setObservedRefresh] = useState(false)
+  // Once authority shows a refresh, this preview cannot become an approval again.
+  if ((reviewRefresh || refreshPhase) && !observedRefresh) setObservedRefresh(true)
+  const [invalidRefresh, setInvalidRefresh] = useState<MergeReviewRefresh>()
+  const [submittingReview, setSubmittingReview] = useState(false)
+  const [reviewError, setReviewError] = useState('')
+  const refreshPending = useCandidateActionPending(task.id, reviewRefresh?.candidate_rev)
+  const approvalPending = useCandidateActionPending(task.id, approval?.candidate_rev)
+  const verificationUnproven = liveMerge?.blocked_code === 'verify_unproven'
+  const canRefreshReview = !!reviewRefresh && !refreshPhase && !liveMerge?.approval && !verificationUnproven && !(invalidRefresh &&
+    invalidRefresh.candidate_rev === reviewRefresh.candidate_rev && invalidRefresh.manifest_digest === reviewRefresh.manifest_digest &&
+    invalidRefresh.invalidation_generation === reviewRefresh.invalidation_generation)
   const stale = mergeFeedback.kind === 'stale'
   useEffect(() => {
     if (!stale) return
     void refreshHelper(task.id).catch(() => {})
     if (botChat) void botSession.todos(false, true).catch(() => {})
   }, [stale, task.id, botChat])
-  const queued = submitted && merge?.approval?.approval_version === approvalVersion
-  const canApprove = !!approval && hasVersion && !stale && !submitted && !missingProjection
+  const refreshing = observedRefresh || !!reviewRefresh || !!refreshPhase
+  const queued = submitted && !refreshing && merge?.approval?.approval_version === approvalVersion
+  const canApprove = !!approval && hasVersion && !stale && !submitted && !missingProjection && !refreshing && !verificationUnproven
   async function approveMerge() {
-    if (!canApprove || !approval || !hasVersion || committing.current) return
-    committing.current = true
+    if (!canApprove || !approval || !hasVersion) return
+    const release = lockCandidateAction(task.id, approval.candidate_rev)
+    if (!release) return
     setBusy(true)
     try {
       // Recent-auth may retry the same body, but a conflict never does.
@@ -351,14 +372,41 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
       setMergeFeedback(e instanceof ApiError && e.status === 409
         ? { kind: 'stale' }
         : { kind: 'error', message: (e as Error).message })
-    } finally { committing.current = false; setBusy(false) }
+    } finally { release(); setBusy(false) }
   }
-  const stateStatus = merge && !canApprove && !queued ? mergeStateStatus(merge) : undefined
-  const mergeStatus = stale || (!canApprove && !queued && !!merge?.approval) ? '审批信息已更新，请重新查看并确认。'
+  async function refreshReview() {
+    if (!canRefreshReview || !reviewRefresh) return
+    const release = lockCandidateAction(task.id, reviewRefresh.candidate_rev)
+    if (!release) return
+    setSubmittingReview(true); setReviewError('')
+    try {
+      try {
+        await helperApi.refreshReview(task.id, reviewRefresh)
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409) {
+          setReviewError((e as Error).message || '操作未完成，请重试。')
+          return
+        }
+        setReviewError(e.code === 'verify_unproven' ? mergeReason('verify_unproven') : '审批信息已更新，请重新查看并确认。')
+      }
+      // Accepted is not an authoritative queue state. Hide this pin and reread.
+      setInvalidRefresh(reviewRefresh); setSubmittingReview(false)
+      if (botChat) void botSession.todos(false, true).catch(() => {})
+      try { await refreshHelper(task.id); setMissingProjection(false) }
+      catch { setMissingProjection(true) }
+    } finally {
+      release(); setSubmittingReview(false)
+    }
+  }
+  const statusMerge = refreshing ? liveMerge : merge
+  const stateStatus = statusMerge && !canApprove && !queued
+    ? refreshing && !statusMerge.blocked_code ? undefined : mergeStateStatus(statusMerge)
+    : undefined
+  const mergeStatus = stale || (!canApprove && !queued && !!liveMerge?.approval) ? '审批信息已更新，请重新查看并确认。'
     : queued ? '已确认 · 排队合并'
     : mergeFeedback.kind === 'error' ? `没合上：${mergeFeedback.message}`
     : canApprove ? '审查已通过，等你确认合并'
-    : merge?.blocked_code === 'needs_review' ? reviewTitle || stateStatus?.text : stateStatus?.text
+    : statusMerge?.blocked_code === 'needs_review' ? reviewTitle || stateStatus?.text : stateStatus?.text
   const actions = actionsFor(task)
   const previewable = file && !file.before.binary && !file.after.binary
   const transcript = task.transcript_tail?.trim() ? <details className="bc-tool-fold bc-run-log bc-fine ml-0">
@@ -369,10 +417,12 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
       <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
       <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
     </div>}
-    foot={p3 ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{mergeStatus}</small>
-      {(canApprove || queued) && <div className="flex shrink-0 gap-1 justify-end">
+    foot={p3 ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{submittingReview ? '正在提交…' : reviewError || refreshStatus || (canRefreshReview ? '审查通过后，仍需你确认合并。' : mergeStatus)}</small>
+      {(canRefreshReview || submittingReview) && <button type="button" className="bc-btn bc-primary" disabled={refreshPending || submittingReview}
+        onClick={() => void refreshReview()}>按新规则重新审查</button>}
+      {(canApprove || queued) && !submittingReview && <div className="flex shrink-0 gap-1 justify-end">
         {canApprove && <button type="button" className="bc-btn" disabled={busy} onClick={onClose}>稍后</button>}
-        <button type="button" className="bc-btn bc-primary" disabled={busy || queued} onClick={() => void approveMerge()}>{queued ? '已排队' : '合并'}</button>
+        <button type="button" className="bc-btn bc-primary" disabled={busy || queued || approvalPending} onClick={() => void approveMerge()}>{queued ? '已排队' : '合并'}</button>
       </div>}
     </> : <><small className="bc-fine">{helperStateText(task.state)}{task.branch && ` · ${task.branch}`}</small><div className="flex flex-wrap gap-1 justify-end">
       {actions.includes('undo') && !project?.repo_url && !task.branch && <button className="bc-btn" disabled={busy} onClick={() => confirmAction('撤销合并？', '撤销后项目里的文件会恢复成合并前的样子。', '撤销合并', () => actOnHelper(task.id, 'undo'))}>撤销合并</button>}
