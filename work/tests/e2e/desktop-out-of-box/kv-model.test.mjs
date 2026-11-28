@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { baseUsage, combinedUsage, guestCommand, marker, sources } from './kv-fixture.mjs'
+import { baseUsage, combinedUsage, guestCommand, longReviewReason, marker, shortReviewReason, sources } from './kv-fixture.mjs'
 import { startKVModel } from './kv-model.mjs'
 import { safeEvidenceText } from './kv-project.mjs'
 
@@ -58,6 +58,16 @@ test('paired dispatch sends two scoped calls and does not repeat after tool resu
   }
   const sent = (await response(['stay_silent', 'delegate'], [...line('parallel'), ...out.map(result)])).body.output
   assert.deepEqual(sent.map(x => x.name), ['stay_silent'])
+})
+
+test('independent review distinguishes one-sentence and multi-sentence rejection fixtures', async t => {
+  const { response } = await wire(t, {})
+  for (const [diff, reason] of [['+ // TODO_UNSAFE', shortReviewReason], ['+ // TODO_UNSAFE_LONG', longReviewReason]]) {
+    const { status, body } = await response([], [{ role: 'user', content: diff }], { instructions: 'independent code reviewer' })
+    assert.equal(status, 200)
+    assert.deepEqual(JSON.parse(body.output[0].content[0].text), { merge: false, confidence: 'high', reason })
+  }
+  assert(guestCommand('rejected-long').includes('// TODO_UNSAFE_LONG'))
 })
 
 test('fixture only injects opted-in transient failures, then succeeds', async t => {

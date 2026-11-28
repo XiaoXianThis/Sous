@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { guestCommand, jobs, marker, question } from './kv-fixture.mjs'
+import { guestCommand, jobs, longReviewReason, marker, question, shortReviewReason } from './kv-fixture.mjs'
 
 
 const model = 'gpt-5.4'
@@ -70,10 +70,11 @@ export async function startKVModel(readers) {
       if (scenarioOutput !== undefined) return scenarioOutput
     }
     if (/independent code reviewer/.test(body.instructions ?? '')) {
-      const pass = !text.includes('+ // TODO_UNSAFE')
-      if (!pass) await wait('rejected-review')
+      const defect = text.includes('+ // TODO_UNSAFE_LONG') ? longReviewReason
+        : text.includes('+ // TODO_UNSAFE') ? shortReviewReason : undefined
+      if (defect) await wait('rejected-review')
       if (text.includes('+ // KV values are persisted as JSON.')) await wait('corrected-review')
-      return chat(JSON.stringify({ merge: pass, confidence: 'high', reason: pass ? '本次改动满足验收。' : '候选夹带 TODO_UNSAFE 标记，需修正。' }))
+      return chat(JSON.stringify({ merge: !defect, confidence: 'high', reason: defect ?? '本次改动满足验收。' }))
     }
     if (tools.has('exec_command')) {
       const latest = input.findLast(i => i.role === 'user')

@@ -4,7 +4,7 @@ import { readFile, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { activeAgentExecution, activeAgentLaunch } from './sqlite-evidence.mjs'
-import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay } from './kv-fixture.mjs'
+import { baseUsage, combinedUsage, jobs, longReviewReason, marker, ownerApproval, question, relay, shortReviewReason } from './kv-fixture.mjs'
 
 export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
 const live = process.env.OOB_KV_LIVE === '1'
@@ -254,6 +254,23 @@ export async function runKVProject(h) {
   // The stable status can be followed by a real Guest result summary.
   const status = (task, text) => card(task).getByText(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?: · |$)`, 'u')).first()
   const count = (table, where = '1') => sqlite(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n
+  const taskMessages = (lead, task) => sqlite(`SELECT b.id,b.message_seq AS seq,b.kind,
+    json_extract(b.flags,'$.report_kind') AS report_kind,json_extract(b.flags,'$.report_state') AS report_state
+    FROM bot_messages b WHERE b.conversation_id=${q(lead.id)} AND EXISTS (
+      SELECT 1 FROM json_each(b.about) a WHERE json_extract(a.value,'$.type')='task'
+      AND json_extract(a.value,'$.id')=${q(task.task_id)}) ORDER BY b.message_seq`)
+  const statusDivider = id => rowBy('locate', id).locator('.bc-event button .bc-work-status')
+  const blueDot = '.size-2.rounded-full'
+  const checkTerminalRows = async (lead, task) => {
+    const messages = taskMessages(lead, task)
+    assert(messages.some(m => m.kind === 'report'), 'Terminal check requires a real stored report')
+    assert.equal(await card(task).locator(`.bc-work-status ${blueDot}`).count(), 0)
+    for (const message of messages) {
+      const divider = statusDivider(message.id)
+      assert.equal(await divider.locator(blueDot).count(), 0)
+      assert.doesNotMatch((await divider.allTextContents()).join(' '), /等你处理|审查已通过/u)
+    }
+  }
   const projectTasks = (lead, request) => sqlite(`SELECT a.id AS task_id,a.title,a.state,a.helper,s.id AS agent_id,s.copy_id
      FROM auto_work a LEFT JOIN bot_agent_sessions s ON s.task_id=a.id
      WHERE a.project_id=${q(lead.project_id)} AND a.bot_id=${q(lead.bot_id)} AND a.first_seq>=${request.message_seq}
@@ -488,6 +505,17 @@ export async function runKVProject(h) {
     assert.deepEqual(sqlite(`SELECT verify, json_extract(result,'$.verify_exit') AS code FROM auto_work WHERE id=${q(task.task_id)}`),
       [{ verify: 'go test ./...', code: 0 }])
     await record('02-approved', status(task, '等你处理 · 审查已通过，等你确认合并'))
+    const adjacent = await find('stored adjacent approval report', () => taskMessages(lead, task)
+      .find(m => m.kind === 'report' && m.report_kind === 'approval'))
+    const anchor = taskMessages(lead, task).find(m => m.kind === 'delegate')
+    assert(anchor && anchor.seq < adjacent.seq)
+    assert.deepEqual(sqlite(`SELECT id FROM bot_messages WHERE conversation_id=${q(lead.id)}
+      AND message_seq>${anchor.seq} AND message_seq<=${adjacent.seq} ORDER BY message_seq`).map(m => m.id),
+    taskMessages(lead, task).filter(m => m.seq > anchor.seq && m.seq <= adjacent.seq).map(m => m.id),
+    'An unrelated timeline message would invalidate the adjacent case')
+    await rowBy('locate', anchor.id).and(card(task)).waitFor()
+    assert.equal(await rowBy('locate', adjacent.id).count(), 0)
+    step.adjacent_report = adjacent.id
     step.merge = await merge(task, approval)
     await openConversation(lead.id)
     await record('02-merged', status(task, '完成 · 已合并'))
@@ -521,6 +549,16 @@ export async function runKVProject(h) {
     assert.equal(count('bot_merge_entries', `task_id IN (${ids}) AND state='merged'`), 0)
     stage('owner creates real conflict and resolves from the UI')
     const pending = await approved(second)
+    // The second delegate is a genuine intervening message for the first one.
+    const named = tasks[0]
+    const namedReport = await find('stored nonadjacent approval report', () => taskMessages(lead, named)
+      .find(m => m.report_kind === 'approval'))
+    const namedDivider = statusDivider(namedReport.id)
+    await waits(namedDivider)
+    assert.equal(await namedDivider.locator('.bc-ell').innerText(), `${named.title} · 等你处理 · 审查已通过，等你确认合并`)
+    assert.equal(await namedDivider.locator(blueDot).count(), 1)
+    await shot('kv-03-named-approval-divider')
+    step.named_approval_divider = { report_id: namedReport.id, title: named.title }
     await merge(first, await approved(first))
     const afterFirst = head()
     await action(second, pending, '合并', 'merge')
@@ -576,8 +614,13 @@ export async function runKVProject(h) {
     await todoRail()
     const rejectedRow = rowBy('bot-row', failed.id)
     assert.equal(await rejectedRow.getByRole('button', exact('合并')).count(), 0)
-    await rejectedRow.locator('details summary').filter({ hasText: /TODO_UNSAFE/u }).click()
-    await rejectedRow.locator('details[open] p').filter({ hasText: /TODO_UNSAFE/u }).waitFor()
+    assert(rejection.reason.endsWith(shortReviewReason))
+    const shortReason = rejectedRow.getByText(rejection.reason, { exact: true })
+    await shortReason.waitFor()
+    assert.equal(await shortReason.count(), 1)
+    assert.equal(await rejectedRow.locator('.bc-todo-reason').count(), 1)
+    assert.equal(await rejectedRow.locator('details.bc-todo-reason').count(), 0)
+    await shot('kv-04-short-reason')
     await rejectedRow.getByRole('button', exact('丢弃')).click()
     const dialog = openDialog()
     await record('04-cancel-dialog', dialog.getByRole('button', exact('取消')))
@@ -622,6 +665,9 @@ export async function runKVProject(h) {
       result.apply_review_seq < result.used_seq && result.used_seq < result.merge_seq, 'Writeback must follow an independent pass and fresh owner approval')
     await openConversation(lead.id)
     await record('04-corrected-merged', status(fixed, '完成 · 已合并'))
+    assert(taskMessages(lead, fixed).some(m => m.report_kind === 'approval'))
+    await checkTerminalRows(lead, fixed)
+    step.terminal_merged = true
     step.corrected_review_seq = verdict.seq
     step.approval_seq = result.approval_seq
     step.merge_seq = result.merge_seq
@@ -654,7 +700,41 @@ export async function runKVProject(h) {
     untouched(beforeHead)
     await openConversation(lead.id)
     await record('05-discarded', status(rejectedTask, '完成 · 已丢弃'))
+    await checkTerminalRows(lead, rejectedTask)
+    step.terminal_discarded = true
     step.discard_seq = result.seq
+  })
+
+  if (model) await run('05-long-review-reason', async (stage, step) => {
+    stage('long rejected reason replaces its collapsed summary instead of duplicating it')
+    const before = head()
+    const { tasks: [task] } = await dispatch(lead, 'rejected-long', ['rejected-long'])
+    const rejected = await todo(task, 'review_failed')
+    const verdict = review(task)
+    assert(verdict?.verified === 1 && verdict.pass === 0 && verdict.ok === 0)
+    assert(verdict.reason.endsWith(longReviewReason))
+    const summaryText = verdict.reason.slice(0, -longReviewReason.length) + shortReviewReason
+    await todoRail()
+    const row = rowBy('bot-row', rejected.id)
+    assert.equal(await row.getByRole('button', exact('合并')).count(), 0)
+    const fold = row.locator('details.bc-todo-reason')
+    const summary = fold.locator('summary')
+    await record('05-long-reason-collapsed', fold.getByText(summaryText, { exact: true }))
+    assert.equal(await fold.getAttribute('open'), null)
+    assert.equal(await row.getByText(verdict.reason, { exact: true }).count(), 0)
+    assert.equal(await row.getByText(summaryText, { exact: true }).count(), 1)
+    await summary.click()
+    await record('05-long-reason-expanded', fold.getByText(verdict.reason, { exact: true }))
+    assert.notEqual(await fold.getAttribute('open'), null)
+    assert.equal(await row.getByText(summaryText, { exact: true }).count(), 0)
+    assert.equal(await row.getByText(verdict.reason, { exact: true }).count(), 1)
+    assert.equal(await fold.locator(':scope > :not(summary)').count(), 0)
+    assert.equal(await row.locator('.bc-todo-reason').count(), 1)
+    assert.equal(count('bot_merge_approvals', `task_id=${q(task.task_id)}`), 0)
+    await action(task, rejected, '丢弃', 'delivery-action', true)
+    await find('long-reason candidate discarded', () => latestDelivery(task)?.state === 'rejected')
+    untouched(before)
+    step.review_seq = verdict.seq
   })
 
   await run('08-mobile', async (stage, step) => {

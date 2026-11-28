@@ -106,11 +106,15 @@ func TestPersistentKV(t *testing.T) {
 `,
 }
 
+export const shortReviewReason = '候选夹带 TODO_UNSAFE 标记，需修正。'
+export const longReviewReason = `${shortReviewReason}请把这条临时注释替换成对 JSON 持久化行为的说明，再提交独立审查。`
+
 export const jobs = {
   skeleton: ['KV 骨架', '从没有源码的目录建立 Go CLI：set、get、list、delete，持久化 JSON。默认文件 kv.json；KV_FILE 可覆盖；list 按键排序输出 key=value；get 未找到非零退出。加覆盖四个命令的测试。宿主已经声明 Go 工具链，不要改它。无参数输出 usage: kv set/get/list/delete。', Object.keys(sources)],
   separators: ['KV 分隔符', '只改 main.go 的 usage() 同一行：小写 usage 保留，把命令分隔符 / 改成 |；这一候选精确输出 usage: kv set|get|list|delete。', ['main.go']],
   case: ['KV 大写文案', '只改 main.go 的 usage() 同一行：usage 改 Usage，保留 /；这一候选精确输出 Usage: kv set/get/list/delete。', ['main.go']],
   rejected: ['KV 校验缺陷', '修改注释候选供独立审查；验收要求主文件说明持久化且不能含 TODO_UNSAFE 标记；如独立审查不通过，不得合并。', ['main.go']],
+  'rejected-long': ['KV 长审查理由', '为独立审查建立另一个含 TODO_UNSAFE_LONG 标记的缺陷候选；如审查不通过，不得合并。', ['main.go']],
   corrected: ['KV 修正复审', '修正先前被独立审查拒绝的 KV 校验缺陷候选，把 TODO_UNSAFE 改成明确说明 JSON 持久化的注释。为此新建开发候选，等待独立审查和显式审批。', ['main.go']],
   question: ['KV 等待提问上浮', `通过 Sous MCP ask 原样提问并等待回答「${question}」。不要自行决定，不要修改任何文件。`, ['main.go']],
 }
@@ -128,6 +132,7 @@ export function guestCommand(kind) {
     case: () => swap(baseUsage, 'Usage: kv set/get/list/delete'),
     repair: () => `if grep -Fq '<<<<<<<' main.go; then ${write('main.go', sources['main.go'].replace(baseUsage, combinedUsage))} && gofmt -w main.go; else (${swap('usage: kv set|get|list|delete', combinedUsage)}) || (${swap('Usage: kv set/get/list/delete', combinedUsage)}); fi`,
     rejected: () => "printf '\\n// TODO_UNSAFE\\n' >> main.go",
+    'rejected-long': () => "printf '\\n// TODO_UNSAFE_LONG\\n' >> main.go",
     corrected: () => `if grep -Fq '// TODO_UNSAFE' main.go; then ${swap('// TODO_UNSAFE', '// KV values are persisted as JSON.')}; else printf '\\n// KV values are persisted as JSON.\\n' >> main.go; fi`,
   }[kind]
   if (!change) throw new Error('Unknown fixture job')
