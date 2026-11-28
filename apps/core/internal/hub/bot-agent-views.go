@@ -146,8 +146,12 @@ func (agentDeliveryViews) TaskMerge(ctx context.Context, tx *sql.Tx, taskID stri
 	c := s.candidate
 	out := &httpapi.TaskMergeView{State: c.State, CandidateRev: c.Revision, TargetBranch: strings.TrimPrefix(c.TargetRef, "refs/heads/"),
 		BranchRef: c.BranchRef, BlockedCode: s.reason, WarningID: s.warning, Approval: s.selection()}
+	out.ReviewRefreshPending, err = store.PlainReviewRefreshPending(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
 	if c.TargetRef == "" && c.ManualReviewAfter > 0 && c.State == autowork.MergeBlocked &&
-		(c.BlockedCode == "review_failed" || c.BlockedCode == "authorization_changed" || c.BlockedCode == "preflight_failed") {
+		c.BlockedCode != "" && c.BlockedCode != "review_required" && (s.reason == "" || s.reason == "needs_review") {
 		out.BlockedCode = c.BlockedCode
 	}
 	if out.Approval == nil && s.liveDirAndBot && s.workDone && s.reason == "needs_review" && s.warning == "" && s.priorApproval {

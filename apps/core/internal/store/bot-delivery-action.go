@@ -198,6 +198,24 @@ func PlainReviewRefreshEvidence(ctx context.Context, q *sql.Tx, c MergeCandidate
 	return reviewed, err
 }
 
+// PlainReviewRefreshPending distinguishes an owner-requested refresh from
+// normal delivery and the later, separately authorized manual merge.
+func PlainReviewRefreshPending(ctx context.Context, tx *sql.Tx, c MergeCandidate) (string, error) {
+	if c.TargetRef != "" || c.ManualReviewAfter <= 0 || !agentOneOf(c.State, "queued", "reviewing") {
+		return "", nil
+	}
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events e
+ WHERE e.seq=? AND e.task_id=? AND e.type=? AND e.actor=? AND json_extract(e.payload,'$.action')='refresh_review'
+ AND json_extract(e.payload,'$.review_refresh.candidate_rev')=? AND json_extract(e.payload,'$.review_refresh.manifest_digest')=?
+ AND NOT EXISTS(SELECT 1 FROM bot_merge_manual_intents i WHERE i.task_id=e.task_id AND i.candidate_rev=?
+ AND json_extract(i.record,'$.Version')>e.seq))`, c.ManualReviewAfter, c.TaskID, event.BotAgentDeliveryAction, event.ActorUser, c.Revision, c.ManifestDigest, c.Revision).Scan(&pending)
+	if err != nil || !pending {
+		return "", err
+	}
+	return c.State, nil
+}
+
 // Called only after verified publication has projected the resolution as merged.
 func (w *Writer) supersedeResolvedConflicts(merged MergeCandidate) error {
 	for task := merged.TaskID; ; {

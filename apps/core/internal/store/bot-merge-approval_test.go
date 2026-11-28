@@ -252,10 +252,26 @@ func TestPlainReviewRefreshConsumesOnlyExactInvalidation(t *testing.T) {
 	})
 	agentWriteError(t, reopened, ErrBotConflict, try)
 	f.st = reopened
+	checkPending := func(w *Writer, c MergeCandidate, want string) {
+		t.Helper()
+		if got, err := PlainReviewRefreshPending(t.Context(), w.Tx(), c); err != nil || got != want {
+			t.Fatalf("pending = %q, want %q (err=%v)", got, want, err)
+		}
+	}
 	botWrite(t, reopened, func(w *Writer) error {
 		var err error
 		c, err = w.MergeCandidate(c.TaskID, c.Revision)
-		return err
+		if err != nil {
+			return err
+		}
+		checkPending(w, c, "queued")
+		ordinary := c
+		ordinary.ManualReviewAfter = 0
+		checkPending(w, ordinary, "")
+		otherManifest := c
+		otherManifest.ManifestDigest = strings.Repeat("b", 64)
+		checkPending(w, otherManifest, "")
+		return nil
 	})
 	c = f.reviewForMergePins(t, c)
 	publish := func(w *Writer, policy int64) error {
@@ -277,7 +293,37 @@ func TestPlainReviewRefreshConsumesOnlyExactInvalidation(t *testing.T) {
 		if err := publish(w, b.PermVersion-1); !errors.Is(err, ErrPlainRefreshPolicyChanged) {
 			t.Fatalf("stale publication: %v", err)
 		}
-		return publish(w, b.PermVersion)
+		checkPending(w, c, "reviewing")
+		if err := publish(w, b.PermVersion); err != nil {
+			return err
+		}
+		blocked, err := w.MergeCandidate(c.TaskID, c.Revision)
+		if err != nil {
+			return err
+		}
+		checkPending(w, blocked, "")
+		approval := mergeApprovalFixture(blocked, f.now)
+		approval.PolicyRev = b.PermVersion
+		approval.ManifestDigest = blocked.ManifestDigest
+		if err := w.RecordManualMergeApproval(approval); err != nil {
+			return err
+		}
+		q, err := w.MergeQueue(c.ProjectID)
+		if err != nil {
+			return err
+		}
+		if _, err := w.EnqueueManualMerge(ManualMergeIntent{ID: approval.ID, TaskID: c.TaskID, ProjectID: c.ProjectID, Revision: c.Revision, RuntimeEpoch: c.RuntimeEpoch}, q.Version); err != nil {
+			return err
+		}
+		queued, err := w.MergeCandidate(c.TaskID, c.Revision)
+		if err != nil {
+			return err
+		}
+		if queued.State != "queued" {
+			t.Fatalf("manual merge did not queue: %+v", queued)
+		}
+		checkPending(w, queued, "")
+		return nil
 	})
 }
 

@@ -159,15 +159,16 @@ type AgentConversationView struct {
 }
 
 type TaskMergeView struct {
-	State              string                    `json:"state"`
-	CandidateRev       int64                     `json:"candidate_rev"`
-	TargetBranch       string                    `json:"target_branch,omitempty"`
-	BranchRef          string                    `json:"branch_ref,omitempty"`
-	ContinuationTaskID string                    `json:"continuation_task_id,omitempty"`
-	BlockedCode        string                    `json:"blocked_code,omitempty"`
-	WarningID          string                    `json:"warning_id,omitempty"`
-	ReviewRefresh      *store.PlainReviewRefresh `json:"review_refresh,omitempty"`
-	Approval           *MergeSelection           `json:"approval,omitempty"`
+	State                string                    `json:"state"`
+	CandidateRev         int64                     `json:"candidate_rev"`
+	TargetBranch         string                    `json:"target_branch,omitempty"`
+	BranchRef            string                    `json:"branch_ref,omitempty"`
+	ContinuationTaskID   string                    `json:"continuation_task_id,omitempty"`
+	BlockedCode          string                    `json:"blocked_code,omitempty"`
+	WarningID            string                    `json:"warning_id,omitempty"`
+	ReviewRefreshPending string                    `json:"review_refresh_pending,omitempty"`
+	ReviewRefresh        *store.PlainReviewRefresh `json:"review_refresh,omitempty"`
+	Approval             *MergeSelection           `json:"approval,omitempty"`
 }
 
 // MergeSelection binds the displayed candidate and, for Git, its merge
