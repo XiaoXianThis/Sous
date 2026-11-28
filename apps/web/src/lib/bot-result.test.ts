@@ -29,81 +29,79 @@ describe('task follow-ups', () => {
   })
 
   it.each(['needs_review', 'conflict', 'ref_moved', 'tracked_local_changes', 'original_changed', 'writeback_not_confirmed', 'recovery_evidence_incomplete', 'new_code'])(
-    'uses the open merge candidate (%s) even if finished-team data arrived first', (reason) => {
+    'uses the open merge candidate (%s) on a non-terminal task', (reason) => {
       const todo = { ...review, merge_todo: { task_id: 't1', revision: 1, reason, path_count: 0 } }
-      const { rows } = project([delegate, report, notice], [item('merged')], [todo])
+      const { rows } = project([delegate, intervening, report, notice], [item('done')], [todo])
       expect([...rows.keys()]).toEqual([notice.id])
-      expect(rows.get(notice.id)).toMatchObject({ anchor: delegate.id, category: '等你处理', summary: undefined })
+      expect(rows.get(notice.id)).toMatchObject({ anchor: delegate.id, title: 'task', category: '等你处理', summary: undefined })
     },
   )
 
-  it('moves initial review to verified approval, then records a new completion without a summary', () => {
-    const first = project([delegate, notice], [item('done')], [review])
-    expect(first.rows.get(notice.id)).toMatchObject({ category: '等你处理', detail: '等待审查' })
-    const approval = { ...review, message_id: 'approval', merge_todo: { task_id: 't1', revision: 1, reason: 'needs_review', path_count: 0, approval: true } }
-    const messages: BotMessage[] = [delegate, notice, { ...notice, id: 'approval' },
-      { ...report, id: 'wake', report_kind: 'approval', report_state: 'review_required', summary: '改动已通过审查，等你确认合并；候选已保留。' }]
-    const second = project(messages, [item('done')], [approval])
-    expect([...second.rows]).toEqual([['wake', expect.objectContaining({ category: '等你处理', detail: '审查已通过，等你确认合并', summary: undefined })]])
-    const complete: BotMessage = { ...report, id: 'complete', report_kind: 'delivery', report_state: 'merged', summary: undefined }
-    const third = project([...messages, intervening, complete], [item('merged')])
-    expect([...third.rows.keys()]).toEqual(['wake', 'complete'])
-    expect(third.rows.get(complete.id)).toMatchObject({ category: '完成', detail: '已合并', summary: undefined, anchor: delegate.id })
-    const repeated = project([...messages, intervening, complete, { ...intervening, id: 'break' }, { ...complete, id: 'repeat' }], [item('merged')])
-    expect([...repeated.rows.keys()]).toEqual(['wake', 'complete'])
+  it('omits an adjacent rejection even when multiple hidden status messages intervene', () => {
+    const rejected = { ...review, merge_todo: { ...review.merge_todo!, reason: 'review_failed' } }
+    expect(project([delegate, report, notice], [item('done')], [rejected]).rows.size).toBe(0)
   })
 
-  it('deduplicates summary-only changes but keeps verified approval as a new detail in the same category', () => {
-    const recordedReview: BotMessage = { ...report, report_kind: 'result', report_state: 'review_required' }
-    const later = { ...recordedReview, id: 'later', result_summary: 'another summary' }
-    const messages = [delegate, recordedReview, intervening, later]
-    const unchanged = project(messages, [item('done')], [review])
-    expect([...unchanged.rows.keys()]).toEqual([report.id])
-    const approval = { ...review, merge_todo: { task_id: 't1', reason: 'needs_review', revision: 1, path_count: 0, approval: true } }
-    const changed = project(messages, [item('done')], [approval])
-    expect(changed.rows.get(report.id)).toMatchObject({ category: '等你处理', detail: '等待审查' })
-    expect(changed.rows.get(later.id)).toMatchObject({ category: '等你处理', detail: '审查已通过，等你确认合并', summary: 'another summary' })
+  const approvalReport: BotMessage = { ...report, id: 'wake', report_kind: 'approval', report_state: 'review_required' }
+  const approval = { ...review, merge_todo: { ...review.merge_todo!, approval: true } }
+  const complete: BotMessage = { ...report, id: 'complete', report_kind: 'delivery', report_state: 'merged', result_summary: undefined }
+  it.each(['merged', 'discarded'] as const)('never keeps a historical approval after %s', state => {
+    const approvalHistory = [delegate, intervening, notice, approvalReport]
+    expect(project(approvalHistory, [item('done')], [approval]).rows.get('wake')).toMatchObject({ detail: '审查已通过，等你确认合并', title: 'task' })
+    const record: BotMessage = state === 'merged' ? complete : { ...complete, report_kind: 'status', report_state: 'discarded' }
+    const messages = [...approvalHistory, { ...intervening, id: 'later' }, record]
+    const final = project(messages, [item(state)])
+    expect([...final.rows.keys()]).toEqual([record.id])
+    expect(final.rows.get(record.id)).toMatchObject({ category: '完成', detail: state === 'merged' ? '已合并' : '已丢弃' })
+    expect(project(approvalHistory, [item(state)], [approval]).rows.size).toBe(0)
+  })
+
+  it('shows just the latest named row when a new verdict supersedes approval', () => {
+    const rejection = { ...notice, id: 'rejection' }
+    const rejected = { ...review, message_id: rejection.id, merge_todo: { ...review.merge_todo!, reason: 'review_failed' } }
+    const { rows } = project([delegate, intervening, approvalReport, { ...intervening, id: 'later' }, rejection], [item('done')], [rejected])
+    expect([...rows]).toEqual([[rejection.id, expect.objectContaining({ detail: '审查未通过', title: 'task' })]])
   })
 
   it('uses an explicit completion marker instead of a previous render to show an empty completion', () => {
     const empty = { ...report, result_summary: undefined }
-    expect(project([delegate, empty], [item('done')]).rows.size).toBe(0)
+    expect(project([delegate, intervening, empty], [item('done')]).rows.size).toBe(0)
     const finished: BotMessage = { ...empty, report_kind: 'result', report_state: 'done' }
     const withoutChanges = { ...item('done'), file_count: 0 }
-    expect(project([delegate, finished], [withoutChanges]).rows.get(finished.id)).toMatchObject({ category: '完成', detail: '执行结束', summary: undefined })
-    expect(project([delegate, finished], [{ ...withoutChanges, file_count: 1 }]).rows.size).toBe(0)
-    expect(project([delegate, { ...finished, from: 'bot:lead' }], [withoutChanges]).rows.size).toBe(0)
+    expect(project([delegate, intervening, finished], [withoutChanges]).rows.get(finished.id)).toMatchObject({ category: '完成', detail: '执行结束', summary: undefined })
+    expect(project([delegate, intervening, finished], [{ ...withoutChanges, file_count: 1 }]).rows.size).toBe(0)
+    expect(project([delegate, intervening, { ...finished, from: 'bot:lead' }], [withoutChanges]).rows.size).toBe(0)
   })
 
   it('collapses unchanged contiguous completion into the latest row without carrying an old result summary', () => {
     const state = [item('done')]
-    expect(project([delegate, report], state).rows.get(report.id)?.summary).toBe('result summary')
+    expect(project([delegate, intervening, report], state).rows.get(report.id)?.summary).toBe('result summary')
     const empty = { ...report, id: 'empty', result_summary: undefined }
     for (const latest of [empty, notice]) {
-      const messages = [delegate, report, latest]
+      const messages = [delegate, intervening, report, latest]
       const expected = [[latest.id, expect.objectContaining({ category: '完成', detail: '执行结束', summary: undefined })]]
       expect([...project(messages, state).rows]).toEqual(expected)
     }
     const newestResult = { ...report, id: 'result', result_summary: 'different result' }
-    const updated = project([delegate, report, newestResult], state)
+    const updated = project([delegate, intervening, report, newestResult], state)
     expect([...updated.rows]).toEqual([[newestResult.id, expect.objectContaining({ summary: newestResult.result_summary })]])
   })
 
   it('takes only result summaries, and never repeats a detail or same-task todo title', () => {
     const blocked: BotTodo = { ...review, kind: 'blocked_work', title: '找不到验收命令' }
     const state = [item('blocked')]
-    expect(project([delegate, { ...report, result_summary: blocked.title }], state, [blocked]).rows.get(report.id)?.summary).toBeUndefined()
-    expect(project([delegate, { ...report, result_summary: '受阻' }], state).rows.get(report.id)?.summary).toBeUndefined()
-    expect(project([delegate, { ...report, result_summary: undefined }], state).rows.get(report.id)?.summary).toBeUndefined()
-    expect(project([delegate, report], state).rows.get(report.id)?.summary).toBe('result summary')
-    expect(project([delegate, { ...notice, kind: 'delegate' }], state).rows.get(notice.id)?.summary).toBeUndefined()
-    expect(project([delegate, report], []).rows.size).toBe(0)
+    expect(project([delegate, intervening, { ...report, result_summary: blocked.title }], state, [blocked]).rows.get(report.id)?.summary).toBeUndefined()
+    expect(project([delegate, intervening, { ...report, result_summary: '受阻' }], state).rows.get(report.id)?.summary).toBeUndefined()
+    expect(project([delegate, intervening, { ...report, result_summary: undefined }], state).rows.get(report.id)?.summary).toBeUndefined()
+    expect(project([delegate, intervening, report], state).rows.get(report.id)?.summary).toBe('result summary')
+    expect(project([delegate, intervening, { ...notice, kind: 'delegate' }], state).rows.get(notice.id)?.summary).toBeUndefined()
+    expect(project([delegate, intervening, report], []).rows.size).toBe(0)
   })
 
   it.each(['approval', 'status', 'delivery', 'result'] as const)('honors the report_kind marker for historical %s reports without matching text prefixes', (report_kind) => {
     const summary = '等待审查，候选中新增了只读预览'
     const historical = { ...report, report_kind, report_state: 'review_required', result_summary: summary }
-    expect(project([delegate, historical], [item('running')]).rows.get(report.id)?.summary).toBe(report_kind === 'result' ? summary : undefined)
+    expect(project([delegate, intervening, historical], [item('running')]).rows.get(report.id)?.summary).toBe(report_kind === 'result' ? summary : undefined)
   })
 
   it('keeps the task card’s explicit result through later approval and delivery reports', () => {
@@ -121,7 +119,7 @@ describe('task follow-ups', () => {
     const items = [item('done'), { ...item('running', 'prompting'), task_id: 'repair', follows: 't1' }]
     const chain = linkedTaskCards(items)
     expect(taskFollowUp(repair, taskAnchors([legacy, report, repair], chain.root, byMessage), chain.root)).toBe(legacy.id)
-    const { rows } = project([legacy, report, repair], items, [review])
+    const { rows } = project([legacy, intervening, report, repair], items, [review])
     expect([...rows.keys()]).toEqual([repair.id])
     expect(rows.get(repair.id)).toMatchObject({ category: '进行中', detail: '解决冲突', anchor: legacy.id })
   })

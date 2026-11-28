@@ -78,7 +78,8 @@ const pendingReview = '等待审查'
 
 export function taskTimelineStatus(item: { state: string; phase?: string; reason_code?: string; has_todo?: boolean } | undefined, todo: BotTodo | undefined, repair: boolean) {
   if (!item && !todo) return
-  const category = statusCategory(item?.state ?? '', item?.phase, !!todo || item?.has_todo)
+  if (item?.state === 'merged' || item?.state === 'discarded') todo = undefined
+  const category = statusCategory(item?.state ?? '', item?.phase, !!todo || (item?.state !== 'merged' && item?.state !== 'discarded' && item?.has_todo))
   const status = workStatus(item ?? { state: '' }) ?? 'unknown'
   const [icon, label] = workStatusView[status]
   if (todo?.kind === 'blocked_change') {
@@ -93,29 +94,20 @@ export function taskTimelineStatus(item: { state: string; phase?: string; reason
     return { category, detail, icon: reason === 'needs_review' ? 'hourglass' : 'alert', tip: detail }
   }
   if (todo?.kind === 'blocked_work') return { category, detail: '受阻', icon: 'failure', tip: todo.title || '受阻' }
-  if (item?.has_todo && status !== 'blocked' && status !== 'conflict') return { category, detail: '需要处理', icon: 'circle', tip: '有待处理的任务事项' }
+  if (item?.has_todo && !['blocked', 'conflict', 'merged', 'discarded'].includes(status)) return { category, detail: '需要处理', icon: 'circle', tip: '有待处理的任务事项' }
   const detail = item?.state === 'done' && item.phase === 'verifying' ? pendingReview
     : repair && category === '进行中' ? '解决冲突' : label
   return { category, detail, icon, tip: status === 'unknown' ? item?.phase || item?.state || detail : [detail, item?.reason_code].filter(Boolean).join(' · ') }
 }
 
 type FollowUpStatus = NonNullable<ReturnType<typeof taskTimelineStatus>>
-export type TaskFollowUpRow = FollowUpStatus & { anchor: string; summary?: string }
-type FollowUpGroup = { root: string; messages: BotMessage[]; recorded?: FollowUpStatus }
+export type TaskFollowUpRow = FollowUpStatus & { anchor: string; title: string; summary?: string }
 
-function recordedTaskStatus(message: BotMessage, item?: BotTeamItem): FollowUpStatus | undefined {
-  if (message.kind !== 'report' || message.from !== 'system' || message.legacy || !message.report_kind || !message.report_state) return
+function recordsCompletion(message: BotMessage, item: BotTeamItem | undefined) {
+  if (message.kind !== 'report' || message.from !== 'system' || message.legacy) return false
   const { report_kind: kind, report_state: state } = message
-  if ((kind === 'approval' || kind === 'result') && state === 'review_required') {
-    const detail = kind === 'approval' ? approvedReview : pendingReview
-    return { category: statusCategory(state, undefined, true), detail, icon: 'hourglass', tip: detail }
-  }
-  if ((kind === 'delivery' && state === 'merged') || (kind === 'status' && ['blocked', 'failed', 'interrupted', 'cancelled', 'discarded'].includes(state)) ||
-    (kind === 'result' && state === 'done' && item?.file_count === 0)) {
-    return taskTimelineStatus({ state }, undefined, false)
-  }
-  // A verified execution with changes can also report `done` before merge.
-  // Neither that code alone nor the report body proves historical completion.
+  return (kind === 'delivery' && state === 'merged') || (kind === 'status' && ['cancelled', 'discarded'].includes(state ?? '')) ||
+    (kind === 'result' && state === 'done' && item?.file_count === 0)
 }
 
 export function taskResultSummary(message?: BotMessage, status?: FollowUpStatus, todo?: BotTodo) {
@@ -124,50 +116,43 @@ export function taskResultSummary(message?: BotMessage, status?: FollowUpStatus,
   if (summary && summary !== status?.category && summary !== status?.detail && summary !== todo?.title?.trim()) return summary
 }
 
-/** Historical transitions come only from typed server reports; the newest group uses current team/todo state. */
+/** Messages locate a follow-up; only the current team and todo determine its status. */
 export function projectTaskFollowUps(messages: BotMessage[], anchors: Map<string, string>, chains: ReturnType<typeof linkedTaskCards>,
   items: BotTeamItem[], todos: Map<string, BotTodo>, byMessage: Map<string, BotTodo>, separators: Set<string>, partMarkers: ReadonlyMap<number, unknown>) {
   const team = new Map(items.map((item) => [item.task_id, item]))
-  const groups: FollowUpGroup[] = []
-  const latest = new Map<string, FollowUpGroup>()
-  const states = new Map<string, FollowUpStatus>()
-  let adjacent: FollowUpGroup | undefined
+  const latest = new Map<string, string>()
+  const completion = new Set<string>()
+  const followUps = new Map<string, string>()
   for (const message of messages) {
-    if (partMarkers.has(message.seq)) adjacent = undefined
     const id = cardTask(message, byMessage.get(message.id))
-    const root = id && chains.root(id)
-    const anchor = root && anchors.get(root)
-    if (!id || !root || !anchor) { adjacent = undefined; continue }
-    const recorded = recordedTaskStatus(message, team.get(id))
-    if (anchor === message.id) {
-      if (recorded) states.set(root, recorded)
-      adjacent = undefined
-      continue
-    }
-    const group = adjacent?.root === root ? adjacent : { root, messages: [] }
-    if (group !== adjacent) { groups.push(group); latest.set(root, group) }
-    group.messages.push(message)
-    if (recorded) group.recorded = recorded
-    adjacent = separators.has(message.id) ? undefined : group
+    if (!id) continue
+    const root = chains.root(id)
+    const anchor = anchors.get(root)
+    if (!anchor || anchor === message.id) continue
+    followUps.set(message.id, root)
+    if (id !== chains.current(root)) continue
+    latest.set(root, message.id)
+    if (recordsCompletion(message, team.get(id)) || taskResultSummary(message, undefined, todos.get(id))) completion.add(root)
   }
 
   const rows = new Map<string, TaskFollowUpRow>()
-  for (const group of groups) {
-    const { root, recorded } = group
-    const anchor = anchors.get(root)!
-    const isLatest = latest.get(root) === group
-    const id = chains.current(root)
-    const todo = isLatest ? todos.get(id) : undefined
-    const status = isLatest ? taskTimelineStatus(team.get(id), todo, root !== id) : recorded
-    if (!status) continue
-    const before = states.get(root)
-    if (before?.category === status.category && before.detail === status.detail) continue
-    const summaryOf = (message: BotMessage) => taskResultSummary(message, status, todo ?? todos.get(taskOf(message) ?? ''))
-    // An untyped, summary-less historical completion does not prove a change.
-    if (!before && !recorded && status.category === '完成' && !group.messages.some(summaryOf)) continue
-    const message = group.messages.at(-1)!
-    rows.set(message.id, { ...status, anchor, summary: summaryOf(message) })
-    states.set(root, status)
+  let previous: string | undefined
+  for (const message of messages) {
+    if (partMarkers.has(message.seq)) previous = undefined
+    const root = followUps.get(message.id)
+    if (!root) previous = message.id
+    else if (latest.get(root) === message.id) {
+      const anchor = anchors.get(root)!
+      const id = chains.current(root)
+      const item = team.get(id)
+      const todo = todos.get(id)
+      const status = taskTimelineStatus(item, todo, root !== id)
+      if (anchor !== previous && status && (status.category !== '完成' || completion.has(root))) {
+        rows.set(message.id, { ...status, anchor, title: item?.title || team.get(root)?.title || `任务 ${id}`, summary: taskResultSummary(message, status, todo) })
+        previous = message.id
+      }
+    }
+    if (separators.has(message.id)) previous = undefined
   }
   return { rows }
 }

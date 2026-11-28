@@ -88,7 +88,7 @@ it('groups ordinary Bot cards and locates the folded handoff itself', async () =
   expect(el.querySelector('[data-locate="delegate"] .bc-delegate')?.textContent).toContain('codex')
 })
 
-it('reprojects historical review events as live approvals and completion without moving the task card', async () => {
+it('removes obsolete approval rows and adjacent duplicate states without moving the task card', async () => {
   const lead: Bot = { id: 'lead', kind: 'lead', name: '官网', avatar: { kind: 'initial', value: '官' }, persona: '', profile_version: 1, perm_version: 1 }
   const remote: BotConversation = { id: 'c', kind: 'main', bot_id: lead.id, title: lead.name, archived: false, read_only: true,
     updated_at: 1, last_message_seq: 3, unread_count: 0, needs_user_count: 1, running_count: 0 }
@@ -124,17 +124,19 @@ it('reprojects historical review events as live approvals and completion without
   await botSession.start()
   await render(<Panel />)
   expect(team).toHaveBeenCalledWith(lead.id, true)
-  expect(rows().map((line) => line.textContent)).toEqual(['等你处理 · 等待审查'])
+  expect(rows()).toHaveLength(0)
   const card = el.querySelector('[data-task-card="task"]')
+  expect(card?.textContent).toContain('等你处理 · 等待审查')
   const approved = { ...notice, id: 'approved', seq: 4, body: '审查已通过，等你确认合并' }
   const approvalReport: BotMessage = { ...wake, id: 'approval-report', seq: 5, report_kind: 'approval', report_state: 'review_required', summary: approved.body }
-  messages = [...messages, approved, approvalReport]
+  const gap: BotMessage = { ...report, id: 'gap', seq: 3, from: 'user', kind: 'chat', about: [], body: '先看一下' }
+  messages = [...messages, gap, approved, approvalReport]
   pending = [{ ...todo, message_id: approved.id, merge_todo: { task_id: 'task', reason: 'needs_review', revision: 1, path_count: 1, approval: true } }]
   await act(async () => {
     publish('bot.message.created', { message_id: approved.id })
     publish('bot.todo.changed', { todo_id: todo.id, kind: todo.kind, message_id: approved.id, action: 'upsert' })
   })
-  expect(rows().map((line) => line.textContent)).toEqual(['等你处理 · 审查已通过，等你确认合并'])
+  expect(rows().map((line) => line.textContent)).toEqual(['整理导航 · 等你处理 · 审查已通过，等你确认合并'])
   act(() => rows()[0].click())
   expect(onLocate).toHaveBeenCalledExactlyOnceWith(delegate.id)
   const separator: BotMessage = { ...report, id: 'conversation', seq: 6, from: 'user', kind: 'chat', about: [], body: '请合并' }
@@ -147,7 +149,7 @@ it('reprojects historical review events as live approvals and completion without
     publish('bot.message.created', { message_id: merged.id })
     publish('bot.team.changed')
   })
-  const finishedRows = ['等你处理 · 审查已通过，等你确认合并', '完成 · 已合并']
+  const finishedRows = ['整理导航 · 完成 · 已合并']
   expect(rows().map((line) => line.textContent)).toEqual(finishedRows)
   expect(el.querySelector('[data-task-card="task"]')).toBe(card)
   act(() => root.unmount())
@@ -179,7 +181,7 @@ describe('one card per task', () => {
     })}</>)
   }
 
-  it('renders a delegate and its report as one card, with the report as a locating event line', async () => {
+  it('renders an adjacent delegate and report as one card without a duplicate event line', async () => {
     const onLocate = vi.fn()
     await timeline([delegate, done], onLocate)
     expect(el.querySelectorAll('.bc-delegate, .bc-message-card')).toHaveLength(1)
@@ -188,17 +190,15 @@ describe('one card per task', () => {
     expect(card.querySelector('.bc-work-status')?.textContent).toBe('完成 · 执行结束 · 已写入 hello')
     expect(card.querySelector('.bc-file-count')?.textContent).toBe('1 文件')
     expect(card.querySelector('details.bc-brief')?.hasAttribute('open')).toBe(false)
-    const line = el.querySelector<HTMLButtonElement>('[data-locate="r"] .bc-event button')!
-    expect(line.textContent?.trim()).toBe('完成 · 执行结束 · 已写入 hello')
-    act(() => line.click())
-    expect(onLocate).toHaveBeenCalledExactlyOnceWith('d')
+    expect(el.querySelector('[data-locate="r"]')).toBeNull()
+    expect(onLocate).not.toHaveBeenCalled()
     expect(isBotTimelineRow(done, undefined, 'd')).toBe(false)
   })
 
   it('keeps legacy summary, body, and transcript out of both forms of task card and the follow-up', async () => {
     const transcriptOnly = { ...done, result_summary: undefined, summary: '旧摘要', body: '普通助手过程', transcript_tail: '私有过程尾段' }
     await timeline([delegate, transcriptOnly], vi.fn(), 'running')
-    expect(el.querySelector('.bc-event button')?.textContent).toBe('进行中 · 运行中')
+    expect(el.querySelector('[data-task-card] .bc-work-status')?.textContent).toBe('进行中 · 运行中')
     expect(el.textContent).not.toMatch(/旧摘要|普通助手过程|私有过程尾段/)
     await timeline([transcriptOnly])
     expect(el.querySelectorAll('[data-task-card]')).toHaveLength(1)
@@ -208,22 +208,24 @@ describe('one card per task', () => {
     expect(el.textContent).toContain('明确的成果摘要')
   })
 
+  const gap: BotMessage = { ...done, id: 'gap', from: 'user', kind: 'chat', about: [], body: '补充说明' }
+
   it('labels a follow-up by the live task state and leaves the reason to an open blocked-work todo', async () => {
     const blockedReport = { ...done, result_summary: '隔离环境里找不到验收命令' }
-    await timeline([delegate, blockedReport], vi.fn(), 'done', { id: 'todo', kind: 'blocked_work', source_id: 't1', bot_id: 'lead', title: blockedReport.result_summary, created_at: 1 })
-    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('等你处理 · 受阻')
-    await timeline([delegate, blockedReport], vi.fn(), 'failed')
-    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('失败 · 隔离环境里找不到验收命令')
-    await timeline([delegate, blockedReport], vi.fn(), 'running')
-    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('进行中 · 运行中 · 隔离环境里找不到验收命令')
+    await timeline([delegate, gap, blockedReport], vi.fn(), 'done', { id: 'todo', kind: 'blocked_work', source_id: 't1', bot_id: 'lead', title: blockedReport.result_summary, created_at: 1 })
+    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('整理导航 · 等你处理 · 受阻')
+    await timeline([delegate, gap, blockedReport], vi.fn(), 'failed')
+    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('整理导航 · 失败 · 隔离环境里找不到验收命令')
+    await timeline([delegate, gap, blockedReport], vi.fn(), 'running')
+    expect(el.querySelector('[data-locate="r"] .bc-event button')?.textContent).toBe('整理导航 · 进行中 · 运行中 · 隔离环境里找不到验收命令')
   })
 
   it.each([
     ['merged', '已合并', '已合并到项目'], ['cancelled', '已叫停', '助手已叫停。'], ['discarded', '已丢弃', '候选分支已保留'],
   ] as const)('uses finished-team state for a %s follow-up after the todo closes', async (state, detail, summary) => {
-    await timeline([delegate, { ...done, result_summary: summary }], vi.fn(), state)
+    await timeline([delegate, gap, { ...done, result_summary: summary }], vi.fn(), state)
     const line = el.querySelector('[data-locate="r"] .bc-event button')
-    expect(line?.textContent?.trim()).toBe(`完成 · ${detail} · ${summary}`)
+    expect(line?.textContent?.trim()).toBe(`整理导航 · 完成 · ${detail} · ${summary}`)
     expect(line?.querySelector('svg')).not.toBeNull()
   })
 
@@ -232,22 +234,21 @@ describe('one card per task', () => {
     ['changed', '候选已更新，需要重新审查'],
     ['approved', '审查已通过，等你确认合并'],
     ['legacy', '等待审查或确认'],
+    ['rejected', '审查未通过'],
   ] as const)('shows the %s substate on the original card without trusting the todo title', async (substate, status) => {
     const title = '无关的待办标题'
     const notice: BotMessage = { ...done, id: 'merge', seq: 3, kind: 'info', presentation: 'todo', body: title }
     const todo: BotTodo = { id: 'todo', kind: 'blocked_change', source_id: 't1', bot_id: 'lead', reason_code: 'needs_review',
       title, message_id: notice.id, created_at: 1, action: { type: 'review_change', object_id: 't1' },
-      merge_todo: substate === 'legacy' ? undefined : { task_id: 't1', revision: 1, path_count: 0, reason: 'needs_review',
-        approval: substate === 'approved', review_status: substate === 'approved' ? undefined : substate } }
+      merge_todo: substate === 'legacy' ? undefined : { task_id: 't1', revision: 1, path_count: 0, reason: substate === 'rejected' ? 'review_failed' : 'needs_review',
+        approval: substate === 'approved', review_status: substate === 'pending' || substate === 'changed' ? substate : undefined } }
     const messages = [delegate, done, notice]
     const locate = vi.fn()
     const draw = (state: BotTeamItem['state']) => timeline(messages, locate, state, state === 'merged' ? undefined : todo)
     await draw('done')
     expect(el.querySelector('[data-locate="r"]')).toBeNull()
-    const line = el.querySelector<HTMLButtonElement>('[data-locate="merge"] .bc-event button')!
-    expect(line.textContent).toBe(`等你处理 · ${status}`)
-    act(() => line.click())
-    expect(locate).toHaveBeenCalledExactlyOnceWith(delegate.id)
+    expect(el.querySelector('[data-locate="merge"]')).toBeNull()
+    expect(locate).not.toHaveBeenCalled()
     const card = el.querySelector('.bc-delegate')
     expect(card?.textContent).toContain(status)
     expect(el.querySelectorAll('.bc-delegate, .bc-message-card')).toHaveLength(1)

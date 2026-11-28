@@ -15,6 +15,7 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails, onC
   const [pendingDetail, setPendingDetail] = useState('')
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
+  const [reasonExpanded, setReasonExpanded] = useState(false)
   const { reason, revision, task_id: id, approval, approval_pin: pin } = candidate
   const mutation = useCandidateMutation(id, revision)
   const approved = reason === 'needs_review' && approval && pin?.candidate_rev === revision && !!pin.approval_version
@@ -60,9 +61,11 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails, onC
   const detail = review ? '查看改动' : '查看详情'
   return <div className="bc-merge-todo" data-bot-row={todo.id} data-candidate-rev={revision} aria-busy={!!(pending || pendingDetail || mutation.inFlight)}>
     {children}
-    {reviewFailed && <details className="bc-tool-fold bc-fine bc-todo-reason">
-      <summary>{shortReason}</summary><p className="whitespace-pre-wrap break-words selectable">{reviewReason}</p>
-    </details>}
+    {reviewFailed && (shortReason === reviewReason
+      ? <p className="bc-fine bc-todo-reason break-words selectable">{reviewReason}</p>
+      : <details className="bc-tool-fold bc-fine bc-todo-reason" onToggle={e => setReasonExpanded(e.currentTarget.open)}>
+        <summary className="whitespace-pre-wrap break-words selectable">{reasonExpanded ? reviewReason : shortReason}</summary>
+      </details>)}
     {!review && !reviewFailed && reason && <p className="bc-fine bc-todo-reason">{mergeReason(reason)}{candidate.path_count > 0 && ` · ${candidate.path_count} 个文件`}</p>}
     <div className="bc-todo-actions">
       {reviewFailed && onCorrect && button('修正', onCorrect, true)}

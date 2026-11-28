@@ -191,9 +191,9 @@ function LinkedResult({ id, summary, result, todo, warnings, status, onResult }:
   </article>
 }
 
-function TimelineStatus({ status, summary }: { status: NonNullable<ReturnType<typeof taskTimelineStatus>>; summary?: string }) {
+function TimelineStatus({ status, summary, title }: { status: NonNullable<ReturnType<typeof taskTimelineStatus>>; summary?: string; title?: string }) {
   const { category, detail, icon, tip } = status
-  const text = [category, detail !== category && detail, summary].filter(Boolean).join(' · ')
+  const text = [title, category, detail !== category && detail, summary].filter(Boolean).join(' · ')
   return <span className={`bc-inline bc-work-status min-w-0${icon === 'failure' || detail === '冲突' ? ' bc-work-attention' : ''}`} data-task-category={category} data-tip={tip}>
     {icon === 'ring' ? <span className="bc-ring" aria-hidden="true" /> : <Icon name={icon} size={12} />}
     <span className="bc-ell">{text}</span>
@@ -284,7 +284,7 @@ export function BotTimelineMessage({ message, remote, sender, names, teamItem, r
     </>
   } else if (kind === 'followup' && followUp) {
     content = <EventLine><button type="button" className="bc-inline min-w-0" onClick={() => onLocate?.(followUp.anchor)}>
-      <TimelineStatus status={followUp} summary={followUp.summary} />
+      <TimelineStatus title={followUp.title} status={followUp} summary={followUp.summary} />
     </button></EventLine>
   } else if (kind === 'handoff' && jump?.target_conversation_id && jump.target_message_id && onJump) {
     const { target_conversation_id, target_message_id } = jump

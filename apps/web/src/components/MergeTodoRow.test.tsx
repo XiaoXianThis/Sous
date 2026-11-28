@@ -52,8 +52,12 @@ describe('merge todo actions', () => {
   it('shows the first reason sentence and only offers correction as the primary action on rejection', async () => {
     const full = `候选夹带标记。<img src=x onerror=alert(1)>${'长'.repeat(90)}`
     await render({ reason: 'review_failed', review_reason: full, approval: true, approval_pin: selection }, false, false, true, true)
-    expect(el.querySelector('details summary')?.textContent).toBe('候选夹带标记。')
-    expect(el.querySelector('details p')?.textContent).toBe(full)
+    const reason = el.querySelector('details')!
+    expect(reason.textContent).toBe('候选夹带标记。')
+    await act(async () => { reason.open = true; reason.dispatchEvent(new Event('toggle')) })
+    expect(reason.textContent).toBe(full)
+    await act(async () => { reason.open = false; reason.dispatchEvent(new Event('toggle')) })
+    expect(reason.textContent).toBe('候选夹带标记。')
     expect(el.querySelector('img')).toBeNull()
     expect(button('合并')).toBeUndefined()
     expect(el.textContent).not.toContain('审查已通过')
@@ -61,6 +65,12 @@ describe('merge todo actions', () => {
     await click(button('修正'))
     expect(correct).toHaveBeenCalledOnce()
     expect(details).not.toHaveBeenCalled()
+  })
+
+  it('renders a short review reason without an expander', async () => {
+    await render({ reason: 'review_failed', review_reason: '候选夹带标记。' })
+    expect(el.querySelector('p.bc-todo-reason')?.textContent).toBe('候选夹带标记。')
+    expect(el.querySelector('details.bc-todo-reason')).toBeNull()
   })
 
   it.each([
@@ -101,7 +111,8 @@ describe('merge todo actions', () => {
     await render(Object.keys(missing).length ? { ...failed, ...missing } : { reason: 'review_failed' })
     expect(button('重新审查')).toBeUndefined()
     expect(button('合并')).toBeUndefined()
-    expect(el.querySelector('.bc-todo-reason summary')?.textContent).toBe('审查未提供具体原因。')
+    expect(el.querySelector('p.bc-todo-reason')?.textContent).toBe('审查未提供具体原因。')
+    expect(el.querySelector('details.bc-todo-reason')).toBeNull()
   })
 
   it('locks the same pin in the row and details through a 202 and ignores a stale approval', async () => {
