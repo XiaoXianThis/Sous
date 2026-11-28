@@ -422,18 +422,33 @@ func (s *Server) postDeliveryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Action            string          `json:"action"`
-		Revision          int64           `json:"candidate_rev"`
-		CandidateOID      json.RawMessage `json:"candidate_oid"`
-		FailureGeneration json.RawMessage `json:"failure_generation"`
+		Action                 string          `json:"action"`
+		Revision               int64           `json:"candidate_rev"`
+		CandidateOID           json.RawMessage `json:"candidate_oid"`
+		FailureGeneration      json.RawMessage `json:"failure_generation"`
+		ManifestDigest         json.RawMessage `json:"manifest_digest"`
+		InvalidationGeneration json.RawMessage `json:"invalidation_generation"`
 	}
 	if err := decodeBotRequest(r, &body); err != nil || body.Revision <= 0 {
+		botError(w, botchat.ErrInvalid)
+		return
+	}
+	var refresh store.PlainReviewRefresh
+	if body.Action != "refresh_review" && (body.ManifestDigest != nil || body.InvalidationGeneration != nil) {
 		botError(w, botchat.ErrInvalid)
 		return
 	}
 	var candidateOID string
 	var failureGeneration int64
 	switch body.Action {
+	case "refresh_review":
+		refresh.Revision = body.Revision
+		if body.CandidateOID != nil || body.FailureGeneration != nil ||
+			json.Unmarshal(body.ManifestDigest, &refresh.ManifestDigest) != nil || !validMergeApprovalVersion(refresh.ManifestDigest) ||
+			json.Unmarshal(body.InvalidationGeneration, &refresh.Generation) != nil || !validMergeApprovalVersion(refresh.Generation) {
+			botError(w, botchat.ErrInvalid)
+			return
+		}
 	case "retry_review":
 		if json.Unmarshal(body.CandidateOID, &candidateOID) != nil || !oid(candidateOID) ||
 			json.Unmarshal(body.FailureGeneration, &failureGeneration) != nil || failureGeneration <= 0 {
@@ -464,6 +479,10 @@ func (s *Server) postDeliveryAction(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Action == "retry_review" {
 			out.Seq, err = w.RetryDeliveryReview(taskID, body.Revision, candidateOID, failureGeneration)
+			return err
+		}
+		if body.Action == "refresh_review" {
+			out.Seq, err = w.RefreshPlainDeliveryReview(taskID, refresh)
 			return err
 		}
 		out.Seq, err = w.ApplyDeliveryAction(taskID, body.Action, body.Revision)

@@ -580,6 +580,54 @@ func TestMergeQueueGatesRequireIntersection(t *testing.T) {
 	}
 }
 
+type plainRefreshTestHost struct {
+	fakeDeliveryHost
+	reviewErr error
+}
+
+func (h *plainRefreshTestHost) PreflightDelivery(context.Context, DeliveryEntry) (PreparedDelivery, error) {
+	return PreparedDelivery{Paths: []string{"a.txt"}}, nil
+}
+
+func (h *plainRefreshTestHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p PreparedDelivery) (DeliveryReview, error) {
+	r, err := h.fakeDeliveryHost.ReviewDelivery(ctx, e, p)
+	r.RequireIndependent = true
+	if h.reviewErr != nil {
+		return r, h.reviewErr
+	}
+	return r, err
+}
+
+func TestPlainReviewRefreshQueueNeverWritesAndReportsActualBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		independent  bool
+		err          error
+		code, reason string
+		approval     bool
+	}{
+		{"pass", true, nil, "review_required", "needs_review", true},
+		{"veto", false, nil, "review_failed", "", false},
+		{"changed original", true, &DeliveryPathOverlap{Paths: []string{"a.txt"}, Reason: "original_changed"}, "user_changes_overlap", "original_changed", false},
+		{"policy changed", true, botchat.ErrStaleVersion, "authorization_changed", "needs_review", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fakeDeliveryEntry("a", 1)
+			e.TargetRef, e.SourceBaseOID, e.SourceTreeOID, e.CandidateOID, e.BranchRef = "", "", "", "", ""
+			e.Version, e.ManualReviewAfter = 2, 2
+			db := &fakeDeliveryQueue{v: DeliveryQueueView{Version: 2, Entries: []DeliveryEntry{e}}}
+			host := &plainRefreshTestHost{fakeDeliveryHost: fakeDeliveryHost{authorization: true, hard: true, verified: true, independent: tc.independent}, reviewErr: tc.err}
+			if ran, err := NewMergeQueue(db, host).RunNext(t.Context(), "proj"); !ran || err != nil {
+				t.Fatalf("run=%t err=%v", ran, err)
+			}
+			got := db.v.Entries[0]
+			if got.State != MergeBlocked || got.BlockedCode != tc.code || got.ManifestDigest != e.ManifestDigest || got.Revision != e.Revision || host.apply != 0 || (got.ReviewSeq > 0) != tc.approval || len(db.notes) != 1 || db.notes[0].Reason != tc.reason {
+				t.Fatalf("unexpected refresh: candidate=%+v apply=%d notices=%+v", got, host.apply, db.notes)
+			}
+		})
+	}
+}
+
 func TestMergeQueueRetryReviewIsManualOnlyEvenWithAutomaticAuthority(t *testing.T) {
 	e := fakeDeliveryEntry("a", 2)
 	e.Version, e.ManualReviewAfter, e.RetryReviewAfter = 2, 2, 2

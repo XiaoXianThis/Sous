@@ -66,7 +66,9 @@ func botError(w http.ResponseWriter, err error) {
 		writeError(w, 404, "not_found", "找不到")
 	case errors.Is(err, botchat.ErrInvalid):
 		writeError(w, 400, "invalid", "请求无效")
-	case errors.Is(err, botchat.ErrDenied):
+	case errors.Is(err, store.ErrPlainRefreshUnproven):
+		writeError(w, 409, "verify_unproven", "无法证明候选满足当前验收命令")
+	case errors.Is(err, botchat.ErrDenied), errors.Is(err, store.ErrPlainRefreshDenied):
 		writeError(w, 403, "forbidden", "不允许此操作")
 	case errors.Is(err, botchat.ErrArchived):
 		writeError(w, 409, "archived", "已归档")

@@ -79,7 +79,7 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 		return err
 	}
 	if c.ManualReviewAfter != old.ManualReviewAfter && (ev.Type != event.BotAgentDeliveryAction || c.ManualReviewAfter != ev.Seq ||
-		old.State != "blocked" || !agentOneOf(old.BlockedCode, "target_moved", "review_failed") || c.State != "queued") {
+		old.State != "blocked" || !(agentOneOf(old.BlockedCode, "target_moved", "review_failed") || old.TargetRef == "" && old.BlockedCode == mergeReviewRequired) || c.State != "queued") {
 		return ErrBotConflict
 	}
 	if c.RetryReviewAfter != old.RetryReviewAfter && (ev.Type != event.BotAgentDeliveryAction ||
@@ -145,6 +145,37 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
 			c.ReviewSeq, old.Version, c.TaskID, event.TaskReviewed, event.ActorSupervisor,
 			c.ProjectID, c.TaskID, c.Revision, c.TargetRef, c.CandidateOID, c.ManifestDigest).Scan(&failed); err != nil || !failed || old.State != "reviewing" {
 			return errOrConflict(err)
+		}
+	}
+	if c.TargetRef == "" && c.ManualReviewAfter > 0 && old.State == "reviewing" && c.State == "blocked" && c.BlockedCode == mergeReviewRequired && c.ReviewSeq > 0 {
+		// Publish only the new passing verdict and only while its policy is live.
+		var current bool
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM auto_work a JOIN bots b ON b.id=a.bot_id
+ JOIN events e ON e.task_id=a.id WHERE a.id=? AND a.state='done' AND trim(a.verify)='' AND b.archived_at=0 AND b.perm_version=?
+ AND e.seq=? AND e.seq>? AND e.type=? AND e.actor=? AND json_extract(e.payload,'$.pass')=1
+ AND json_extract(e.payload,'$.policy_version')=b.perm_version AND json_extract(e.payload,'$.candidate.ManifestDigest')=? )`,
+			c.TaskID, c.PolicyVersion, c.ReviewSeq, old.Version, event.TaskReviewed, event.ActorSupervisor, c.ManifestDigest).Scan(&current); err != nil {
+			return err
+		}
+		if !current {
+			return ErrPlainRefreshPolicyChanged
+		}
+		owner, err := w.agentWorkOwner(c.TaskID)
+		if err != nil {
+			return err
+		}
+		var bound bool
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM auto_work_grants WHERE project_id=? AND epoch=?)`, c.ProjectID, owner.DirectoryEpoch).Scan(&bound); err != nil {
+			return err
+		}
+		if !owner.Active || !bound || copy.State != "retained" || copy.DirectoryEpoch != owner.DirectoryEpoch || copy.RuntimeEpoch != c.RuntimeEpoch || copy.CandidateRev != c.Revision {
+			return ErrPlainRefreshPolicyChanged
+		}
+		if err := w.checkAgentDelegation(owner.DelegationID, owner.BotID, c.ProjectID, ev.TS); err != nil {
+			if errors.Is(err, ErrBotConflict) || errors.Is(err, ErrNotFound) {
+				return ErrPlainRefreshPolicyChanged
+			}
+			return err
 		}
 	}
 	if c.State == "apply_intended" {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
@@ -131,6 +132,152 @@ func TestBotManualMergeApprovalPinsPlainDirectoryManifest(t *testing.T) {
 			t.Fatalf("plain directory approval not preserved: %+v %v", got, err)
 		}
 		return nil
+	})
+}
+
+func TestPlainReviewRefreshConsumesOnlyExactInvalidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "refresh.db")
+	f := newAgentStoreFixtureAt(t, path)
+	a := f.task(t, "p", "plain-refresh", true)
+	c := MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: a.CopyID, Revision: 1, RuntimeEpoch: a.RuntimeEpoch, ManifestDigest: strings.Repeat("a", 64), State: "queued"}
+	botWrite(t, f.st, func(w *Writer) error {
+		if err := w.AcquireResourceLease(f.lease(a, "plain-refresh-lease"), f.limits()); err != nil {
+			return err
+		}
+		if err := w.PutCopyLease(CopyLease{ID: a.CopyID, TaskID: a.TaskID, AgentID: a.ID, ProjectID: a.ProjectID, PhysicalKey: "plain-source", DirectoryEpoch: "epoch", Mode: CopySerialRW, State: "active", BaseManifestDigest: "base-manifest", RuntimeEpoch: a.RuntimeEpoch, CandidateRev: 1}, 0); err != nil {
+			return err
+		}
+		var err error
+		c.SourceCheckpointSeq, err = w.RecordCheckpoint(Checkpoint{CopyID: c.CopyID, RuntimeEpoch: c.RuntimeEpoch, CandidateRev: 1, ManifestDigest: "source-manifest", Paths: []string{"a.txt"}, ObservedAt: f.now})
+		if err != nil {
+			return err
+		}
+		c.ReadySeq = c.SourceCheckpointSeq
+		if err := w.PutMergeCandidate(c, 0); err != nil {
+			return err
+		}
+		if err := w.ReleaseResourceLease(LeaseRelease{LeaseID: "plain-refresh-lease", RuntimeEpoch: a.RuntimeEpoch, Kind: "exited", EvidenceID: "fixture-exit"}); err != nil {
+			return err
+		}
+		copy, err := w.CopyLease(c.CopyID)
+		if err != nil {
+			return err
+		}
+		copy.State = "retained"
+		if err := w.PutCopyLease(copy, copy.Version); err != nil {
+			return err
+		}
+		if _, err := w.tx.Exec(`UPDATE tasks SET status='done' WHERE id=?`, c.TaskID); err != nil {
+			return err
+		}
+		if _, err := w.tx.Exec(`UPDATE auto_work SET state='done',verify='' WHERE id=?`, c.TaskID); err != nil {
+			return err
+		}
+		if _, err := w.tx.Exec(`INSERT INTO auto_work_grants(project_id,directory,identity,model,epoch,since_seq) VALUES(?,'fixture','identity','model','epoch',0)`, c.ProjectID); err != nil {
+			return err
+		}
+		c, err = w.MergeCandidate(c.TaskID, c.Revision)
+		return err
+	})
+	c = f.reviewForMergePins(t, c)
+	var pin PlainReviewRefresh
+	botWrite(t, f.st, func(w *Writer) error {
+		bot, err := w.Bot(a.BotID)
+		if err != nil {
+			return err
+		}
+		ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": c, "policy_version": bot.PermVersion, "hard_gate_ok": true, "verified": true})
+		ev.TaskID = c.TaskID
+		ev, err = w.Append(ev)
+		if err != nil {
+			return err
+		}
+		c.State, c.ReviewSeq, c.PolicyVersion = "blocked", ev.Seq, bot.PermVersion
+		if err := writeMergePinChange(w, c, nil, &MergeTodo{TaskID: c.TaskID, Revision: c.Revision, Code: "review_required"}); err != nil {
+			return err
+		}
+		c, err = w.MergeCandidate(c.TaskID, c.Revision)
+		if err != nil {
+			return err
+		}
+		if PlainReviewRefreshPin(c, bot.PermVersion) != nil {
+			t.Fatal("current policy offered refresh")
+		}
+		if _, err := w.tx.Exec(`UPDATE bots SET perm_version=perm_version+1 WHERE id=?`, a.BotID); err != nil {
+			return err
+		}
+		pin = *PlainReviewRefreshPin(c, bot.PermVersion+1)
+		_, err = w.tx.Exec(`UPDATE auto_work SET verify='test -s a.txt' WHERE id=?`, c.TaskID)
+		return err
+	})
+	try := func(w *Writer) error { _, err := w.RefreshPlainDeliveryReview(c.TaskID, pin); return err }
+	agentWriteError(t, f.st, ErrPlainRefreshUnproven, try)
+	botWrite(t, f.st, func(w *Writer) error {
+		_, err := w.tx.Exec(`UPDATE auto_work SET verify='' WHERE id=?`, c.TaskID)
+		return err
+	})
+	agentWriteError(t, f.st, ErrBotConflict, func(w *Writer) error {
+		stale := pin
+		stale.ManifestDigest = strings.Repeat("b", 64)
+		_, err := w.RefreshPlainDeliveryReview(c.TaskID, stale)
+		return err
+	})
+	evs := botWrite(t, f.st, try)
+	if len(evs) != 3 || evs[0].Type != event.BotAgentDeliveryAction || evs[2].Type != event.BotTodoChanged {
+		t.Fatalf("unexpected refresh transaction: %+v", evs)
+	}
+	botWrite(t, f.st, func(w *Writer) error {
+		got, err := w.MergeCandidate(c.TaskID, c.Revision)
+		if err != nil {
+			return err
+		}
+		if got.State != "queued" || got.ManifestDigest != c.ManifestDigest || got.ReviewSeq != 0 || got.PolicyVersion != 0 || got.ManualReviewAfter != evs[0].Seq {
+			t.Fatalf("unexpected candidate: %+v", got)
+		}
+		return nil
+	})
+	if err := f.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	botWrite(t, reopened, func(w *Writer) error {
+		if err := w.EnableBotChat(); err != nil {
+			return err
+		}
+		return w.EnableBotAgents()
+	})
+	agentWriteError(t, reopened, ErrBotConflict, try)
+	f.st = reopened
+	botWrite(t, reopened, func(w *Writer) error {
+		var err error
+		c, err = w.MergeCandidate(c.TaskID, c.Revision)
+		return err
+	})
+	c = f.reviewForMergePins(t, c)
+	publish := func(w *Writer, policy int64) error {
+		ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": c, "policy_version": policy, "pass": true, "hard_gate_ok": true, "verified": true, "independent_ok": true})
+		ev.TaskID = c.TaskID
+		ev, err := w.Append(ev)
+		if err != nil {
+			return err
+		}
+		blocked := c
+		blocked.State, blocked.ReviewSeq, blocked.PolicyVersion = "blocked", ev.Seq, policy
+		return writeMergePinChange(w, blocked, nil, &MergeTodo{TaskID: c.TaskID, Revision: c.Revision, Code: "review_required"})
+	}
+	botWrite(t, reopened, func(w *Writer) error {
+		b, err := w.Bot(a.BotID)
+		if err != nil {
+			return err
+		}
+		if err := publish(w, b.PermVersion-1); !errors.Is(err, ErrPlainRefreshPolicyChanged) {
+			t.Fatalf("stale publication: %v", err)
+		}
+		return publish(w, b.PermVersion)
 	})
 }
 

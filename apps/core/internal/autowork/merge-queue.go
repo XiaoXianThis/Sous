@@ -639,6 +639,8 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 	}
 	prep, err := q.host.PreflightDelivery(ctx, e)
 	switch {
+	case plainReviewRefreshed(e) && errors.Is(err, botchat.ErrDenied):
+		return q.block(ctx, e, MergeReviewing, MergeBlocked, "authorization_changed")
 	case errors.Is(err, ErrConflict):
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeConflict, "merge_conflict", prep.Paths)
 	case errors.Is(err, ErrDeliveryMoved):
@@ -666,6 +668,15 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 		}
 	}
 	review, err := q.host.ReviewDelivery(ctx, e, prep)
+	if plainReviewRefreshed(e) {
+		var overlap *DeliveryPathOverlap
+		switch {
+		case errors.As(err, &overlap):
+			return q.blockWithReason(ctx, e, MergeReviewing, MergeBlocked, "user_changes_overlap", deliveryOverlapReason(overlap.Reason), overlap.Paths)
+		case errors.Is(err, botchat.ErrDenied), errors.Is(err, botchat.ErrStaleVersion):
+			return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "authorization_changed", prep.Paths)
+		}
+	}
 	if errors.Is(err, localrun.ErrAgentVerifyUnproven) {
 		return q.stopVerification(ctx, e, prep, err)
 	}
@@ -680,6 +691,9 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 	}
 	manual := e.ManualApprovalID != ""
 	if !review.HardGateOK || !review.Verified || review.Seq <= 0 || review.PolicyVersion <= 0 || review.Candidate != deliveryCandidatePin(e, prep) {
+		if plainReviewRefreshed(e) {
+			return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_failed", prep.Paths)
+		}
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
 	}
 	if review.RequireIndependent && !review.IndependentOK {
@@ -698,7 +712,12 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 	if !manual && e.ManualReviewAfter > 0 {
 		e.ExpectedTargetOID, e.CandidateTreeOID = prep.TargetOID, prep.ResultTreeOID
 		e.ReviewSeq, e.PolicyVersion = review.Seq, review.PolicyVersion
-		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
+		err := q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
+		if errors.Is(err, store.ErrPlainRefreshPolicyChanged) {
+			e.ReviewSeq, e.PolicyVersion = 0, 0
+			return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "authorization_changed", prep.Paths)
+		}
+		return err
 	}
 	if !manual {
 		if gate, ok := q.host.(deliveryAutomaticGate); ok {
