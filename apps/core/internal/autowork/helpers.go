@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestlife"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/store"
@@ -353,7 +353,7 @@ func (w *jobWriter) Write(p []byte) (int, error) {
 
 type loginSession struct {
 	id, agent string
-	cmd       *exec.Cmd
+	cmd       *guestlife.Command
 	stdin     io.WriteCloser
 	cancel    context.CancelFunc
 	mu        sync.Mutex

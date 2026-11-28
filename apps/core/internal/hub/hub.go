@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/auth"
@@ -25,6 +26,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/externalmcp"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestlife"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/httpapi"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/inspector"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localdispatch"
@@ -62,6 +64,11 @@ type Hub struct {
 	SandboxDispatch *localdispatch.Queue
 	CloudWork       *cloudwork.Queue
 	AutoWork        *autowork.Service
+	guestGate       *guestlife.Gate
+	guestClose      sync.Once
+	guestCloseErr   error
+	guestHome       string
+	guestPaths      []string
 	Plans           *plans.Service
 	botPolicy       *botReadPolicy
 	botRouter       *botchat.Router
@@ -216,7 +223,28 @@ func open(cfg *config.Hub, factory AgentFactory, catalog *LocalAgents) (_ *Hub, 
 
 	botOptIn := catalog != nil && catalog.BotChat && cfg.LocalWorkspace && cfg.LocalDesktopAuth && !cfg.HostedWorkspace
 	if catalog != nil && catalog.AutoWork != nil && cfg.LocalWorkspace && cfg.LocalDesktopAuth {
-		h.AutoWork = autowork.New(h.Log, *catalog.AutoWork)
+		// The catalog is passed by value to OpenLocalWithAgents; do not
+		// modify the caller's AutoWork config.
+		cfgCopy := *catalog.AutoWork
+		cfgCopy.Launches = &guestlife.Gate{}
+		catalog.AutoWork = &cfgCopy
+		h.AutoWork = autowork.New(h.Log, cfgCopy)
+		h.guestGate = cfgCopy.Launches
+		h.guestHome = cfgCopy.RuntimeHome
+		h.guestPaths = h.AutoWork.RuntimePaths()
+		reclaimed, cleanup := guestlife.Reclaim(h.guestHome, h.guestPaths)
+		if reclaimed != 0 || cleanup != nil {
+			slog.Info("local Guest startup reclaim", "machines", reclaimed, "confirmed", cleanup == nil)
+		}
+		if cleanup != nil {
+			st.Close()
+			return nil, cleanup
+		}
+		defer func() {
+			if err != nil {
+				_ = h.stopGuests()
+			}
+		}()
 		if !botOptIn {
 			if err := h.AutoWork.Recover(context.Background()); err != nil {
 				st.Close()
@@ -441,12 +469,26 @@ func pushSubject(cfg *config.Hub) string {
 	return "mailto:sous@localhost"
 }
 
+func (h *Hub) stopGuests() error {
+	if h.guestGate == nil {
+		return nil
+	}
+	h.guestClose.Do(func() {
+		count, err := h.guestGate.Shutdown(h.guestHome, h.guestPaths)
+		h.guestCloseErr = err
+		if count != 0 || err != nil {
+			slog.Info("local Guest shutdown", "machines", count, "confirmed", err == nil)
+		}
+	})
+	return h.guestCloseErr
+}
+
 // Close releases resources on a Hub that has stopped or was never started.
 func (h *Hub) Close() error {
 	if h.stopBotPolicy != nil {
 		h.stopBotPolicy()
 	}
-	err := h.Store.Close()
+	err := errors.Join(h.stopGuests(), h.Store.Close())
 	if h.lock != nil {
 		err = errors.Join(err, h.lock.Close())
 	}
@@ -457,8 +499,7 @@ func (h *Hub) Close() error {
 func (h *Hub) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", h.Cfg.Listen)
 	if err != nil {
-		h.Close()
-		return err
+		return errors.Join(err, h.Close())
 	}
 	return h.RunOn(ctx, ln)
 }
@@ -466,8 +507,8 @@ func (h *Hub) Run(ctx context.Context) error {
 // RunOn runs the Hub serving its HTTP API on ln. The brain (internal/brain)
 // passes an in-memory listener: in 0.3 nothing reaches the API except
 // through the relay.
-func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
-	defer h.Close()
+func (h *Hub) RunOn(ctx context.Context, ln net.Listener) (err error) {
+	defer func() { err = errors.Join(err, h.Close()) }()
 	defer ln.Close()
 	if _, err := h.Log.EnsureMainThread(ctx); err != nil {
 		return err
@@ -556,6 +597,17 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 		close(h.Started)
 	}
 
+	// Fence starts and begin the cleanup before waiting for workers that may
+	// themselves be blocked on a runner. Close retains the workspace lock
+	// until this goroutine and its bounded machine sweep have finished.
+	beginGuestShutdown := sync.OnceFunc(func() {
+		if h.guestGate != nil {
+			h.guestGate.Seal()
+			go func() { _ = h.stopGuests() }()
+		}
+		cancel()
+	})
+	defer beginGuestShutdown()
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -563,6 +615,7 @@ func (h *Hub) RunOn(ctx context.Context, ln net.Listener) error {
 		}
 	case <-ctx.Done():
 	}
+	beginGuestShutdown()
 	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	return srv.Shutdown(shutdownCtx)

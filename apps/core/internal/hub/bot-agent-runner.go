@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/XiaoXianThis/Sous/apps/core/internal/autowork"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestlife"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 )
@@ -44,8 +44,8 @@ type agentRunner struct {
 	quota  bool
 }
 
-func (r agentRunner) command(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, r.cfg.Runner, args...)
+func (r agentRunner) command(ctx context.Context, args ...string) *guestlife.Command {
+	cmd := r.cfg.Launches.Command(ctx, r.cfg.Runner, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + r.cfg.Home, "LANG=C.UTF-8"}
 	cmd.Dir = r.cfg.Home
 	cmd.WaitDelay = time.Second
@@ -149,7 +149,7 @@ func (b *agentRunnerOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func runAgentJSON(cmd *exec.Cmd, out any, max int) error {
+func runAgentJSON(cmd *guestlife.Command, out any, max int) error {
 	stdout, stderr := &agentRunnerOutput{max: max}, &agentRunnerOutput{max: 4096}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
@@ -182,7 +182,7 @@ func agentRunnerError(err error, stderr *agentRunnerOutput) error {
 type agentRunnerProcess struct {
 	quota *agentQuotaControl
 	peer  *guestwork.SessionPeer
-	cmd   *exec.Cmd
+	cmd   *guestlife.Command
 	out   string
 	done  chan struct{}
 	err   error // read only after done

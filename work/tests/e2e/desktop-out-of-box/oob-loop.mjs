@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { installDesktopBridge } from './desktop-bridge.mjs'
+import { assertNoGuestMachines } from './guest-shutdown.mjs'
 import { activeAgentExecution, closedRows, rows } from './sqlite-evidence.mjs'
 import { requestEvidence, trackUpstream, upstreamEvidence } from './upstream-evidence.mjs'
 import { forwardUpstream } from './upstream-meter.mjs'
@@ -206,6 +207,10 @@ async function stop() {
     try { await fetch(`${origin}/api/v1/me`, { signal: AbortSignal.timeout(500) }); return false }
     catch (error) { return error.cause?.code === 'ECONNREFUSED' }
   }, 6000, null)
+  if (app?.pid) {
+    try { assertNoGuestMachines(home, bundle) }
+    catch (error) { report.cleanup = error.code === 'isolated_guest_remaining' ? error.code : 'guest_exit_unconfirmed'; throw error }
+  }
   workspaceStopped = true
   context = page = app = exited = origin = undefined
 }

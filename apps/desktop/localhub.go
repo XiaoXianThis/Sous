@@ -27,6 +27,7 @@ type LocalHub struct {
 	Prefs      *prefsStore
 	Log        io.Writer // the Hub's stderr; nil keeps the shell's stderr
 	mu         sync.Mutex
+	stopping   bool
 	port       int
 	stop       io.WriteCloser
 	proc       *os.Process
@@ -101,6 +102,9 @@ func (h *LocalHub) launchArgs(webDir string, port int, sandbox bool) []string {
 func (h *LocalHub) Ensure(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.stopping {
+		return errors.New("桌面正在退出")
+	}
 	if h.running() {
 		return nil
 	}
@@ -227,9 +231,7 @@ func (h *LocalHub) launch(ctx context.Context, bin, dir string, port int) error 
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
-	_ = stdin.Close()
-	_ = cmd.Process.Kill()
-	<-done
+	stopHubChild(stdin, cmd.Process, done)
 	return fmt.Errorf("启动本机工作区失败（端口 %d；详见 %s）：%w", port, logDir(), err)
 }
 
@@ -292,17 +294,22 @@ func (h *LocalHub) Origin() string {
 func (h *LocalHub) Stop() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.stopping = true
 	if h.stop == nil {
 		return
 	}
-	_ = h.stop.Close()
-	select {
-	case <-h.done:
-	case <-time.After(47 * time.Second):
-		_ = h.proc.Kill()
-		<-h.done
-	}
+	stopHubChild(h.stop, h.proc, h.done)
 	h.stop, h.proc, h.done, h.page, h.pipe, h.port = nil, nil, nil, "", nil, 0
+}
+
+func stopHubChild(stdin io.WriteCloser, process *os.Process, done <-chan struct{}) {
+	_ = stdin.Close()
+	select {
+	case <-done:
+	case <-time.After(47 * time.Second):
+		_ = process.Kill()
+		<-done
+	}
 }
 
 func supportsAutoWork() bool {

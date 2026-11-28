@@ -159,7 +159,13 @@ auto-agent)
 *) exit 4 ;;
 esac
 `, 0o700)
-	return &autowork.Config{Home: home, Runner: runner, RuntimeHome: filepath.Join(home, "runtime")}
+	// Match the runner's no-symlink runtime contract even when macOS
+	// supplies test directories under /var instead of /private/var.
+	realHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &autowork.Config{Home: home, Runner: runner, RuntimeHome: filepath.Join(realHome, "runtime")}
 }
 
 func botWorkGitFixture(t *testing.T) string {

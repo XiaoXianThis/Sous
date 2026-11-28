@@ -24,6 +24,7 @@ import (
 	"github.com/XiaoXianThis/Sous/apps/core/internal/botchat"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/event"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/eventlog"
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestlife"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/ids"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -37,7 +38,10 @@ type Model struct {
 	Provider             provider.Provider
 }
 
-type Config struct{ Home, Runner, RuntimeHome string }
+type Config struct {
+	Home, Runner, RuntimeHome string
+	Launches                  *guestlife.Gate
+}
 
 // Task states.
 const (

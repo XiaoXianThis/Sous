@@ -49,3 +49,12 @@ func TestLocalPage(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalHubStopSealsFutureEnsure(t *testing.T) {
+	h := &LocalHub{}
+	h.Stop()
+	h.Stop()
+	if err := h.Ensure(t.Context()); err == nil || err.Error() != "桌面正在退出" {
+		t.Fatalf("shutdown allowed another Hub launch: %v", err)
+	}
+}

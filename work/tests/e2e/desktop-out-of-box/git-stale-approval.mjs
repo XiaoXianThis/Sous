@@ -11,6 +11,7 @@ import { basename, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { installDesktopBridge } from './desktop-bridge.mjs'
+import { assertNoGuestMachines } from './guest-shutdown.mjs'
 import { jobs, marker, ownerApproval, sources, toolchain } from './kv-fixture.mjs'
 import { startKVModel } from './kv-model.mjs'
 import { closedRows, rows } from './sqlite-evidence.mjs'
@@ -181,6 +182,10 @@ async function runSigned(mode) {
         await delay(200)
       } while (Date.now() < end)
       assert(stopped, 'Hub exit not confirmed')
+    }
+    if (app?.pid) {
+      try { assertNoGuestMachines(home, bundle) }
+      catch (error) { report.cleanup = error.code === 'isolated_guest_remaining' ? error.code : 'guest_exit_unconfirmed'; throw error }
     }
     app = exited = origin = undefined
   }
@@ -483,7 +488,7 @@ async function runSigned(mode) {
     failed = true
   } finally {
     try { await stopDesktop() }
-    catch { failed = true; report.cleanup = 'desktop_or_hub_exit_unconfirmed' }
+    catch { failed = true; report.cleanup ??= 'desktop_or_hub_exit_unconfirmed' }
     try { await browser?.close() }
     catch { failed = true }
     if (model) {

@@ -7,13 +7,13 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/XiaoXianThis/Sous/apps/core/internal/guestlife"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/guestwork"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/localrun"
 	"github.com/XiaoXianThis/Sous/apps/core/internal/provider"
@@ -54,6 +54,16 @@ func (s *Service) runtime() (r runtimeFiles, err error) {
 	return r, nil
 }
 
+// RuntimePaths includes both packaged and downloaded layouts, plus any currently configured runtime.
+func (s *Service) RuntimePaths() []string {
+	resources := filepath.Join(filepath.Dir(s.cfg.Runner), "..", "Resources")
+	paths := []string{filepath.Join(resources, "auto-runtime", "msb"), filepath.Join(resources, "auto-runtime-base", "msb"), filepath.Join(s.cfg.Home, "auto-runtime", "msb")}
+	if r, err := s.runtime(); err == nil {
+		paths = append(paths, r.MSB)
+	}
+	return paths
+}
+
 func files(paths ...string) bool {
 	for _, p := range paths {
 		if !filepath.IsAbs(p) {
@@ -67,8 +77,8 @@ func files(paths ...string) bool {
 	return true
 }
 
-func (s *Service) command(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, s.cfg.Runner, args...)
+func (s *Service) command(ctx context.Context, args ...string) *guestlife.Command {
+	cmd := s.cfg.Launches.Command(ctx, s.cfg.Runner, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + s.cfg.Home, "LANG=C.UTF-8"}
 	cmd.Dir = s.cfg.Home
 	return cmd

@@ -10,9 +10,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -108,10 +110,26 @@ func main() {
 	if sandboxSupported() && slices.Contains(os.Args[1:], "--open-sandbox") {
 		app.Event.OnApplicationEvent(events.Mac.ApplicationDidFinishLaunching, func(*application.ApplicationEvent) { sandbox.open() })
 	}
-	app.OnShutdown(func() {
+	shutdown := func() {
 		sandbox.stop()
 		local.Stop()
-	})
+	}
+	app.OnShutdown(shutdown)
+	// Wails handles native Quit, not SIGTERM on the GUI backend. Finish
+	// managed cleanup before asking AppKit to exit. Window close still hides.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-done:
+		case <-signals:
+			shutdown()
+			application.InvokeAsync(app.Quit)
+		}
+	}()
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}

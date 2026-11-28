@@ -189,6 +189,8 @@ func runHub(args []string) error {
 		}
 		auto = &autowork.Config{Home: root, Runner: runner, RuntimeHome: vm}
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	var h *hub.Hub
 	if *agentSwitch {
 		// The app owns the profile path. The browser can submit typed model
@@ -204,8 +206,6 @@ func runHub(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if *managed {
 		pipe := h.SandboxDispatch != nil || *desktopAuth
 		h.LocalReady = func(origin, setupURL string) error {

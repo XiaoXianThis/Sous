@@ -154,6 +154,9 @@ func p3MergeRunner(t *testing.T, home, project string) *autowork.Config {
 	if err := os.Mkdir(cfg.RuntimeHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(cfg.RuntimeHome, ".sous-runtime-v1"), []byte("sous-workstation:1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	write := func(path string, data []byte, mode os.FileMode) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(home, path), data, mode); err != nil {
