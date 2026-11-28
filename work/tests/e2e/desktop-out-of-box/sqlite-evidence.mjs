@@ -23,6 +23,21 @@ export function closedRows(path, sql, env) {
   return rows(db.href, sql, env)
 }
 
+// An execution lease is acquired for the task before a session exists, so
+// its agent_id can be NULL. The launch anchor is not the actual Guest prompt.
+export function activeAgentLaunch(sqlite, taskId) {
+  const id = `'${taskId.replaceAll("'", "''")}'`
+  return sqlite(`SELECT s.id AS agent_id,s.copy_id,l.acquired_seq,t.turn_no,t.state,
+      json_extract(s.record,'$.RuntimeEpoch') AS runtime_epoch
+    FROM bot_agent_sessions s
+    JOIN bot_work_leases l ON l.task_id=s.task_id AND l.kind='execution' AND l.state='active'
+    JOIN bot_agent_turns t ON t.agent_id=s.id AND t.intent_key='launch'
+    WHERE s.task_id=${id} AND t.state IN ('intended','accepted','running')
+      AND (l.agent_id IS NULL OR l.agent_id=s.id)
+      AND json_extract(l.record,'$.RuntimeEpoch')=json_extract(s.record,'$.RuntimeEpoch')
+      AND json_extract(t.record,'$.RuntimeEpoch')=json_extract(s.record,'$.RuntimeEpoch')`)[0]
+}
+
 export function activeAgentExecution(sqlite, taskId) {
   const id = `'${taskId.replaceAll("'", "''")}'`
   // A normal launch prompt stays intended until it settles. Only matching

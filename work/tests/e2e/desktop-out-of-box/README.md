@@ -25,6 +25,13 @@
 - 下一签名候选的独立离线定向（每次仅设置一个开关，仍运行 `node oob-loop.mjs --kv-project`）：`OOB_KV_CHILD_ONLY=1` 单项目单子任务，分层记录派发、Guest、原始 MCP 到问答投影；`OOB_KV_STOP_ONLY=1` 用真实协作按钮验证取消与确认，并保持另一会话、普通轮及已派任务；`OOB_KV_QUOTA_ONLY=1` 独立运行，自然等待 `resume_at` 后验证原排队项只处理一次，需预留至少 70 分钟并保持桌面／Hub 运行，不改系统时钟或数据库。默认场景只验证暂停和恢复时间，不串行等待这一小时。需要带 G/W 单协作叫停及 child 路由修复的候选；这些开关不替代完整 KV。
 - `node oob-loop.mjs --check-db <state目录>`：在该轮桌面和 Hub 退出后，按 SQLite immutable 只读模式复核合并回执、转交副本和关联回复。不启动应用或浏览器，不调用模型。参数是一次验收保留的 `state` 目录，不是 `SOUS_HOME`。
 
+### Git 旧审批与普通目录：签名包离线串行验收
+
+- 不启动应用、浏览器或 Guest 的场景单测：`node --test git-stale-approval.test.mjs plain-review-refresh.test.mjs`。
+- 在本目录设置 `SOUS_TEST_E2E_BUNDLE`（已验签的 `dev` / `sous_e2e` 包）、`SOUS_TEST_CHROMIUM`（Chromium 可执行文件）、`OOB_KV_GO_CACHE`（已完成的可信验收所留下的 Go 镜像缓存目录），执行 `node git-stale-approval.mjs --serial`。签名包须包含 `5aeabda` 普通目录重审和 `99256ab` 预览批准契约。仅验 Git 时可省略 `--serial`；`99256ab` 不能验普通目录。脚本不读取 live 配置。启动前与 Git 派发前须实测至少 4 GiB 可用，否则停止。
+- 一次运行从空的隔离 `SOUS_HOME` 开始，在 Git 阶段按正常路径冷准备运行时镜像。Git 阶段用两页证明旧 pin 不会随目标移动而改绑；重排后必须打开新预览并另行确认。成功后先关闭 Chromium 会话，确认桌面和 Hub 均已退出，再用同一包、同一 `SOUS_HOME` 和回环模型端点重启。普通目录夹具在仓库外创建，不做 Git 初始化；保留 Home 中已准备的运行时和工具链缓存，不安排第二次冷导入。实际导入次数应另查该轮受控运行时日志，不从脚本单测或签到推断。
+- 普通目录阶段验证旧 pin 返回 `409`、原任务和候选重新独立审查、新确认前不写回、随后恰好一次批准和写回。重审阶段不得再派发任务或增加该任务的执行租约。证据在该轮 `evidence/report.json`；隔离状态和外部普通目录保留供本机复核，不分享原始工作区或数据库。
+
 已获本次 live 授权后，只能用 `set -a` 在同一个 shell 中读取受信任的本机测试密钥文件。不要直接查看、回显或记录文件和变量值，不要启用 `set -x`，也不要把凭据或真实 base URL 写进仓库：
 
 ```sh

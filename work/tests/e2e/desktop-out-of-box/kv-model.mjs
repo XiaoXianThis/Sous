@@ -44,6 +44,8 @@ export async function startKVModel(readers) {
   const handle = async (body, signal) => {
     const tools = new Set(body.tools?.filter(t => t.type === 'function').map(t => t.name) ?? [])
     const sousNS = body.tools?.find(t => t.type === 'namespace' && t.name === 'mcp__sous')
+    const flatSousAsk = tools.has('mcp__sous__ask')
+    const namespacedSousAsk = (sousNS?.tools ?? []).some(t => t.type === 'function' && t.name === 'ask')
     for (const member of sousNS?.tools ?? []) {
       if (member.type === 'function') tools.add(`${sousNS.name}__${member.name}`)
     }
@@ -63,6 +65,10 @@ export async function startKVModel(readers) {
       })
     }
     if (tools.has('sous_connection_check')) return [emit('probe', 'sous_connection_check', { ok: true })]
+    if (readers.scenarioOutput) {
+      const scenarioOutput = await readers.scenarioOutput(body)
+      if (scenarioOutput !== undefined) return scenarioOutput
+    }
     if (/independent code reviewer/.test(body.instructions ?? '')) {
       const pass = !text.includes('+ // TODO_UNSAFE')
       if (!pass) await wait('rejected-review')
@@ -82,12 +88,13 @@ export async function startKVModel(readers) {
       if (kind === 'question') {
         guestRequests++
         await wait('guest-question')
-        const askTool = [...tools].find(name => /(?:^|__)ask$/.test(name))
-        assert(askTool, sousNS ? 'guest_namespace_no_ask' : 'guest_missing_sous_mcp')
-        const invocation = emit('guest-question', askTool, {
+        assert(flatSousAsk || namespacedSousAsk, sousNS ? 'guest_namespace_no_ask' : 'guest_missing_sous_mcp')
+        const invocation = emit('guest-question', 'mcp__sous__ask', {
           request_id: 'kv-child-question', question, wait: true, deadline: Date.now() + 19 * 60_000, on_expire: 'close',
         })
-        if (askTool === 'mcp__sous__ask' && sousNS) Object.assign(invocation, { name: 'ask', namespace: sousNS.name })
+        // Reply in a form actually advertised; an unrelated member of the
+        // Sous namespace does not turn a top-level declaration into a nested one.
+        if (namespacedSousAsk) Object.assign(invocation, { name: 'ask', namespace: sousNS.name })
         return [invocation]
       }
       await wait(`guest-${kind}`)

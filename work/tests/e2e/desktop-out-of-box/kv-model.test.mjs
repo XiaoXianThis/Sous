@@ -95,6 +95,39 @@ test('a Guest ask is a namespaced function with a resumable request ID', async t
   assert(args.deadline > Date.now())
 })
 
+test('a flat Sous ask stays flat even if a different Sous tool is namespaced', async t => {
+  const { model, response } = await wire(t, {})
+  const r = await response([], line('question'), { tools: [
+    { type: 'function', name: 'exec_command' },
+    { type: 'function', name: 'mcp__sous__ask' },
+    { type: 'namespace', name: 'mcp__sous', tools: [{ type: 'function', name: 'inbox' }] },
+  ] })
+  assert.equal(r.status, 200)
+  const [out] = r.body.output
+  assert.equal(out.name, 'mcp__sous__ask')
+  assert.equal(out.namespace, undefined)
+  assert.equal(JSON.parse(out.arguments).request_id, 'kv-child-question')
+  assert.equal(model.counts().unexpected_requests, 0)
+})
+
+test('a Guest question rejects missing, bare, foreign, and non-function ask declarations', async t => {
+  const { model, response } = await wire(t, {})
+  const cases = [
+    [],
+    [{ type: 'function', name: 'ask' }],
+    [{ type: 'function', name: 'mcp__other__ask' }],
+    [{ type: 'namespace', name: 'mcp__other', tools: [{ type: 'function', name: 'ask' }] }],
+    [{ type: 'namespace', name: 'mcp__sous', tools: [{ type: 'custom', name: 'ask' }] }],
+  ]
+  for (const tools of cases) {
+    const r = await response([], line('question'), { tools: [{ type: 'function', name: 'exec_command' }, ...tools] })
+    assert.equal(r.status, 500)
+    assert.equal(r.body.output, undefined)
+  }
+  assert.deepEqual(model.counts().mismatches, { guest_missing_sous_mcp: 4, guest_namespace_no_ask: 1 })
+  assert.equal(model.counts().upstream_requests, 0)
+})
+
 test('scope witnesses distinguish an ordinary turn from one resumed queue item', async t => {
   const { model, response } = await wire(t, { ordinaryActive: id => id === 'lead', collaboration: () => undefined })
   model.phase('stop-target', { topic: 'separate collaboration' })
