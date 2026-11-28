@@ -269,6 +269,9 @@ func sameMergeDirectory(expected, live grant) bool {
 func (h *storeMergeHost) reviewJob(ctx context.Context, w *store.Writer, e DeliveryEntry, expected grant) (job, int64, error) {
 	g, err := directoryGrant(ctx, w, e.ProjectID)
 	if err != nil || !sameMergeDirectory(expected, g) {
+		if plainReviewRefreshed(e) {
+			return job{}, 0, botchat.ErrDenied
+		}
 		return job{}, 0, ErrDeliveryTreeMismatch
 	}
 	c, err := w.MergeCandidate(e.TaskID, e.Revision)
@@ -307,6 +310,39 @@ func (h *storeMergeHost) automaticMergeAllowed(ctx context.Context, e DeliveryEn
 	return gateErr == nil, gateErr
 }
 
+// Only plain refresh can set ManualReviewAfter on a manifest-only candidate.
+func plainReviewRefreshed(e DeliveryEntry) bool {
+	return e.TargetRef == "" && e.ManualReviewAfter > 0
+}
+
+func checkPlainRefreshAuthority(ctx context.Context, w *store.Writer, e DeliveryEntry, command string) error {
+	if strings.TrimSpace(command) != "" {
+		return localrun.ErrAgentVerifyUnproven
+	}
+	copy, err := w.CopyLease(e.CopyID)
+	if err != nil || copy.State != "retained" || copy.Mode != store.CopySerialRW || copy.BaseManifestDigest == "" || copy.DirectoryEpoch != e.DirectoryEpoch ||
+		copy.RuntimeEpoch != e.RuntimeEpoch || copy.CandidateRev != e.Revision || copy.PhysicalKey != e.PhysicalKey {
+		return errors.Join(botchat.ErrDenied, err)
+	}
+	a, err := w.AgentForTask(e.TaskID)
+	if err != nil || a.CopyID != copy.ID || a.ID != copy.AgentID || a.RuntimeEpoch != e.RuntimeEpoch || a.State != "ended" {
+		return errors.Join(botchat.ErrDenied, err)
+	}
+	return CheckAgentEffect(ctx, w, AgentWriteback, a, "")
+}
+
+func (h *storeMergeHost) checkPlainRefreshBaseline(ctx context.Context, p PreparedDelivery) error {
+	if err := h.bridge.s.checkHostDirectory(ctx, p.host.grant); err != nil {
+		return errors.Join(botchat.ErrDenied, err)
+	}
+	root, err := os.OpenRoot(p.host.grant.Directory)
+	if err != nil {
+		return errors.Join(botchat.ErrDenied, err)
+	}
+	defer root.Close()
+	return p.host.plain.checkOriginals(root)
+}
+
 func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p PreparedDelivery) (DeliveryReview, error) {
 	if !h.prepared(e, p) {
 		return DeliveryReview{}, ErrDeliveryTreeMismatch
@@ -314,12 +350,15 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	s := h.bridge.s
 	var j job
 	var conflict *conflictDeliveryReview
-	review := DeliveryReview{Candidate: p.host.pin, RequireIndependent: e.RetryReviewAfter > 0}
+	review := DeliveryReview{Candidate: p.host.pin, RequireIndependent: e.RetryReviewAfter > 0 || plainReviewRefreshed(e)}
 	_, err := s.log.Write(ctx, func(w *store.Writer) error {
 		var err error
 		j, review.PolicyVersion, err = h.reviewJob(ctx, w, e, p.host.grant)
 		if err != nil {
 			return err
+		}
+		if plainReviewRefreshed(e) {
+			return checkPlainRefreshAuthority(ctx, w, e, j.Verify)
 		}
 		link, err := store.ReadConflictFollowup(ctx, w.Tx(), j.ID, false)
 		if errors.Is(err, store.ErrNotFound) {
@@ -335,10 +374,17 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 	if err != nil {
 		return review, err
 	}
-	if err := s.checkHostDirectory(ctx, p.host.grant); err != nil {
-		return review, errors.Join(ErrDeliveryTreeMismatch, err)
+	if !plainReviewRefreshed(e) {
+		if err := s.checkHostDirectory(ctx, p.host.grant); err != nil {
+			return review, errors.Join(ErrDeliveryTreeMismatch, err)
+		}
 	}
 	if e.TargetRef == "" {
+		if plainReviewRefreshed(e) {
+			if err := h.checkPlainRefreshBaseline(ctx, p); err != nil {
+				return review, err
+			}
+		}
 		review.Verified = p.host.plain.ManifestDigest() == e.ManifestDigest
 	} else {
 		if target, err := exactTarget(ctx, p.host.grant.Directory, e.TargetRef); err != nil || target != p.TargetOID {
@@ -388,6 +434,17 @@ func (h *storeMergeHost) ReviewDelivery(ctx context.Context, e DeliveryEntry, p 
 		}
 		if err := checkProspectiveVerification(e, p, verificationPolicy(live.Verify, policy)); err != nil {
 			return err
+		}
+		if plainReviewRefreshed(e) {
+			if err := checkPlainRefreshAuthority(ctx, w, e, live.Verify); err != nil {
+				return err
+			}
+			if err := h.checkPlainRefreshBaseline(ctx, p); err != nil {
+				return err
+			}
+			if policy != review.PolicyVersion {
+				return botchat.ErrStaleVersion
+			}
 		}
 		if policy != review.PolicyVersion {
 			return errors.Join(ErrDeliveryTreeMismatch, botchat.ErrStaleVersion)
@@ -443,7 +500,16 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 	if linkErr != nil && !errors.Is(linkErr, store.ErrNotFound) {
 		return linkErr
 	}
-	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0
+	if plainReviewRefreshed(e) {
+		var command string
+		if err := w.Tx().QueryRowContext(ctx, `SELECT verify FROM auto_work WHERE id=?`, e.TaskID).Scan(&command); err != nil {
+			return err
+		}
+		if err := checkPlainRefreshAuthority(ctx, w, e, command); err != nil {
+			return err
+		}
+	}
+	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0 || plainReviewRefreshed(e)
 	if requireIndependent != r.RequireIndependent || requireIndependent && !r.IndependentOK {
 		return botchat.ErrManualMergeNeedsReview
 	}
@@ -470,6 +536,12 @@ func (h *storeMergeHost) WithApplyAuthority(ctx context.Context, e DeliveryEntry
 		return ErrDeliveryTreeMismatch
 	}
 	if e.ManualApprovalID != "" {
+		if plainReviewRefreshed(e) {
+			// Queue already holds the physical lock; check before spending approval.
+			if err := h.checkPlainRefreshBaseline(ctx, p); err != nil {
+				return err
+			}
+		}
 		return h.bridge.WithManualMergeAuthority(ctx, e, p, review, fmt.Sprintf("%s:%d", e.TaskID, e.Revision), apply)
 	}
 	return h.bridge.WithBotMergeAuthority(ctx, e, p, review, apply)

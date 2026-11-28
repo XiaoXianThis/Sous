@@ -21,6 +21,12 @@ export interface MergeSelection {
   manifest_digest?: string | null
 }
 
+export interface MergeReviewRefresh {
+  candidate_rev: number
+  manifest_digest: string
+  invalidation_generation: string
+}
+
 export interface HelperTask {
   id: string
   project_id: string
@@ -32,7 +38,7 @@ export interface HelperTask {
   state: HelperState | string
   phase?: string
   follows?: string
-  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection }
+  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection; review_refresh?: MergeReviewRefresh; review_refresh_pending?: string }
   summary?: string
   transcript_tail?: string
   branch?: string
@@ -154,6 +160,10 @@ export const helperApi = {
     request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action, candidate_rev }),
   retryReview: (id: string, { candidate_rev, candidate_oid, failure_generation }: ReviewRetryPin) =>
     request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, { action: 'retry_review', candidate_rev, candidate_oid, failure_generation }),
+  refreshReview: (id: string, { candidate_rev, manifest_digest, invalidation_generation }: MergeReviewRefresh) =>
+    request<{ seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/delivery-action`, {
+      action: 'refresh_review', candidate_rev, manifest_digest, invalidation_generation,
+    }),
   approveMerge: (id: string, approval: MergeSelection & { approval_version: string }) =>
     request<{ approval_id: string; seq: number }>('POST', `/api/v1/auto-tasks/${encodeURIComponent(id)}/merge`, approval),
 }

@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { helperApi, refreshHelper, resetHelpers, useHelpers, type HelperTask, type MergeSelection } from '../lib/helper-tasks'
 import { ResultDialog } from './BotDialogs'
+import MergeTodoRow from './MergeTodoRow'
+import { RetryReviewScope } from './RetryReviewAction'
 
 const verify = vi.hoisted(() => vi.fn())
 vi.mock('../lib/workspace-passkey', () => ({ workspacePasskey: verify }))
@@ -25,23 +27,27 @@ let close: ReturnType<typeof vi.fn>
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('.bc-foot button')].find((item) => item.textContent === name)
 const status = () => document.querySelector('.bc-foot [role=status]')?.textContent
 
-function hub(post: (body: unknown) => Response, get: () => HelperTask = () => task()) {
+function hub(post: (body: unknown) => Response | Promise<Response>, get: () => HelperTask = () => task()) {
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
     const path = new URL(String(url), location.origin).pathname
     if (path === '/api/v1/tasks/task/auto-work') return Response.json({ work: null })
     if (path === '/api/v1/auto-tasks/task' && options?.method === 'GET') return Response.json(get())
-    if (path === '/api/v1/auto-tasks/task/merge' && options?.method === 'POST') {
+    if ((path === '/api/v1/auto-tasks/task/merge' || path === '/api/v1/auto-tasks/task/delivery-action') && options?.method === 'POST') {
       return post(JSON.parse(new TextDecoder().decode(options.body as Uint8Array)))
     }
     throw new Error(`Unexpected fixture path ${path}`)
   })
 }
 
-function Harness({ initial }: { initial: HelperTask }) {
+function Harness({ initial, withTodo }: { initial: HelperTask; withTodo?: boolean }) {
   const view = useHelpers().tasks[initial.id] ?? initial
-  return <ResultDialog task={view} botId="lead" onClose={close} />
+  return <RetryReviewScope>
+    {withTodo && <MergeTodoRow todo={{ id: 'todo', kind: 'blocked_change', source_id: 'task', bot_id: 'lead', created_at: 1 }}
+      candidate={{ task_id: 'task', revision: 3, reason: 'ref_moved', path_count: 0 }} onDetails={async () => {}}>待办</MergeTodoRow>}
+    <ResultDialog task={view} botId="lead" onClose={close} />
+  </RetryReviewScope>
 }
-async function render(initial: HelperTask) { await act(async () => root.render(<Harness initial={initial} />)) }
+async function render(initial: HelperTask, withTodo = false) { await act(async () => root.render(<Harness initial={initial} withTodo={withTodo} />)) }
 async function merge() { await act(async () => button('合并')?.click()) }
 
 beforeEach(() => {
@@ -54,6 +60,120 @@ afterEach(() => {
   act(() => root.unmount()); el.remove()
   resetHelpers()
   vi.restoreAllMocks()
+})
+
+describe('ordinary-directory review refresh', () => {
+  const pin = { candidate_rev: 3, manifest_digest: 'a'.repeat(64), invalidation_generation: 'b'.repeat(64) }
+  const ready = task(undefined, { state: 'blocked', candidate_rev: 3, target_branch: undefined, review_refresh: pin })
+  const action = () => button('按新规则重新审查')
+  const click = () => act(async () => action()?.click())
+  const noQueueClaim = () => expect(status()).not.toMatch(/已排队重新审查|正在重新审查/)
+
+  it('shares the candidate lock with the todo during submission and does not infer a queue from 202', async () => {
+    let respond!: (value: Response) => void
+    const post = vi.fn(() => new Promise<Response>((resolve) => { respond = resolve }))
+    const get = vi.fn(() => task(undefined, { state: 'queued', candidate_rev: 3 }))
+    hub(post, get)
+    await render(ready, true)
+    expect(status()).toBe('审查通过后，仍需你确认合并。')
+    expect(button('合并')).toBeUndefined()
+    const requeue = [...el.querySelectorAll<HTMLButtonElement>('.bc-todo-action')].find((b) => b.textContent === '重排')!
+    await act(async () => { action()?.click(); requeue.click() })
+    expect(post).toHaveBeenCalledExactlyOnceWith({ action: 'refresh_review', ...pin })
+    expect(requeue.disabled).toBe(true)
+    expect(action()?.disabled).toBe(true)
+    expect(status()).toBe('正在提交…')
+    expect(get).not.toHaveBeenCalled()
+    await act(async () => respond(Response.json({ seq: 9 }, { status: 202 })))
+    expect(get).toHaveBeenCalledOnce()
+    expect(requeue.disabled).toBe(false)
+    expect(action()).toBeUndefined()
+    noQueueClaim()
+    expect(post).toHaveBeenCalledOnce()
+  })
+
+  it('does not activate a new approval delivered to the old preview', async () => {
+    const post = vi.fn().mockReturnValueOnce(Response.json({ seq: 9 }, { status: 202 })).mockImplementation(accepted)
+    hub(post, () => task(nonGit, { candidate_rev: 3 }))
+    await render(ready)
+    await click()
+    expect(button('合并')).toBeUndefined()
+    expect(status()).toBe(staleNotice)
+    expect(post.mock.calls).toEqual([[{ action: 'refresh_review', ...pin }]])
+    await act(async () => root.render(null))
+    await render(ready)
+    expect(post).toHaveBeenCalledOnce()
+    await merge()
+    expect(post.mock.calls).toEqual([[{ action: 'refresh_review', ...pin }], [nonGit]])
+  })
+
+  it.each([
+    ['stale_version', staleNotice],
+    ['verify_unproven', '合并后检查没跑完，分支已保留'],
+  ])('keeps inline feedback on 409 %s, rereads and never resubmits the old pin', async (code, notice) => {
+    const get = vi.fn(() => ready)
+    const post = vi.fn(() => problem(409, code, '执行命令以恢复'))
+    hub(post, get)
+    await render(ready)
+    await click()
+    expect(get).toHaveBeenCalledOnce()
+    expect(status()).toBe(notice)
+    expect(action()).toBeUndefined()
+    expect(button('合并')).toBeUndefined()
+    expect(document.querySelector('.bc-foot')?.textContent).not.toContain('执行命令')
+    noQueueClaim()
+    await click()
+    expect(post).toHaveBeenCalledOnce()
+  })
+
+  it('uses the persisted phase across a reopen and follows the failure projection', async () => {
+    let current = task(undefined, { state: 'queued', candidate_rev: 3, review_refresh_pending: 'queued' })
+    const post = vi.fn(() => Response.json({ seq: 9 }, { status: 202 }))
+    hub(post, () => current)
+    await render(ready)
+    await click()
+    expect(status()).toBe('已排队重新审查')
+    expect(action()).toBeUndefined()
+    expect(button('合并')).toBeUndefined()
+    await act(async () => root.render(null))
+    await render(ready)
+    expect(status()).toBe('已排队重新审查')
+    current = task(undefined, { state: 'reviewing', candidate_rev: 3, review_refresh_pending: 'reviewing' })
+    await act(async () => { await refreshHelper('task') })
+    expect(status()).toBe('正在重新审查')
+    expect(action()).toBeUndefined()
+    expect(button('合并')).toBeUndefined()
+    current = task(undefined, { state: 'blocked', candidate_rev: 3, blocked_code: 'verify_unproven' })
+    await act(async () => { await refreshHelper('task') })
+    expect(status()).toBe('合并后检查没跑完，分支已保留')
+    expect(document.querySelectorAll('.bc-foot button')).toHaveLength(0)
+    expect(post).toHaveBeenCalledOnce()
+  })
+
+  it('does not revive a previously open approval after observing re-review', async () => {
+    let current = task(undefined, { state: 'reviewing', candidate_rev: 3, review_refresh_pending: 'reviewing' })
+    const post = vi.fn()
+    hub(post, () => current)
+    await render(task(nonGit, { candidate_rev: 3 }))
+    expect(button('合并')).toBeDefined()
+    await act(async () => { await refreshHelper('task') })
+    expect(status()).toBe('正在重新审查')
+    expect(button('合并')).toBeUndefined()
+    current = task({ ...nonGit, approval_version: 'new-review' }, { candidate_rev: 3 })
+    await act(async () => { await refreshHelper('task') })
+    expect(status()).toBe(staleNotice)
+    expect(button('合并')).toBeUndefined()
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('does not show a recovery or command action for verify_unproven', async () => {
+    const post = vi.fn()
+    hub(post)
+    await render(task(undefined, { state: 'blocked', blocked_code: 'verify_unproven' }))
+    expect(status()).toBe('合并后检查没跑完，分支已保留')
+    expect(document.querySelectorAll('.bc-foot button')).toHaveLength(0)
+    expect(post).not.toHaveBeenCalled()
+  })
 })
 
 it('folds the authorized transcript as literal text without substituting the legacy summary', async () => {

@@ -246,7 +246,8 @@ while [ "$#" -gt 1 ]; do
 done
 [ -n "$key" ] || exit 6
 if [ -f plain-project ]; then
-  [ -z "$ref" ] && [ -z "$base" ] && [ "$verify" = 'test -s README.md' ] || exit 6
+  [ -z "$ref" ] && [ -z "$base" ] || exit 6
+  case "$verify" in ''|'test -s README.md') ;; *) exit 6 ;; esac
 else
   [ "$ref" = refs/heads/main ] && [ -n "$base" ] || exit 6
 fi
@@ -1192,6 +1193,117 @@ func TestP3E2EMergeRejectsOldPolicyPreview(t *testing.T) {
 	var approvals int
 	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_merge_approvals WHERE task_id=?`, task).Scan(&approvals); err != nil || approvals != 0 || denied.Error.Code != "stale_version" || p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != head {
 		t.Fatalf("old policy was not fenced: error=%q approvals=%d db_error=%v", denied.Error.Code, approvals, err)
+	}
+}
+
+func TestP3E2EPlainPolicyReviewRefresh(t *testing.T) {
+	for _, command := range []string{"", "test -s README.md"} {
+		name := "manual_after_refresh"
+		if command != "" {
+			name = "blocked_with_command"
+		}
+		t.Run(name, func(t *testing.T) {
+			project := botAgentProjectDir(t)
+			path := filepath.Join(project, "README.md")
+			if err := os.WriteFile(path, []byte("original\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f := newP3MergeProjectE2E(t, &p3MergeScript{verify: command, independent: true}, project)
+			task := f.launch("x")
+			old := f.approval(task)
+			candidate := func() store.MergeCandidate {
+				entries, err := f.Store.MergeCandidates(f.ctx, "project-one", 10)
+				if err != nil || len(entries) != 1 || entries[0].TaskID != task {
+					t.Fatalf("candidate: %+v (%v)", entries, err)
+				}
+				return entries[0]
+			}
+			initial := candidate()
+			permissions := "/api/v1/bots/" + f.lead.BotID + "/permissions"
+			var before, after p3MergePermissions
+			f.call("GET", permissions, "", 200, &before)
+			f.call("PATCH", permissions, fmt.Sprintf(`{"version":%d,"changes":{"auto_merge":false}}`, before.Permissions.Version), 200, &after)
+			if after.Permissions.Version <= before.Permissions.Version || after.Permissions.Effective.AutoMerge {
+				t.Fatal("policy did not advance with auto merge off")
+			}
+			unchanged := func() {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				var approvals int
+				if err != nil || string(data) != "original\n" {
+					t.Fatalf("unexpected writeback: %q (%v)", data, err)
+				}
+				if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_merge_approvals WHERE task_id=?`, task).Scan(&approvals); err != nil || approvals != 0 {
+					t.Fatalf("approval count=%d (%v)", approvals, err)
+				}
+			}
+			mergePath := "/api/v1/auto-tasks/" + task + "/merge"
+			var denied struct{ Error struct{ Code string } }
+			body, _ := json.Marshal(old)
+			f.call("POST", mergePath, string(body), 409, &denied)
+			if denied.Error.Code != "stale_version" {
+				t.Fatalf("old approval: %+v", denied)
+			}
+			m := f.merge(task)
+			if m == nil || m.Approval != nil {
+				t.Fatalf("old approval remains visible: %+v", m)
+			}
+			action := "/api/v1/auto-tasks/" + task + "/delivery-action"
+			pin := m.ReviewRefresh
+			if command != "" {
+				if pin != nil || m.BlockedCode != "verify_unproven" {
+					t.Fatalf("command should require fresh evidence: %+v", m)
+				}
+				pin = store.PlainReviewRefreshPin(initial, after.Permissions.Version)
+			}
+			if pin == nil || pin.Revision != old.CandidateRev || pin.ManifestDigest != old.ManifestDigest {
+				t.Fatalf("wrong refresh pin: %+v", pin)
+			}
+			body, _ = json.Marshal(struct {
+				Action string `json:"action"`
+				*store.PlainReviewRefresh
+			}{"refresh_review", pin})
+			if command != "" {
+				f.call("POST", action, string(body), 409, &denied)
+				if denied.Error.Code != "verify_unproven" || candidate().ManualReviewAfter != 0 {
+					t.Fatalf("command recovery was not refused: %+v", denied)
+				}
+				unchanged()
+				return
+			}
+			var accepted struct{ Seq int64 }
+			f.call("POST", action, string(body), 202, &accepted)
+			if accepted.Seq <= initial.ReviewSeq {
+				t.Fatalf("bad durable refresh sequence: %+v", accepted)
+			}
+			unchanged()
+			f.call("POST", action, string(body), 409, &denied)
+			fresh := f.approval(task)
+			now := candidate()
+			var independent bool
+			if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT json_extract(payload,'$.independent_ok') FROM events WHERE seq=? AND type=? AND task_id=?`, now.ReviewSeq, event.TaskReviewed, task).Scan(&independent); err != nil || !independent {
+				t.Fatalf("no new independent review: %v", err)
+			}
+			if now.ReviewSeq <= accepted.Seq || now.ManualReviewAfter != accepted.Seq || now.PolicyVersion != after.Permissions.Version || fresh.CandidateRev != old.CandidateRev || fresh.ManifestDigest != old.ManifestDigest || fresh.ApprovalVersion == old.ApprovalVersion {
+				t.Fatalf("refresh changed candidate or reused old review: %+v %+v", now, fresh)
+			}
+			body, _ = json.Marshal(old)
+			f.call("POST", mergePath, string(body), 409, &denied)
+			if denied.Error.Code != "stale_version" {
+				t.Fatalf("old approval rebound after refresh: %+v", denied)
+			}
+			unchanged()
+			id := f.approve(task, fresh)
+			f.wait("ordinary-folder refreshed approval writes once", func() bool { m := f.merge(task); return m != nil && m.State == "merged" })
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != "x\n" {
+				t.Fatalf("fresh approval did not write: %q (%v)", data, err)
+			}
+			var approvals, uses int
+			if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM bot_merge_approvals WHERE task_id=?), (SELECT count(*) FROM events WHERE type=? AND json_extract(payload,'$.ID')=?)`, task, event.BotAgentMergeApprovalUsed, id).Scan(&approvals, &uses); err != nil || approvals != 1 || uses != 1 {
+				t.Fatalf("approvals=%d uses=%d (%v)", approvals, uses, err)
+			}
+		})
 	}
 }
 

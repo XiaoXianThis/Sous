@@ -65,13 +65,15 @@ func (agentDeliveryViews) WorkWarnings(ctx context.Context, tx *sql.Tx, botID, p
 type agentMergeSnapshot struct {
 	candidate               store.MergeCandidate
 	policy                  int64
+	verify                  string
+	priorApproval           bool
 	reason, warning         string
 	liveDirAndBot, workDone bool
 }
 
 func readAgentMergeSnapshot(ctx context.Context, tx *sql.Tx, id string) (out agentMergeSnapshot, err error) {
 	var raw []byte
-	err = tx.QueryRowContext(ctx, `SELECT m.record,b.perm_version,
+	err = tx.QueryRowContext(ctx, `SELECT m.record,b.perm_version,a.verify,COALESCE(json_extract(msg.flags,'$.merge_todo.approval'),0),
 	 COALESCE(json_extract(msg.flags,'$.merge_todo.reason'),''),
 	 COALESCE((SELECT w.id FROM bot_scope_warnings w WHERE w.project_id=a.project_id AND w.active=1 AND w.kind='merge_conflict' AND (w.task_lo=a.id OR w.task_hi=a.id) ORDER BY w.id LIMIT 1),''),
 	 p.archived_at=0 AND b.archived_at=0 AND b.kind='lead' AND g.project_id IS NOT NULL,
@@ -82,7 +84,7 @@ func readAgentMergeSnapshot(ctx context.Context, tx *sql.Tx, id string) (out age
 	 LEFT JOIN bot_todos d ON d.kind='blocked_change' AND d.source_id=a.id AND d.closed_at=0
 	 LEFT JOIN bot_messages msg ON msg.id=d.message_id AND json_extract(msg.flags,'$.merge_todo.revision')=m.candidate_rev
 	 WHERE m.task_id=?1 AND a.execution_protocol=?4 ORDER BY m.candidate_rev DESC LIMIT 1`,
-		id, autowork.StateDone, event.TaskDone, store.BotAgentWorkProtocol).Scan(&raw, &out.policy, &out.reason, &out.warning, &out.liveDirAndBot, &out.workDone)
+		id, autowork.StateDone, event.TaskDone, store.BotAgentWorkProtocol).Scan(&raw, &out.policy, &out.verify, &out.priorApproval, &out.reason, &out.warning, &out.liveDirAndBot, &out.workDone)
 	if err != nil {
 		return out, err
 	}
@@ -144,6 +146,29 @@ func (agentDeliveryViews) TaskMerge(ctx context.Context, tx *sql.Tx, taskID stri
 	c := s.candidate
 	out := &httpapi.TaskMergeView{State: c.State, CandidateRev: c.Revision, TargetBranch: strings.TrimPrefix(c.TargetRef, "refs/heads/"),
 		BranchRef: c.BranchRef, BlockedCode: s.reason, WarningID: s.warning, Approval: s.selection()}
+	out.ReviewRefreshPending, err = store.PlainReviewRefreshPending(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
+	if c.TargetRef == "" && c.ManualReviewAfter > 0 && c.State == autowork.MergeBlocked &&
+		c.BlockedCode != "" && c.BlockedCode != "review_required" && (s.reason == "" || s.reason == "needs_review") {
+		out.BlockedCode = c.BlockedCode
+	}
+	if out.Approval == nil && s.liveDirAndBot && s.workDone && s.reason == "needs_review" && s.warning == "" && s.priorApproval {
+		if pin := store.PlainReviewRefreshPin(c, s.policy); pin != nil {
+			reviewed, err := store.PlainReviewRefreshEvidence(ctx, tx, c)
+			if err != nil {
+				return nil, err
+			}
+			if !reviewed {
+				out.BlockedCode = "review_failed"
+			} else if strings.TrimSpace(s.verify) != "" {
+				out.BlockedCode = "verify_unproven"
+			} else {
+				out.ReviewRefresh = pin
+			}
+		}
+	}
 	if link, err := store.ReadConflictFollowup(ctx, tx, taskID, true); err == nil && link.Revision == c.Revision {
 		out.ContinuationTaskID = link.TaskID
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
