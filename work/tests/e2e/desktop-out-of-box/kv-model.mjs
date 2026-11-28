@@ -65,6 +65,10 @@ export async function startKVModel(readers) {
       })
     }
     if (tools.has('sous_connection_check')) return [emit('probe', 'sous_connection_check', { ok: true })]
+    if (readers.scenarioOutput) {
+      const scenarioOutput = await readers.scenarioOutput(body)
+      if (scenarioOutput !== undefined) return scenarioOutput
+    }
     if (/independent code reviewer/.test(body.instructions ?? '')) {
       const pass = !text.includes('+ // TODO_UNSAFE')
       if (!pass) await wait('rejected-review')

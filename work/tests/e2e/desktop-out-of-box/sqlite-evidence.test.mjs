@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
-import { activeAgentExecution, closedRows, rows } from './sqlite-evidence.mjs'
+import { activeAgentExecution, activeAgentLaunch, closedRows, rows } from './sqlite-evidence.mjs'
 
 test('restart evidence reads the live WAL and the checkpointed database in different modes', { timeout: 10000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sous restart evidence '))
@@ -70,4 +70,32 @@ test('an intended launch with matching Guest progress is active, but preparation
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+
+test('the active launch matches a task-owned lease and excludes the anchor and stale epochs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sous active launch '))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const db = join(dir, 'hub.db')
+  const write = sql => execFileSync('sqlite3', ['-init', devNull, '-batch', db, sql])
+  const checkpoint = () => activeAgentLaunch(sql => closedRows(db, sql), 'task')
+  write(`CREATE TABLE bot_agent_sessions(id,task_id,copy_id,record);
+    CREATE TABLE bot_work_leases(task_id,agent_id,kind,state,acquired_seq,record);
+    CREATE TABLE bot_agent_turns(agent_id,turn_no,intent_key,state,record);
+    INSERT INTO bot_agent_sessions VALUES ('agent','task','copy','{"RuntimeEpoch":2}');
+    INSERT INTO bot_work_leases VALUES
+      ('task',NULL,'execution','released',40,'{"RuntimeEpoch":2}'),
+      ('task',NULL,'execution','active',49,'{"RuntimeEpoch":1}'),
+      ('other',NULL,'execution','active',50,'{"RuntimeEpoch":2}');
+    INSERT INTO bot_agent_turns VALUES
+      ('agent',1,'launch-anchor','intended','{"RuntimeEpoch":2}'),
+      ('agent',2,'launch','intended','{"RuntimeEpoch":2}');`)
+  assert.equal(checkpoint(), undefined)
+  write("UPDATE bot_work_leases SET record='{\"RuntimeEpoch\":2}' WHERE acquired_seq=49")
+  assert.deepEqual(checkpoint(), { agent_id: 'agent', copy_id: 'copy', acquired_seq: 49, turn_no: 2,
+    state: 'intended', runtime_epoch: 2 })
+  write("UPDATE bot_work_leases SET agent_id='different' WHERE acquired_seq=49")
+  assert.equal(checkpoint(), undefined)
+  write("UPDATE bot_work_leases SET agent_id=NULL WHERE acquired_seq=49; UPDATE bot_agent_turns SET state='done' WHERE turn_no=2")
+  assert.equal(checkpoint(), undefined)
 })

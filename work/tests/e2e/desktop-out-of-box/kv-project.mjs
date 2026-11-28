@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { readFile, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { activeAgentExecution } from './sqlite-evidence.mjs'
+import { activeAgentExecution, activeAgentLaunch } from './sqlite-evidence.mjs'
 import { baseUsage, combinedUsage, jobs, marker, ownerApproval, question, relay } from './kv-fixture.mjs'
 
 export const kvRetryEnabled = process.env.OOB_KV_AUTO_RETRY === '1'
@@ -65,13 +65,19 @@ export async function runKVProject(h) {
   const action = async (task, todo, label, endpoint, confirm = false) => {
     await todoRail()
     const target = rowBy('bot-row', todo.id).getByRole('button', exact(label))
+    const selection = endpoint === 'merge' ? await h.openApproval(task, target) : undefined
     if (confirm) await target.click()
     const [response] = await Promise.all([
-      page().waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST'),
-      (confirm ? openDialog().getByRole('button', exact(label)) : target).click(),
+      page().waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST' && r.status() !== 401),
+      (confirm || selection ? openDialog().getByRole('button', exact(label)) : target).click(),
     ])
     assert.equal(response.status(), 202)
     assert.equal(response.request().postDataJSON().candidate_rev, todo.candidate_rev)
+    if (selection) {
+      h.checkApproval(response, selection)
+      await page().keyboard.press('Escape')
+      await page().getByRole('dialog').waitFor({ state: 'detached' })
+    }
     return response.json()
   }
   const todo = (task, reason) => find(`${reason} todo`, () => deliveryTodo(task, reason))
@@ -239,9 +245,7 @@ export async function runKVProject(h) {
             AND json_extract(i.value,'$.seq')=${request.message_seq})`)[0])
       step.dispatch = { message_seq: request.message_seq, ...delegation }
       stage('same task receives execution lease and intended Guest prompt')
-      const leased = await find('same task lease and prompt', () => sqlite(`SELECT s.id AS agent_id,s.copy_id,l.acquired_seq,t.turn_no,t.state,json_extract(s.record,'$.RuntimeEpoch') AS runtime_epoch
-        FROM bot_agent_sessions s JOIN bot_work_leases l ON l.task_id=s.task_id AND l.agent_id=s.id AND l.kind='execution'
-        JOIN bot_agent_turns t ON t.agent_id=s.id WHERE s.task_id=${q(child.task_id)} ORDER BY l.acquired_seq,t.turn_no LIMIT 1`)[0], 30_000)
+      const leased = await find('same task lease and prompt', () => activeAgentLaunch(sqlite, child.task_id), 30_000)
       step.launch = leased
       stage('runner copy-ready; this is not ACP handshake evidence')
       const terminal = () => sqlite(`SELECT state FROM auto_work WHERE id=${q(child.task_id)}`)[0]?.state
@@ -255,6 +259,7 @@ export async function runKVProject(h) {
       }, 90_000)
       assert.equal(running.agent_id, leased.agent_id)
       assert.equal(running.runtime_epoch, leased.runtime_epoch)
+      assert.equal(running.turn_no, leased.turn_no)
       assert(sqlite(`SELECT 1 FROM bot_agent_turns WHERE agent_id=${q(running.agent_id)} AND turn_no=${running.turn_no} AND intent_key='launch'`)[0])
       assert.equal(model.guestRequests(), 1)
       step.acp = { turn_no: running.turn_no, stage: running.stage, loopback_requests: 1 }
