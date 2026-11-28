@@ -295,6 +295,13 @@ if [ -n "$hold" ]; then
     sleep 0.05
   done
 fi
+if [ -f model-request-frames ]; then
+  while IFS= read -r model_request <&3; do
+    printf '%s\n' "$model_request"
+    IFS= read -r model_reply
+    printf '%s\n' "$model_reply" >> model-reply-frames
+  done 3< model-request-frames
+fi
 if [ -f emit-fixture-report ]; then
   printf '%s\n' '{"version":1,"type":"mcp_call","id":1,"payload":{"prompt_id":2,"call":{"name":"report","arguments":{"request_id":"fixture-report","summary":"Edited README"}}}}'
   read -r mcp
@@ -334,6 +341,11 @@ func newP3MergeE2E(t *testing.T, script *p3MergeScript) *p3MergeE2E {
 
 func newP3MergeProjectE2E(t *testing.T, script *p3MergeScript, project string) *p3MergeE2E {
 	t.Helper()
+	return newP3MergeProjectE2EWithModel(t, script, project, script)
+}
+
+func newP3MergeProjectE2EWithModel(t *testing.T, script *p3MergeScript, project string, model provider.Provider) *p3MergeE2E {
+	t.Helper()
 	t.Setenv("SOUS_BOT_AGENTS", "1")
 	f := newBotE2EHubWithTimeout(t, 30*time.Second, script, func(home string) *autowork.Config { return p3MergeRunner(t, home, project) },
 		func(ctx context.Context, h *hub.Hub) error {
@@ -352,7 +364,7 @@ func newP3MergeProjectE2E(t *testing.T, script *p3MergeScript, project string) *
 			}
 			c.AgentModels = func(identity, id string) (hub.DesktopAgentModel, bool) {
 				return hub.DesktopAgentModel{SlotID: "merge-fixture-slot", SlotRevision: 1,
-					Model: autowork.Model{ID: "scripted-helper", Identity: identity, Provider: script}}, identity != "" && id == a.ID
+					Model: autowork.Model{ID: "scripted-helper", Identity: identity, Provider: model}}, identity != "" && id == a.ID
 			}
 		})
 	return &p3MergeE2E{botE2EHub: f, t: t, project: project}

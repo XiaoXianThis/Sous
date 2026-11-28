@@ -37,6 +37,10 @@ type ServeLimits struct {
 	// its private MCP namespace to providers without namespace support; do
 	// not expose the Guest CLI's other/native tools to the upstream model.
 	OnlyFunctionNamespace string
+
+	// MixedFunctionNamespace bridges one private MCP namespace alongside the
+	// ordinary Responses tools. It is opt-in for the P3 task Guest relay.
+	MixedFunctionNamespace string
 }
 
 // ServeHTTPBody answers one request for path ("/v1/responses" or
@@ -212,7 +216,54 @@ func namespaceFunctions(raw []json.RawMessage, want string) ([]json.RawMessage, 
 	return functions, aliases
 }
 
-func parseRespInput(raw json.RawMessage, namespace string) ([]Message, string, error) {
+// Preserve ordinary declarations and flatten only functions in the selected
+// namespace. Never let a flat tool shadow a flattened function (or vice versa).
+func mixedNamespaceFunctions(raw []json.RawMessage, want string) ([]json.RawMessage, map[string]string, error) {
+	var ordinary, nested []json.RawMessage
+	aliases := make(map[string]string)
+	for _, r := range raw {
+		var ns struct {
+			Type  string            `json:"type"`
+			Name  string            `json:"name"`
+			Tools []json.RawMessage `json:"tools"`
+		}
+		if json.Unmarshal(r, &ns) != nil || ns.Type != "namespace" || ns.Name != want {
+			ordinary = append(ordinary, r)
+			continue
+		}
+		for _, member := range ns.Tools {
+			var tool map[string]json.RawMessage
+			var kind, name string
+			if json.Unmarshal(member, &tool) != nil || json.Unmarshal(tool["type"], &kind) != nil || kind != "function" ||
+				json.Unmarshal(tool["name"], &name) != nil || name == "" {
+				continue
+			}
+			alias := namespaceAlias(want, name)
+			if _, exists := aliases[alias]; exists {
+				return nil, nil, errors.New("conflicting Responses tool alias")
+			}
+			aliases[alias] = name
+			tool["name"], _ = json.Marshal(alias)
+			item, _ := json.Marshal(tool)
+			nested = append(nested, item)
+		}
+	}
+	flat := make(map[string]bool)
+	for _, r := range ordinary {
+		var tool struct{ Type, Name string }
+		if json.Unmarshal(r, &tool) != nil || (tool.Type != "function" && tool.Type != "custom") ||
+			!strings.HasPrefix(tool.Name, namespaceAlias(want, "")) {
+			continue
+		}
+		if aliases[tool.Name] != "" || flat[tool.Name] {
+			return nil, nil, errors.New("conflicting Responses tool alias")
+		}
+		flat[tool.Name] = true
+	}
+	return append(ordinary, nested...), aliases, nil
+}
+
+func parseRespInput(raw json.RawMessage, namespace string, mixedAliases map[string]string) ([]Message, string, error) {
 	var system []string
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
@@ -235,6 +286,18 @@ func parseRespInput(raw json.RawMessage, namespace string) ([]Message, string, e
 		out = append(out, Message{Role: role, Parts: []Part{part}})
 	}
 	for _, it := range items {
+		if mixedAliases != nil {
+			// Do not reinterpret foreign namespaced history as native calls, or
+			// let flat history claim a currently nested declaration.
+			switch {
+			case it.Namespace != "":
+				if it.Type != "function_call" || it.Namespace != namespace || mixedAliases[namespaceAlias(namespace, it.Name)] == "" {
+					return nil, "", errors.New("invalid Responses tool namespace in history")
+				}
+			case (it.Type == "function_call" || it.Type == "custom_tool_call") && mixedAliases[it.Name] != "":
+				return nil, "", errors.New("invalid Responses tool alias in history")
+			}
+		}
 		switch it.Type {
 		case "message", "":
 			text := textOf(it.Content)
@@ -295,16 +358,26 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	if err := json.Unmarshal(body, &in); err != nil {
 		return errorServed(400, "invalid_request_error", "invalid JSON")
 	}
-	msgs, sys, err := parseRespInput(in.Input, lim.OnlyFunctionNamespace)
+	namespace := lim.OnlyFunctionNamespace
+	var aliases, mixedAliases map[string]string
+	switch {
+	case namespace != "":
+		in.Tools, aliases = namespaceFunctions(in.Tools, namespace)
+	case lim.MixedFunctionNamespace != "":
+		namespace = lim.MixedFunctionNamespace
+		var err error
+		in.Tools, aliases, err = mixedNamespaceFunctions(in.Tools, namespace)
+		if err != nil {
+			return errorServed(400, "invalid_request_error", err.Error())
+		}
+		mixedAliases = aliases
+	}
+	msgs, sys, err := parseRespInput(in.Input, namespace, mixedAliases)
 	if err != nil {
 		return errorServed(400, "invalid_request_error", err.Error())
 	}
 	if len(msgs) == 0 {
 		return errorServed(400, "invalid_request_error", "empty input")
-	}
-	var aliases map[string]string
-	if lim.OnlyFunctionNamespace != "" {
-		in.Tools, aliases = namespaceFunctions(in.Tools, lim.OnlyFunctionNamespace)
 	}
 	tools, kinds, custom := parseRespTools(in.Tools)
 	system := strings.TrimSpace(strings.Join([]string{in.Instructions, sys}, "\n\n"))
@@ -312,7 +385,8 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	if in.MaxOutput > 0 && in.MaxOutput < max {
 		max = in.MaxOutput
 	}
-	res, err := p.Stream(ctx, Request{Model: model, Effort: effort, System: system, Messages: msgs, Tools: tools, MaxTokens: max, responsesCustomTools: custom}, func(Delta) {})
+	res, err := p.Stream(ctx, Request{Model: model, Effort: effort, System: system, Messages: msgs, Tools: tools, MaxTokens: max,
+		responsesCustomTools: custom, responsesRejectNamespacedCalls: mixedAliases != nil}, func(Delta) {})
 	if err != nil {
 		return upstreamError(err)
 	}
@@ -337,8 +411,13 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 		output = append(output, item)
 	}
 	for _, call := range res.Message.ToolCalls() {
-		if aliases != nil && aliases[call.Name] == "" {
+		if lim.OnlyFunctionNamespace != "" && aliases[call.Name] == "" {
 			return errorServed(502, "upstream_error", "model requested a tool outside the bot MCP catalog")
+		}
+		if mixedAliases != nil {
+			if kind, declared := kinds[call.Name]; !declared || (call.responsesCustom && kind != kindCustom) {
+				return errorServed(502, "upstream_error", "model requested an undeclared Responses tool or tool type")
+			}
 		}
 		idx := len(output)
 		callID := call.ID
@@ -375,8 +454,8 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 		default:
 			fid := "fc_" + ids.New()
 			item = map[string]any{"type": "function_call", "id": fid, "call_id": callID, "name": call.Name, "arguments": "", "status": "in_progress"}
-			if aliases != nil {
-				item["namespace"], item["name"] = lim.OnlyFunctionNamespace, aliases[call.Name]
+			if name, nested := aliases[call.Name]; nested {
+				item["namespace"], item["name"] = namespace, name
 			}
 			s.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": item})
 			s.event("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": fid, "output_index": idx, "delta": args})
@@ -392,7 +471,7 @@ func serveResponses(ctx context.Context, p Provider, model, effort string, body 
 	usage := map[string]any{"input_tokens": res.Usage.InputTokens, "output_tokens": res.Usage.OutputTokens, "total_tokens": res.Usage.InputTokens + res.Usage.OutputTokens, "input_tokens_details": map[string]any{"cached_tokens": res.Usage.CachedTokens}, "output_tokens_details": map[string]any{"reasoning_tokens": 0}}
 	done := map[string]any{"id": id, "object": "response", "model": model, "status": "completed", "output": output, "usage": usage}
 	served := Served{Status: 200, Usage: res.Usage}
-	if calls := res.Message.ToolCalls(); aliases != nil && text == "" && len(calls) == 1 {
+	if calls := res.Message.ToolCalls(); lim.OnlyFunctionNamespace != "" && text == "" && len(calls) == 1 {
 		served.OnlyToolWithoutText = aliases[calls[0].Name]
 	}
 	if in.Stream {

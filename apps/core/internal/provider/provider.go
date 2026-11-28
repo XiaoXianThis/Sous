@@ -143,8 +143,11 @@ type Request struct {
 	// providers still see only the function schemas in Tools.
 	responsesCustomTools   map[string]responsesCustomTool
 	responsesNonStrictTool string
-	toolArgumentErrors     bool
-	requireCompleteStream  bool
+	// The mixed Guest relay advertises flat upstream tools only. Do not
+	// reinterpret an unsolicited namespaced upstream call as a flat one.
+	responsesRejectNamespacedCalls bool
+	toolArgumentErrors             bool
+	requireCompleteStream          bool
 }
 
 // WithToolArgumentErrors opts a trusted in-process tool loop into receiving

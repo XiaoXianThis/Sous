@@ -129,11 +129,12 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 			Type  string `json:"type"`
 			Delta string `json:"delta"`
 			Item  struct {
-				Type      string `json:"type"`
-				CallID    string `json:"call_id"`
-				Name      string `json:"name"`
-				Arguments string `json:"arguments"`
-				Input     string `json:"input"`
+				Type      string          `json:"type"`
+				CallID    string          `json:"call_id"`
+				Name      string          `json:"name"`
+				Namespace json.RawMessage `json:"namespace"`
+				Arguments string          `json:"arguments"`
+				Input     string          `json:"input"`
 			} `json:"item"`
 			Response struct {
 				Usage struct {
@@ -162,6 +163,11 @@ func (p *openaiResponses) Stream(ctx context.Context, req Request, onDelta func(
 				onDelta(Delta{Thinking: e.Delta})
 			}
 		case "response.output_item.done":
+			ns := string(e.Item.Namespace)
+			if req.responsesRejectNamespacedCalls && ns != "" && ns != `""` && ns != "null" &&
+				(e.Item.Type == "function_call" || e.Item.Type == "custom_tool_call") {
+				return &modelStreamError{Message: "unexpected namespace on upstream tool call"}
+			}
 			switch e.Item.Type {
 			case "function_call":
 				calls = append(calls, ToolCall{ID: e.Item.CallID, Name: e.Item.Name, Args: argsOrEmpty(json.RawMessage(e.Item.Arguments))})

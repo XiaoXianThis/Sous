@@ -318,7 +318,8 @@ func (s *agentSession) relay(ctx context.Context, id uint64, in guestwork.ModelI
 	if prior != nil {
 		served = provider.Served{Status: prior.Status, ContentType: "application/json", Body: []byte(`{"error":{"code":"rate_limit","message":"Pool temporarily unavailable"}}`)}
 	} else {
-		served = provider.ServeHTTPBody(ctx, model.Provider, model.ID, model.Effort, in.Path, []byte(in.Body), provider.ServeLimits{})
+		served = provider.ServeHTTPBody(ctx, model.Provider, model.ID, model.Effort, in.Path, []byte(in.Body),
+			provider.ServeLimits{MixedFunctionNamespace: "mcp__sous"})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

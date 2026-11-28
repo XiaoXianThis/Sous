@@ -97,6 +97,8 @@ sous-sandbox 以项目用户运行 `/opt/sous/driver/sous-execution-agent`，第
 - `lite`：`Request {kind: "model", messages}`，宿主回 `Reply {message}`。
 - 结束：`Request {kind: "done", summary}`；失败：`Request {kind: "fail", summary}`，例如「Kiro CLI 需要登录」。
 
+P3 私有任务 Guest 的 Responses 转发保留普通工具声明，只展开精确匹配 `mcp__sous` 的函数成员。上游看到平铺别名（例如 `mcp__sous__ask`）；Hub 按本次声明还原 Guest 收到的命名空间，续轮历史再转成相同别名，工具回执的 `call_id` 不变。若 Guest 原本声明的是平铺函数，回包仍保持平铺。别名冲突在调用上游前拒绝，其他嵌套命名空间不转发。这里只转换协议；Guest MCP 目录、租约与调用授权不变，独立 Codex bot 和通用 Responses 路由不启用此模式。
+
 ## 自动合并
 
 任务 `done` 且建成了分支（或普通文件夹有改动）、设置里 `auto_merge` 打开（默认）时，Hub 先检查硬规则：改动涉及脚本目录（`scripts/`、`bin/`、`.github/`、`.husky/`、`.vscode/` 等）、构建和部署文件（`Makefile`、`Dockerfile*`、`pyproject.toml`、`.gitlab-ci.yml` 等）、`.env*` / `.envrc`、脚本扩展名、带 `#!` 的文件、二进制，或 `package.json` 的 `scripts` 变了，就不合并。否则用助手的模型做一次独立审查：只给目标、助手总结（标为数据）、验收退出码和 diff，回答 `{merge, confidence, reason}`，只有 `merge: true` 且 `confidence: high` 才合并（`git merge --no-ff`，或备份后写入普通文件夹），状态变为 `merged`。不合并时原因写进任务的说明，分支保留。负责人没有合并工具。
