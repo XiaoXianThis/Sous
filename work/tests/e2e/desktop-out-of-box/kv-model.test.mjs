@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { baseUsage, combinedUsage, guestCommand, marker } from './kv-fixture.mjs'
+import { baseUsage, combinedUsage, guestCommand, marker, sources } from './kv-fixture.mjs'
 import { startKVModel } from './kv-model.mjs'
 import { safeEvidenceText } from './kv-project.mjs'
 
@@ -150,6 +150,9 @@ test('exact fixture command output works from a fresh directory', async t => {
   const execute = kind => execFileSync('sh', ['-c', guestCommand(kind)], { cwd: dir, encoding: 'utf8' })
   const main = () => readFile(join(dir, 'main.go'), 'utf8')
   assert.match(execute('skeleton'), /kv-fixture-skeleton-written/u)
+  for (const [file, bytes] of Object.entries(sources)) {
+    assert.deepEqual(await readFile(join(dir, file)), Buffer.from(bytes), `Fixture is not canonical: ${file}`)
+  }
   assert((await main()).includes(baseUsage))
   execute('separators')
   execute('repair')

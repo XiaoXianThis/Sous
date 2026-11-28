@@ -9,75 +9,99 @@ export const sources = {
   'main.go': `package main
 
 import (
- "encoding/json"
- "fmt"
- "io"
- "os"
- "sort"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
 )
 
 func usage() string { return "${baseUsage}" }
 
 func run(file string, args []string, out io.Writer) error {
- if len(args) == 0 { _, err := fmt.Fprintln(out, usage()); return err }
- values := map[string]string{}
- if data, err := os.ReadFile(file); err == nil {
-  if err := json.Unmarshal(data, &values); err != nil { return err }
- } else if !os.IsNotExist(err) { return err }
- switch {
- case args[0] == "set" && len(args) == 3:
-  values[args[1]] = args[2]
- case args[0] == "get" && len(args) == 2:
-  value, ok := values[args[1]]
-  if !ok { return fmt.Errorf("key not found: %s", args[1]) }
-  _, err := fmt.Fprintln(out, value); return err
- case args[0] == "list" && len(args) == 1:
-  keys := make([]string, 0, len(values))
-  for key := range values { keys = append(keys, key) }
-  sort.Strings(keys)
-  for _, key := range keys { if _, err := fmt.Fprintln(out, key+"="+values[key]); err != nil { return err } }
-  return nil
- case args[0] == "delete" && len(args) == 2:
-  delete(values, args[1])
- default: return fmt.Errorf("%s", usage())
- }
- data, err := json.Marshal(values)
- if err != nil { return err }
- return os.WriteFile(file, data, 0600)
+	if len(args) == 0 {
+		_, err := fmt.Fprintln(out, usage())
+		return err
+	}
+	values := map[string]string{}
+	if data, err := os.ReadFile(file); err == nil {
+		if err := json.Unmarshal(data, &values); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	switch {
+	case args[0] == "set" && len(args) == 3:
+		values[args[1]] = args[2]
+	case args[0] == "get" && len(args) == 2:
+		value, ok := values[args[1]]
+		if !ok {
+			return fmt.Errorf("key not found: %s", args[1])
+		}
+		_, err := fmt.Fprintln(out, value)
+		return err
+	case args[0] == "list" && len(args) == 1:
+		keys := make([]string, 0, len(values))
+		for key := range values {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if _, err := fmt.Fprintln(out, key+"="+values[key]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case args[0] == "delete" && len(args) == 2:
+		delete(values, args[1])
+	default:
+		return fmt.Errorf("%s", usage())
+	}
+	data, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(file, data, 0600)
 }
 
 func main() {
- file := os.Getenv("KV_FILE")
- if file == "" { file = "kv.json" }
- if err := run(file, os.Args[1:], os.Stdout); err != nil {
-  fmt.Fprintln(os.Stderr, err)
-  os.Exit(1)
- }
+	file := os.Getenv("KV_FILE")
+	if file == "" {
+		file = "kv.json"
+	}
+	if err := run(file, os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 `,
   'main_test.go': `package main
 
 import (
- "bytes"
- "path/filepath"
- "testing"
+	"bytes"
+	"path/filepath"
+	"testing"
 )
 
 func TestPersistentKV(t *testing.T) {
- file := filepath.Join(t.TempDir(), "kv.json")
- for _, tc := range []struct{ args []string; want string }{
-  {[]string{"set", "z", "last"}, ""},
-  {[]string{"set", "a", "first"}, ""},
-  {[]string{"get", "a"}, "first\\n"},
-  {[]string{"list"}, "a=first\\nz=last\\n"},
-  {[]string{"delete", "a"}, ""},
-  {[]string{"list"}, "z=last\\n"},
- } {
-  var out bytes.Buffer
-  if err := run(file, tc.args, &out); err != nil || out.String() != tc.want {
-   t.Fatalf("%v: got %q, %v; want %q", tc.args, &out, err, tc.want)
-  }
- }
+	file := filepath.Join(t.TempDir(), "kv.json")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"set", "z", "last"}, ""},
+		{[]string{"set", "a", "first"}, ""},
+		{[]string{"get", "a"}, "first\\n"},
+		{[]string{"list"}, "a=first\\nz=last\\n"},
+		{[]string{"delete", "a"}, ""},
+		{[]string{"list"}, "z=last\\n"},
+	} {
+		var out bytes.Buffer
+		if err := run(file, tc.args, &out); err != nil || out.String() != tc.want {
+			t.Fatalf("%v: got %q, %v; want %q", tc.args, &out, err, tc.want)
+		}
+	}
 }
 `,
 }

@@ -356,7 +356,10 @@ async function runSigned(mode) {
         assert.equal(git('rev-parse', `${ref}^1`), moved.commit)
         assert.equal(git('rev-list', '--first-parent', '--count', `${moved.commit}..${ref}`), '1')
         assert.equal(git('status', '--porcelain'), '')
-        assert.equal(git('show', `${ref}:main.go`), sources['main.go'].trim())
+        for (const [file, bytes] of Object.entries(sources)) {
+          const merged = execFileSync('git', ['-C', project, 'show', `${ref}:${file}`], { env })
+          assert.deepEqual(merged, Buffer.from(bytes), `Merged bytes differ from canonical fixture: ${file}`)
+        }
         assert.equal(fresh.target_oid, moved.commit)
       },
     })
