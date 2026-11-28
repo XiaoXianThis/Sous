@@ -219,6 +219,20 @@ async function shot(name) {
 
 // For animated panels, visible is true before the entrance finishes.
 const openDialog = () => page.getByRole('dialog').and(page.locator('[data-state=open]'))
+const mergePath = task => `/api/v1/auto-tasks/${task.task_id}/merge`
+async function openApproval(task, trigger) {
+  const [detail] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}` && r.request().method() === 'GET' && r.ok()),
+    trigger.click(),
+  ])
+  const { merge } = await detail.json()
+  assert.match(merge?.approval?.approval_version ?? '', /^[0-9a-f]{64}$/u, 'preview did not return an approval version')
+  return merge.approval
+}
+function checkApproval(response, selection) {
+  assert.equal(response.status(), 202, 'preview approval did not enter the delivery queue')
+  assert.deepEqual(response.request().postDataJSON(), selection, 'POST did not use the selection from the opened preview')
+}
 
 async function waitInView(locator, timeout = liveWait) {
   await locator.waitFor({ timeout })
@@ -551,16 +565,16 @@ async function liveRest(lead, request, initialHead) {
   assert.equal(await taskCard.count(), 1)
   await taskCard.getByText('审查已通过，等你确认合并', { exact: true }).waitFor()
   assert.doesNotMatch(await taskCard.innerText(), /需要重新审查/)
-  await taskCard.getByRole('button', { name: '详情', exact: true }).click()
+  const selection = await openApproval(task, taskCard.getByRole('button', { name: '详情', exact: true }))
   const approve = openDialog().getByRole('button', { name: '合并', exact: true })
   await approve.waitFor()
   await shot('05b-review-candidate')
   const [accepted] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/merge` && r.request().method() === 'POST'),
+    page.waitForResponse(r => new URL(r.url()).pathname === mergePath(task) && r.request().method() === 'POST' && r.status() !== 401),
     approve.click(),
   ])
   report.steps.approval_http_status = accepted.status()
-  assert(accepted.ok())
+  checkApproval(accepted, selection)
   const { approval_id: approvalId } = await accepted.json()
   const merged = await poll('manual approval consumed and merge persisted', () => sqlite(`SELECT m.task_id,m.candidate_rev,m.state,p.id AS approval_id,p.approval_seq
     FROM bot_merge_entries m JOIN bot_merge_approvals p ON p.task_id=m.task_id AND p.candidate_rev=m.candidate_rev
@@ -695,7 +709,7 @@ async function approveMerge(task, approval, name) {
   assert.equal(await taskCard.count(), 1)
   await taskCard.getByText('审查已通过，等你确认合并', { exact: true }).waitFor()
   assert.doesNotMatch(await taskCard.innerText(), /需要重新审查/)
-  await taskCard.getByRole('button', { name: '详情', exact: true }).click()
+  const selection = await openApproval(task, taskCard.getByRole('button', { name: '详情', exact: true }))
   const modal = page.locator('[role=dialog][data-state=open]')
   await modal.getByRole('button', { name: '审查', exact: true }).click()
   const approve = modal.getByRole('button', { name: '合并', exact: true })
@@ -706,10 +720,10 @@ async function approveMerge(task, approval, name) {
   assert.doesNotMatch(await modal.innerText(), /Model metadata for sous not found|(?:^|\n)(?:Warning|Error):/m)
   await shot(`${name}-review`)
   const [accepted] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/merge` && r.request().method() === 'POST'),
+    page.waitForResponse(r => new URL(r.url()).pathname === mergePath(task) && r.request().method() === 'POST' && r.status() !== 401),
     approve.click(),
   ])
-  assert(accepted.ok(), `merge approval returned ${accepted.status()}`)
+  checkApproval(accepted, selection)
   const { approval_id: approvalId } = await accepted.json()
   assert(approvalId, 'merge response did not identify an approval')
   if (name === 's06') {
@@ -1224,15 +1238,17 @@ async function goTodoLoop() {
     const button = row.getByRole('button', { name: label, exact: true })
     await button.waitFor({ timeout: liveWait })
     report.last_delivery_action = { label, candidate_rev: todo.candidate_rev }
+    const selection = endpoint === 'merge' ? await openApproval(task, button) : undefined
     if (confirm) await button.click()
     const [response] = await Promise.all([
       page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST' && r.status() !== 401),
-      (confirm ? openDialog().getByRole('button', { name: label, exact: true }) : button).click(),
+      (confirm || selection ? openDialog().getByRole('button', { name: label, exact: true }) : button).click(),
     ])
     report.last_delivery_action.http_status = response.status()
     assert.equal(response.status(), 202, `${label} did not enter the delivery queue`)
     assert.equal(response.request().postDataJSON().candidate_rev, todo.candidate_rev)
-    if (confirm) await page.getByRole('dialog').waitFor({ state: 'detached' })
+    if (selection) { checkApproval(response, selection); await page.keyboard.press('Escape') }
+    if (confirm || selection) await page.getByRole('dialog').waitFor({ state: 'detached' })
     return response.json()
   }
   const merge = async (task, todo) => {
@@ -1724,7 +1740,7 @@ try {
   } else if (kv) {
     const scenario = runKVProject({ sqlite, git, env, project, peerProject, evidence, poll, rowBy, navTab, todoRail, openDialog,
       openConversation, sendChat, configureModel, openProject, literal, findHandoff, findLeadReply, chatEvidence,
-      latestDelivery, deliveryTodo, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
+      latestDelivery, deliveryTodo, openApproval, checkApproval, verifySignature, start, stop, shot, setAppearance, setStage: label => { stage = label },
       model: kvModel, report, page: () => page, peerGit: (...args) => gitAt(peerProject, ...args),
       prepareToolchain: async () => {
         if (process.env.OOB_KV_GO_CACHE) {

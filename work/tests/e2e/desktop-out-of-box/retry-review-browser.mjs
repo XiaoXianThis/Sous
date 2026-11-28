@@ -13,7 +13,7 @@ const bot = { id: 'lead', kind: 'lead', name: '项目负责人', project_id: 'pr
 const conversation = { id: 'main', kind: 'main', bot_id: 'lead', project_id: 'project', title: bot.name, archived: false,
   read_only: false, updated_at: at, last_message_seq: 1, unread_count: 0, needs_user_count: 0, running_count: 0 }
 const candidate_oid = 'b'.repeat(40)
-const approval_pin = { candidate_rev: 2, candidate_oid, candidate_tree_oid: 'c'.repeat(40), target_oid: 'd'.repeat(40) }
+const approval_pin = { approval_version: 'e'.repeat(64), candidate_rev: 2, candidate_oid, candidate_tree_oid: 'c'.repeat(40), target_oid: 'd'.repeat(40) }
 const anchor = { id: 'anchor', seq: 1, conversation_id: 'main', kind: 'delegate', from: 'bot:lead', body: '修复待办列表',
   to: ['user'], about: [{ type: 'task', id: 'task' }], copies: [], authority: 'data', attachments: [], refs: [], presentation: 'bubble', receipts: [], created_at: at }
 
@@ -128,6 +128,10 @@ try {
         phase = 'approved'
         notify('bot.todo.changed', { bot_id: 'lead', conversation_id: 'main', todo_id: 'review-approved', kind: 'blocked_change', source_id: 'task', action: 'upsert' })
         notify('bot.team.changed', { bot_id: 'lead', task_id: 'task', reason: 'merge' })
+        assert.equal(await details.getByRole('button', { name: '确认合并', exact: true }).count(), 0)
+        await page.keyboard.press('Escape')
+        await details.waitFor({ state: 'detached' })
+        await page.locator('[data-bot-row="review-approved"]').getByRole('button', { name: '确认合并', exact: true }).click()
         await details.getByRole('button', { name: '确认合并', exact: true }).waitFor()
         assert.equal(requestCount, 2)
         assert.deepEqual(unexpected, [])

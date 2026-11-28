@@ -291,6 +291,8 @@ try {
   assert.equal(failed.state, 'failed'); assert.equal(failed.verify_exit, 1); assert.equal(retries, 2)
   await assert.rejects(access(join(runtime, '.sous-active-run')), { code: 'ENOENT' })
   assert.equal(await readFile(join(project, 'note.txt'), 'utf8'), 'broken')
+  // This --agent acp fixture exercises legacy work, not the P3 approval writer.
+  assert.equal((await api(`/auto-tasks/${id}`)).merge, undefined)
   // Merging is the explicit step that changes the current branch.
   assert.equal((await api(`/auto-tasks/${id}/merge`, 'POST', {})).task.state, 'merged')
   assert.equal(await readFile(join(project, 'note.txt'), 'utf8'), 'fixed')

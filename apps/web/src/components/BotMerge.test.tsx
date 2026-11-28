@@ -8,9 +8,10 @@ const verify = vi.hoisted(() => vi.fn())
 vi.mock('../lib/workspace-passkey', () => ({ workspacePasskey: verify }))
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const git: MergeSelection = { candidate_rev: 2, candidate_oid: 'candidate', candidate_tree_oid: 'tree', target_oid: 'target' }
-const nonGit: MergeSelection = { candidate_rev: 3, manifest_digest: 'digest' }
-const next = { ...git, target_oid: 'new-target' }
+const git: MergeSelection = { candidate_rev: 2, candidate_oid: 'candidate', candidate_tree_oid: 'tree', target_oid: 'target', approval_version: 'Opaque / Git + 01=' }
+const nonGit: MergeSelection = { candidate_rev: 3, manifest_digest: 'digest', approval_version: 'Opaque / Directory + 01=' }
+const next = { ...git, approval_version: 'Opaque / Git + 02=' }
+const staleNotice = '审批信息已更新，请重新查看并确认。'
 const task = (approval?: MergeSelection, extra?: Partial<NonNullable<HelperTask['merge']>>): HelperTask => ({
   id: 'task', project_id: 'site', thread_id: '', topic_id: '', kind: '', title: '修复登录', state: 'done',
   changes: 1, verify_exit: 0, helper: 'codex', created_at: 1, updated_at: 2,
@@ -132,53 +133,70 @@ describe('P3 result approval', () => {
     expect(document.querySelector('.bc-foot')?.textContent).not.toContain('已合并')
   })
 
-  it('rereads a stale target and only sends the replacement after another click', async () => {
+  it('keeps the displayed pins when a background GET returns a different approval', async () => {
+    const post = vi.fn(() => accepted())
+    hub(post, () => task({ ...next, target_oid: 'new-target' }))
+    await render(task(git))
+    await act(async () => { await refreshHelper('task') })
+    await merge()
+    expect(post.mock.calls).toEqual([[git]])
+  })
+
+  it('does not turn an already open read-only preview into a confirmation', async () => {
+    const post = vi.fn(() => accepted())
+    hub(post, () => task(next))
+    await render(task())
+    await act(async () => { await refreshHelper('task') })
+    expect(status()).toBe(staleNotice)
+    expect(button('合并')).toBeUndefined()
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it.each(['stale_version', 'needs_review'])('invalidates this confirmation on 409 (%s) and requires reopening', async (code) => {
     const get = vi.fn(() => task(next))
-    const post = vi.fn().mockReturnValueOnce(problem(409, 'stale_version')).mockReturnValueOnce(accepted())
+    const post = vi.fn().mockReturnValueOnce(problem(409, code)).mockReturnValueOnce(accepted())
     hub(post, get)
     await render(task(git))
     await merge()
     expect(get).toHaveBeenCalledOnce()
     expect(post.mock.calls).toEqual([[git]])
-    expect(status()).toBe('主干刚变了，请重新确认')
-    expect(button('合并')?.disabled).toBe(false)
+    expect(status()).toBe(staleNotice)
+    expect(button('合并')).toBeUndefined()
+    await merge()
+    expect(post.mock.calls).toEqual([[git]])
+    await act(async () => root.render(null))
+    await render(task(git))
+    expect(post.mock.calls).toEqual([[git]])
     await merge()
     expect(post.mock.calls).toEqual([[git], [next]])
     expect(status()).toBe('已确认 · 排队合并')
   })
 
-  it.each([
-    [git, '主干刚变了，请重新确认'],
-    [undefined, '主干刚变了，需重排'],
-  ] as const)('does not offer an unchanged or missing selection after stale_version (%s)', async (replacement, text) => {
-    hub(() => problem(409, 'stale_version'), () => task(replacement, { state: 'blocked', blocked_code: 'ref_moved' }))
-    await render(task(git))
-    await merge()
-    expect(status()).toBe(text)
+  it.each([undefined, ''])('invalidates a preview with a missing or empty token (%s) without posting', async (approval_version) => {
+    const get = vi.fn(() => task(nonGit))
+    const post = vi.fn(() => accepted())
+    hub(post, get)
+    await render(task({ ...nonGit, approval_version }))
+    expect(get).toHaveBeenCalledOnce()
+    expect(status()).toBe(staleNotice)
     expect(button('合并')).toBeUndefined()
-    expect(button('稍后')).toBeUndefined()
+    expect(post).not.toHaveBeenCalled()
+    await act(async () => root.render(null))
+    await render(task())
+    expect(post).not.toHaveBeenCalled()
+    await merge()
+    expect(post.mock.calls).toEqual([[nonGit]])
   })
 
-  it('shows the reread queue state after closing and reopening, not the 202 feedback', async () => {
+  it('shows the authoritative queue state after a successful approval and refresh', async () => {
     hub(accepted, () => task(undefined, { state: 'queued' }))
     await render(task(git))
     await merge()
     expect(status()).toBe('已确认 · 排队合并')
     expect(button('已排队')?.disabled).toBe(true)
-    await act(async () => root.render(null))
     await act(async () => { await refreshHelper('task') })
-    await render(task(git))
     expect(status()).toBe('排队合并')
     expect(document.querySelectorAll('.bc-foot button')).toHaveLength(0)
-  })
-
-  it('removes the buttons for needs_review', async () => {
-    hub(() => problem(409, 'needs_review'))
-    await render(task(git))
-    await merge()
-    expect(status()).toBe('还没有可确认的结果')
-    expect(button('合并')).toBeUndefined()
-    expect(button('稍后')).toBeUndefined()
   })
 
   it('uses a server error message and re-enables the action', async () => {

@@ -10,6 +10,8 @@
 
 ## 运行
 
+- 人工合并由成果预览内的按钮确认。签名包脚本核对 POST 与打开预览时 Hub 返回的完整 `merge.approval` 一致（含 `approval_version`）；旧包不能和此版脚本混用。
+
 - `node oob-loop.mjs --dry`：不配模型、不发消息，只验证登录、绑定项目、负责人会话和「选模型」入口。
 - `node oob-loop.mjs --timeline`：不配置或调用模型，通过输入框发送本地测试消息，检查「回到最新」的 8px 间距、居中、底部留白和滚动结果，并验证浅色和深色，并核对同一工作区在桌面退出和重启后消息不丢失。可设 `SOUS_TEST_E2E_BUNDLE` 指向另一个已验签的 E2E 专用包。
 - `node task-status-browser.mjs http://127.0.0.1:4177 ../../../tmp/desktop-out-of-box/runs/p3-task-status`：无模型的浏览器状态回归。先在 `apps/web/` 执行 `bun x --no-install vite --host 127.0.0.1 --port 4177`。浏览器使用实际 WebUI、隔离的 HTTP 和 WS 夹具，在同一任务上跑派出、检查、受阻、等所有者、合并及完成，核对五个显示位置，并保存桌面和 390×844 的浅／深色截图。移动端还走查团队抽屉、消息与待办切换，以及从待办取消丢弃确认后没有发出交付写请求。它不启动桌面包、也不替代真实 Hub 的审批回归。

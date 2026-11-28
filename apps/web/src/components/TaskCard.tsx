@@ -5,11 +5,12 @@ import { useEffect, useState } from 'react'
 import { useWb } from '../lib/app'
 import { canOpenPath, openPath } from '../lib/desktop-bridge'
 import {
-  actionError, actionsFor, actionText, actOnHelper, elapsed, helperStateText, helperTone, isActive, useHelpers,
+  actionError, actionsFor, actionText, actOnHelper, elapsed, helperStateText, helperTone, isActive, refreshHelper, useHelpers,
   type HelperAction, type HelperTask,
 } from '../lib/helper-tasks'
 import type { Message } from '../lib/types'
 import AutoWorkResult, { useAutoWork } from './AutoWorkResult'
+import { ResultDialog } from './BotDialogs'
 import Icon from './Icon'
 import Markdown from './Markdown'
 import { Clamp } from './Message'
@@ -36,6 +37,7 @@ export default function TaskCard({ id, report }: { id: string; report?: Message 
   const task: HelperTask | undefined = helpers.tasks[id]
   const hubTask = wb.data?.tasks.find((t) => t.id === id)
   const [open, setOpen] = useState(false)
+  const [result, setResult] = useState(false)
   const [busy, setBusy] = useState<HelperAction | ''>('')
   const [error, setError] = useState('')
   const state = task?.state ?? ''
@@ -44,7 +46,13 @@ export default function TaskCard({ id, report }: { id: string; report?: Message 
 
   const title = task?.title || hubTask?.title || '任务'
   const project = wb.data?.projects.find((p) => p.id === (task?.project_id || hubTask?.project_id))?.name
-  const actions = task ? actionsFor(task) : []
+  const actions = task && !task.merge ? actionsFor(task) : []
+
+  async function review() {
+    setError('')
+    try { await refreshHelper(id); setResult(true) }
+    catch (e) { setError((e as Error).message) }
+  }
 
   async function act(a: HelperAction) {
     const ask = confirmFirst[a]
@@ -95,6 +103,8 @@ export default function TaskCard({ id, report }: { id: string; report?: Message 
         </div>
       )}
       {error && <p className="m-0 text-[12.5px] text-danger" role="alert">{error}</p>}
+      {task?.merge && <button type="button" className="link justify-self-start" onClick={() => void review()}>查看成果</button>}
+      {result && task?.merge && <ResultDialog task={task} onClose={() => setResult(false)} />}
       {actions.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {actions.map((a, i) => (

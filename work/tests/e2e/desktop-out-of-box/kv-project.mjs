@@ -65,13 +65,19 @@ export async function runKVProject(h) {
   const action = async (task, todo, label, endpoint, confirm = false) => {
     await todoRail()
     const target = rowBy('bot-row', todo.id).getByRole('button', exact(label))
+    const selection = endpoint === 'merge' ? await h.openApproval(task, target) : undefined
     if (confirm) await target.click()
     const [response] = await Promise.all([
-      page().waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST'),
-      (confirm ? openDialog().getByRole('button', exact(label)) : target).click(),
+      page().waitForResponse(r => new URL(r.url()).pathname === `/api/v1/auto-tasks/${task.task_id}/${endpoint}` && r.request().method() === 'POST' && r.status() !== 401),
+      (confirm || selection ? openDialog().getByRole('button', exact(label)) : target).click(),
     ])
     assert.equal(response.status(), 202)
     assert.equal(response.request().postDataJSON().candidate_rev, todo.candidate_rev)
+    if (selection) {
+      h.checkApproval(response, selection)
+      await page().keyboard.press('Escape')
+      await page().getByRole('dialog').waitFor({ state: 'detached' })
+    }
     return response.json()
   }
   const todo = (task, reason) => find(`${reason} todo`, () => deliveryTodo(task, reason))

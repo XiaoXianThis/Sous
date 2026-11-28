@@ -132,6 +132,27 @@ describe('task cards', () => {
     expect(buttons()).toEqual(actions)
     expect(el.textContent).toContain('修复登录测试')
   })
+  it('uses the P3 preview rather than the legacy card write', async () => {
+    const approval = { approval_version: 'e'.repeat(64), candidate_rev: 1, manifest_digest: 'a'.repeat(64) }
+    const preview = task({ state: 'done', changes: 2, merge: { state: 'blocked', candidate_rev: 1, approval } })
+    const writes: unknown[] = []
+    hub((path, req) => {
+      if (path === '/api/v1/auto-tasks/t1' && req?.method === 'GET') return Response.json(preview)
+      if (path === '/api/v1/tasks/t1/auto-work') return Response.json({ work: null })
+      expect(path).toBe('/api/v1/auto-tasks/t1/merge')
+      expect(req?.method).toBe('POST')
+      writes.push(body(req))
+      return Response.json({ approval_id: 'receipt', seq: 1 }, { status: 202 })
+    })
+    putHelper(preview)
+    await act(async () => root.render(<TaskCard id="t1" />))
+    expect(button('合并到项目')).toBeUndefined()
+    await click(button('查看成果'))
+    expect(writes).toEqual([])
+    const confirm = [...document.querySelectorAll('.bc-foot button')].find(b => b.textContent === '合并')!
+    await click(confirm)
+    expect(writes).toEqual([approval])
+  })
   it('merges, explains a conflict, and updates in place', async () => {
     let calls = 0
     hub((path, req) => {

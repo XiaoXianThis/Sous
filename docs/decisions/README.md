@@ -54,3 +54,4 @@ Architecture decision records: what was decided, why, and which options were rej
 | [0037](0037-workstation-acp-helpers.md) | 常驻工作机、选装的 ACP 助手和审查后自动合并 | Accepted；同项目串行和每项目一份副本由 0038 改为每 agent 一份副本加合并队列 |
 | [0038](0038-bots-and-chat.md) | Bot 和聊天：一个主管、每个项目一个负责人、各自带子 agent 团队 | Accepted；第 1 条的运行时限制由 0039 替代 |
 | [0039](0039-bot-runtime-drivers.md) | Bot 运行时可替换：Hub 持有契约，驱动只做一轮决策 | Accepted |
+| [0040](0040-pin-manual-merge-approval.md) | P3 人工合并审批绑定预览 | Accepted |

@@ -409,7 +409,7 @@ func (f *p3MergeE2E) approval(task string) httpapi.MergeSelection {
 	var m *httpapi.TaskMergeView
 	f.wait("visible manual approval", func() bool {
 		m = f.merge(task)
-		return m != nil && m.Approval != nil
+		return m != nil && m.Approval != nil && m.Approval.ApprovalVersion != ""
 	})
 	return *m.Approval
 }
@@ -487,7 +487,7 @@ func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
 		VerificationPerformed bool `json:"verification_performed"`
 		VerifyExit            int  `json:"verify_exit"`
 	}
-	f.approval(task)
+	approval := f.approval(task)
 	f.assertCandidateLineCounts(task, 1, 1)
 	f.call("GET", "/api/v1/auto-tasks/"+task, "", 200, &status)
 	if status.State != autowork.StateDone || !strings.Contains(status.Phase, "等待改动审查") || !status.VerificationPerformed || status.VerifyExit != 0 {
@@ -503,6 +503,30 @@ func TestP3E2EVerifiedPlainFolderSettlesForReview(t *testing.T) {
 	}
 	if got, err := os.ReadFile(readme); err != nil || string(got) != "original\n" {
 		t.Fatalf("review changed the original before approval: %v", err)
+	}
+	if approval.ManifestDigest == "" || approval.TargetOID != "" || approval.CandidateOID != "" {
+		t.Fatalf("plain directory advertised Git approval fields: %+v", approval)
+	}
+	oldClient := approval
+	oldClient.ApprovalVersion = ""
+	body, _ := json.Marshal(oldClient)
+	var denied struct{ Error struct{ Code string } }
+	f.call("POST", "/api/v1/auto-tasks/"+task+"/merge", string(body), 409, &denied)
+	if denied.Error.Code != "stale_version" {
+		t.Fatalf("unpinned directory approval got %q", denied.Error.Code)
+	}
+	id := f.approve(task, approval)
+	f.wait("plain directory manual writeback", func() bool {
+		m := f.merge(task)
+		return m != nil && m.State == "merged"
+	})
+	if got, err := os.ReadFile(readme); err != nil || string(got) != "x\n" {
+		t.Fatalf("approved directory writeback = %q (%v)", got, err)
+	}
+	var approvals, used int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*), count(CASE WHEN id=? AND consumed_by<>'' THEN 1 END)
+	 FROM bot_merge_approvals WHERE task_id=?`, id, task).Scan(&approvals, &used); err != nil || approvals != 1 || used != 1 {
+		t.Fatalf("directory approvals = %d, consumed = %d (%v)", approvals, used, err)
 	}
 }
 
@@ -1142,6 +1166,32 @@ type p3MergePermissions struct {
 		Effective struct {
 			AutoMerge bool `json:"auto_merge"`
 		}
+	}
+}
+
+func TestP3E2EMergeRejectsOldPolicyPreview(t *testing.T) {
+	f := newP3MergeE2E(t, &p3MergeScript{independent: true})
+	task := f.launch("x")
+	approval := f.approval(task)
+	head := p3MergeGit(t, f.project, "rev-parse", "refs/heads/main")
+	path := "/api/v1/bots/" + f.lead.BotID + "/permissions"
+	var initial, updated p3MergePermissions
+	f.call("GET", path, "", 200, &initial)
+	// Explicitly save the default (off) so the policy revision changes without
+	// granting an automatic writer that could race the stale owner decision.
+	f.call("PATCH", path, fmt.Sprintf(`{"version":%d,"changes":{"auto_merge":false}}`, initial.Permissions.Version), 200, &updated)
+	if updated.Permissions.Version <= initial.Permissions.Version || updated.Permissions.Effective.AutoMerge {
+		t.Fatalf("test did not advance the live policy with auto-merge off: %+v -> %+v", initial, updated)
+	}
+	if m := f.merge(task); m == nil || m.Approval != nil {
+		t.Fatalf("task still advertises the approval from the old policy: %+v", m)
+	}
+	body, _ := json.Marshal(approval)
+	var denied struct{ Error struct{ Code string } }
+	f.call("POST", "/api/v1/auto-tasks/"+task+"/merge", string(body), 409, &denied)
+	var approvals int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM bot_merge_approvals WHERE task_id=?`, task).Scan(&approvals); err != nil || approvals != 0 || denied.Error.Code != "stale_version" || p3MergeGit(t, f.project, "rev-parse", "refs/heads/main") != head {
+		t.Fatalf("old policy was not fenced: error=%q approvals=%d db_error=%v", denied.Error.Code, approvals, err)
 	}
 }
 

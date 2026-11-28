@@ -54,7 +54,7 @@ try {
     if (reason) todos.push({ id: 'review', kind: 'blocked_change', bot_id: 'lead', source_id: 'task', conversation_id: 'main',
       title: reason === 'needs_review' ? '审查已通过，等你确认合并' : '主干刚变了，需重排', created_at: created,
       merge_todo: { task_id: 'task', revision: 1, reason, approval: reason === 'needs_review', path_count: 1,
-        approval_pin: reason === 'needs_review' ? { candidate_rev: 1, manifest_digest: 'a'.repeat(64) } : undefined } })
+        approval_pin: reason === 'needs_review' ? { approval_version: 'e'.repeat(64), candidate_rev: 1, manifest_digest: 'a'.repeat(64) } : undefined } })
     const messages = [message('card', 1, 'delegate', '验收状态', task), message('separator', 2, 'chat', '查看本次任务状态'),
       { ...message('report', 3, 'report', '状态更新', task), report_kind: state === 'merged' ? 'delivery' : 'result', report_state: state, result_summary: '任务成果' }]
     const main = { ...row, task_states: [status], needs_user_count: todos.length }

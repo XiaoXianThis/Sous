@@ -17,7 +17,7 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   const [error, setError] = useState('')
   const { reason, revision, task_id: id, approval, approval_pin: pin } = candidate
   const mutation = useCandidateMutation(id, revision)
-  const approved = reason === 'needs_review' && approval && pin?.candidate_rev === revision
+  const approved = reason === 'needs_review' && approval && pin?.candidate_rev === revision && !!pin.approval_version
   const mergeLabel = useReviewRetryRequested(id) ? '确认合并' : '合并'
   const review = reason === 'needs_review'
   const reviewFailed = reason === 'review_failed'
@@ -64,7 +64,7 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
         <PathListPopup data={{ paths: candidate.paths ?? [], path_count: candidate.path_count }}
           trigger={button('查看冲突', candidate.paths?.length ? undefined : () => void read('查看冲突'))} />
       </> : reason === 'ref_moved' ? button('重排', () => void mutate('重排', 'requeue'), true, true) : <>
-        {approved && button(mergeLabel, () => void modify(mergeLabel, () => helperApi.approveMerge(id, pin)), true, true)}
+        {approved && button(mergeLabel, () => void read(mergeLabel, true), true, true)}
         {button(detail, () => void read(detail, review || reviewFailed), review && !approved)}
       </>}
       {button('丢弃', () => confirmAction('丢弃这次成果？', '这次成果不会合并，候选分支会保留。', '丢弃', () => mutate('丢弃', 'discard')), false, true)}
