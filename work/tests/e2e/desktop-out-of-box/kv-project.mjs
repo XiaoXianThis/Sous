@@ -11,9 +11,10 @@ const live = process.env.OOB_KV_LIVE === '1'
 const p4Only = process.env.OOB_KV_P4_ONLY === '1'
 const mobileOnly = process.env.OOB_KV_MOBILE_ONLY === '1'
 const childOnly = process.env.OOB_KV_CHILD_ONLY === '1'
+const childTimeoutOnly = process.env.OOB_KV_CHILD_TIMEOUT_ONLY === '1'
 const stopOnly = process.env.OOB_KV_STOP_ONLY === '1'
 const quotaOnly = process.env.OOB_KV_QUOTA_ONLY === '1'
-const standalone = [p4Only, mobileOnly, childOnly, stopOnly, quotaOnly, kvRetryEnabled]
+const standalone = [p4Only, mobileOnly, childOnly, childTimeoutOnly, stopOnly, quotaOnly, kvRetryEnabled]
 assert(standalone.filter(Boolean).length < 2 && !(live && standalone.some(Boolean)),
   'Diagnostic modes are independent and offline-only')
 const hour = 3_600_000
@@ -104,8 +105,70 @@ export async function exerciseChildAsk(h, stage, step) {
     await record('07-question-lead', projected.getByText(/在负责人 · 剩 \d+ 分钟/u))
     assert((await projected.innerText()).includes(question))
     assert.equal(await projected.getByRole('button', exact('回答')).count(), 0)
+    if (h.waitForEscalation) await exerciseChildEscalation(h, row, stage, step)
     untouched(before)
   } finally { model?.resume('guest-question') }
+}
+
+// Only this standalone case waits for the real Hub scheduler; never mutate
+// clocks, change deadlines, or submit an escalation on behalf of a holder.
+export async function exerciseChildEscalation(h, initial, stage, step) {
+  const { sqlite, q, find, rowBy, record } = h
+  const id = initial.source_id
+  const source = q(id)
+  const question = () => sqlite(`SELECT holder,state,deadline,user_message_id,updated_at FROM bot_collaboration_questions WHERE source_id=${source}`)[0]
+  const todos = () => sqlite(`SELECT id,source_id,message_id,closed_at FROM bot_todos
+    WHERE kind='ask' AND (source_id=${source} OR message_id=${source})`)
+  const transitions = () => sqlite(`SELECT actor,ts,json_extract(payload,'$.at') AS at,json_extract(payload,'$.automatic') AS automatic,
+      json_extract(payload,'$.from_layer') AS source,json_extract(payload,'$.to_layer') AS target
+    FROM events WHERE type='bot.collaboration.question.escalated' AND json_extract(payload,'$.question_id')=${source} ORDER BY seq`)
+  const waitFor = (label, holder, deadline, previousHolder) => find(label, () => {
+    const state = question()
+    assert.equal(state?.state, 'open', 'The original question must stay open until it is escalated')
+    if (state.holder === holder) return state
+    assert.equal(state.holder, previousHolder)
+    assert.equal(state.deadline, deadline)
+    assert.equal(state.user_message_id, null)
+    assert.deepEqual(todos(), [])
+  }, Math.max(120_000, deadline - Date.now() + 120_000))
+  const eventAt = (row, from, to, notBefore) => {
+    assert.deepEqual([row.actor,row.automatic,row.source,row.target,row.at], ['system',1,from,to,row.ts])
+    assert(row.at >= notBefore, 'Automatic escalation occurred before the real deadline')
+    return row.at
+  }
+  stage('wait for the real lead deadline and automatic supervisor handoff')
+  const supervisor = await waitFor('the same question moves to the supervisor', 'sup', initial.deadline, initial.holder)
+  assert.equal(supervisor.user_message_id, null)
+  assert.deepEqual(todos(), [])
+  const first = transitions()
+  assert.equal(first.length, 1)
+  const at = eventAt(first[0], 'lead', 'supervisor', initial.deadline)
+  assert.equal(supervisor.updated_at, at)
+  assert.equal(supervisor.deadline - at, 30 * 60_000)
+  step.supervisor = { at, deadline: supervisor.deadline }
+  await record('07-question-supervisor', rowBy('bot-row', `collaboration-ask:${id}`).getByText(/在主管 · 剩 \d+ 分钟/u))
+
+  stage('wait for the real supervisor deadline and the one actionable user to-do')
+  const user = await waitFor('the same question moves to the user', 'user', supervisor.deadline, 'sup')
+  assert.equal(user.deadline, null)
+  assert.equal(user.user_message_id, id)
+  const all = transitions()
+  assert.equal(all.length, 2)
+  const userAt = eventAt(all[1], 'supervisor', 'user', supervisor.deadline)
+  assert.equal(user.updated_at, userAt)
+  const [todo, ...extra] = todos()
+  assert(todo && !extra.length && todo.source_id === id && todo.message_id === id && todo.closed_at === 0)
+  const response = await h.get('/api/v1/todos?kind=ask')
+  assert.equal(response.status(), 200)
+  const visible = (await response.json()).todos.filter(item => item.source_id === id || item.message_id === id)
+  assert.equal(visible.length, 1)
+  assert.deepEqual([visible[0].id,visible[0].message_id,visible[0].action?.type], [todo.id,id,'reply'])
+  await record('07-question-user', rowBy('bot-row', todo.id))
+  assert.equal(await rowBy('bot-row', todo.id).count(), 1)
+  await rowBy('bot-row', `collaboration-ask:${id}`).waitFor({ state: 'detached' })
+  assert.deepEqual(todos(), [todo])
+  assert.deepEqual(transitions(), all)
+  step.user = { at: userAt, todo_id: todo.id, source_id: id, automatic_escalations: all.length }
 }
 
 export async function runKVProject(h) {
@@ -317,11 +380,11 @@ export async function runKVProject(h) {
     step.effect = afterEffect.req.id
   })
 
-  const runChildAsk = () => run('07-child-ask', (stage, step) => exerciseChildAsk({
-    ...h, model, lead, head, dispatch, sqlite, q, find, todoRail, rowBy, record, count, untouched,
+  const runChildAsk = () => run(childTimeoutOnly ? '07-child-timeout' : '07-child-ask', (stage, step) => exerciseChildAsk({
+    ...h, waitForEscalation: childTimeoutOnly, model, lead, head, dispatch, sqlite, q, find, todoRail, rowBy, record, count, untouched,
   }, stage, step))
 
-  if (childOnly) return runChildAsk()
+  if (childOnly || childTimeoutOnly) return runChildAsk()
   if (stopOnly || quotaOnly) return runP4()
 
   if (p4Only) {
