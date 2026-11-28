@@ -30,6 +30,84 @@ export const kvQueries = (sqlite, sql) => ({
   questionOpen: id => sqlite(`SELECT state FROM bot_collaboration_questions WHERE source_id=${sql(id)}`)[0]?.state === 'open',
 })
 
+export async function exerciseChildAsk(h, stage, step) {
+  const { model, lead, head, dispatch, sqlite, q, find, todoRail, rowBy, record, count, untouched } = h
+  assert(model, 'Child ask diagnostic requires the offline model fixture')
+  const before = head()
+  stage('owner composer and committed delegation')
+  const guestBefore = model.guestRequests()
+  model.hold('guest-question')
+  try {
+    const { request, tasks: [child] } = await dispatch(lead, 'question', ['question'])
+    const delegation = await find('owner input claims this exact task', () => sqlite(`SELECT s.turn_no,s.effect_ref AS task_id
+      FROM bot_turn_steps s JOIN bot_turns t USING(conversation_id,turn_no)
+      JOIN auto_work w ON w.id=s.effect_ref
+      WHERE w.project_id=${q(lead.project_id)} AND w.bot_id=${q(lead.bot_id)}
+        AND t.bot_id=${q(lead.bot_id)} AND s.conversation_id=${q(lead.id)} AND s.tool='delegate' AND s.state='committed' AND s.effect_ref=${q(child.task_id)}
+        AND EXISTS(SELECT 1 FROM json_each(t.inputs) i WHERE json_extract(i.value,'$.id')=${q(request.id)}
+          AND json_extract(i.value,'$.seq')=${request.message_seq})`)[0])
+    step.dispatch = { message_seq: request.message_seq, ...delegation }
+    stage('same task receives execution lease and intended Guest prompt')
+    const leased = await find('same task lease and prompt', () => activeAgentLaunch(sqlite, child.task_id), 30_000)
+    step.launch = leased
+    stage('runner copy-ready; this is not ACP handshake evidence')
+    const terminal = () => sqlite(`SELECT state FROM auto_work WHERE id=${q(child.task_id)}`)[0]?.state
+    const requireRunning = () => assert(!['blocked','failed','cancelled','dropped','done'].includes(terminal()), 'Child task terminated before the current observation')
+    await find('runner copy-ready', async () => { requireRunning(); return h.copyReady(leased.agent_id, leased.runtime_epoch) }, 90_000)
+    step.copy_ready = true
+    stage('same task active ACP progress and scoped loopback model request')
+    const running = await find('Guest processed the actual prompt', () => {
+      requireRunning()
+      return (!model || model.waiting('guest-question')) && activeAgentExecution(sqlite, child.task_id)
+    }, 90_000)
+    assert.equal(running.agent_id, leased.agent_id)
+    assert.equal(running.runtime_epoch, leased.runtime_epoch)
+    assert.equal(running.turn_no, leased.turn_no)
+    assert(sqlite(`SELECT 1 FROM bot_agent_turns WHERE agent_id=${q(running.agent_id)} AND turn_no=${running.turn_no} AND intent_key='launch'`)[0])
+    assert.equal(model.guestRequests() - guestBefore, 1)
+    step.acp = { turn_no: running.turn_no, stage: running.stage, loopback_requests: 1 }
+    model?.resume('guest-question')
+    stage('actual MCP ask receipt for the same agent and prompt')
+    const ask = await find('MCP ask has a linked source', () => {
+      const call = sqlite(`SELECT c.request_id,c.turn_no,json_extract(c.record,'$.State') AS state,
+          a.message_id AS source_id,a.wait FROM bot_agent_calls c JOIN bot_agent_asks a
+          ON a.agent_id=c.agent_id AND a.message_id=json_extract(c.record,'$.ResultRef')
+        WHERE c.agent_id=${q(leased.agent_id)} AND c.turn_no=${running.turn_no} AND json_extract(c.record,'$.Tool')='ask'`)[0]
+      if (!call) requireRunning()
+      return call
+    }, 30_000)
+    assert.equal(ask.wait, 1)
+    assert(['intended','committed'].includes(ask.state), 'Waiting ask may still be intended while holding a durable source')
+    step.mcp = ask
+    stage('durable lead holder, exact due interval, and no user to-do yet')
+    const stored = sqlite(`SELECT x.source_id,x.holder,x.deadline,x.created_at,x.user_message_id,x.state
+      FROM bot_collaboration_questions x JOIN bot_agent_sessions s ON s.conversation_id=x.conversation_id
+      WHERE x.source_id=${q(ask.source_id)} AND x.owner_bot=${q(lead.bot_id)} AND s.bot_id=x.owner_bot
+        AND s.id=${q(leased.agent_id)} AND s.task_id=${q(child.task_id)} AND x.sender=${q(`agent:${leased.agent_id}`)}`)
+    assert.equal(stored.length, 1)
+    const row = stored[0]
+    assert.equal(row.holder, lead.bot_id)
+    assert.equal(row.deadline - row.created_at, 600_000)
+    assert.equal(row.user_message_id, null)
+    assert.equal(row.state, 'open')
+    assert.equal(count('bot_todos', `kind='ask' AND (source_id=${q(ask.source_id)} OR message_id=${q(ask.source_id)})`), 0)
+    step.store = row
+    stage('API and visible to-do projection of the exact same source')
+    const response = await h.get('/api/v1/bot/questions?status=open')
+    assert.equal(response.status(), 200)
+    const list = (await response.json()).items.filter(item => item.id === ask.source_id)
+    assert.equal(list.length, 1)
+    assert.deepEqual([list[0].holder_layer,list[0].to,list[0].deadline,list[0].user_message_id ?? null], ['lead',lead.bot_id,row.deadline,null])
+    step.api = { status: response.status(), source_id: list[0].id }
+    await todoRail()
+    const projected = rowBy('bot-row', `collaboration-ask:${ask.source_id}`)
+    await record('07-question-lead', projected.getByText(/在负责人 · 剩 \d+ 分钟/u))
+    assert((await projected.innerText()).includes(question))
+    assert.equal(await projected.getByRole('button', exact('回答')).count(), 0)
+    untouched(before)
+  } finally { model?.resume('guest-question') }
+}
+
 export async function runKVProject(h) {
   const { sqlite, git, env, project, peerProject, poll, rowBy, todoRail, openDialog,
     openConversation, sendChat, configureModel, openProject, literal: q, findHandoff, findLeadReply,
@@ -231,77 +309,9 @@ export async function runKVProject(h) {
     step.effect = afterEffect.req.id
   })
 
-  const runChildAsk = () => run('07-child-ask', async (stage, step) => {
-    assert(model, 'Child ask diagnostic requires the offline model fixture')
-    const before = head()
-    stage('owner composer and committed delegation')
-    model.hold('guest-question')
-    try {
-      const { request, tasks: [child] } = await dispatch(lead, 'question', ['question'])
-      const delegation = await find('owner input claims this exact task', () => sqlite(`SELECT s.turn_no,s.effect_ref AS task_id
-        FROM bot_turn_steps s JOIN bot_turns t USING(conversation_id,turn_no)
-        WHERE s.conversation_id=${q(lead.id)} AND s.tool='delegate' AND s.state='committed' AND s.effect_ref=${q(child.task_id)}
-          AND EXISTS(SELECT 1 FROM json_each(t.inputs) i WHERE json_extract(i.value,'$.id')=${q(request.id)}
-            AND json_extract(i.value,'$.seq')=${request.message_seq})`)[0])
-      step.dispatch = { message_seq: request.message_seq, ...delegation }
-      stage('same task receives execution lease and intended Guest prompt')
-      const leased = await find('same task lease and prompt', () => activeAgentLaunch(sqlite, child.task_id), 30_000)
-      step.launch = leased
-      stage('runner copy-ready; this is not ACP handshake evidence')
-      const terminal = () => sqlite(`SELECT state FROM auto_work WHERE id=${q(child.task_id)}`)[0]?.state
-      const requireRunning = () => assert(!['blocked','failed','cancelled','dropped','done'].includes(terminal()), 'Child task terminated before the current observation')
-      await find('runner copy-ready', async () => { requireRunning(); return h.copyReady(leased.agent_id, leased.runtime_epoch) }, 90_000)
-      step.copy_ready = true
-      stage('same task active ACP progress and scoped loopback model request')
-      const running = await find('Guest processed the actual prompt', () => {
-        requireRunning()
-        return (!model || model.waiting('guest-question')) && activeAgentExecution(sqlite, child.task_id)
-      }, 90_000)
-      assert.equal(running.agent_id, leased.agent_id)
-      assert.equal(running.runtime_epoch, leased.runtime_epoch)
-      assert.equal(running.turn_no, leased.turn_no)
-      assert(sqlite(`SELECT 1 FROM bot_agent_turns WHERE agent_id=${q(running.agent_id)} AND turn_no=${running.turn_no} AND intent_key='launch'`)[0])
-      assert.equal(model.guestRequests(), 1)
-      step.acp = { turn_no: running.turn_no, stage: running.stage, loopback_requests: 1 }
-      model?.resume('guest-question')
-      stage('actual MCP ask receipt for the same agent and prompt')
-      const ask = await find('MCP ask has a linked source', () => {
-        const call = sqlite(`SELECT c.request_id,c.turn_no,json_extract(c.record,'$.State') AS state,
-            a.message_id AS source_id,a.wait FROM bot_agent_calls c JOIN bot_agent_asks a
-            ON a.agent_id=c.agent_id AND a.message_id=json_extract(c.record,'$.ResultRef')
-          WHERE c.agent_id=${q(leased.agent_id)} AND c.turn_no=${running.turn_no} AND json_extract(c.record,'$.Tool')='ask'`)[0]
-        if (!call) requireRunning()
-        return call
-      }, 30_000)
-      assert.equal(ask.wait, 1)
-      assert(['intended','committed'].includes(ask.state), 'Waiting ask may still be intended while holding a durable source')
-      step.mcp = ask
-      stage('durable lead holder, exact due interval, and no user to-do yet')
-      const stored = sqlite(`SELECT source_id,holder,deadline,created_at,user_message_id,state FROM bot_collaboration_questions
-        WHERE source_id=${q(ask.source_id)} AND sender=${q(`agent:${leased.agent_id}`)}`)
-      assert.equal(stored.length, 1)
-      const row = stored[0]
-      assert.equal(row.holder, lead.bot_id)
-      assert.equal(row.deadline - row.created_at, 600_000)
-      assert.equal(row.user_message_id, null)
-      assert.equal(row.state, 'open')
-      assert.equal(count('bot_todos', `kind='ask' AND (source_id=${q(ask.source_id)} OR message_id=${q(ask.source_id)})`), 0)
-      step.store = row
-      stage('API and visible to-do projection of the exact same source')
-      const response = await h.get('/api/v1/bot/questions?status=open')
-      assert.equal(response.status(), 200)
-      const list = (await response.json()).items.filter(item => item.id === ask.source_id)
-      assert.equal(list.length, 1)
-      assert.deepEqual([list[0].holder_layer,list[0].to,list[0].deadline,list[0].user_message_id ?? null], ['lead',lead.bot_id,row.deadline,null])
-      step.api = { status: response.status(), source_id: list[0].id }
-      await todoRail()
-      const projected = rowBy('bot-row', `collaboration-ask:${ask.source_id}`)
-      await record('07-question-lead', projected.getByText(/在负责人 · 剩 \d+ 分钟/u))
-      assert((await projected.innerText()).includes(question))
-      assert.equal(await projected.getByRole('button', exact('回答')).count(), 0)
-      untouched(before)
-    } finally { model?.resume('guest-question') }
-  })
+  const runChildAsk = () => run('07-child-ask', (stage, step) => exerciseChildAsk({
+    ...h, model, lead, head, dispatch, sqlite, q, find, todoRail, rowBy, record, count, untouched,
+  }, stage, step))
 
   if (childOnly) return runChildAsk()
   if (stopOnly || quotaOnly) return runP4()

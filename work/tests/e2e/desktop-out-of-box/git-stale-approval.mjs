@@ -13,7 +13,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { installDesktopBridge } from './desktop-bridge.mjs'
 import { jobs, marker, ownerApproval, sources, toolchain } from './kv-fixture.mjs'
 import { startKVModel } from './kv-model.mjs'
-import { rows } from './sqlite-evidence.mjs'
+import { closedRows, rows } from './sqlite-evidence.mjs'
+import { exerciseChildAsk, verifyKVEvidence } from './kv-project.mjs'
+import { serialPhaseGuard } from './serial-phase-guard.mjs'
 import { plainReviewOutput, runPlainReviewRefresh } from './plain-review-refresh.mjs'
 
 const exact = name => ({ name, exact: true })
@@ -78,7 +80,9 @@ export async function exerciseGitApproval(h) {
   return { candidate_revision: fresh.candidate_rev, stale_status: 409, approvals: 2, consumed: 1, merge_posts: 3 }
 }
 
-async function runSigned(serial) {
+async function runSigned(mode) {
+  const serial = mode !== undefined, includeChild = mode === '--serial-child'
+  assert.notEqual(process.env.OOB_KV_LIVE, '1', 'Signed approval scenarios are offline only')
   const root = fileURLToPath(new URL('../../../../', import.meta.url))
   const input = ['SOUS_TEST_E2E_BUNDLE', 'SOUS_TEST_CHROMIUM', 'OOB_KV_GO_CACHE']
   for (const key of input) assert(process.env[key], `Set ${key} before starting`)
@@ -99,16 +103,24 @@ async function runSigned(serial) {
   }
   const available = checkSpace(root)
   if (serial) command('git', ['-C', root, 'merge-base', '--is-ancestor', '5aeabda7143e72cc6c6e147d8505d02ba0df8e81', build.commit])
+  if (includeChild) command('git', ['-C', root, 'merge-base', '--is-ancestor', 'd006b6001f49d1b6ee5afeeb37da41f743076500', build.commit])
   await mkdir(runs, { recursive: true, mode: 0o700 })
   const run = await mkdtemp(join(runs, 'git-stale-'))
   const state = join(run, 'state'), evidence = join(run, 'evidence'), home = join(state, 'sous'), project = join(state, 'test-project')
   const env = { PATH: path, HOME: join(state, 'user'), TMPDIR: join(state, 'tmp'), SOUS_HOME: home,
     SOUS_LOG_DIR: join(state, 'logs'), SOUS_E2E_PROJECT: project, GIT_CONFIG_NOSYSTEM: '1' }
-  const report = { mode: serial ? 'git-and-plain-approval' : 'git-stale-approval', available_kib: available, web_commit: build.commit, status: 'fail', stage: 'isolated setup', blocked_external_requests: 0 }
+  const report = { mode: includeChild ? 'git-plain-child' : serial ? 'git-and-plain-approval' : 'git-stale-approval', available_kib: available, web_commit: build.commit, status: 'fail', stage: 'isolated setup', blocked_external_requests: 0 }
   const stage = name => { report.stage = name }
   let model, browser, context, app, exited, origin, plain, failed = false
   const git = (...args) => command('git', ['-C', project, ...args], env)
-  const sqlite = sql => rows(join(home, 'workspace/hub.db'), sql, env)
+  const database = join(home, 'workspace/hub.db')
+  const sqlite = sql => rows(database, sql, env)
+  const guard = includeChild ? serialPhaseGuard(sqlite, sql => {
+    assert(!app && !context && !origin, 'Close desktop, browser session, and Hub before reading the checkpoint')
+    return closedRows(database, sql, env)
+  }) : undefined
+  const scope = lead => ({ project_id: lead.project_id, bot_id: lead.bot_id, conversation_id: lead.id })
+  const checkpoints = includeChild ? (report.checkpoints = []) : undefined
   const commit = msg => git('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', msg)
   const head = () => ({ commit: git('rev-parse', ref), tree: git('rev-parse', `${ref}^{tree}`) })
   const poll = async (name, test, ms = 120_000) => {
@@ -228,6 +240,7 @@ async function runSigned(serial) {
     assert(saved.ok())
     stage('bind isolated Git fixture and dispatch one owner-gated Codex task')
     const lead = await bind(a, project)
+    guard?.begin('git', [scope(lead)])
     // The launcher requires a fresh Home to be empty. Seed only after login.
     const images = join(home, 'toolchains')
     await mkdir(images, { recursive: true, mode: 0o700 })
@@ -238,7 +251,9 @@ async function runSigned(serial) {
     }
     checkSpace(state)
     model.phase('skeleton', { lead, jobs: ['skeleton'] })
-    const { id: message } = await sendChat(a, lead.id, `${marker('skeleton')} ${jobs.skeleton[0]}：${jobs.skeleton[1]}\n${ownerApproval}\n验收命令：go test ./...。`)
+    const gitRequest = await sendChat(a, lead.id, `${marker('skeleton')} ${jobs.skeleton[0]}：${jobs.skeleton[1]}\n${ownerApproval}\n验收命令：go test ./...。`)
+    guard?.ownerRequest(scope(lead), gitRequest)
+    const message = gitRequest.id
     const task = await poll('exact committed delegate effect', () => {
       const effects = sqlite(`SELECT s.effect_ref AS id FROM bot_turn_steps s JOIN bot_turns t USING(conversation_id,turn_no)
         WHERE s.conversation_id=${quote(lead.id)} AND s.tool='delegate' AND s.state='committed'
@@ -350,20 +365,24 @@ async function runSigned(serial) {
       assert.equal(model.counts().unexpected_requests, 0)
       stage('stop Git desktop before restarting in the same isolated Home')
       await stopDesktop()
+      if (guard) { stage('prove Git phase drained'); checkpoints.push(guard.finish()) }
       const outside = await mkdtemp('/private/tmp/sous-plain-review-')
       await writeFile(join(state, 'plain-project-path'), `${outside}\n`, { mode: 0o600, flag: 'wx' })
       report.plain_project_retained = true
       plain = {}
       const p = await startDesktop(outside)
       report.plain = await runPlainReviewRefresh({ project: outside, sqlite, poll,
-        page: () => p, setStage: stage, sendChat: (id, text) => {
+        page: () => p, setStage: stage, sendChat: async (id, text) => {
           checkSpace(state)
           checkSpace(outside)
-          return sendChat(p, id, text)
+          const request = await sendChat(p, id, text)
+          guard?.ownerRequest(scope(plain.lead), request)
+          return request
         },
         openPlainProject: async fixture => {
           plain.fixture = fixture
           plain.lead = await bind(p, outside)
+          guard?.begin('plain', [scope(plain.lead)])
           return plain.lead
         },
         todoRail: async () => {
@@ -384,6 +403,73 @@ async function runSigned(serial) {
           assert.deepEqual(response.request().postDataJSON(), pin)
         },
       })
+    }
+    if (guard) {
+      assert.equal(report.blocked_external_requests, 0)
+      assert.equal(model.counts().unexpected_requests, 0)
+      stage('stop ordinary-directory desktop and prove phase drained')
+      await stopDesktop()
+      checkpoints.push(guard.finish())
+      assert.equal(model.counts().unexpected_requests, 0)
+      plain = undefined
+      const childProject = join(state, 'test-child')
+      await mkdir(childProject, { mode: 0o700 })
+      const childGit = (...args) => command('git', ['-C', childProject, ...args], env)
+      childGit('init', '--quiet', '--initial-branch=dev')
+      // Child only asks and must not change files; use the same trusted cached
+      // toolchain pin as the standalone Child case, without recopying the image.
+      await mkdir(join(childProject, '.sous'), { mode: 0o700 })
+      await writeFile(join(childProject, '.sous/toolchains'), toolchain, { flag: 'wx' })
+      childGit('add', '--', '.sous/toolchains')
+      childGit('-c', 'user.name=Sous E2E', '-c', 'user.email=sous-e2e@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Seed only the Child toolchain pin')
+      const head = () => childGit('rev-parse', 'dev')
+      assert.equal(childGit('ls-tree', '-r', '--name-only', 'dev'), '.sous/toolchains')
+      stage('start a fresh signed Child browser session in the same test Home')
+      const p = await startDesktop(childProject)
+      const childLead = await bind(p, childProject)
+      guard.begin('child', [scope(childLead)])
+      const step = report.child = {}
+      const rowBy = (key, id) => p.locator(`[data-${key}=${JSON.stringify(id)}]`)
+      const childEvidence = join(evidence, 'child')
+      await mkdir(childEvidence, { mode: 0o700 })
+      await exerciseChildAsk({ model, lead: childLead, head, sqlite, q: quote, find: poll, rowBy,
+        count: (table, where) => sqlite(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n,
+        dispatch: async (lead, key, kinds) => {
+          checkSpace(state)
+          model.phase(key, { lead, jobs: kinds })
+          const request = await sendChat(p, lead.id, `${marker(key)} ${jobs.question[0]}：${jobs.question[1]}\n${ownerApproval}`)
+          guard.ownerRequest(scope(lead), request)
+          const child = await poll('one Child task in the isolated project', () => {
+            const tasks = sqlite(`SELECT id AS task_id,helper FROM auto_work WHERE project_id=${quote(lead.project_id)}
+              AND bot_id=${quote(lead.bot_id)} AND first_seq>=${request.message_seq}`)
+            assert(tasks.length <= 1, 'Duplicate Child task')
+            return tasks[0]
+          })
+          assert.equal(child.helper, 'codex')
+          return { request, tasks: [child] }
+        },
+        copyReady: (agent, epoch) => {
+          assert(/^[A-Za-z0-9_-]+$/u.test(agent) && Number.isSafeInteger(epoch) && epoch > 0)
+          return lstat(join(home, 'agent-runs', `${agent}-${epoch}-launch`, 'copy-ready.json'))
+            .then(x => x.isFile(), e => { if (e.code !== 'ENOENT') throw e; return false })
+        },
+        get: path => context.request.get(new URL(path, origin).href, { maxRedirects: 0, timeout: 5000 }),
+        todoRail: async () => {
+          const tab = button(p, '待办')
+          if (await tab.getAttribute('aria-current') !== 'page') await tab.click()
+        },
+        record: async (name, locator) => {
+          await locator.waitFor()
+          await p.screenshot({ path: join(childEvidence, `kv-${name}.png`) })
+        },
+        untouched: before => { assert.equal(head(), before); assert.equal(childGit('status', '--porcelain'), '') },
+      }, label => stage(`Child: ${label}`), step)
+      stage('stop terminal Child phase without cancelling its waiting ask')
+      await stopDesktop()
+      checkpoints.push(guard.finish({ last: true }))
+      const scanned = await verifyKVEvidence(childEvidence, [model.config.url])
+      assert.equal(scanned, 1)
+      report.child_evidence_scan = { files: scanned, passed: true }
     }
     assert.equal(report.blocked_external_requests, 0)
     assert.equal(model.counts().unexpected_requests, 0)
@@ -411,10 +497,10 @@ async function runSigned(serial) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2)
-  if (args.length > 1 || args.length === 1 && args[0] !== '--serial') {
-    console.error('Usage: node git-stale-approval.mjs [--serial]')
+  if (args.length > 1 || args.length === 1 && !['--serial', '--serial-child'].includes(args[0])) {
+    console.error('Usage: node git-stale-approval.mjs [--serial|--serial-child]')
     process.exitCode = 2
-  } else await runSigned(args.length === 1).catch(error => {
+  } else await runSigned(args[0]).catch(error => {
     console.error(error.message.startsWith('At least 4 GiB') ? error.message : 'Signed approval preflight failed; check bundle, Chromium, and trusted Go cache.')
     process.exitCode = 1
   })
