@@ -19,6 +19,13 @@
 - `node oob-loop.mjs --go-todo-restart`：获批的后半段定位模式。使用独立 Go 夹具直接准备组合帮助文案，只派一项 Codex 任务，走与完整轮相同的运行中重启、恢复、审查、丢弃和窄屏路径。必须启用严格停止和同包 27 工具全形状预检，每轮最多 30 次；不替代完整轮验收。
 - `node oob-loop.mjs --check-db <state目录>`：在该轮桌面和 Hub 退出后，按 SQLite immutable 只读模式复核合并回执、转交副本和关联回复。不启动应用或浏览器，不调用模型。参数是一次验收保留的 `state` 目录，不是 `SOUS_HOME`。
 
+### 普通目录：按新规则重新审查（独立场景，待签名入口接线）
+
+- 在本目录执行 `node --test plain-review-refresh.test.mjs`，离线验证同候选 pin、单次批准/写回证据、唯一派发与脚本模型差异判断；不启动应用、浏览器或 Guest。
+- `plain-review-refresh.mjs` 导出的 `runPlainReviewRefresh(h)` 是独立签名场景，不运行其他 OOB 场景。需使用带 `5aeabda` 普通目录重审与 `99256ab` 预览批准契约的签名包；旧 A 树没有这些契约。现有 `oob-loop.mjs` CLI 尚未接线，不能直接调用。
+- 接线最小范围：在 I 的 OOB 启动器增加一个专用离线分支，创建独立 Home 与**仓库外**的空临时目录（例如系统临时目录；即使没有自己的 `.git`，仓库内子目录仍会被 Core 识别为隶属上层 Git 工作树），不做 Git 初始化，沿用签名检查、真实桌面登录和清理。传入既有 `page: () => page`、`project`、`sqlite`（只读）、`poll`、`sendChat`、`todoRail`、`rowBy`、`openDialog`、`openApproval`、`checkApproval`、`setStage`。新增的 `openPlainProject(fixture)` 用回环模型配置、真实绑定，返回新负责人 `{ id, bot_id, project_id }`，并在返回前切换模型到该场景。
+- 回环 Responses 入口仅在该场景改派给 `plainReviewOutput(body, active, readOwnerMessage)`。`active.lead` 是新负责人；`readOwnerMessage` 查该会话里与 `fixture.instruction` 完全相等的已提交所有者消息，返回其 ID。继续沿用 I 的探针、SSE 封装、无上游检查及脱敏报告；不要给 KV/配额模式增加普通目录分支。只用一次 Guest 生成候选；此后的重审、批准和写回不得增加该任务的执行租约。
+
 已获本次 live 授权后，只能用 `set -a` 在同一个 shell 中读取受信任的本机测试密钥文件。不要直接查看、回显或记录文件和变量值，不要启用 `set -x`，也不要把凭据或真实 base URL 写进仓库：
 
 ```sh
