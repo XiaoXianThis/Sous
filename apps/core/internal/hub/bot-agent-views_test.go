@@ -9,14 +9,14 @@ import (
 )
 
 func TestAgentMergeSelectionRequiresPreparedApproval(t *testing.T) {
-	base := agentMergeSnapshot{liveDirAndBot: true, workDone: true, policy: 3, reason: "needs_review",
+	base := agentMergeSnapshot{liveDirAndBot: true, workDone: true, policy: 3, reason: "needs_review", verdict: store.MergeReviewVerdict{Passed: true},
 		candidate: store.MergeCandidate{State: autowork.MergeBlocked, BlockedCode: "review_required",
 			Revision: 1, ReadySeq: 4, ReviewSeq: 5, PolicyVersion: 3, ManifestDigest: "manifest"}}
 	if approval := base.selection(); approval == nil || approval.ManifestDigest != "manifest" {
 		t.Fatalf("verified plain candidate is not approvable: %+v", approval)
 	}
 	noReview := base
-	noReview.candidate.ReviewSeq = 0
+	noReview.verdict = store.MergeReviewVerdict{Rejected: true}
 	if noReview.selection() != nil {
 		t.Fatal("plain approval offered without review evidence")
 	}

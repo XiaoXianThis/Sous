@@ -299,7 +299,8 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
   const merge = missingProjection ? undefined : task.merge
   const failedReview = bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' &&
     todo.merge_todo?.task_id === task.id && todo.merge_todo.reason === 'review_failed')?.merge_todo
-  const reviewFailed = !!failedReview || merge?.blocked_code === 'review_failed'
+  const reviewFailed = !!failedReview || merge?.blocked_code === 'review_failed' ||
+    (liveTask.merge?.candidate_rev === merge?.candidate_rev && liveTask.merge?.blocked_code === 'review_failed')
   const reviewRetryRequested = useReviewRetryRequested(task.id)
   const approvalTodo = reviewRetryRequested ? bots.todos?.todos.find((todo) => todo.kind === 'blocked_change' &&
     todo.merge_todo?.task_id === task.id && todo.merge_todo.reason === 'needs_review' && todo.merge_todo.approval)?.merge_todo : undefined
@@ -431,7 +432,7 @@ export function ResultDialog({ task: liveTask, botId, initialReview, onClose }: 
       <IconButton icon="file" label="文件" aria-pressed={tab === 'files'} onClick={() => setTab('files')} />
       <IconButton icon="shield" label="审查" aria-pressed={tab === 'review'} onClick={() => setTab('review')} />
     </div>}
-    foot={p3 || reviewFailed ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{submittingReview ? '正在提交…' : reviewError || refreshStatus || (canRefreshReview ? '审查通过后，仍需你确认合并。' : reviewFailed ? '独立审查未通过' : waitingForReview ? '等待审查' : mergeStatus)}</small>
+    foot={p3 || reviewFailed ? <><small className="bc-fine" role="status" data-tip={stateStatus?.tip}>{submittingReview ? '正在提交…' : reviewError || refreshStatus || (canRefreshReview ? '审查通过后，仍需你确认合并。' : reviewFailed ? '审查未通过' : waitingForReview ? '等待审查' : mergeStatus)}</small>
       {failedReview && <div className="flex flex-wrap gap-1 justify-end"><RetryReviewAction candidate={failedReview} /></div>}
       {(canRefreshReview || submittingReview) && <button type="button" className="bc-btn bc-primary" disabled={mutation.inFlight || submittingReview}
         onClick={() => void refreshReview()}>按新规则重新审查</button>}

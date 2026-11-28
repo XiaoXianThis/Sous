@@ -28,6 +28,7 @@ type MergeTodo struct {
 	// It is derived from the candidate, never taken from the caller.
 	Approval bool `json:"approval,omitempty"`
 	// ReviewStatus records wording separately from approval authority.
+	ReviewReason      string `json:"review_reason,omitempty"`
 	ReviewStatus      string `json:"review_status,omitempty"`
 	CandidateOID      string `json:"candidate_oid,omitempty"`
 	FailureGeneration int64  `json:"failure_generation,omitempty"`
@@ -209,7 +210,7 @@ func mergeTodoText(t MergeTodo) string {
 		if t.Code != "review_failed" {
 			return ""
 		}
-		return "独立审查未通过，候选改动已保留。你可以要求重新审查。"
+		return "审查未通过"
 	case "verify_failed":
 		return "合并结果的检查未通过；候选已保留，请检查后再决定。"
 	case "verify_unproven":
@@ -230,7 +231,7 @@ func MergeTodoFromNotice(flags string) *MergeTodo {
 
 // MergeReviewTitle reads a review status from a persisted system message's flags.
 func MergeReviewTitle(flags string) string {
-	if t := MergeTodoFromNotice(flags); t != nil && t.Reason == "needs_review" {
+	if t := MergeTodoFromNotice(flags); t != nil && agentOneOf(t.Reason, "needs_review", "review_failed") {
 		return mergeTodoText(*t)
 	}
 	return ""
@@ -239,6 +240,9 @@ func MergeReviewTitle(flags string) string {
 func matchesMergeTodoText(t MergeTodo, body string) bool {
 	if body == mergeTodoText(t) {
 		return true
+	}
+	if t.Reason == "review_failed" {
+		return body == "独立审查未通过，候选改动已保留。你可以要求重新审查。"
 	}
 	if t.Reason != "needs_review" {
 		return false
@@ -256,10 +260,11 @@ func matchesMergeTodoText(t MergeTodo, body string) bool {
 
 func validMergeTodo(t MergeTodo, limit int) bool {
 	if t.Reason == "review_failed" {
-		if !reviewCandidateOID(t.CandidateOID) || t.FailureGeneration <= 0 || t.Approval || t.ReviewStatus != "" {
+		if t.Approval || t.ReviewStatus != "" || len(t.ReviewReason) > 4096 ||
+			(t.CandidateOID != "" || t.FailureGeneration != 0) && (!reviewCandidateOID(t.CandidateOID) || t.FailureGeneration <= 0) {
 			return false
 		}
-	} else if t.CandidateOID != "" || t.FailureGeneration != 0 {
+	} else if t.CandidateOID != "" || t.FailureGeneration != 0 || t.ReviewReason != "" {
 		return false
 	}
 	if !agentKey(t.TaskID) || t.Revision <= 0 || mergeTodoText(t) == "" || t.PathCount < len(t.Paths) || !agentPaths(t.Paths, limit) {
@@ -281,7 +286,7 @@ func (w *Writer) mergeTodoConversation(t MergeTodo) (Conversation, error) {
 		return Conversation{}, err
 	}
 	if !agentOneOf(c.State, "blocked", "conflict", "uncertain") ||
-		c.BlockedCode == mergeReviewRequired && hasApprovalPins(c) && (t.Code != mergeReviewRequired || t.Reason != "needs_review") {
+		c.BlockedCode == mergeReviewRequired && hasApprovalPins(c) && !agentOneOf(t.Reason, "needs_review", "review_failed") {
 		return Conversation{}, ErrBotConflict
 	}
 	var latest int64
@@ -320,17 +325,21 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 		if err != nil {
 			return err
 		}
-		// Pin only the trusted queue's independent-review failure. Generic
-		// historical or infrastructure review failures remain informational.
-		if t.Reason == "review_failed" {
-			if !retryableReviewCandidate(c) {
+		verdict, err := ReadMergeReview(w.ctx, w.tx, c, 0)
+		if err != nil {
+			return err
+		}
+		t.CandidateOID, t.FailureGeneration, t.ReviewReason = "", 0, ""
+		if t.Reason == "review_failed" || t.Reason == "needs_review" && verdict.Rejected {
+			if !verdict.Rejected {
 				return ErrBotConflict
 			}
-			t.CandidateOID, t.FailureGeneration = c.CandidateOID, c.Version
+			t.Reason, t.Code, t.ReviewReason = "review_failed", "review_failed", verdict.Reason
+			if verdict.Retryable && retryableReviewCandidate(c) {
+				t.CandidateOID, t.FailureGeneration = c.CandidateOID, c.Version
+			}
 		}
-		// Only a reviewed result pinned for the user may read as an approval.
-		t.Approval = t.Code == mergeReviewRequired && t.Reason == "needs_review" && c.ReviewSeq > 0 && c.PolicyVersion > 0 &&
-			(c.TargetRef == "" || hasApprovalPins(c))
+		t.Approval = t.Code == mergeReviewRequired && t.Reason == "needs_review" && verdict.Passed
 		t.ReviewStatus = ""
 		if t.Reason == "needs_review" && !t.Approval {
 			t.ReviewStatus = "pending"
@@ -366,7 +375,7 @@ func (w *Writer) PutMergeTodo(t MergeTodo) (BotTodo, error) {
 			}
 			same = out.ConversationID == conv.ID && old != nil && old.Revision == t.Revision && old.TaskID == t.TaskID && old.Code == t.Code &&
 				old.Reason == t.Reason && old.CandidateOID == t.CandidateOID && old.FailureGeneration == t.FailureGeneration &&
-				old.Approval == t.Approval && old.ReviewStatus == t.ReviewStatus && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
+				old.Approval == t.Approval && old.ReviewReason == t.ReviewReason && old.ReviewStatus == t.ReviewStatus && old.PathCount == t.PathCount && slices.Equal(old.Paths, t.Paths)
 			if same && out.ClosedAt == 0 {
 				return nil
 			}
@@ -426,7 +435,7 @@ func projectMergeTodoUpsert(w *Writer, ev event.Event, p event.BotTodoChangedPay
 	if err != nil {
 		return err
 	}
-	if t.Reason == "review_failed" {
+	if t.Reason == "review_failed" && t.FailureGeneration > 0 {
 		c, err := w.MergeCandidate(t.TaskID, t.Revision)
 		if err != nil || !retryableReviewCandidate(c) || c.CandidateOID != t.CandidateOID || c.Version != t.FailureGeneration {
 			return errOrConflict(err)

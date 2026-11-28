@@ -249,7 +249,7 @@ func (f *mergeAuthorityFixture) applyIntent(e DeliveryEntry, p PreparedDelivery)
 		return err
 	})
 	e = f.project(e, nil, nil)
-	return e, DeliveryReview{Candidate: deliveryCandidatePin(e, p), Seq: e.ReviewSeq, PolicyVersion: e.PolicyVersion, HardGateOK: true, Verified: true}
+	return e, DeliveryReview{Candidate: deliveryCandidatePin(e, p), Seq: e.ReviewSeq, PolicyVersion: e.PolicyVersion, HardGateOK: true, Verified: true, IndependentOK: true}
 }
 
 func TestBotManualMergeAuthorityReadsAndConsumesRealApproval(t *testing.T) {

@@ -38,7 +38,7 @@ export interface HelperTask {
   state: HelperState | string
   phase?: string
   follows?: string
-  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; approval?: MergeSelection; review_refresh?: MergeReviewRefresh; review_refresh_pending?: string }
+  merge?: { state: string; candidate_rev: number; target_branch?: string; branch_ref?: string; continuation_task_id?: string; blocked_code?: string; warning_id?: string; review_reason?: string; approval?: MergeSelection; review_refresh?: MergeReviewRefresh; review_refresh_pending?: string }
   summary?: string
   transcript_tail?: string
   branch?: string
@@ -86,7 +86,7 @@ export function mergeStateStatus(merge: { state: string; target_branch?: string;
   switch (merge.state) {
     case 'branch_intended':
     case 'queued': return { text: '排队合并' }
-    case 'reviewing': return { text: '合并前检查中' }
+    case 'reviewing': return { text: '等待审查' }
     case 'apply_intended': return { text: '合并中' }
     case 'uncertain': return { text: '写回结果未确认，分支已保留' }
     case 'blocked': return { text: merge.blocked_code ? mergeReason(merge.blocked_code) : '受阻' }

@@ -341,13 +341,25 @@ type botMessageView struct {
 	ClientKey     string                 `json:"client_message_id,omitempty"`
 }
 
-func browserBotMessageBody(m store.ConversationMessage) string {
+func browserBotMessageBody(ctx context.Context, q reportQuerier, m store.ConversationMessage) (string, error) {
 	if !m.Legacy && m.From == "system" && m.Origin == "system" {
 		if title := store.MergeReviewTitle(string(m.Flags)); title != "" {
-			return title
+			if todo := store.MergeTodoFromNotice(string(m.Flags)); todo.Approval {
+				verdict, err := store.MergeReviewAtNotice(ctx, q, todo.TaskID, m.Seq)
+				if err != nil {
+					return "", err
+				}
+				if verdict.Rejected {
+					return "审查未通过", nil
+				}
+				if !verdict.Passed {
+					return "等待审查或确认", nil
+				}
+			}
+			return title, nil
 		}
 	}
-	return m.Content
+	return m.Content, nil
 }
 
 type reportView struct {
@@ -376,7 +388,17 @@ func browserTaskReport(ctx context.Context, q reportQuerier, m store.Conversatio
 			r.body, r.ResultSummary = "", "" // Earlier typed ACP text is not an explicit result.
 		}
 		return r, nil
-	case store.TaskReportApproval, store.TaskReportStatus, store.TaskReportDelivery:
+	case store.TaskReportApproval:
+		r.Summary, r.ResultSummary = "", ""
+		verdict, err := store.MergeReviewAtNotice(ctx, q, taskID, m.Seq)
+		if !verdict.Passed {
+			r.TaskReportInfo, r.body = store.TaskReportInfo{}, ""
+			if verdict.Rejected {
+				r.body = "审查未通过"
+			}
+		}
+		return r, err
+	case store.TaskReportStatus, store.TaskReportDelivery:
 		r.Summary, r.ResultSummary = "", ""
 		return r, nil
 	}
@@ -405,15 +427,26 @@ func browserTaskReport(ctx context.Context, q reportQuerier, m store.Conversatio
 		// fields. Keep the immutable events, not these browser fields.
 		r.Summary, r.body = "", ""
 		if t := store.MergeTodoFromNotice(todo); t != nil && t.TaskID == taskID && t.Reason == "needs_review" && t.Approval {
-			r.TaskReportInfo = store.TaskReportInfo{Kind: store.TaskReportApproval, State: store.TaskReportReviewRequired}
-			r.body = store.MergeReviewTitle(todo)
+			verdict, err := store.MergeReviewAtNotice(ctx, q, taskID, previousSeq)
+			if err != nil {
+				return r, err
+			}
+			if verdict.Passed {
+				r.TaskReportInfo = store.TaskReportInfo{Kind: store.TaskReportApproval, State: store.TaskReportReviewRequired}
+				r.body = store.MergeReviewTitle(todo)
+			} else if verdict.Rejected {
+				r.body = "审查未通过"
+			}
 		}
 	}
 	return r, nil
 }
 
 func browserMessageExcerpt(ctx context.Context, q reportQuerier, m store.ConversationMessage) (string, error) {
-	body := browserBotMessageBody(m)
+	body, err := browserBotMessageBody(ctx, q, m)
+	if err != nil {
+		return "", err
+	}
 	if m.BotKind != string(botchat.KindReport) {
 		return excerpt(body), nil
 	}
@@ -435,8 +468,12 @@ func browserMessageExcerpt(ctx context.Context, q reportQuerier, m store.Convers
 }
 
 func (s *Server) botMessageView(ctx context.Context, c store.Conversation, m store.ConversationMessage) (botMessageView, error) {
+	body, err := browserBotMessageBody(ctx, s.log.Store.DB(), m)
+	if err != nil {
+		return botMessageView{}, err
+	}
 	v := botMessageView{ID: m.ID, Seq: m.Seq, ConversationID: c.ID, From: m.From,
-		Kind: m.BotKind, Authority: "data", Body: browserBotMessageBody(m), Attachments: botArray(m.Attachments), Refs: botArray(m.Refs), ReplyToID: m.ReplyToID,
+		Kind: m.BotKind, Authority: "data", Body: body, Attachments: botArray(m.Attachments), Refs: botArray(m.Refs), ReplyToID: m.ReplyToID,
 		About: botArray(m.About), Urgent: m.Urgent, Wait: m.Wait, Deadline: m.Deadline, OnExpire: m.ExpiresAction, Delivery: m.Delivery,
 		Options: m.Options, Legacy: m.Legacy, Presentation: "bubble", CreatedAt: m.CreatedAt, DelegationID: m.DelegationID, ClientKey: m.ClientKey,
 		To: []string{}, Copies: []string{}, Receipts: []event.BotReceipt{}}

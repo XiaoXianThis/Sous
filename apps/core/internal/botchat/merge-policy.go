@@ -107,9 +107,9 @@ type MergeAuthorization struct {
 func AuthorizeMerge(a MergeAuthorization) error {
 	reviewed := a.Candidate.valid() && a.Review.Seq > 0 && a.Review.HardGateOK && a.Review.Verified
 	if a.ManualApprovalID != "" || a.LookupManualApproval != nil {
-		// User approval cannot replace the required semantic review of a repair,
+		// User approval cannot replace independent review,
 		// the hard gate, or verification of the exact candidate being written back.
-		if !reviewed || a.Candidate != a.Review.Candidate || a.Review.RequireIndependent && !a.Review.IndependentOK {
+		if !reviewed || a.Candidate != a.Review.Candidate || !a.Review.IndependentOK {
 			return ErrManualMergeNeedsReview
 		}
 		return authorizeManualMerge(a)

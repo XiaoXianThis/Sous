@@ -129,6 +129,9 @@ func TestBotTaskReportViewsUseProducerProvenance(t *testing.T) {
 						return err
 					}
 				}
+				if tc.kind == store.TaskReportApproval {
+					return publishApprovalReport(w)
+				}
 				if tc.kind != "" {
 					return w.AppendAgentTaskReport(f.main, testTaskID, store.TaskReportReviewRequired, tc.body, tc.summary, store.TaskReportReviewNotice, false, tc.kind)
 				}
@@ -193,7 +196,7 @@ func publishApprovalReport(w *store.Writer) error {
 	if err != nil {
 		return err
 	}
-	review := event.New(event.TaskReviewed, event.ActorSupervisor, "", event.TaskReviewedPayload{Pass: true})
+	review := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": c, "policy_version": 1, "hard_gate_ok": true, "verified": true, "pass": true, "independent_ok": true})
 	review.TaskID = c.TaskID
 	stored, err := w.Append(review)
 	if err != nil {

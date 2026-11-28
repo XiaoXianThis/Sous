@@ -220,6 +220,7 @@ export interface BotTeamState {
 export type BotExpiredOutcome = 'reminded' | 'closed'
 export type BotTodoKind = 'plan' | 'ask' | 'blocked_change' | 'blocked_work' | 'access'
 export interface BotMergeTodo extends Partial<ReviewRetryPin> {
+  review_reason?: string
   task_id: string
   revision: number
   reason?: string

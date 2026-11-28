@@ -468,7 +468,7 @@ func TestStoreMergeHostRoutesRealAuthority(t *testing.T) {
 				gitT(t, f.dir, "commit", "-qm", "advance original")
 			}
 			v := &verdict{text: `{"merge":true,"confidence":"high","reason":"passed"}`}
-			if manual || kind == "forged-review" {
+			if kind == "forged-review" {
 				v.text = `{"merge":false,"confidence":"high","reason":"manual review suggested"}`
 			}
 			f.s.Model = func() (Model, bool) { return Model{ID: "review-fixture", Provider: v}, true }

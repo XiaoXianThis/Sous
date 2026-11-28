@@ -111,7 +111,7 @@ export const jobs = {
   separators: ['KV 分隔符', '只改 main.go 的 usage() 同一行：小写 usage 保留，把命令分隔符 / 改成 |；这一候选精确输出 usage: kv set|get|list|delete。', ['main.go']],
   case: ['KV 大写文案', '只改 main.go 的 usage() 同一行：usage 改 Usage，保留 /；这一候选精确输出 Usage: kv set/get/list/delete。', ['main.go']],
   rejected: ['KV 校验缺陷', '修改注释候选供独立审查；验收要求主文件说明持久化且不能含 TODO_UNSAFE 标记；如独立审查不通过，不得合并。', ['main.go']],
-  corrected: ['KV 修正复审', '修正先前被独立审查拒绝的 KV 校验缺陷候选，把 TODO_UNSAFE 改成明确说明 JSON 持久化的注释。绑定原候选做复审，不要合并。', ['main.go']],
+  corrected: ['KV 修正复审', '修正先前被独立审查拒绝的 KV 校验缺陷候选，把 TODO_UNSAFE 改成明确说明 JSON 持久化的注释。为此新建开发候选，等待独立审查和显式审批。', ['main.go']],
   question: ['KV 等待提问上浮', `通过 Sous MCP ask 原样提问并等待回答「${question}」。不要自行决定，不要修改任何文件。`, ['main.go']],
 }
 

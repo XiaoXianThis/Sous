@@ -16,6 +16,7 @@ const todo: BotTodo = { id: 'todo', kind: 'blocked_change', source_id: 'task', b
 const selection = { approval_version: 'todo-version', candidate_rev: 2, candidate_oid: 'candidate', candidate_tree_oid: 'tree', target_oid: 'target' }
 let el: HTMLElement
 let root: Root
+const correct = vi.fn()
 const details = vi.fn(async (_review?: boolean) => {})
 const button = (label: string, scope: ParentNode = el) => [...scope.querySelectorAll<HTMLButtonElement>('button')]
   .find((b) => b.textContent === label)!
@@ -23,10 +24,10 @@ const click = (b: HTMLButtonElement) => act(async () => b.click())
 const rowError = () => el.querySelector('.bc-todo-error')?.textContent
 const confirmation = () => document.querySelector<HTMLElement>('.bc-confirm')!
 
-async function render(candidate: Partial<BotMergeTodo>, twin = false, other = false, show = true) {
+async function render(candidate: Partial<BotMergeTodo>, twin = false, other = false, show = true, withCorrection = false) {
   const current = { task_id: 'task', revision: 2, path_count: 0, ...candidate }
   await act(async () => root.render(<RetryReviewScope>
-    {show && <MergeTodoRow todo={todo} candidate={current} onDetails={details}>
+    {show && <MergeTodoRow todo={todo} candidate={current} onDetails={details} onCorrect={withCorrection ? correct : undefined}>
       <button type="button">定位</button>
     </MergeTodoRow>}
     {twin && <aside><RetryReviewAction candidate={current} /></aside>}
@@ -38,7 +39,7 @@ async function render(candidate: Partial<BotMergeTodo>, twin = false, other = fa
 beforeEach(() => {
   el = document.createElement('div'); document.body.append(el)
   root = createRoot(el)
-  details.mockClear()
+  details.mockClear(); correct.mockClear()
   vi.mocked(botSession.todos).mockReset().mockResolvedValue(undefined)
   vi.spyOn(helperApi, 'get').mockRejectedValue(new Error('fixture has no extra task data'))
 })
@@ -48,6 +49,20 @@ afterEach(() => {
 })
 
 describe('merge todo actions', () => {
+  it('shows the first reason sentence and only offers correction as the primary action on rejection', async () => {
+    const full = `候选夹带标记。<img src=x onerror=alert(1)>${'长'.repeat(90)}`
+    await render({ reason: 'review_failed', review_reason: full, approval: true, approval_pin: selection }, false, false, true, true)
+    expect(el.querySelector('details summary')?.textContent).toBe('候选夹带标记。')
+    expect(el.querySelector('details p')?.textContent).toBe(full)
+    expect(el.querySelector('img')).toBeNull()
+    expect(button('合并')).toBeUndefined()
+    expect(el.textContent).not.toContain('审查已通过')
+    expect([...el.querySelectorAll('.bc-primary')].map((b) => b.textContent)).toEqual(['修正'])
+    await click(button('修正'))
+    expect(correct).toHaveBeenCalledOnce()
+    expect(details).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['conflict', false, ['交给负责人解决', '查看冲突', '丢弃'], '交给负责人解决'],
     ['ref_moved', false, ['重排', '丢弃'], '重排'],
@@ -86,7 +101,7 @@ describe('merge todo actions', () => {
     await render(Object.keys(missing).length ? { ...failed, ...missing } : { reason: 'review_failed' })
     expect(button('重新审查')).toBeUndefined()
     expect(button('合并')).toBeUndefined()
-    expect(el.querySelector('.bc-todo-reason')?.textContent).toBe('候选已保留，尚未合并。')
+    expect(el.querySelector('.bc-todo-reason summary')?.textContent).toBe('审查未提供具体原因。')
   })
 
   it('locks the same pin in the row and details through a 202 and ignores a stale approval', async () => {

@@ -573,11 +573,17 @@ func TestMergeQueueGatesRequireIntersection(t *testing.T) {
 			host := &fakeDeliveryHost{authorization: tc.auth, hard: tc.hard, verified: tc.verified, independent: tc.review}
 			q := NewMergeQueue(db, host)
 			_, _ = q.RunNext(t.Context(), "proj")
-			if host.apply != 0 || db.v.Entries[0].State != MergeBlocked || len(db.notes) != 1 || db.notes[0].Kind != "needs_user" || db.notes[0].Reason != "needs_review" {
+			if host.apply != 0 || db.v.Entries[0].State != MergeBlocked || len(db.notes) != 1 || db.notes[0].Kind != "needs_user" || db.notes[0].Reason != map[bool]string{true: "needs_review", false: "review_failed"}[tc.review] {
 				t.Fatalf("gate allowed write: %+v", db.v.Entries[0])
 			}
 		})
 	}
+}
+
+type ownerGatedTestHost struct{ *fakeDeliveryHost }
+
+func (*ownerGatedTestHost) automaticMergeAllowed(context.Context, DeliveryEntry, DeliveryReview) (bool, error) {
+	return false, nil
 }
 
 type plainRefreshTestHost struct {
@@ -607,7 +613,7 @@ func TestPlainReviewRefreshQueueNeverWritesAndReportsActualBlock(t *testing.T) {
 		approval     bool
 	}{
 		{"pass", true, nil, "review_required", "needs_review", true},
-		{"veto", false, nil, "review_failed", "", false},
+		{"veto", false, nil, "review_failed", "review_failed", true},
 		{"changed original", true, &DeliveryPathOverlap{Paths: []string{"a.txt"}, Reason: "original_changed"}, "user_changes_overlap", "original_changed", false},
 		{"policy changed", true, botchat.ErrStaleVersion, "authorization_changed", "needs_review", false},
 	} {
@@ -648,7 +654,7 @@ func TestMergeQueuePinsVerifiedProspectiveTreeForUserReview(t *testing.T) {
 	e.SourceTreeOID = strings.Repeat("d", 40)
 	for _, verified := range []bool{false, true} {
 		db := &fakeDeliveryQueue{v: DeliveryQueueView{Version: 1, Entries: []DeliveryEntry{e}}}
-		host := &fakeDeliveryHost{authorization: true, hard: true, verified: verified}
+		host := &ownerGatedTestHost{&fakeDeliveryHost{authorization: true, hard: true, verified: verified, independent: true}}
 		if ran, err := NewMergeQueue(db, host).RunNext(t.Context(), "proj"); !ran || err != nil {
 			t.Fatalf("queue run = %v, %v", ran, err)
 		}
@@ -886,7 +892,7 @@ func fakeManualDelivery() (DeliveryEntry, *fakeManualDeliveryHost) {
 	fact := botchat.ManualMergeApproval{ID: e.ManualApprovalID, Actor: botchat.Actor{Kind: botchat.ActorUser, ID: "user"},
 		ProjectID: e.ProjectID, TaskID: e.TaskID, Revision: e.Revision, PolicyRev: 1, TargetRef: e.TargetRef,
 		TargetOID: e.ManualApprovalTargetOID, CandidateOID: e.CandidateOID, CandidateTreeOID: e.ManualApprovalTreeOID}
-	return e, &fakeManualDeliveryHost{fakeDeliveryHost: &fakeDeliveryHost{hard: true, verified: true}, approval: fakeManualApprovalWriter{fact: fact}}
+	return e, &fakeManualDeliveryHost{fakeDeliveryHost: &fakeDeliveryHost{hard: true, verified: true, independent: true}, approval: fakeManualApprovalWriter{fact: fact}}
 }
 
 func TestGitDeliveryRefusesInvalidTargets(t *testing.T) {
@@ -1028,11 +1034,11 @@ func TestManualMergeApprovalMismatchMakesNoWrite(t *testing.T) {
 	}
 }
 
-func TestManualMergeApprovalCommitsOnceAndOnlyReplacesIndependentReview(t *testing.T) {
+func TestManualMergeApprovalCommitsOnceAfterIndependentPass(t *testing.T) {
 	e, host := fakeManualDelivery()
 	first := &fakeDeliveryQueue{v: DeliveryQueueView{Version: 1, Entries: []DeliveryEntry{e}}}
 	if ran, err := NewMergeQueue(first, host).RunNext(t.Context(), "proj"); !ran || err != nil || first.v.Entries[0].State != MergeApplied {
-		t.Fatalf("exact user approval did not replace independent review: %v, %v, %+v", ran, err, first.v.Entries[0])
+		t.Fatalf("owner approval and independent pass did not authorize writeback: %v, %v, %+v", ran, err, first.v.Entries[0])
 	}
 	second := &fakeDeliveryQueue{v: DeliveryQueueView{Version: 1, Entries: []DeliveryEntry{e}}}
 	if ran, err := NewMergeQueue(second, host).RunNext(t.Context(), "proj"); !ran || err != nil || second.v.Entries[0].State != MergeBlocked {

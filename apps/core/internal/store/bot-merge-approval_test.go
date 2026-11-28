@@ -186,7 +186,7 @@ func TestPlainReviewRefreshConsumesOnlyExactInvalidation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": c, "policy_version": bot.PermVersion, "hard_gate_ok": true, "verified": true})
+		ev := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": c, "policy_version": bot.PermVersion, "hard_gate_ok": true, "verified": true, "pass": true, "independent_ok": true})
 		ev.TaskID = c.TaskID
 		ev, err = w.Append(ev)
 		if err != nil {
@@ -436,7 +436,7 @@ func TestBotMergeTodoApprovalWordingFollowsCandidatePins(t *testing.T) {
 	a = f.start(t, f.task(t, "p", "a", true))
 	c = f.deliveryCandidate(t, a)
 	botWrite(t, f.st, func(w *Writer) error {
-		review := event.New(event.TaskReviewed, event.ActorSupervisor, "", event.TaskReviewedPayload{Pass: true})
+		review := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": map[string]any{"TaskID": c.TaskID, "ProjectID": c.ProjectID, "Revision": c.Revision, "ManifestDigest": c.ManifestDigest, "TargetRef": c.TargetRef, "CandidateOID": c.CandidateOID, "TargetOID": "displayed-target", "CandidateTreeOID": "prepared-result-tree"}, "policy_version": 1, "hard_gate_ok": true, "verified": true, "pass": true, "independent_ok": true})
 		review.TaskID = c.TaskID
 		stored, err := w.Append(review)
 		if err != nil {
@@ -464,5 +464,28 @@ func TestBotMergeTodoApprovalWordingFollowsCandidatePins(t *testing.T) {
 	 FROM bot_messages b JOIN messages m ON m.id=b.id WHERE b.kind='report' AND b.conversation_id=?`, rows[0].ConversationID).Scan(&body, &notice, &hasSummary)
 	if err != nil || body != "审查已通过，等你确认合并" || notice != TaskReportReviewNotice || hasSummary {
 		t.Fatalf("approval report: body=%q notice=%q hasSummary=%v (%v)", body, notice, hasSummary, err)
+	}
+	botWrite(t, f.st, func(w *Writer) error {
+		c, err := w.MergeCandidate(c.TaskID, c.Revision)
+		if err != nil {
+			return err
+		}
+		pin := map[string]any{"TaskID": c.TaskID, "ProjectID": c.ProjectID, "Revision": c.Revision, "ManifestDigest": c.ManifestDigest,
+			"TargetRef": c.TargetRef, "CandidateOID": c.CandidateOID, "TargetOID": c.ExpectedTargetOID, "CandidateTreeOID": c.CandidateTreeOID}
+		review := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{"candidate": pin, "policy_version": c.PolicyVersion,
+			"hard_gate_ok": true, "verified": true, "pass": false, "independent_ok": false, "reason": "fixture rejection"})
+		review.TaskID = c.TaskID
+		if _, err := w.Append(review); err != nil {
+			return err
+		}
+		out, err := w.PutMergeTodo(MergeTodo{TaskID: c.TaskID, Revision: c.Revision, Code: "review_required", Approval: true})
+		if err == nil && (out.MergeTodo.Approval || out.MergeTodo.Reason != "review_failed" || out.MergeTodo.ReviewReason != "fixture rejection") {
+			t.Fatalf("negative verdict kept an approval: %+v", out.MergeTodo)
+		}
+		return err
+	})
+	var reports int
+	if err := f.st.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM bot_messages WHERE kind='report' AND conversation_id=?`, rows[0].ConversationID).Scan(&reports); err != nil || reports != 1 {
+		t.Fatalf("rejection emitted another approval report: %d (%v)", reports, err)
 	}
 }

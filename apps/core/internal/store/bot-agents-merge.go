@@ -141,7 +141,7 @@ func projectMergeCandidate(w *Writer, ev event.Event, p agentChange[MergeCandida
  AND json_extract(payload,'$.candidate.Revision')=? AND json_extract(payload,'$.candidate.TargetRef')=?
  AND json_extract(payload,'$.candidate.CandidateOID')=? AND json_extract(payload,'$.candidate.ManifestDigest')=?
  AND json_extract(payload,'$.hard_gate_ok')=1 AND json_extract(payload,'$.verified')=1
- AND json_extract(payload,'$.require_independent')=1 AND json_extract(payload,'$.independent_ok')=0)`,
+ AND json_extract(payload,'$.pass')=0 AND json_extract(payload,'$.independent_ok')=0)`,
 			c.ReviewSeq, old.Version, c.TaskID, event.TaskReviewed, event.ActorSupervisor,
 			c.ProjectID, c.TaskID, c.Revision, c.TargetRef, c.CandidateOID, c.ManifestDigest).Scan(&failed); err != nil || !failed || old.State != "reviewing" {
 			return errOrConflict(err)

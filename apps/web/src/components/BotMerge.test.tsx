@@ -194,7 +194,7 @@ it('folds the authorized transcript as literal text without substituting the leg
 
 describe('merge.state display', () => {
   it.each([
-    ['branch_intended', '排队合并'], ['queued', '排队合并'], ['reviewing', '合并前检查中'],
+    ['branch_intended', '排队合并'], ['queued', '排队合并'], ['reviewing', '等待审查'],
     ['apply_intended', '合并中'], ['uncertain', '写回结果未确认，分支已保留'], ['blocked', '受阻'],
     ['conflict', '合并有冲突'], ['merged', '已合并'], ['rejected', '已放弃合并'], ['superseded', '已被新的结果替代'],
   ] as const)('maps %s exactly without approval', async (state, text) => {

@@ -94,7 +94,8 @@ export function taskTimelineStatus(item: { state: string; phase?: string; reason
   }
   if (todo?.kind === 'blocked_work') return { category, detail: '受阻', icon: 'failure', tip: todo.title || '受阻' }
   if (item?.has_todo && status !== 'blocked' && status !== 'conflict') return { category, detail: '需要处理', icon: 'circle', tip: '有待处理的任务事项' }
-  const detail = repair && category === '进行中' ? '解决冲突' : label
+  const detail = item?.state === 'done' && item.phase === 'verifying' ? pendingReview
+    : repair && category === '进行中' ? '解决冲突' : label
   return { category, detail, icon, tip: status === 'unknown' ? item?.phase || item?.state || detail : [detail, item?.reason_code].filter(Boolean).join(' · ') }
 }
 

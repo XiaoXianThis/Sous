@@ -101,7 +101,7 @@ func TestP3E2EGuestResponsesMixedNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newP3MergeProjectE2EWithModel(t, &p3MergeScript{independent: true}, botAgentGitFixture(t), model)
+	f := newP3MergeProjectE2EWithModel(t, &p3MergeScript{}, botAgentGitFixture(t), model)
 	input := "[" + userInput + "]"
 	mixed := execTool + "," + askTool + "," + foreignTool
 	var frames bytes.Buffer

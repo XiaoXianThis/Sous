@@ -492,6 +492,12 @@ export default function Shell({ onLogout }: { onLogout: () => void }) {
                     }}>{install?.pending ? '重试中…' : retry}</button>
                   </div>
                   return candidate && remote ? <MergeTodoRow key={item.id} todo={remote} candidate={candidate}
+                    onCorrect={remote.conversation_id ? () => {
+                      const id = remote.conversation_id!
+                      showConversation(id)
+                      setResendDraft({ id, text: `请修正任务 ${candidate.task_id} 的候选（第 ${candidate.revision} 版）未通过审查的问题。`,
+                        consume: () => setResendDraft(undefined) })
+                    } : undefined}
                     onDetails={(review) => reviewTodo(candidate.task_id, remote.bot_id, review)}>{button}</MergeTodoRow> : button
                 })}
               </section>

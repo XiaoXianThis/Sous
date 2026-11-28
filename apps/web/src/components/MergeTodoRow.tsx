@@ -8,8 +8,8 @@ import { PathListPopup } from './BotWorkParts'
 import RetryReviewAction, { useCandidateMutation, useReviewRetryRequested } from './RetryReviewAction'
 import { confirmAction } from './ConfirmAction'
 
-export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
-  todo: BotTodo; candidate: BotMergeTodo; children: ReactNode; onDetails: (review?: boolean) => Promise<unknown>;
+export default function MergeTodoRow({ todo, candidate, children, onDetails, onCorrect }: {
+  todo: BotTodo; candidate: BotMergeTodo; children: ReactNode; onDetails: (review?: boolean) => Promise<unknown>; onCorrect?: () => void;
 }) {
   const reading = useRef(false)
   const [pendingDetail, setPendingDetail] = useState('')
@@ -21,6 +21,10 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   const mergeLabel = useReviewRetryRequested(id) ? '确认合并' : '合并'
   const review = reason === 'needs_review'
   const reviewFailed = reason === 'review_failed'
+  const reviewReason = candidate.review_reason?.trim() || '审查未提供具体原因。'
+  const firstSentence = reviewReason.match(/^.*?(?:[。！？!?]|\.(?=\s|$)|\n|$)/u)?.[0].trim() || reviewReason
+  const letters = Array.from(firstSentence)
+  const shortReason = letters.length > 80 ? `${letters.slice(0, 79).join('')}…` : firstSentence
   async function modify(label: string, apply: () => Promise<unknown>, confirmed = false) {
     const release = mutation.acquire()
     if (!release) {
@@ -56,8 +60,12 @@ export default function MergeTodoRow({ todo, candidate, children, onDetails }: {
   const detail = review ? '查看改动' : '查看详情'
   return <div className="bc-merge-todo" data-bot-row={todo.id} data-candidate-rev={revision} aria-busy={!!(pending || pendingDetail || mutation.inFlight)}>
     {children}
-    {!review && reason && <p className="bc-fine bc-todo-reason">{mergeReason(reason)}{candidate.path_count > 0 && ` · ${candidate.path_count} 个文件`}</p>}
+    {reviewFailed && <details className="bc-tool-fold bc-fine bc-todo-reason">
+      <summary>{shortReason}</summary><p className="whitespace-pre-wrap break-words selectable">{reviewReason}</p>
+    </details>}
+    {!review && !reviewFailed && reason && <p className="bc-fine bc-todo-reason">{mergeReason(reason)}{candidate.path_count > 0 && ` · ${candidate.path_count} 个文件`}</p>}
     <div className="bc-todo-actions">
+      {reviewFailed && onCorrect && button('修正', onCorrect, true)}
       <RetryReviewAction candidate={candidate} row />
       {reason === 'conflict' ? <>
         {button('交给负责人解决', () => void mutate('交给负责人解决', 'resolve_conflict'), true, true)}

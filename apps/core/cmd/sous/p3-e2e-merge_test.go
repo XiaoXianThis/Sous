@@ -35,7 +35,7 @@ const p3MergeStatusQuestion = "README.md 合并了没？"
 const p3ConflictResolution = "If these edits conflict, preserve both intents by writing z to README.md."
 
 type p3MergeScript struct {
-	independent      bool
+	rejectReview     bool
 	verify           string
 	seen             sync.Map
 	acceptSameRepair atomic.Bool
@@ -68,7 +68,7 @@ func (s *p3MergeScript) Stream(_ context.Context, req provider.Request, _ func(p
 			}
 			return provider.Response{}, fmt.Errorf("repair review is missing the fixture diff")
 		}
-		return text(fmt.Sprintf(`{"merge":%t,"confidence":"high","reason":"scripted review"}`, s.independent))
+		return text(fmt.Sprintf(`{"merge":%t,"confidence":"high","reason":"scripted review"}`, !s.rejectReview))
 	}
 	last := req.Messages[len(req.Messages)-1]
 	for _, part := range last.Parts {
@@ -1183,7 +1183,7 @@ type p3MergePermissions struct {
 }
 
 func TestP3E2EMergeRejectsOldPolicyPreview(t *testing.T) {
-	f := newP3MergeE2E(t, &p3MergeScript{independent: true})
+	f := newP3MergeE2E(t, &p3MergeScript{})
 	task := f.launch("x")
 	approval := f.approval(task)
 	head := p3MergeGit(t, f.project, "rev-parse", "refs/heads/main")
@@ -1220,7 +1220,7 @@ func TestP3E2EPlainPolicyReviewRefresh(t *testing.T) {
 			if err := os.WriteFile(path, []byte("original\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			f := newP3MergeProjectE2E(t, &p3MergeScript{verify: command, independent: true}, project)
+			f := newP3MergeProjectE2E(t, &p3MergeScript{verify: command}, project)
 			task := f.launch("x")
 			old := f.approval(task)
 			candidate := func() store.MergeCandidate {
@@ -1320,7 +1320,7 @@ func TestP3E2EPlainPolicyReviewRefresh(t *testing.T) {
 }
 
 func TestP3E2EMergeAutomaticWritebackWithOwnerOptIn(t *testing.T) {
-	f := newP3MergeE2E(t, &p3MergeScript{independent: true})
+	f := newP3MergeE2E(t, &p3MergeScript{})
 	path := "/api/v1/bots/" + f.lead.BotID + "/permissions"
 	var initial, enabled p3MergePermissions
 	f.call("GET", path, "", 200, &initial)
@@ -1356,7 +1356,7 @@ func TestP3E2EMergeAutomaticWritebackWithOwnerOptIn(t *testing.T) {
 }
 
 func TestP3E2EMergeDefaultOffRequiresManualApproval(t *testing.T) {
-	f := newP3MergeE2E(t, &p3MergeScript{independent: true})
+	f := newP3MergeE2E(t, &p3MergeScript{})
 	main := p3MergeGit(t, f.project, "rev-parse", "refs/heads/main")
 	task := f.launch("x")
 	approval := f.approval(task)
@@ -1372,6 +1372,123 @@ func TestP3E2EMergeDefaultOffRequiresManualApproval(t *testing.T) {
 		t.Fatalf("review without auto-merge opt-in did not wait for owner approval: %+v", m)
 	}
 	f.mergeTodo(task, "needs_review")
+}
+
+func TestP3E2ENegativeReviewDeniesMergeWithoutWrites(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		name := "git"
+		if plain {
+			name = "plain"
+		}
+		t.Run(name, func(t *testing.T) {
+			var project string
+			if plain {
+				project = botAgentProjectDir(t)
+				if err := os.WriteFile(filepath.Join(project, "README.md"), []byte("original\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				project = botAgentGitFixture(t)
+			}
+			beforeFile, err := os.ReadFile(filepath.Join(project, "README.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newP3MergeProjectE2E(t, &p3MergeScript{rejectReview: true}, project)
+			task := f.launch("x")
+			f.wait("failed review", func() bool {
+				m := f.merge(task)
+				return m != nil && m.BlockedCode == "review_failed"
+			})
+			m := f.merge(task)
+			if m.Approval != nil || m.ReviewRefresh != nil || !strings.Contains(m.ReviewReason, "scripted review") {
+				t.Fatalf("negative verdict: %+v", m)
+			}
+			f.mergeTodo(task, "review_failed")
+			entries, err := f.Store.MergeCandidates(f.ctx, "project-one", 10)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("candidates: %+v %v", entries, err)
+			}
+			c := entries[0]
+			// Simulate an old client submitting an otherwise well-formed request.
+			var pin httpapi.MergeSelection
+			pin.CandidateRev, pin.ApprovalVersion = c.Revision, httpapi.MergeApprovalVersion(c, c.PolicyVersion)
+			if plain {
+				pin.ManifestDigest = c.ManifestDigest
+			} else {
+				pin.CandidateOID = c.CandidateOID
+				pin.CandidateTreeOID, pin.TargetOID = c.SourceTreeOID, c.SourceBaseOID
+			}
+			body, err := json.Marshal(pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := f.Store.LastSeq(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var denied struct{ Error struct{ Code string } }
+			f.call("POST", "/api/v1/auto-tasks/"+task+"/merge", string(body), 409, &denied)
+			var writes int
+			if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM events WHERE seq>? AND task_id=?`, before, task).Scan(&writes); err != nil || writes != 0 || denied.Error.Code != "stale_version" {
+				t.Fatalf("denial wrote %d task events: %+v %v", writes, denied, err)
+			}
+			afterFile, err := os.ReadFile(filepath.Join(project, "README.md"))
+			if err != nil || string(afterFile) != string(beforeFile) {
+				t.Fatalf("denied request changed target: %v", err)
+			}
+		})
+	}
+}
+
+func TestP3E2ELatestNegativeReviewRevokesOpenedPreview(t *testing.T) {
+	f := newP3MergeE2E(t, &p3MergeScript{})
+	task := f.launch("x")
+	opened := f.approval(task)
+	entries, err := f.Store.MergeCandidates(f.ctx, "project-one", 10)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("candidates: %+v %v", entries, err)
+	}
+	c := entries[0]
+	review := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{
+		"candidate": botchat.MergeCandidatePin{TaskID: task, ProjectID: c.ProjectID, Revision: c.Revision, ManifestDigest: c.ManifestDigest,
+			TargetRef: c.TargetRef, TargetOID: opened.TargetOID, CandidateOID: opened.CandidateOID, CandidateTreeOID: opened.CandidateTreeOID},
+		"policy_version": c.PolicyVersion, "hard_gate_ok": true, "verified": true, "pass": false, "independent_ok": false, "reason": "later rejection",
+	})
+	review.TaskID = task
+	if _, err := f.Log.Append(f.ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	if latest := f.merge(task); latest.Approval != nil || latest.BlockedCode != "review_failed" || latest.ReviewReason != "later rejection" {
+		t.Fatalf("old approval survives latest rejection: %+v", latest)
+	}
+	var page struct {
+		Todos []struct {
+			SourceID  string `json:"source_id"`
+			Title     string `json:"title"`
+			MergeTodo struct {
+				store.MergeTodo
+				ApprovalPin *httpapi.MergeSelection `json:"approval_pin"`
+			} `json:"merge_todo"`
+		}
+	}
+	f.call("GET", "/api/v1/todos?kind=blocked_change", "", 200, &page)
+	if len(page.Todos) != 1 || page.Todos[0].SourceID != task || page.Todos[0].Title != "审查未通过" || page.Todos[0].MergeTodo.Approval || page.Todos[0].MergeTodo.ApprovalPin != nil {
+		t.Fatalf("old todo survives latest rejection: %+v", page)
+	}
+	body, err := json.Marshal(opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.Store.LastSeq(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.call("POST", "/api/v1/auto-tasks/"+task+"/merge", string(body), 409, nil)
+	var writes int
+	if err := f.Store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM events WHERE seq>? AND task_id=?`, before, task).Scan(&writes); err != nil || writes != 0 {
+		t.Fatalf("rejected opened preview wrote %d task events (%v)", writes, err)
+	}
 }
 
 func TestP3E2EMergeDeclaredOverlapFromLiveAgents(t *testing.T) {

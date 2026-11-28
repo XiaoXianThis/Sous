@@ -44,7 +44,7 @@ func TestAuthorizeMergeRequiresNamedGitTarget(t *testing.T) {
 			}
 
 			manual := a
-			manual.Review.IndependentOK, manual.Review.PolicyVersion = false, 4
+			manual.Review.PolicyVersion = 4
 			manual.ManualApprovalID = "approval"
 			p := a.Candidate
 			m := ManualMergeApproval{ID: manual.ManualApprovalID, Actor: owner, ProjectID: p.ProjectID, TaskID: p.TaskID, Revision: p.Revision,
@@ -122,7 +122,7 @@ func TestAuthorizeManualMergeRequiresExactOwnerApprovalAndReview(t *testing.T) {
 		mutate func(*MergeAuthorization, *ManualMergeApproval)
 		want   error
 	}{
-		{"owner approval replaces independent review", func(*MergeAuthorization, *ManualMergeApproval) {}, nil},
+		{"owner approval and independent pass", func(*MergeAuthorization, *ManualMergeApproval) {}, nil},
 		{"no approval id", func(a *MergeAuthorization, _ *ManualMergeApproval) { a.ManualApprovalID = "" }, ErrManualMergeNeedsReview},
 		{"no approval reader", func(a *MergeAuthorization, _ *ManualMergeApproval) { a.LookupManualApproval = nil }, ErrManualMergeNeedsReview},
 		{"enqueue id is not approval", func(a *MergeAuthorization, _ *ManualMergeApproval) {
@@ -163,7 +163,7 @@ func TestAuthorizeManualMergeRequiresExactOwnerApprovalAndReview(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := mergeAuthorization()
-			a.Review.IndependentOK, a.Review.PolicyVersion = false, 4
+			a.Review.PolicyVersion = 4
 			a.ManualApprovalID = "approval"
 			p := a.Candidate
 			m := ManualMergeApproval{ID: "approval", Actor: owner, ProjectID: p.ProjectID, TaskID: p.TaskID, Revision: p.Revision,

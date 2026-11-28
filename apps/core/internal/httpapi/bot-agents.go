@@ -166,6 +166,7 @@ type TaskMergeView struct {
 	ContinuationTaskID   string                    `json:"continuation_task_id,omitempty"`
 	BlockedCode          string                    `json:"blocked_code,omitempty"`
 	WarningID            string                    `json:"warning_id,omitempty"`
+	ReviewReason         string                    `json:"review_reason,omitempty"`
 	ReviewRefreshPending string                    `json:"review_refresh_pending,omitempty"`
 	ReviewRefresh        *store.PlainReviewRefresh `json:"review_refresh,omitempty"`
 	Approval             *MergeSelection           `json:"approval,omitempty"`

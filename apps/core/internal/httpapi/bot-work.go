@@ -264,7 +264,8 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 			if err != nil || s.BotAgents.Merge == nil {
 				return page, err
 			}
-			for _, row := range page["todos"].([]botTodoView) {
+			for i := range page["todos"].([]botTodoView) {
+				row := &page["todos"].([]botTodoView)[i]
 				if m := row.MergeTodo; m != nil && m.Approval {
 					live, err := s.BotAgents.Merge.TaskMerge(ctx, tx, m.TaskID)
 					if err != nil {
@@ -272,6 +273,13 @@ func (s *Server) listBotTodos(w http.ResponseWriter, r *http.Request) {
 					}
 					if live != nil && live.CandidateRev == m.Revision && live.Approval != nil && approvableMerge(*live) {
 						m.ApprovalPin = live.Approval
+						continue
+					}
+					m.Approval = false
+					row.Title = "等待审查或确认"
+					if live != nil && live.CandidateRev == m.Revision && live.BlockedCode == "review_failed" {
+						m.Reason, m.Code, m.ReviewReason = "review_failed", "review_failed", live.ReviewReason
+						row.ReasonCode, row.Title = m.Reason, "审查未通过"
 					}
 				}
 			}

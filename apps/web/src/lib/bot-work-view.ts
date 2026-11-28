@@ -110,7 +110,7 @@ export function workStatusOrder(task: Pick<BotAgent, 'state' | 'phase'>, needsUs
 }
 
 const mergeReasons = new Map(Object.entries({
-  review_failed: '候选已保留，尚未合并。',
+  review_failed: '审查未通过',
   conflict: '合并有冲突', ref_moved: '主干刚变了，需重排', needs_review: '等待审查或确认',
   tracked_local_changes: '本地有未提交改动', untracked_local_path: '本地有未跟踪文件挡路', mixed_local_changes: '本地有改动和未跟踪文件',
   local_path_already_exists: '本地已有同名文件', original_changed: '原文件已被改过', writeback_not_confirmed: '写回结果未确认，分支已保留',

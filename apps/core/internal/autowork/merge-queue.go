@@ -696,15 +696,10 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 		}
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "review_required", prep.Paths)
 	}
-	if review.RequireIndependent && !review.IndependentOK {
-		// Only a current Git candidate with a completed hard gate and
-		// acceptance can offer the owner another independent review.
-		reason := ""
-		if strings.HasPrefix(e.TargetRef, "refs/heads/") {
-			reason = "review_failed"
-			e.ReviewSeq = review.Seq
-		}
-		return q.blockWithReason(ctx, e, MergeReviewing, MergeBlocked, "review_failed", reason, prep.Paths)
+	if !review.IndependentOK {
+		// Keep the verdict for display and retry, but publish no approval pins.
+		e.ReviewSeq, e.PolicyVersion = review.Seq, review.PolicyVersion
+		return q.blockWithReason(ctx, e, MergeReviewing, MergeBlocked, "review_failed", "review_failed", prep.Paths)
 	}
 	if manual && e.TargetRef != "" && e.ManualApprovalTargetOID != "" && e.ManualApprovalTargetOID != prep.TargetOID {
 		return q.blockWithPaths(ctx, e, MergeReviewing, MergeBlocked, "target_moved", prep.Paths)
@@ -732,7 +727,7 @@ func (q *MergeQueue) run(ctx context.Context, e DeliveryEntry) error {
 			}
 		}
 	}
-	if !manual && !review.IndependentOK || manual && !e.manualApprovalMatches(prep) {
+	if manual && !e.manualApprovalMatches(prep) {
 		// Save the exact, verified result the user can approve, not the
 		// candidate's source tree. A conflict or stale preflight has no pin.
 		e.ExpectedTargetOID, e.CandidateTreeOID = prep.TargetOID, prep.ResultTreeOID

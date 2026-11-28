@@ -164,15 +164,23 @@ export async function runKVProject(h) {
     const t = deliveryTodo(task, 'needs_review')
     return t?.approved === 1 && t
   })
-  const review = task => sqlite(`SELECT seq,json_extract(payload,'$.independent_ok') AS ok,
+  const review = task => sqlite(`SELECT seq,actor,json_extract(payload,'$.pass') AS pass,
+    json_extract(payload,'$.candidate') AS pin,json_extract(payload,'$.policy_version') AS policy,
+    json_extract(payload,'$.independent_ok') AS ok,
     json_extract(payload,'$.verified') AS verified,json_extract(payload,'$.reason') AS reason
     FROM events WHERE task_id=${q(task.task_id)} AND type='task.reviewed' ORDER BY seq DESC LIMIT 1`)[0]
   const merge = async (task, approval) => {
     const before = head()
     const data = await action(task, approval, '合并', 'merge')
     assert(data.approval_id)
-    const result = await find('consumed approval', () => sqlite(`SELECT m.state,p.id FROM bot_merge_entries m
+    const result = await find('consumed approval', () => sqlite(`SELECT m.state,p.id,p.approval_seq,e.actor,
+      (SELECT MIN(u.seq) FROM events u WHERE u.task_id=m.task_id AND u.type='bot.agent.merge.approval.used'
+       AND json_extract(u.payload,'$.ID')=p.id) AS used_seq,
+      json_extract(m.record,'$.ReviewSeq') AS apply_review_seq,
+      json_extract(m.record,'$.Version') AS merge_seq
+      FROM bot_merge_entries m
       JOIN bot_merge_approvals p ON m.task_id=p.task_id AND m.candidate_rev=p.candidate_rev
+      JOIN events e ON e.seq=p.approval_seq
       WHERE m.task_id=${q(task.task_id)} AND m.candidate_rev=${approval.candidate_rev} AND m.state='merged'
       AND p.id=${q(data.approval_id)} AND p.consumed_by<>''`)[0])
     assert.notEqual(head(), before)
@@ -183,7 +191,7 @@ export async function runKVProject(h) {
   // The stable status can be followed by a real Guest result summary.
   const status = (task, text) => card(task).getByText(new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?: · |$)`, 'u')).first()
   const count = (table, where = '1') => sqlite(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n
-  const projectTasks = (lead, request) => sqlite(`SELECT a.id AS task_id,a.title,a.state,a.review_task_id,a.helper,s.id AS agent_id,s.copy_id
+  const projectTasks = (lead, request) => sqlite(`SELECT a.id AS task_id,a.title,a.state,a.helper,s.id AS agent_id,s.copy_id
      FROM auto_work a LEFT JOIN bot_agent_sessions s ON s.task_id=a.id
      WHERE a.project_id=${q(lead.project_id)} AND a.bot_id=${q(lead.bot_id)} AND a.first_seq>=${request.message_seq}
      ORDER BY a.first_seq,a.id`)
@@ -322,7 +330,7 @@ export async function runKVProject(h) {
     return
   }
 
-  let relayProof, skeletonTask
+  let relayProof
   await run('01-relay', async (stage, step) => {
     const before = head()
     const taskCount = count('auto_work')
@@ -402,7 +410,6 @@ export async function runKVProject(h) {
     stage('dispatch from empty dev and wait for first candidate')
     const before = head()
     const { tasks: [task] } = await dispatch(lead, 'skeleton', ['skeleton'], { prompt: '\n验收命令字段使用 go test ./...。' })
-    skeletonTask = task
     stage('first independent review, owner approval, merge to dev')
     untouched(before)
     const approval = await find('pinned first approval', () => {
@@ -479,97 +486,117 @@ export async function runKVProject(h) {
     assert.equal(go('run', '.'), `${combinedUsage}\n`)
   })
 
-  let keep, cancelled, discardHead
+  let rejectedTask, cancelled, corrected
   await run('04-review', async (stage, step) => {
-    discardHead = head()
+    const initialHead = head()
     stage('initial review is distinguishable and rejects the defect')
     model?.hold('rejected-review')
     const { tasks: [first] } = await dispatch(lead, 'rejected', ['rejected'])
+    rejectedTask = first
     try {
       await checkAndContinue('initial_review_wording', async () => {
-        await waits(status(first, '等你处理 · 等待审查'), 30_000)
+        await waits(status(first, '进行中 · 等待审查'), 30_000)
         await shot('kv-04-first-review')
       }, step)
     } finally { model?.resume('rejected-review') }
     const rejection = await find('negative review persisted', () => {
       const r = review(first)
-      return r?.verified === 1 && r.ok === 0 && r
+      return r?.verified === 1 && r.pass === 0 && r.ok === 0 && r
     })
+    const failed = await todo(first, 'review_failed')
+    assert.notEqual(failed.approved, 1)
     assert.equal(count('bot_merge_approvals', `task_id=${q(first.task_id)}`), 0)
     step.rejected_review_seq = rejection.seq
-    await checkAndContinue('negative_review_must_not_read_as_passed', async () => {
-      await card(first).waitFor()
-      await shot('kv-04-negative-review')
-      assert.doesNotMatch(await card(first).innerText(), /审查已通过/u)
-    }, step)
-    untouched(discardHead)
-    stage('correct candidate and prove re-review wording (not first review)')
-    model?.hold('corrected-review')
-    const { tasks: [fixed] } = await dispatch(lead, 'corrected', ['corrected'], { rejected: first.task_id,
-      prompt: `\n先前任务 ${first.task_id} 的候选未通过。修正这一候选而不是忽略历史。` })
-    try {
-      await checkAndContinue('rereview_wording', async () => {
-        await waits(status(fixed, '等你处理 · 候选已更新，需要重新审查'), 30_000)
-        await shot('kv-04-rereview')
-      }, step)
-    } finally { model?.resume('corrected-review') }
-    const approval = await approved(fixed)
-    assert(review(fixed).seq > rejection.seq && review(fixed).ok === 1)
-    await checkAndContinue('corrected_candidate_linked_to_rejected_review', async () => {
-      assert(fixed.task_id === first.task_id || fixed.review_task_id === first.task_id,
-        'A fresh unrelated approval does not prove re-review')
-    }, step)
-    const tree = git('show', `${candidate(fixed).CandidateOID}:main.go`)
-    assert(tree.includes('KV values are persisted as JSON.') && !tree.includes('TODO_UNSAFE'))
-    keep = { fixed, approval }
+    await record('04-negative-review', status(first, '等你处理 · 审查未通过'))
+    assert.doesNotMatch(await card(first).innerText(), /审查已通过/u)
+    untouched(initialHead)
     await todoRail()
-    const row = rowBy('bot-row', approval.id)
-    await row.getByRole('button', exact('丢弃')).click()
+    const rejectedRow = rowBy('bot-row', failed.id)
+    assert.equal(await rejectedRow.getByRole('button', exact('合并')).count(), 0)
+    await rejectedRow.locator('details summary').filter({ hasText: /TODO_UNSAFE/u }).click()
+    await rejectedRow.locator('details[open] p').filter({ hasText: /TODO_UNSAFE/u }).waitFor()
+    await rejectedRow.getByRole('button', exact('丢弃')).click()
     const dialog = openDialog()
     await record('04-cancel-dialog', dialog.getByRole('button', exact('取消')))
     await dialog.getByRole('button', exact('取消')).click()
     await dialog.waitFor({ state: 'detached' })
-    cancelled = deliveryTodo(fixed, 'needs_review')
-    assert.deepEqual(cancelled, approval)
-    await row.getByRole('button', exact('合并')).waitFor()
-    untouched(discardHead)
-    step.approval = approval.id
+    cancelled = deliveryTodo(first, 'review_failed')
+    assert.deepEqual(cancelled, failed)
+
+    stage('open an unsent correction draft, then explicitly request a new dev task')
+    const oldTaskCount = count('auto_work')
+    const oldInputCount = count('bot_messages', `conversation_id=${q(lead.id)} AND origin='user'`)
+    await rejectedRow.getByRole('button', exact('修正')).click()
+    const draft = page().getByRole('textbox', { name: '发消息', exact: true })
+    await find('correction draft in lead composer', async () => (await draft.inputValue()).includes(first.task_id))
+    assert.equal(count('auto_work'), oldTaskCount)
+    assert.equal(count('bot_messages', `conversation_id=${q(lead.id)} AND origin='user'`), oldInputCount)
+    model?.hold('corrected-review')
+    const { tasks: [fixed] } = await dispatch(lead, 'corrected', ['corrected'], { rejected: first.task_id,
+      prompt: `\n先前任务 ${first.task_id} 的候选未通过。新建修正任务，不修改旧候选。` })
+    corrected = fixed
+    assert.notEqual(fixed.task_id, first.task_id)
+    try {
+      await checkAndContinue('correction_review_wording', async () => {
+        await waits(status(fixed, '进行中 · 等待审查'), 30_000)
+        await shot('kv-04-correction-review')
+      }, step)
+    } finally { model?.resume('corrected-review') }
+    const approval = await approved(fixed)
+    const verdict = review(fixed), c = candidate(fixed), pin = JSON.parse(verdict.pin)
+    assert(verdict.seq > rejection.seq && verdict.seq === c.ReviewSeq && verdict.actor === 'supervisor')
+    assert(verdict.verified === 1 && verdict.pass === 1 && verdict.ok === 1 && verdict.policy === c.PolicyVersion && verdict.policy > 0)
+    assert.deepEqual(pin, { ProjectID: lead.project_id, TaskID: fixed.task_id, Revision: approval.candidate_rev,
+      TargetRef: c.TargetRef, TargetOID: c.ExpectedTargetOID, CandidateOID: c.CandidateOID,
+      CandidateTreeOID: c.CandidateTreeOID, ManifestDigest: c.ManifestDigest })
+    const tree = git('show', `${c.CandidateOID}:main.go`)
+    assert(tree.includes('KV values are persisted as JSON.') && !tree.includes('TODO_UNSAFE'))
+    assert.equal(count('bot_merge_approvals', `task_id=${q(fixed.task_id)}`), 0)
+    untouched(initialHead)
+    const result = await merge(fixed, approval)
+    assert.equal(result.actor, 'user')
+    assert(verdict.seq < result.approval_seq && result.approval_seq < result.apply_review_seq &&
+      result.apply_review_seq < result.used_seq && result.used_seq < result.merge_seq, 'Writeback must follow an independent pass and fresh owner approval')
+    await openConversation(lead.id)
+    await record('04-corrected-merged', status(fixed, '完成 · 已合并'))
+    step.corrected_review_seq = verdict.seq
+    step.approval_seq = result.approval_seq
+    step.merge_seq = result.merge_seq
   })
 
   await run('05-restart-and-discard', async (stage, step) => {
-    const { fixed, approval } = keep
-    const snapshot = () => ({ todo: deliveryTodo(fixed, 'needs_review'), delivery: latestDelivery(fixed),
+    const beforeHead = head()
+    const snapshot = () => ({ todo: deliveryTodo(rejectedTask, 'review_failed'), delivery: latestDelivery(rejectedTask),
       dispatches: sqlite('SELECT id,first_seq FROM auto_work ORDER BY first_seq,id'),
       sessions: sqlite('SELECT id,task_id,copy_id FROM bot_agent_sessions ORDER BY task_id,id') })
     const before = snapshot()
     assert.deepEqual(before.todo, cancelled)
-    const branch = candidate(fixed).BranchRef
+    const branch = candidate(rejectedTask).BranchRef
     const branchHead = git('rev-parse', branch).trim()
     stage('close and reopen signed desktop with the same SQLite and project')
     await stop()
     assert.deepEqual(snapshot(), before)
     await start()
     await openConversation(lead.id)
-    await record('05-restarted', status(fixed, '等你处理 · 审查已通过，等你确认合并'))
+    await record('05-restarted', status(rejectedTask, '等你处理 · 审查未通过'))
     await todoRail()
-    await rowBy('bot-row', approval.id).getByRole('button', exact('合并')).waitFor()
-    assert.deepEqual(snapshot(), before, 'Pending approval, candidate, task or Guest identity changed across restart')
-    untouched(discardHead)
+    await rowBy('bot-row', cancelled.id).getByRole('button', exact('修正')).waitFor()
+    assert.deepEqual(snapshot(), before, 'Rejected candidate, todo, task or Guest identity changed across restart')
+    untouched(beforeHead)
     stage('confirm discard; candidate is rejected, branch survives, dev unchanged')
-    const result = await action(fixed, approval, '丢弃', 'delivery-action', true)
-    await find('discard persisted', () => latestDelivery(fixed)?.state === 'rejected' &&
-      count('bot_todos', `id=${q(approval.id)} AND closed_at>0`) === 1)
+    const result = await action(rejectedTask, cancelled, '丢弃', 'delivery-action', true)
+    await find('discard persisted', () => latestDelivery(rejectedTask)?.state === 'rejected' &&
+      count('bot_todos', `id=${q(cancelled.id)} AND closed_at>0`) === 1)
     assert.equal(git('rev-parse', branch).trim(), branchHead)
-    untouched(discardHead)
+    untouched(beforeHead)
     await openConversation(lead.id)
-    await record('05-discarded', status(fixed, '完成 · 已丢弃'))
+    await record('05-discarded', status(rejectedTask, '完成 · 已丢弃'))
     step.discard_seq = result.seq
   })
 
   await run('08-mobile', async (stage, step) => {
     stage('real project timeline, task detail and To-do at 390×844 in both themes')
     const before = head(), taskCount = count('auto_work')
-    const { fixed } = keep
     for (const theme of ['light', 'dark']) {
       stage(`set ${theme} theme and open supervisor on phone`)
       await page().setViewportSize({ width: 1440, height: 900 })
@@ -581,9 +608,9 @@ export async function runKVProject(h) {
       await receipt.getByRole('button', { name: /已回复/u }).click()
       await rowBy('locate', relayProof.reply).waitFor()
       stage(`check merged and discarded project cards on ${theme} phone`)
-      await waits(status(skeletonTask, '完成 · 已合并'))
-      await record(`08-mobile-${theme}`, status(fixed, '完成 · 已丢弃'))
-      await card(fixed).getByRole('button', exact('详情')).click()
+      await waits(status(corrected, '完成 · 已合并'))
+      await record(`08-mobile-${theme}`, status(rejectedTask, '完成 · 已丢弃'))
+      await card(rejectedTask).getByRole('button', exact('详情')).click()
       await openDialog().waitFor()
       await page().keyboard.press('Escape')
       await todoRail()

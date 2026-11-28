@@ -67,6 +67,7 @@ type agentMergeSnapshot struct {
 	policy                  int64
 	verify                  string
 	priorApproval           bool
+	verdict                 store.MergeReviewVerdict
 	reason, warning         string
 	liveDirAndBot, workDone bool
 }
@@ -90,6 +91,13 @@ func readAgentMergeSnapshot(ctx context.Context, tx *sql.Tx, id string) (out age
 	}
 	if err := json.Unmarshal(raw, &out.candidate); err != nil {
 		return out, err
+	}
+	out.verdict, err = store.ReadMergeReview(ctx, tx, out.candidate, 0)
+	if err != nil {
+		return out, err
+	}
+	if out.candidate.State == autowork.MergeBlocked && out.verdict.Rejected && (out.reason == "needs_review" || out.candidate.BlockedCode == "review_failed") {
+		out.reason = "review_failed"
 	}
 	if out.liveDirAndBot && out.workDone && out.reason == "needs_review" {
 		err = tx.QueryRowContext(ctx, `WITH RECURSIVE origins(id,depth) AS (
@@ -115,7 +123,7 @@ func readAgentMergeSnapshot(ctx context.Context, tx *sql.Tx, id string) (out age
 
 func (s agentMergeSnapshot) selection() *httpapi.MergeSelection {
 	c := s.candidate
-	if !s.liveDirAndBot || !s.workDone || s.policy <= 0 || c.PolicyVersion != s.policy || c.ReadySeq <= 0 || c.ReviewSeq <= 0 ||
+	if !s.verdict.Passed || !s.liveDirAndBot || !s.workDone || s.policy <= 0 || c.PolicyVersion != s.policy || c.ReadySeq <= 0 || c.ReviewSeq <= 0 ||
 		c.State != autowork.MergeBlocked || c.BlockedCode != "review_required" || s.reason != "needs_review" || s.warning != "" {
 		return nil
 	}
@@ -146,6 +154,9 @@ func (agentDeliveryViews) TaskMerge(ctx context.Context, tx *sql.Tx, taskID stri
 	c := s.candidate
 	out := &httpapi.TaskMergeView{State: c.State, CandidateRev: c.Revision, TargetBranch: strings.TrimPrefix(c.TargetRef, "refs/heads/"),
 		BranchRef: c.BranchRef, BlockedCode: s.reason, WarningID: s.warning, Approval: s.selection()}
+	if s.reason == "review_failed" {
+		out.ReviewReason = s.verdict.Reason
+	}
 	out.ReviewRefreshPending, err = store.PlainReviewRefreshPending(ctx, tx, c)
 	if err != nil {
 		return nil, err
@@ -154,7 +165,7 @@ func (agentDeliveryViews) TaskMerge(ctx context.Context, tx *sql.Tx, taskID stri
 		c.BlockedCode != "" && c.BlockedCode != "review_required" && (s.reason == "" || s.reason == "needs_review") {
 		out.BlockedCode = c.BlockedCode
 	}
-	if out.Approval == nil && s.liveDirAndBot && s.workDone && s.reason == "needs_review" && s.warning == "" && s.priorApproval {
+	if out.Approval == nil && s.verdict.Passed && s.liveDirAndBot && s.workDone && s.reason == "needs_review" && s.warning == "" && s.priorApproval {
 		if pin := store.PlainReviewRefreshPin(c, s.policy); pin != nil {
 			reviewed, err := store.PlainReviewRefreshEvidence(ctx, tx, c)
 			if err != nil {

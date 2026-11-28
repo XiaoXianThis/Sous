@@ -746,7 +746,7 @@ func TestWriterManualMergeApprovalUsesNativeUserEvent(t *testing.T) {
 	})
 	lookup := func(w *store.Writer) MergeAuthorization {
 		return MergeAuthorization{Candidate: pin, ManualApprovalID: approval.ID,
-			Review:               MergeReview{Candidate: pin, Seq: 1, PolicyVersion: approval.PolicyRev, HardGateOK: true, Verified: true},
+			Review:               MergeReview{Candidate: pin, Seq: 1, PolicyVersion: approval.PolicyRev, HardGateOK: true, Verified: true, IndependentOK: true},
 			LookupManualApproval: func(id string) (ManualMergeApproval, error) { return ReadManualMergeApproval(w, id) }}
 	}
 	f.write(func(w *store.Writer) error {

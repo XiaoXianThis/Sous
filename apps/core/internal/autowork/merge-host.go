@@ -510,7 +510,14 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 		}
 	}
 	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0 || plainReviewRefreshed(e)
-	if requireIndependent != r.RequireIndependent || requireIndependent && !r.IndependentOK {
+	if requireIndependent != r.RequireIndependent || !r.Pass || !r.IndependentOK {
+		return botchat.ErrManualMergeNeedsReview
+	}
+	verdict, err := store.ReadMergeReview(ctx, w.Tx(), e.MergeCandidate, 0)
+	if err != nil {
+		return err
+	}
+	if !verdict.Passed {
 		return botchat.ErrManualMergeNeedsReview
 	}
 	if needsProspectiveVerification(e.MergeCandidate, p.ResultTreeOID) {
