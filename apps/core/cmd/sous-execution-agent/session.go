@@ -574,6 +574,19 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 		return fail("mcp_failed")
 	}
 	defer ipc.Close()
+	mcpEnv := []acp.EnvVar{{Name: sousmcp.GuestSocketEnv, Value: ipc.Path}, {Name: sousmcp.GuestTokenEnv, Value: ipc.Token}}
+	servers := []acp.MCPServer{{Name: "sous", Command: guestDriverPath, Args: []string{"--guest-mcp"}, Env: mcpEnv}}
+	if a.ID == guestwork.HelperCodex && r.Source == guestwork.SourceSous {
+		if err := configureTaskCodexMCP(r.Home); err != nil {
+			return fail("mcp_failed")
+		}
+		for _, v := range mcpEnv {
+			env = append(env, v.Name+"="+v.Value)
+		}
+		// The native config owns this server. Do not also pass a competing
+		// ACP declaration with Codex's default MCP approval mode.
+		servers = nil
+	}
 	cl, err := acp.Start(setup, acp.Command{Path: a.ACP[0], Args: a.ACP[1:], Dir: r.Cwd, Env: env, IsolatedEnv: true, Lifetime: ctx}, acp.Callbacks{
 		OnUpdate: d.update,
 		OnPermission: func(_ context.Context, req acp.PermissionRequest) acp.Decision {
@@ -603,9 +616,7 @@ func startSession(ctx, setup context.Context, peer *guestwork.SessionPeer, id ui
 		default:
 		}
 	}()
-	cl.SetMCPServers([]acp.MCPServer{{Name: "sous", Command: guestDriverPath, Args: []string{"--guest-mcp"}, Env: []acp.EnvVar{
-		{Name: sousmcp.GuestSocketEnv, Value: ipc.Path}, {Name: sousmcp.GuestTokenEnv, Value: ipc.Token},
-	}}})
+	cl.SetMCPServers(servers)
 	var sess acp.Session
 	if start.LoadSessionID != "" {
 		sess, err = cl.LoadSession(setup, start.LoadSessionID, r.Cwd)

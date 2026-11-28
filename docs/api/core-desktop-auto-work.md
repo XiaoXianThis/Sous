@@ -97,7 +97,7 @@ sous-sandbox 以项目用户运行 `/opt/sous/driver/sous-execution-agent`，第
 - `lite`：`Request {kind: "model", messages}`，宿主回 `Reply {message}`。
 - 结束：`Request {kind: "done", summary}`；失败：`Request {kind: "fail", summary}`，例如「Kiro CLI 需要登录」。
 
-P3 私有任务 Guest 的 Responses 转发保留普通工具声明，只展开精确匹配 `mcp__sous` 的函数成员。上游看到平铺别名（例如 `mcp__sous__ask`）；Hub 按本次声明还原 Guest 收到的命名空间，续轮历史再转成相同别名，工具回执的 `call_id` 不变。若 Guest 原本声明的是平铺函数，回包仍保持平铺。别名冲突在调用上游前拒绝，其他嵌套命名空间不转发。这里只转换协议；Guest MCP 目录、租约与调用授权不变，独立 Codex bot 和通用 Responses 路由不启用此模式。
+P3 私有任务 Guest 的 Responses 转发保留普通工具声明，只展开精确匹配 `mcp__sous` 的函数成员。上游看到平铺别名（例如 `mcp__sous__ask`）；Hub 按本次声明还原 Guest 收到的命名空间，续轮历史再转成相同别名，工具回执的 `call_id` 不变。若 Guest 原本声明的是平铺函数，回包仍保持平铺。别名冲突在调用上游前拒绝，其他嵌套命名空间不转发。这里只转换协议；Guest MCP 目录、租约与调用授权不变，独立 Codex bot 和通用 Responses 路由不启用此模式。P3 的 Sous 来源 Codex 任务在本次 Guest 的私有 Codex 配置中登记必需的 `sous` stdio 服务，直接把该服务的调用交给私有 shim，不再为它向模型发起额外的 Codex 审批轮。Hub 仍逐次检查当前任务、轮次和调用授权；其他 MCP 服务与权限策略不变。
 
 ## 自动合并
 
