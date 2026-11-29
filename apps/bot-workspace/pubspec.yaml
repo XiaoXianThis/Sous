@@ -13,18 +13,12 @@ dependencies:
   crypto: ^3.0.6
   desktop_drop: ^0.7.0
   file_selector: ^1.0.3
-  flutter_secure_storage: ^10.3.4
   mime: ^2.0.0
   path: ^1.9.1
   path_provider: ^2.1.5
   scrollable_positioned_list: ^0.3.8
   sqlite3: ^3.0.0
   super_clipboard: ^0.9.1
-
-# The login Keychain attribute fix first shipped in Darwin 0.4. The 11.x
-# umbrella package upgrades win32 past super_clipboard's supported version.
-dependency_overrides:
-  flutter_secure_storage_darwin: 0.4.3
 
 dev_dependencies:
   flutter_test:
