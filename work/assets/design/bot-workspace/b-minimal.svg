@@ -1,0 +1,24 @@
+<svg viewBox="0 0 800 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="极简聊天界面，左侧图标窄轨，中央为无气泡回答与折叠任务摘要，底部为大输入框" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif" fill="var(--fg, #20232b)" stroke-linecap="round" stroke-linejoin="round">
+<rect x="5" y="5" width="790" height="340" rx="15" fill="none" stroke="var(--border, #d5d9df)"/>
+<path d="M61 6v338" stroke="var(--border, #d5d9df)"/>
+<g fill="none" stroke="var(--fg, #20232b)" stroke-width="2.2"><path d="m22 37 13-20 9 10-13 17z"/><path d="m22 37 14-5 8-5"/></g>
+<rect x="15" y="74" width="36" height="36" rx="12" fill="var(--fg, #20232b)" fill-opacity=".09"/>
+<path d="m24 94 9-12 9 12-9 7Z" fill="none" stroke="var(--fg, #20232b)" stroke-width="1.6"/>
+<path d="m24 135 18-7-6 16-4-7-8-2Zm8 2 10-9" fill="none" stroke="var(--muted, #616772)" stroke-width="1.5"/>
+<path d="M27 176h12m-6-6v12" fill="none" stroke="var(--muted, #616772)" stroke-width="1.6"/>
+<circle cx="33" cy="319" r="10" fill="var(--c6, #8377b2)" fill-opacity=".22"/><circle cx="33" cy="316" r="2.7" fill="var(--muted, #616772)"/><path d="M27 324q6-8 12 0" fill="none" stroke="var(--muted, #616772)" stroke-width="1.4"/>
+<text x="85" y="36" font-size="14" font-weight="650">项目总监</text><path d="m156 29 4 4 4-4" fill="none" stroke="var(--muted, #616772)" stroke-width="1.5"/>
+<g fill="var(--muted, #616772)"><circle cx="749" cy="30" r="1.7"/><circle cx="756" cy="30" r="1.7"/><circle cx="763" cy="30" r="1.7"/></g>
+<rect x="502" y="65" width="148" height="32" rx="16" fill="var(--fg, #20232b)" fill-opacity=".07"/>
+<text x="521" y="86" font-size="14">周五前能发版吗？</text>
+<path d="m163 126 7-11 5 6-7 10Z" fill="none" stroke="var(--fg, #20232b)" stroke-width="1.6"/>
+<text x="162" y="160" font-size="22" font-weight="650">可以，按周五发版准备。</text>
+<text x="163" y="187" font-size="14" fill="var(--muted, #616772)">回归已通过。只差你确认首批灰度范围。</text>
+<rect x="162" y="203" width="198" height="29" rx="14" stroke="var(--border, #d5d9df)" fill="none"/>
+<g fill="none" stroke="var(--muted, #616772)" stroke-width="1.4"><path d="M177 211v11h6m-6-6h6"/><path d="m346 214 3 3-3 3"/></g>
+<text x="191" y="222" font-size="12">发版 v2.3</text><circle cx="262" cy="217" r="3" fill="var(--warning, #b07a17)"/><text x="272" y="222" font-size="12" fill="var(--muted, #616772)">1 项待确认</text>
+<rect x="147" y="258" width="521" height="70" rx="22" fill="var(--surface, #f6f7f9)" stroke="var(--border, #d5d9df)"/>
+<text x="168" y="286" font-size="14" fill="var(--muted, #616772)">继续问项目总监…</text>
+<path d="M168 310h12m-6-6v12" stroke="var(--muted, #616772)" stroke-width="1.6"/>
+<circle cx="643" cy="305" r="14" fill="var(--fg, #20232b)"/><path d="M643 311v-12m-5 5 5-5 5 5" fill="none" stroke="var(--surface, #f6f7f9)" stroke-width="1.8"/>
+</svg>

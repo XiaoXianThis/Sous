@@ -1,0 +1,25 @@
+<svg viewBox="0 0 800 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="协作聊天界面，中间为项目总监对话，右侧检查器显示总监、组长与组员的任务归属" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif" fill="var(--fg, #20232b)" stroke-linecap="round" stroke-linejoin="round">
+<rect x="5" y="5" width="790" height="340" rx="15" fill="none" stroke="var(--border, #d5d9df)"/>
+<path d="M20 6h145v338H20a14 14 0 0 1-14-14V20A14 14 0 0 1 20 6Z" fill="var(--surface, #f6f7f9)"/>
+<path d="M165 6v338M551 6v338M165 55h629" stroke="var(--border, #d5d9df)"/>
+<text x="23" y="35" font-size="15" font-weight="650">会话</text><path d="M135 29h11m-5.5-5.5v11" stroke="var(--muted, #616772)" stroke-width="1.5"/>
+<rect x="13" y="67" width="144" height="44" rx="9" fill="var(--accent, #405bc3)" fill-opacity=".13"/>
+<path d="m23 90 8-11 8 11-8 6Z" fill="none" stroke="var(--accent, #405bc3)" stroke-width="1.6"/><text x="48" y="94" font-size="14" font-weight="600">项目总监</text>
+<path d="m22 136 17-7-6 15-4-6Z" fill="none" stroke="var(--c2, #387e98)" stroke-width="1.5"/><text x="48" y="140" font-size="14">飞书助手</text>
+<text x="185" y="36" font-size="15" font-weight="650">项目总监</text><circle cx="261" cy="31" r="3" fill="var(--success, #278357)"/>
+<rect x="341" y="76" width="189" height="33" rx="15" fill="var(--fg, #20232b)" fill-opacity=".07"/><text x="358" y="98" font-size="14">两个组现在卡在哪里？</text>
+<path d="m186 137 7-10 7 10-7 5Z" fill="none" stroke="var(--accent, #405bc3)" stroke-width="1.5"/><text x="209" y="140" font-size="12" fill="var(--muted, #616772)">项目总监</text>
+<text x="186" y="172" font-size="15" font-weight="600">测试组已完成，发布组在等你。</text>
+<text x="186" y="197" font-size="14">建议先放量 5%，观察半小时。</text>
+<rect x="185" y="217" width="179" height="33" rx="9" fill="var(--warning, #b07a17)" fill-opacity=".12"/>
+<circle cx="201" cy="233" r="3.5" fill="var(--warning, #b07a17)"/><text x="214" y="238" font-size="13">查看灰度方案</text><path d="m343 230 4 3-4 3" fill="none" stroke="var(--muted, #616772)" stroke-width="1.5"/>
+<rect x="182" y="285" width="352" height="44" rx="14" fill="none" stroke="var(--border, #d5d9df)"/><path d="M196 307h12m-6-6v12" stroke="var(--muted, #616772)" stroke-width="1.5"/><text x="221" y="312" font-size="13" fill="var(--muted, #616772)">发消息…</text>
+<circle cx="514" cy="307" r="12" fill="var(--fg, #20232b)"/><path d="M514 312v-10m-4 4 4-4 4 4" fill="none" stroke="var(--surface, #f6f7f9)" stroke-width="1.6"/>
+<text x="571" y="36" font-size="14" font-weight="650">团队现场</text><g fill="none" stroke="var(--muted, #616772)" stroke-width="1.4"><rect x="752" y="23" width="20" height="15" rx="3"/><path d="M764 24v13"/></g>
+<text x="571" y="87" font-size="17" font-weight="650">发版 v2.3</text><text x="571" y="110" font-size="12" fill="var(--muted, #616772)">项目总监</text>
+<path d="M579 123v92m0-69h14m-14 69h14M601 158v17h11m-11 51v19h11" fill="none" stroke="var(--border, #d5d9df)" stroke-width="1.6"/>
+<circle cx="601" cy="146" r="6" fill="var(--success, #278357)" fill-opacity=".23"/><path d="m598 146 2 2 4-5" fill="none" stroke="var(--success, #278357)" stroke-width="1.4"/>
+<text x="616" y="151" font-size="14" font-weight="600">测试组长</text><text x="619" y="180" font-size="12" fill="var(--muted, #616772)">回归组员 · 报告已交付</text>
+<circle cx="601" cy="215" r="4" fill="var(--warning, #b07a17)"/><text x="616" y="220" font-size="14" font-weight="600">发布组长</text>
+<rect x="612" y="232" width="160" height="27" rx="7" fill="var(--warning, #b07a17)" fill-opacity=".12"/><text x="620" y="250" font-size="12">灰度组员 · 方案待确认</text>
+</svg>

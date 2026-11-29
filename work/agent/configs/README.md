@@ -15,3 +15,4 @@ Agent tool directories (`.kiro/`, `.cursor/`, `.claude/`, ...) are not committed
 
 | config | tool | copy to |
 |---|---|---|
+| [omp/agents/](omp/agents/) | omp | `~/.omp/agent/agents/`；另需 `task.maxRecursionDepth: 2` |

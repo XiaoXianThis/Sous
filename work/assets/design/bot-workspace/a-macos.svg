@@ -1,0 +1,29 @@
+<svg viewBox="0 0 800 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="macOS 双栏聊天窗口，左侧为联系人，右侧为项目总监的对话和任务卡" font-family="-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif" fill="var(--fg, #20232b)" stroke-linecap="round" stroke-linejoin="round">
+<rect x="5" y="5" width="790" height="340" rx="15" stroke="var(--border, #d5d9df)" fill="none"/>
+<path d="M20 6h190v338H20a14 14 0 0 1-14-14V20A14 14 0 0 1 20 6Z" fill="var(--surface, #f6f7f9)"/>
+<path d="M210 6v338M210 56h584" stroke="var(--border, #d5d9df)"/>
+<circle cx="24" cy="23" r="5.5" fill="var(--error, #ed655e)"/><circle cx="42" cy="23" r="5.5" fill="var(--warning, #b07a17)"/><circle cx="60" cy="23" r="5.5" fill="var(--success, #278357)"/>
+<rect x="17" y="48" width="181" height="28" rx="8" fill="none" stroke="var(--border, #d5d9df)"/>
+<g fill="none" stroke="var(--muted, #616772)" stroke-width="1.6"><circle cx="30" cy="60" r="4.5"/><path d="m34 64 4 4"/></g>
+<text x="45" y="67" font-size="12" fill="var(--muted, #616772)">搜索</text><text x="181" y="66" text-anchor="end" font-size="11" fill="var(--muted, #616772)">⌘ K</text>
+<rect x="13" y="90" width="189" height="53" rx="10" fill="var(--accent, #405bc3)" fill-opacity=".13"/>
+<rect x="22" y="100" width="33" height="33" rx="10" fill="var(--accent, #405bc3)" fill-opacity=".19"/>
+<g fill="none" stroke="var(--accent, #405bc3)" stroke-width="1.8"><path d="m29 119 9-12 9 12-9 7Z"/><path d="m29 119 9-3 9 3"/></g>
+<text x="65" y="112" font-size="14" font-weight="650">项目总监</text><text x="65" y="130" font-size="12" fill="var(--muted, #616772)">灰度方案等你确认</text>
+<circle cx="38" cy="175" r="16" fill="var(--c2, #387e98)" fill-opacity=".16"/>
+<path d="m28 174 19-7-6 16-4-7-9-2Zm9 2 10-9" fill="none" stroke="var(--c2, #387e98)" stroke-width="1.6"/>
+<text x="65" y="172" font-size="14" font-weight="600">飞书助手</text><text x="65" y="190" font-size="12" fill="var(--muted, #616772)">需求摘要已送达</text>
+<path d="M27 321h12m-6-6v12" fill="none" stroke="var(--muted, #616772)" stroke-width="1.7"/>
+<text x="231" y="36" font-size="16" font-weight="650">项目总监</text><circle cx="308" cy="31" r="3.5" fill="var(--success, #278357)"/>
+<g fill="none" stroke="var(--muted, #616772)" stroke-width="1.6"><rect x="747" y="22" width="23" height="16" rx="4"/><path d="M761 23v14"/></g>
+<rect x="579" y="77" width="191" height="34" rx="16" fill="var(--accent, #405bc3)" fill-opacity=".13"/><text x="595" y="99" font-size="14">周五前能发版吗？</text>
+<text x="233" y="146" font-size="14">可以。回归已通过，只差灰度范围。</text>
+<rect x="232" y="164" width="343" height="89" rx="12" fill="var(--surface, #f6f7f9)" stroke="var(--border, #d5d9df)"/>
+<path d="m248 183 4 4 4-4" fill="none" stroke="var(--muted, #616772)" stroke-width="1.5"/><text x="266" y="190" font-size="14" font-weight="650">发版 v2.3</text>
+<path d="M252 198v36h11m-11-22h11" fill="none" stroke="var(--border, #d5d9df)"/>
+<path d="m270 211 3 3 6-7" fill="none" stroke="var(--success, #278357)" stroke-width="1.8"/><circle cx="275" cy="234" r="4" fill="var(--warning, #b07a17)"/>
+<text x="289" y="216" font-size="12">回归测试</text><text x="289" y="239" font-size="12">灰度范围</text><text x="553" y="239" text-anchor="end" font-size="12" fill="var(--muted, #616772)">待确认</text>
+<rect x="232" y="286" width="538" height="42" rx="15" fill="none" stroke="var(--border, #d5d9df)"/>
+<path d="M248 307h12m-6-6v12" stroke="var(--muted, #616772)" stroke-width="1.6"/><text x="276" y="312" fill="var(--muted, #616772)" font-size="13">发消息…</text>
+<circle cx="748" cy="307" r="12" fill="var(--fg, #20232b)"/><path d="M748 312v-10m-4 4 4-4 4 4" fill="none" stroke="var(--surface, #f6f7f9)" stroke-width="1.6"/>
+</svg>
