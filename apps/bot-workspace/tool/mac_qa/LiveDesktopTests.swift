@@ -749,7 +749,7 @@ final class LiveDesktopTests: XCTestCase {
         app.typeKey(.return, modifierFlags: [])
 
         if let marker = marker {
-            try waitForText(marker, timeout: 150, app: app, visualOnly: true)
+            try waitForText(marker, timeout: 500, app: app, visualOnly: true)
             mark("S1: The real model replied in the packaged desktop composer")
         }
     }

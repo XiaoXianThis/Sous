@@ -88,7 +88,12 @@ desktop() {
   python3 "$model_tool" provision --home "$work/home" --omp "$omp" --num-ctx 12288 --status-out "$evidence/model.json"
 
   milestone 'Run the installed app with Apple Xcode UI Testing'
-  bash "$qa_dir/xctest.sh" "$work"
+  python3 "$qa_dir/observe_desktop.py" "$work" > "$evidence/desktop-runtime.txt" &
+  local observer=$! test_rc=0
+  bash "$qa_dir/xctest.sh" "$work" || test_rc=$?
+  touch "$work/desktop-observer-stop"
+  wait "$observer"
+  ((test_rc == 0)) || return "$test_rc"
 
   milestone 'Compare the four observed pre-Apply manifests to the original baseline'
   local checkpoint
