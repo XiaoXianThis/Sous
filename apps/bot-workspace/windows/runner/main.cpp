@@ -67,20 +67,29 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
   if (!window.Create(L"Bot Workspace", origin, size)) {
+    window.Destroy();
     ::CoUninitialize();
     return EXIT_FAILURE;
   }
 
-  DesktopLifecycle lifecycle;
-  lifecycle.Attach(&window);
-  window.SetLifecycle(&lifecycle);
+  {
+    DesktopLifecycle lifecycle;
+    lifecycle.Attach(&window);
+    window.SetLifecycle(&lifecycle);
 
-  ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
-    ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
+    ::MSG msg;
+    while (::GetMessage(&msg, nullptr, 0, 0)) {
+      ::TranslateMessage(&msg);
+      ::DispatchMessage(&msg);
+    }
+    // Leaving this scope unhooks the method channel and drops the tray icon
+    // while the Flutter engine and COM are still alive.
   }
 
+  // Destroy the window while the FlutterWindow object is whole. The base
+  // destructor cannot dispatch virtual OnDestroy to FlutterWindow once the
+  // derived lifetime has ended, and the engine must be torn down before COM.
+  window.Destroy();
   ::CoUninitialize();
   return EXIT_SUCCESS;
 }
