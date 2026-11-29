@@ -318,10 +318,26 @@ final class LiveDesktopTests: XCTestCase {
             try click("我已了解并同意上述数据边界", app: app)
             try verifyPrivacyConsent(app)
             try click("保存配置", app: app, scrollAnchor: "隐私说明")
-            try waitForText("主管", timeout: 120, app: app)
+            try waitForText("发消息", timeout: 120, app: app)
         } catch {
             throw initialS1Failure(error, app: app)
         }
+        mark("S1: Reopen the packaged app and verify the saved model selection")
+        app.terminate()
+        app.launch()
+        do {
+            try waitForText("发消息", timeout: 60, app: app)
+            let savedModel = try Data(contentsOf: work.data.appendingPathComponent("model.json"))
+            guard let settings = try JSONSerialization.jsonObject(with: savedModel) as? [String: String],
+                  settings["provider"] == Scenario.provider,
+                  settings["model"] == Scenario.model,
+                  settings["authSource"] == "localOmp" else {
+                throw JourneyFailure(stage: stageName, detail: "saved model or credential source differs after reopening the packaged app", manualRequirement: nil)
+            }
+        } catch {
+            throw initialS1Failure(error, app: app)
+        }
+        mark("S1: Local OMP and the real provider/model persisted after reopening")
         try send(
             "Return only the result of joining the words BW, NATIVE, and READY with underscores. Do not call any tools.",
             marker: Scenario.readyMarker,
@@ -694,7 +710,7 @@ final class LiveDesktopTests: XCTestCase {
                     manualRequirement: manual
                 )
             }
-            if let hintPoint = observed.point(for: "发消息…") {
+            if let hintPoint = observed.point(for: "发消息") {
                 window.coordinate(withNormalizedOffset: hintPoint).click()
             } else if let sendPoint = observed.point(for: "发送") {
                 // The composer sits immediately left of the Send icon; keep
