@@ -30,7 +30,7 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 ## 双端可达性与应用端到端
 
 - Windows：本机发现 Flutter、Dart 与 VS 2022 MSVC。原生模型可用不代表安装包内首次配置与凭据接入已通过。
-- macOS：未发现指定 QA Mac，未连接非指定 SSH 主机。[历史包作业 #1](https://github.com/XiaoXianThis/Sous/actions/runs/46303923117/job/141474877047) 因 `--no-codesign` 失败；[历史 #2](https://github.com/XiaoXianThis/Sous/actions/runs/46304372370/job/141476252603) 因 `Pod install` 找不到 `RunnerTests` 失败。两者不代表当前候选；[原生 CI #6](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788) 四项作业通过，其中 [macOS arm64 DMG 安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788/job/141482977858) 已通过。安装冒烟不使用真实模型，不能替代阶段 0 能力矩阵或首发 GUI 验收。[独立真实模型作业](https://github.com/XiaoXianThis/Sous/actions/runs/46307003792) 使用运行器本机 Ollama Qwen3 4B 与 XCUITest，不上传个人凭据；尚未观察到该原生端到端作业通过。
+- macOS：未发现指定 QA Mac，未连接非指定 SSH 主机。[历史包作业 #1](https://github.com/XiaoXianThis/Sous/actions/runs/46303923117/job/141474877047) 因 `--no-codesign` 失败；[历史 #2](https://github.com/XiaoXianThis/Sous/actions/runs/46304372370/job/141476252603) 因 `Pod install` 找不到 `RunnerTests` 失败。[原生 CI #6](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788) 四项作业通过，[macOS arm64 DMG 安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788/job/141482977858) 不使用真实模型。[独立真实模型作业 #5](https://github.com/XiaoXianThis/Sous/actions/runs/46307003792/job/141486419758) 使用同次运行 DMG、未上传个人凭据：安装、包内 OMP 19.3.0 发现 Ollama 模型 `ollama-qa/bot-workspace-qwen3-4b`、真实模型工具调用预检均通过；Apple Xcode 16.4 已编译并签名测试，但解析 `xctestrun` 失败，未进入 GUI。不把模型预检或测试驱动错误当作原生应用端到端结论。
 - [GUI 执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md) 与 [独立合成夹具](../../../apps/bot-workspace/tool/qa/project_fixture.py) 不触及真实项目。另有 [真实模型宿主测试](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart)，其证据不能替代桌面真实点击、系统文件选择器或安装环境。
 - Windows 第一次宿主实测：真实流式私聊回复与已投递用户消息同属主管；模型调用设岗工具，确认后才出现项目负责人；主管到负责人交接记录的来源和目标匹配，空源目录在初始化及设岗后保持空。该次引用后的实施确认卡未在 20 秒观察窗出现，没有据此认定是模型选择还是路由。未执行应用动作。这是宿主集成证据，不是 GUI 证据。
 - Windows 第二次宿主实测：[同一场景](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart) 观察 `workspace_handoff`、收件者 `workspace_report_handoff`、结果回主管、引用同一事项后 `workspace_request_implementation` 均成功，确认前原目录仍空；调用了业务确认。之后原 20 秒观测窗内没有交付，记录中没有成功的 `write`/`read`/`workspace_stage_delivery`，未带写路径及请求归属，不能据此判断没发 prompt、模型自然终局未执行还是超时。未应用。验证程序现区分只读/写路径，使用应用状态或真实 RPC 终局推进并设单一总截止，不重发旧事项。
@@ -46,6 +46,7 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 - 同一安装包回复中切换到普通项目私聊，保留未发送草稿；切回仍在主管原私聊流式回复。新回复到达时，在历史位置相隔 2.2 秒的两帧，阅读区每 3 像素采样一致；只在点击「查看新内容」后跳转到 125 行模型回复。证据：`native-installed-switch-draft-during-stream.png`、`native-installed-switch-back-stream.png`、`native-installed-anchor-a.png`、`native-installed-anchor-b.png`、`native-installed-anchor-follow.png`。另用只读合成对话在两派生进程仍存活时仅强制终止本次隔离宿主；两派生进程自行退出，重开保留旧历史和一次新用户输入，没有新派生进程或自动重发。这不证明有副作用的未决事项能对账。
 - 另在真实 GUI 确认了新事项 `QA Interrupted Work 121`（只读取独立副本元数据，不写文件）。检测到两派生进程后仅强制终止 QA 宿主；重开显示原实施确认，事项侧栏显示「阻塞：运行结果待核对，未重复投递」，没有新派生进程，源哈希不变。证据：`native-installed-force-work-live.png`、`native-installed-force-work-inspector.png`。此场景不覆盖写入或应用途中断电。
 - Windows 安装修复候选 `e0373cff06`（setup SHA-256 `60f00bf22d1938bd8d02fb5b38210a885688303218bfcce81234e1a61bd8e88c`）在全新隔离应用数据中，经 GUI 选择「为此应用配置」并输入遮罩的合成无效密钥。通过包内 OMP 的官方 stdin 导入，在独立 managed home 的 OMP vault 出现唯一 OpenAI `api_key` 记录，数据和 salt 非空；`model.json` 仅含提供方、模型、认证来源。正常退出后扫描隔离数据所有文件（包括 SQLite、OMP vault 与转录），均未找到 UTF-8／UTF-16LE 明文密钥。未读取或复制本机既有凭据。首次请求 OMP 已接收，转录的真实 assistant 以 `error` 终结、诊断含 `403/forbidden`；不能据此认定提供方明确判定无效密钥。**GUI 结果失败项**：内部状态变为待核对，但未显示任何终局错误或 Bot 回复。重开仍在主管私聊，有且仅有一条原消息，没有自动重发或新派生进程；现场托盘退出两次均返回 `0`。此轮仅签专用存储和空闲退出，不签有效付费云认证或在途显式退出。
+- Windows 独立真实文件系统中断复验（[宿主交付服务探针](../../../apps/bot-workspace/tool/qa/delivery_interrupt_probe.dart)，不含安装包 GUI）：在普通非 Git 临时目录中通过实际交付服务暂存新增 `added.txt`、修改 `modified.txt`、删除 `obsolete.txt`。已删除 `obsolete.txt`、从实际 journal 读到 `completed=1/inFlight=true/finished=false`、下一步 scratch 已完整时，仅强制终止该探针自己启动的应用子进程；子进程未返回成功。重开检查返回 `interrupted`，只报告 `obsolete.txt` 已应用，源和 journal 保持不变。显式沿该检查点继续应用，剩余两项达到精确预期字节，未碰无关文件、无残留 scratch，重开读取 `completed=3/finished=true`。另一次真实强停落在 scratch 尚未写完时，检查返回冲突，没有报已全部应用。新 GUI 继续应用与检测到并发编辑后的 UI 处理不由该服务探针签收。
 
 ## 首发场景签收
 
@@ -58,6 +59,6 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 | S3 两级任务树 | 新安装包 GUI 验证两级完成节点及交接不作为祖先；并行同名、失败和中途消息未签收。 | 未验证 |
 | S4 事项内引用补充 | 新安装包 GUI 验证引用补充、窄窗任务引用自动收起并可重开，搜索回原话；寻址歧义澄清未签收。 | 未验证 |
 | S5 副本成果、源未改写 | 新安装包的空目录及普通非 Git 目录 GUI 均通过 C1/C2。 | 未验证 |
-| S6 确认应用 | 新安装包空目录与普通目录 GUI 均通过 C3：新增、修改、删除精确；应用中断未签收。 | 未验证 |
+| S6 确认应用 | 安装包空目录与普通目录 GUI 均通过 C3；真实 Windows 宿主服务在部分应用后强停、重开只读核对和显式继续通过；安装包 GUI 中断恢复仍待签收。 | 未验证 |
 | S7 用户冲突 | 新安装包 GUI 通过 C4：检测 README 冲突，保留可审查成果，源逐项等于用户编辑后清单。 | 未验证 |
 | S8 生命周期 | 在途关窗、同一窗口恢复与重开记录通过；只读事项强停后显示待核对且未重放。旧候选 `f814e95d14` 空闲退出异常，修复候选 `e0373cff06` 实际托盘空闲退出两次均为 `0`；在途显式退出与写入后的未决动作对账仍需分别签收。 | 未验证 |
