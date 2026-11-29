@@ -32,6 +32,7 @@ void main() {
         'with exactly the UTF-8 text e2e-sample followed by one LF. Read report.txt '
         'to verify it, call workspace_list_context for verificationToolCallIds, '
         'and call workspace_stage_delivery with those actual verification IDs. '
+        'Once staging is accepted, finish the turn without any more tools. '
         'Do not access the original project directory or use any other tool.';
     WorkspaceController? host;
     final observation = _Observation();
@@ -56,7 +57,7 @@ void main() {
               model: model,
               systemPrompt: request.systemPrompt,
               tools: request.tools,
-              businessTools: request.businessTools,
+              businessTools: request.businessTools.map(run.observeBusinessTool).toList(),
               team: request.team,
             );
             run.ready = true;
@@ -108,11 +109,11 @@ void main() {
       await sourceUnchanged();
       print('QA setup: proposal persisted; contact created only after approval');
 
-      await controller.send(supervisor.id, 'Use workspace_handoff to send a read-only assessment '
-          'to recipientBotId ${owner.id}. Use title "$title". Transfer only this text: '
-          '"Report the read-only assessment using workspace_report_handoff with text '
-          'QA_HANDOFF_RECEIVED, then wait for my next referenced message. Do not request '
-          'permission or modify files yet." Do not create a different work item.');
+      await controller.send(supervisor.id, 'Hand off a read-only assessment to '
+          '$ownerName as a single new work item titled "$title". Ask the recipient '
+          'to send the assessment result back to this private chat with marker '
+          'QA_HANDOFF_RECEIVED and wait for my next referenced message. Neither '
+          'of you should request implementation permission or modify files yet.');
       final item = await observation.waitFor('real directional handoff', () => controller.items(supervisor.id)
           .where((item) => item.title == title && item.ownerBotId == owner.id).firstOrNull);
       final handoff = controller.handoffs(item.id).single;
@@ -155,7 +156,7 @@ void main() {
         () => controller.deliveries(item.id).firstOrNull,
         ended: () {
           final run = runs.where((run) => run.writable).lastOrNull;
-          if (run != null && (run.failed || run.settled && !run.staged)) {
+          if (run != null && (run.failed || run.settled && !run.stageAccepted)) {
             return implementationEvidence();
           }
           return null;
@@ -250,7 +251,8 @@ final class _RunEvidence {
   bool wrote = false;
   bool verifiedRead = false;
   bool settled = false;
-  bool staged = false;
+  bool stageRpcSucceeded = false;
+  bool stageAccepted = false;
   bool approval = false;
   String? terminal;
   bool get failed => terminal == 'error' || terminal == 'aborted';
@@ -259,7 +261,35 @@ final class _RunEvidence {
   String get description => '$label readiness=$ready, promptObserved=$admitted, '
       'terminal=${terminal ?? "not observed"}, settled=$settled, '
       'writeSucceeded=$wrote, verifyReadSucceeded=$verifiedRead, '
-      'stageToolSucceeded=$staged, approvalObserved=$approval';
+      'stageRpcSucceeded=$stageRpcSucceeded, stageAccepted=$stageAccepted, '
+      'approvalObserved=$approval';
+
+  OmpBusinessTool observeBusinessTool(OmpBusinessTool tool) {
+    if (tool.name != 'workspace_stage_delivery') return tool;
+    return OmpBusinessTool(
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      executeWithId: (args, id) async {
+        try {
+          final callback = tool.executeWithId;
+          final result = await (callback == null ? tool.execute!(args) : callback(args, id));
+          final accepted = result['status'] == 'pending';
+          stageAccepted = stageAccepted || accepted;
+          print('QA $label host stage receipt: ${accepted ? "accepted pending" : "not accepted"}');
+          return result;
+        } catch (error) {
+          final kind = switch (error) {
+            ArgumentError() => 'invalid verification',
+            StateError() => 'invalid work state',
+            _ => 'unexpected',
+          };
+          print('QA $label host stage callback rejected: $kind');
+          rethrow;
+        }
+      },
+    );
+  }
 
   void record(OmpEvent event) {
     switch (event.type) {
@@ -274,7 +304,7 @@ final class _RunEvidence {
           if (event.type == 'tool_execution_end' && error == false) {
             if (tool == 'write') wrote = true;
             if (tool == 'read') verifiedRead = true;
-            if (tool == 'workspace_stage_delivery') staged = true;
+            if (tool == 'workspace_stage_delivery') stageRpcSucceeded = true;
           }
           final result = error is bool ? ' (isError=$error)' : '';
           print('QA $label RPC ${event.type}: $tool$result');

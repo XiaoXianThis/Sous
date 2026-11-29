@@ -30,7 +30,7 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 ## 双端可达性与应用端到端
 
 - Windows：本机发现 Flutter、Dart 与 VS 2022 MSVC。原生模型可用不代表安装包内首次配置与凭据接入已通过。
-- macOS：未发现本项目明确指定的可用 QA Mac，未连接非指定 SSH 主机。已观察到 `macos-15` arm64 [GitHub 原生包作业](https://github.com/XiaoXianThis/Sous/actions/runs/46303923117/job/141474877047)，在 `Package native DMG` 因不支持 `--no-codesign` 失败；打包修正 `8f91e32ee2` 已提交，不等于重跑通过。[原生包工作流](../../../.github/workflows/bot-workspace.yml) 不使用真实模型，回环探针不替代真实模型。另准备独立托管作业使用 job-local Ollama 的 Qwen3 4B 真实权重，不上传个人 OMP 凭据；截至此记录尚未观察到真实模型原生端到端作业通过。
+- macOS：未发现本项目明确指定的可用 QA Mac，未连接非指定 SSH 主机。已观察到 `macos-15` arm64 下两次原生包作业失败：[第一次](https://github.com/XiaoXianThis/Sous/actions/runs/46303923117/job/141474877047) 在 `Package native DMG` 因不支持 `--no-codesign` 失败（修正 `8f91e32ee2`）；[第二次](https://github.com/XiaoXianThis/Sous/actions/runs/46304372370/job/141476252603) 在 `Pod install` 因不存在 `RunnerTests` 目标失败（修正 `fb482154e0`，Ruby 语法与目标静态对照通过）。尚未观察到包含后一个修正的作业通过。[原生包工作流](../../../.github/workflows/bot-workspace.yml) 不使用真实模型，回环探针不替代真实模型。另准备独立托管作业使用 job-local Ollama 的 Qwen3 4B 真实权重，不上传个人 OMP 凭据；截至此记录尚未观察到真实模型原生端到端作业通过。
 - [GUI 执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md) 与 [独立合成夹具](../../../apps/bot-workspace/tool/qa/project_fixture.py) 不触及真实项目。另有 [真实模型宿主测试](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart)，其证据不能替代桌面真实点击、系统文件选择器或安装环境。
 - Windows 第一次宿主实测：真实流式私聊回复与已投递用户消息同属主管；模型调用设岗工具，确认后才出现项目负责人；主管到负责人交接记录的来源和目标匹配，空源目录在初始化及设岗后保持空。该次引用后的实施确认卡未在 20 秒观察窗出现，没有据此认定是模型选择还是路由。未执行应用动作。这是宿主集成证据，不是 GUI 证据。
 - Windows 第二次宿主实测：[同一场景](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart) 观察 `workspace_handoff`、收件者 `workspace_report_handoff`、结果回主管、引用同一事项后 `workspace_request_implementation` 均成功，确认前原目录仍空；调用了业务确认。之后原 20 秒观测窗内没有交付，记录中没有成功的 `write`/`read`/`workspace_stage_delivery`，未带写路径及请求归属，不能据此判断没发 prompt、模型自然终局未执行还是超时。未应用。验证程序现区分只读/写路径，使用应用状态或真实 RPC 终局推进并设单一总截止，不重发旧事项。
@@ -38,3 +38,21 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 - Windows 原生 Release（AOT SHA-256 `7d9c6a6fd4813e5b982d707dd5a8901207410bea397d5df10b09bc39ac017cba`）：实际打开首次模型配置，显式选择本机认证，收到真实回复 `QA_GUI_NATIVECONFIRMED`；初始仅主管，确认模型提出的设岗卡并用系统文件夹选择器绑定合成非 Git 空目录后，才出现项目负责人。主管的交接卡与负责人只读回复出现在发起私聊；正式结果未回传，右栏保持「待核对」。引用该回复仍关联同一事项，收到实施确认卡；点击后卡变为「已确认」，随后显示「OMP 未接收此消息」及断连，独立副本和空源均没有 `report.txt`。未签收应用内两级执行、交付卡或应用；留存的本机合成证据为 `win-first-reply.png`、`win-handoff-inspector.png`、`win-implementation-latest.png`、`win-implementation-progress.png`。
 - 实现启动失败已单独定位：运行时组的 OMP 19.3.0 原生对照中，包含 `ls` 的 `--tools` 在 ready 前以 2 退出，诊断是 `Unknown tool in --tools: ls`；移除后进入 ready 且 `get_state` 成功。宿主修正 `ee2e23d9f141b4ecf33c13273a2f5fea6eba88ff` 不能追溯改变旧候选的失败。须以包含修正的新候选和新的隔离事项复验，不重放旧事项。
 - Windows 修正后宿主 E2E **通过（1/1，53 秒）**：固定 OMP 19.3.0／`opencode-go/kimi-k2.7-code`，全新临时非 Git 空目录。主管 `workspace_handoff`、收件人 `workspace_report_handoff` 均实际成功，来源私聊有匹配事项和合成结果；该次测试在交接详情明确提示了报告工具。引用补充与实施确认后，可写运行收到 `agent_start`，`write` → `read` → `workspace_stage_delivery` 均观察到成功终局。应用前副本和差异为固定期望字节、源仍空；显式应用后源只有逐字节正确的 `report.txt`；重开宿主仍保留同一交接 ID 和已应用状态。不是安装包／GUI 证据，也不覆盖普通目录冲突或应用中断。
+- Windows 自然语言复验（含宿主修正 `f814e95d14`）：用户未指定工具名。收件人实际调用只读项目工具并完成结构化 `workspace_report_handoff`；原私聊出现正确事项的正式结果，交接状态为已完成。随后另一个可写运行实际写和读成功，两次出现 stage 工具终局，但截止前未收到写运行终局／会话收束，没有可检查的交付卡，也没有应用。这次仅通过自然语言交接和引用确认，不以工具 ACK 代替成果。
+- Windows 新一轮宿主（自然交接＋收到暂存回执后结束模型轮次）**通过 1/1，62 秒**。观察独立实现运行写、读，宿主真实暂存回执 `pending`，再观察 `prompt_result: completed (settled=true)`；审查前源仍空、差异正确，显式应用及重开再次通过。
+- Windows 实际安装候选 `f814e95d14`（setup SHA-256 `2ffea8b779ebcb862cba28e27be9a2c3e7503666ad10c8f1343e96fb1189a2bd`）：新数据目录与隔离安装，显式复用已授权本机 OMP 认证。GUI 实际收到首次回复、系统选择空项目、正式交接回主管、引用确认实施。团队现场显示 `workspace-lead` 下有 `workspace-member`，均完成并显示同一合成发现；主管交接在独立「往来」区。窄窗引用成员发现自动收起检查器，重开恢复所选事项且保留引用；按正式回传标记搜索并点击能回到原话。通过系统选择器附加合成 txt，真实模型正确返回只存在于附件内的标记。差异对话框显示新增 `report.txt`、11 字节与验证证据；确认前源清单为空，点击原私聊「确认应用到项目」后卡为已应用、源只有固定 SHA-256 的 `report.txt`。主要证据：`native-installed-end-with-delivery.png`、`native-installed-task-quote-closes.png`、`native-installed-search-matches.png`、`native-installed-review-before-apply.png`、`native-installed-applied.png`、`native-installed-attachment-reply.png`。
+
+## 首发场景签收
+
+「本机部分」指有真实 Windows 证据但未达到[干净设备执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md)的全部条件。「未验证」不等于失败；打包成功、宿主测试及运行时探针都不能替代安装包 GUI。
+
+| 场景 | Windows | macOS |
+|---|---|---|
+| S1 首次配置、真模型私聊、设岗/取消 | 新安装包本机：配置后仅主管、真实首轮、设岗确认、系统选择目录、txt 附件真实读取；独立首次凭据及取消仍需验收。 | 未验证 |
+| S2 定向交接、结果回原私聊 | 新安装包非 Git 空项目 GUI 通过自然语言交接、正式回传，正确显示从主管到项目负责人。 | 未验证 |
+| S3 两级任务树 | 新安装包 GUI 验证两级完成节点及交接不作为祖先；并行同名、失败和中途消息未签收。 | 未验证 |
+| S4 事项内引用补充 | 新安装包 GUI 验证引用补充、窄窗任务引用自动收起并可重开，搜索回原话；寻址歧义澄清未签收。 | 未验证 |
+| S5 副本成果、源未改写 | 新安装包非 Git 空项目 GUI 通过 C1/C2：审查差异，有验证证据，源清单仍空；普通目录另验。 | 未验证 |
+| S6 确认应用 | 新安装包非 Git 空项目 GUI 通过 C3：仅新增文件且哈希精确，卡为已应用；普通目录增改删与应用中断未签收。 | 未验证 |
+| S7 用户冲突 | 未验证安装包 GUI 的源冲突保留。 | 未验证 |
+| S8 生命周期 | 本机部分：窗口隐藏、托盘恢复、正常退出已实际观察；在途关窗、子进程收尾、异常终止与重启对账未签收。 | 未验证 |
