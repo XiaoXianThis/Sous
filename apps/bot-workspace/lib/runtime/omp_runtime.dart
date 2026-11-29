@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'omp_environment.dart';
+import 'omp_prompt_failure.dart';
 import 'omp_protocol.dart';
 import 'omp_team.dart';
 import 'omp_transport.dart';
 
+export 'omp_prompt_failure.dart' show OmpPromptFailure;
 export 'omp_transport.dart' show OmpRpcException, OmpRpcDelivery;
 
 typedef OmpDelivery = OmpRpcDelivery;
@@ -29,6 +31,10 @@ final class OmpEvent {
   String? get toolCallId => OmpProtocol.toolCallId(data);
   String? get toolName => OmpProtocol.toolName(data);
   Map<String, Object?>? get nestedEvent => OmpProtocol.nestedEvent(data);
+
+  /// A safe diagnostic from a native terminal frame, not an ACK or retry verdict.
+  OmpPromptFailure? get promptFailure =>
+      type == 'prompt_result' ? classifyOmpPromptFailure(data) : null;
 }
 
 final class OmpCapabilities {
@@ -369,7 +375,18 @@ final class OmpRuntime {
         final id = _string(frame['targetId']);
         if (id != null && _toolCalls.containsKey(id)) _toolCalls[id] = false;
     }
-    _events.add(OmpEvent(type, Map.unmodifiable(frame), ++_sequence));
+    final error = type == 'prompt_result' ? frame['error'] : null;
+    final data = error == null ? frame : {
+      ...frame,
+      // Provider diagnostics may contain request data. The host only needs
+      // structured evidence, never the provider's raw text or other metadata.
+      'error': Map<String, Object?>.unmodifiable({
+        if (error is Map && error['httpStatus'] is int)
+          'httpStatus': error['httpStatus'],
+        if (error is Map && error['code'] == 'cost_cap') 'code': 'cost_cap',
+      }),
+    };
+    _events.add(OmpEvent(type, Map.unmodifiable(data), ++_sequence));
   }
 
   Future<void> _runTool(Map<String, Object?> frame) async {

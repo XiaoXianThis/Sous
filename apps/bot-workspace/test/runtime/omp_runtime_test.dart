@@ -347,6 +347,32 @@ void main() {
         reason: 'ordinary chat text is sent verbatim');
   });
 
+  test('correlated prompt failure exposes only safe structured evidence', () async {
+    final active = await startFixture(script: {
+      'onCommand': {
+        'prompt': [
+          {
+            'type': 'prompt_result', 'id': '@id', 'status': 'error',
+            'sessionSettled': true,
+            'error': {
+              'httpStatus': 401,
+              'message': 'synthetic private provider diagnostic',
+              'code': 'unrecognized_provider_code',
+              'provider': 'untrusted provider fields',
+            },
+          },
+        ],
+      },
+    });
+    final terminal = active.events.firstWhere((event) => event.type == 'prompt_result');
+    final ack = await active.prompt('synthetic correlated request');
+    final failure = await terminal.timeout(const Duration(seconds: 5));
+    expect(ack['requestId'], isA<String>());
+    expect(failure.requestId, ack['requestId']);
+    expect(failure.promptFailure, OmpPromptFailure.authentication);
+    expect(failure.data['error'], {'httpStatus': 401});
+  });
+
   test('events keep wire order with consecutive local sequence numbers', () async {
     final active = await startFixture(
       script: <String, Object?>{
