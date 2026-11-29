@@ -350,12 +350,12 @@ final class LiveDesktopTests: XCTestCase {
             marker: nil,
             app: app
         )
-        try waitForText("设岗确认：\(Scenario.owner)", timeout: 150, app: app, scroll: true)
+        try waitForText("设岗确认：\(Scenario.owner)", timeout: 150, app: app, visualOnly: true)
         try chooseProjectDirectory(work.project.path, app: app)
         try click("确认设岗", app: app)
         // workspace_controller.dart:355 emits "已确认设岗：<name>。"; run.sh waits
         // for the shorter public label, which matches both confirmation notices.
-        try waitForText("已确认", timeout: 90, app: app, scroll: true)
+        try waitForText("已确认", timeout: 90, app: app, visualOnly: true)
         try snapshotAndCompare("after-setup.txt")
 
         mark("S2: Deliver a real read-only handoff and observe its return in the supervisor chat")
@@ -364,8 +364,8 @@ final class LiveDesktopTests: XCTestCase {
             marker: nil,
             app: app
         )
-        try waitForText("主管 → \(Scenario.owner)", timeout: 150, app: app, scroll: true)
-        try waitForText("\(Scenario.owner) 回传：\(Scenario.handoffMarker)", timeout: 150, app: app, scroll: true)
+        try waitForText("主管 → \(Scenario.owner)", timeout: 150, app: app, visualOnly: true)
+        try waitForText("\(Scenario.owner) 回传：\(Scenario.handoffMarker)", timeout: 150, app: app, visualOnly: true)
 
         mark("S4: Quote the handoff and request explicit implementation approval")
         try click("引用事项", app: app)
@@ -375,12 +375,12 @@ final class LiveDesktopTests: XCTestCase {
             marker: nil,
             app: app
         )
-        try waitForText("确认实施范围", timeout: 150, app: app, scroll: true)
+        try waitForText("确认实施范围", timeout: 150, app: app, visualOnly: true)
         try snapshotAndCompare("before-approval.txt")
         try click("确认实施", app: app)
 
         mark("S5: Review the staged delivery and verify the original directory is unchanged")
-        try waitForText("等待确认应用", timeout: 240, app: app, scroll: true)
+        try waitForText("等待确认应用", timeout: 240, app: app, visualOnly: true)
         try snapshotAndCompare("before-apply.txt")
         try click("查看变更", app: app)
         try waitForText("检查交付变更", timeout: 60, app: app)
@@ -392,7 +392,7 @@ final class LiveDesktopTests: XCTestCase {
 
         mark("S6: Apply through the chat card and verify exact final paths and bytes")
         try click("确认应用到项目", app: app)
-        try waitForText("已应用", timeout: 240, app: app, scroll: true)
+        try waitForText("已应用", timeout: 240, app: app, visualOnly: true)
         try assertAppliedBytes()
         mark("PASS: Visible desktop and real model delivered the fixed report to the empty non-Git project")
     }
@@ -403,30 +403,17 @@ final class LiveDesktopTests: XCTestCase {
         _ needle: String,
         timeout: TimeInterval,
         app: XCUIApplication,
-        scroll: Bool = false
+        visualOnly: Bool = false
     ) throws {
         let predicate = NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", needle, needle)
         let query = app.descendants(matching: .any).matching(predicate)
         let deadline = Date().addingTimeInterval(timeout)
-        var lastScroll = Date.distantPast
-        var lastOCR = Date.distantPast
-        var observed: VisibleWindowText?
         while Date() < deadline {
-            if query.firstMatch.exists { return }
-            if observed?.contains(needle) == true { return }
-            // OCR reads only the foreground test app's own window, never the
-            // desktop or another process, and at most once every two seconds.
-            if Date().timeIntervalSince(lastOCR) >= 2, let text = observedText(app) {
-                observed = text
-                lastOCR = Date()
-                if text.contains(needle) { return }
-            }
-            if scroll, Date().timeIntervalSince(lastScroll) >= 2 {
-                let scroller = app.scrollViews.firstMatch
-                if scroller.exists { scroller.scroll(byDeltaX: 0, deltaY: -320) }
-                lastScroll = Date()
-            }
-            Thread.sleep(forTimeInterval: 0.5)
+            // During inference, a full accessibility snapshot can block
+            // XCTest until the UI query times out. Watch the actual pixels.
+            if observedText(app)?.contains(needle) == true { return }
+            if !visualOnly, query.firstMatch.exists { return }
+            Thread.sleep(forTimeInterval: 1)
         }
         throw JourneyFailure(
             stage: stageName,
@@ -756,20 +743,10 @@ final class LiveDesktopTests: XCTestCase {
         // control is icon-only, so the documented keyboard path is used.
         app.typeKey(.return, modifierFlags: [])
 
-        // Proof of the posted prompt prefix is best-effort here; every caller
-        // also waits for its marker or the next conversation state.
-        _ = verifyPostedPrompt(prefix, app: app)
         if let marker = marker {
-            try waitForText(marker, timeout: 150, app: app, scroll: true)
+            try waitForText(marker, timeout: 150, app: app, visualOnly: true)
+            mark("S1: The real model replied in the packaged desktop composer")
         }
-    }
-
-    private func verifyPostedPrompt(_ prefix: String, app: XCUIApplication) -> Bool {
-        guard !prefix.isEmpty else { return false }
-        let predicate = NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", prefix, prefix)
-        if app.descendants(matching: .any).matching(predicate).firstMatch.exists { return true }
-        if let observed = observedText(app), observed.contains(prefix) { return true }
-        return false
     }
 
     /// Uses only the native macOS directory picker's own keyboard actions.
