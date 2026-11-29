@@ -106,11 +106,24 @@ import sys
 path, app, work, snapshot = sys.argv[1:5]
 with open(path, 'rb') as stream:
     data = plistlib.load(stream)
-configs = data.get('TestConfigurations') or []
-targets = configs[0].get('TestTargets') or [] if configs else []
-if not targets:
-    raise SystemExit('xctestrun has no UI test target')
+# Xcode 16.4 emits a top-level target dictionary for schemes without a test
+# plan (format 1). Test-plan descriptors put targets inside configurations.
+version = data.get('__xctestrun_metadata__', {}).get('FormatVersion', 1)
+if version == 1:
+    candidates = [data.get('LiveDesktopTests')]
+elif version == 2:
+    candidates = [target for config in data.get('TestConfigurations', [])
+                  for target in config.get('TestTargets', [])
+                  if target.get('BlueprintName') == 'LiveDesktopTests']
+else:
+    raise SystemExit(f'Unsupported xctestrun format {version!r}')
+targets = [target for target in candidates if isinstance(target, dict)
+           and target.get('TestHostPath') and target.get('TestBundlePath')]
+if len(targets) != 1:
+    raise SystemExit(f'xctestrun format {version}: expected one LiveDesktopTests target, '
+                     f'found {len(targets)}; top-level keys: {sorted(data)}')
 target = targets[0]
+print(f'Bound xctestrun format {version} to the packaged macOS app')
 # Bind the run to the exact DMG copy, never to another installed build.
 target['UITargetAppPath'] = app
 environment = target.setdefault('EnvironmentVariables', {})
