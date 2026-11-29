@@ -43,14 +43,28 @@ final class DeliveryReview {
 final class DeliveryApplyResult {
   DeliveryApplyResult._(
     this.state,
-    Iterable<String> applied, [
-    Iterable<String> conflicts = const [],
-  ]) : appliedPaths = List.unmodifiable(applied),
-       conflictPaths = List.unmodifiable(conflicts);
+    Iterable<String> applied,
+    Iterable<String> remaining,
+    Iterable<String> conflicts,
+    this._checkpoint,
+  ) : appliedPaths = List.unmodifiable(applied),
+      remainingPaths = List.unmodifiable(remaining),
+      conflictPaths = List.unmodifiable(conflicts);
 
   final DeliveryApplyState state;
   final List<String> appliedPaths;
+
+  /// Distinct paths in the remaining mutation plan, in application order.
+  final List<String> remainingPaths;
   final List<String> conflictPaths;
+  final _Checkpoint? _checkpoint;
+}
+
+/// The application changed since it was inspected. No writes were attempted.
+final class DeliveryApplicationChanged implements Exception {
+  const DeliveryApplicationChanged(this.current);
+
+  final DeliveryApplyResult current;
 }
 
 /// Delivery files live in private app storage, not in the project or runtime cwd.
@@ -156,7 +170,13 @@ final class DeliveryService {
   /// Applies a reviewed delivery after explicit user confirmation, including a
   /// separate confirmation to resume interrupted work. The whole remaining plan
   /// is preflighted before the first write; a durable intent precedes each step.
-  Future<DeliveryApplyResult> applyDelivery(String workId) => _inWorkspace(
+  /// Pass a previous [inspectApplication] result as [expected] to require that
+  /// exact checkpoint. A mismatch throws [DeliveryApplicationChanged] before
+  /// cleaning any scratch files or applying any changes.
+  Future<DeliveryApplyResult> applyDelivery(
+    String workId, {
+    DeliveryApplyResult? expected,
+  }) => _inWorkspace(
     workId,
     (work) => _serialized('', () async {
       final prepared = await _readPrepared(
@@ -164,6 +184,9 @@ final class DeliveryService {
         await _readWorkspace(work, workId),
       );
       final check = await _inspect(work, prepared);
+      if (expected != null && !_matchesInspection(expected, check.result)) {
+        throw DeliveryApplicationChanged(check.result);
+      }
       if (check.result.state == DeliveryApplyState.applied ||
           check.result.state == DeliveryApplyState.conflict) {
         return check.result;
@@ -276,6 +299,30 @@ typedef _Inspection = ({
   DeliveryApplyResult result,
   _Scratch? scratch,
 });
+typedef _Checkpoint = ({
+  String workspace,
+  int completed,
+  ({int completed, bool inFlight, bool finished, String? scratchName})? journal,
+});
+
+bool _matchesInspection(
+  DeliveryApplyResult expected,
+  DeliveryApplyResult current,
+) =>
+    expected._checkpoint != null &&
+    expected._checkpoint == current._checkpoint &&
+    expected.state == current.state &&
+    _samePaths(expected.appliedPaths, current.appliedPaths) &&
+    _samePaths(expected.remainingPaths, current.remainingPaths) &&
+    _samePaths(expected.conflictPaths, current.conflictPaths);
+
+bool _samePaths(List<String> a, List<String> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
 
 Future<_Workspace> _readWorkspace(Directory work, String workId) async {
   final json = await _readJson(work, 'workspace.json');
@@ -348,6 +395,19 @@ Future<_Inspection> _inspect(Directory work, _Prepared delivery) async {
   var completed = 0;
   var inFlight = false;
   _Scratch? scratch;
+  ({int completed, bool inFlight, bool finished, String? scratchName})? journal;
+  _Inspection inspection(
+    DeliveryApplyState state, [
+    List<String> conflicts = const [],
+  ]) => (
+    completed: completed,
+    scratch: scratch,
+    result: _result(plan, completed, state, conflicts, (
+      workspace: work.path,
+      completed: completed,
+      journal: journal,
+    )),
+  );
   if (started) {
     final json = await _readJson(work, 'application.json');
     final count = json['completed'];
@@ -368,28 +428,25 @@ Future<_Inspection> _inspect(Directory work, _Prepared delivery) async {
                 plan[count].desired?.digest == null)) {
       throw const FormatException('Invalid delivery application journal');
     }
+    journal = (
+      completed: count,
+      inFlight: pending,
+      finished: finished,
+      scratchName: scratchName as String?,
+    );
     completed = count;
     inFlight = pending;
-    if (scratchName is String)
+    if (scratchName is String) {
       scratch = (path: plan[completed].path, name: scratchName);
-    if (finished) {
-      return (
-        completed: completed,
-        scratch: null,
-        result: _result(plan, completed, DeliveryApplyState.applied),
-      );
     }
+    if (finished) return inspection(DeliveryApplyState.applied);
   }
   final project = delivery.project;
   if (inFlight) {
     try {
       await _unchangedDirectory(project);
     } on UnsafeDeliveryPath {
-      return (
-        completed: completed,
-        scratch: scratch,
-        result: _result(plan, completed, DeliveryApplyState.conflict, ['.']),
-      );
+      return inspection(DeliveryApplyState.conflict, ['.']);
     }
     final step = plan[completed];
     // Only a durable intent permits matching the desired state to recover an
@@ -397,29 +454,17 @@ Future<_Inspection> _inspect(Directory work, _Prepared delivery) async {
     try {
       if (await readTreeEntry(project, step.path) == step.desired) completed++;
     } on UnsafeDeliveryPath {
-      return (
-        completed: completed,
-        scratch: scratch,
-        result: _result(plan, completed, DeliveryApplyState.conflict, [
-          step.path,
-        ]),
-      );
+      return inspection(DeliveryApplyState.conflict, [step.path]);
     }
   }
   final conflicts = await _findConflicts(project, plan, completed);
-  return (
-    completed: completed,
-    scratch: scratch,
-    result: _result(
-      plan,
-      completed,
-      conflicts.isNotEmpty
-          ? DeliveryApplyState.conflict
-          : started
-          ? DeliveryApplyState.interrupted
-          : DeliveryApplyState.pending,
-      conflicts,
-    ),
+  return inspection(
+    conflicts.isNotEmpty
+        ? DeliveryApplyState.conflict
+        : started
+        ? DeliveryApplyState.interrupted
+        : DeliveryApplyState.pending,
+    conflicts,
   );
 }
 
@@ -478,14 +523,22 @@ DeliveryApplyResult _result(
   int completed,
   DeliveryApplyState state, [
   Iterable<String> conflicts = const [],
+  _Checkpoint? checkpoint,
 ]) {
   // A type replacement has two steps, but is not yet an applied path if its
   // removal finished and the replacement has not been created.
   final applied = <String>{for (var i = 0; i < completed; i++) plan[i].path};
-  for (var i = completed; i < plan.length; i++) {
-    applied.remove(plan[i].path);
-  }
-  return DeliveryApplyResult._(state, applied, conflicts);
+  final remaining = <String>{
+    for (var i = completed; i < plan.length; i++) plan[i].path,
+  };
+  applied.removeAll(remaining);
+  return DeliveryApplyResult._(
+    state,
+    applied,
+    remaining,
+    conflicts,
+    checkpoint,
+  );
 }
 
 Future<void> _saveJournal(

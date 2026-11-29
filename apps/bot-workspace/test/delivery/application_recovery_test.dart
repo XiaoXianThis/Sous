@@ -62,18 +62,82 @@ void main() {
     final interrupted = await reopened.inspectApplication('item');
     expect(interrupted.state, DeliveryApplyState.interrupted);
     expect(interrupted.appliedPaths, ['a']);
+    expect(interrupted.remainingPaths, ['b']);
     expect(await record.readAsString(), previousJournal);
     expect(await file(project, 'b').readAsString(), 'old b');
 
-    final result = await reopened.applyDelivery('item');
+    final result = await reopened.applyDelivery('item', expected: interrupted);
     expect(result.state, DeliveryApplyState.applied);
     expect(result.appliedPaths, ['a', 'b']);
+    expect(result.remainingPaths, isEmpty);
     expect(await file(project, 'a').lastModified(), previousMtime);
     expect(await file(project, 'b').readAsString(), 'new b');
     expect(
       (await DeliveryService(storage).inspectApplication('item')).state,
       DeliveryApplyState.applied,
     );
+  });
+
+  test(
+    'confirmation rejects changed progress before mutating remaining files',
+    () async {
+      final record = await stage();
+      await journal(record, 0, inFlight: true);
+      final reviewed = await delivery.inspectApplication('item');
+      expect(reviewed.remainingPaths, ['a', 'b']);
+      await file(project, 'a').writeAsString('new a');
+      final journalBefore = await record.readAsString();
+
+      await expectLater(
+        delivery.applyDelivery('item', expected: reviewed),
+        throwsA(
+          isA<DeliveryApplicationChanged>().having(
+            (error) => error.current.remainingPaths,
+            'remaining paths',
+            ['b'],
+          ),
+        ),
+      );
+      expect(await file(project, 'b').readAsString(), 'old b');
+      expect(await record.readAsString(), journalBefore);
+    },
+  );
+
+  test('type replacement stays remaining after removal; identical path lists do not hide progress', () async {
+    await file(project, 'replace').writeAsString('old file');
+    final cwd = await delivery.createWorkspace(
+      workId: 'item',
+      project: project,
+    );
+    await file(cwd, 'replace').delete();
+    await Directory(p.join(cwd.path, 'replace')).create();
+    await delivery.prepareDelivery('item');
+    final record = file(cwd.parent, 'application.json');
+    await journal(record, 0, inFlight: true);
+    final reviewed = await delivery.inspectApplication('item');
+    expect(reviewed.state, DeliveryApplyState.interrupted);
+    expect(reviewed.remainingPaths, ['replace']);
+    expect(reviewed.appliedPaths, isEmpty);
+
+    await file(project, 'replace').delete();
+    final current = await delivery.inspectApplication('item');
+    expect(current.state, reviewed.state);
+    expect(current.remainingPaths, reviewed.remainingPaths);
+    expect(current.appliedPaths, reviewed.appliedPaths);
+    await expectLater(
+      delivery.applyDelivery('item', expected: reviewed),
+      throwsA(isA<DeliveryApplicationChanged>()),
+    );
+    expect(
+      await FileSystemEntity.type(p.join(project.path, 'replace')),
+      FileSystemEntityType.notFound,
+    );
+
+    final continued = await delivery.applyDelivery('item', expected: current);
+    expect(continued.state, DeliveryApplyState.applied);
+    expect(continued.appliedPaths, ['replace']);
+    expect(continued.remainingPaths, isEmpty);
+    expect(await Directory(p.join(project.path, 'replace')).exists(), isTrue);
   });
 
   test(
