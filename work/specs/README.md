@@ -38,4 +38,4 @@ Requirements, designs, and tasks: documents about work in progress.
 | [alpha2-speed-and-unlock](alpha2-speed-and-unlock/) | core, web, desktop | 已实现并通过自动测试，发布与真机验收进行中 |
 | [workstation-acp-helpers](workstation-acp-helpers/requirements.md) | core, web, desktop | 常驻工作机、选装 ACP 助手、审查后自动合并；已实现并验收（真实虚拟机，脚本模型），真实模型待用户可用的服务商实测 |
 | [bot-chat](bot-chat/requirements.md) | core, web | 主管加每项目负责人的 bot 聊天：[设计](bot-chat/design.md)与[分工和任务](bot-chat/tasks.md)；进行中 |
-| [bot-workspace](bot-workspace/requirements.md) | bot-workspace | 独立产品；按[设计](bot-workspace/design.md)和[开发计划](bot-workspace/tasks.md)实施，验收未完成 |
+| [bot-workspace](bot-workspace/requirements.md) | bot-workspace | 独立桌面应用已实现；Windows 安装版真模型核心流程及双端安装冒烟通过，双端首发尚未放行。见[分平台验收记录](bot-workspace/acceptance.md)与[放行条件](bot-workspace/tasks.md#放行方式) |
