@@ -14,11 +14,19 @@
 
 import Foundation
 import XCTest
+import CoreGraphics
 
 @MainActor
 final class LiveDesktopTests: XCTestCase {
 
     // MARK: - Fixed scenario (identical to run.sh's hosted desktop journey)
+
+    /// Bounded diagnostic payload attached only to a stage failure.
+    private struct FailureEvidence {
+        let screenshotPath: String?
+        let ocrLines: [String]
+        var xctestChildCount: Int
+    }
 
     private enum Scenario {
         static let bundleIdentifier = "dev.botworkspace.botWorkspace"
@@ -50,6 +58,7 @@ final class LiveDesktopTests: XCTestCase {
         let stage: String
         let detail: String
         let manualRequirement: String?
+        var evidence: FailureEvidence? = nil
 
         var message: String {
             guard let manualRequirement = manualRequirement, !manualRequirement.isEmpty else {
@@ -62,6 +71,8 @@ final class LiveDesktopTests: XCTestCase {
     private var work: Work?
     private var app: XCUIApplication?
     private var stageName = "bootstrap"
+    private var didCaptureInitialS1Window = false
+    private var evidenceWriteErrors: [String] = []
 
     // MARK: - Test entry point
 
@@ -73,16 +84,19 @@ final class LiveDesktopTests: XCTestCase {
             try journey()
             writeResult(status: "passed", failure: nil)
         } catch let failure as JourneyFailure {
-            writeResult(status: "failed", failure: failure)
-            XCTFail("Stage \"\(failure.stage)\" failed: \(failure.message)")
+            let reported = enrichFailure(failure, app: app)
+            writeResult(status: "failed", failure: reported)
+            XCTFail("Stage \"\(reported.stage)\" failed: \(reported.message)")
         } catch {
             let failure = JourneyFailure(
                 stage: stageName,
                 detail: "unexpected error: \(error)",
-                manualRequirement: nil
+                manualRequirement: nil,
+                evidence: nil
             )
-            writeResult(status: "failed", failure: failure)
-            XCTFail("Stage \"\(failure.stage)\" failed: \(failure.message)")
+            let reported = enrichFailure(failure, app: app)
+            writeResult(status: "failed", failure: reported)
+            XCTFail("Stage \"\(reported.stage)\" failed: \(reported.message)")
         }
     }
 
@@ -158,7 +172,7 @@ final class LiveDesktopTests: XCTestCase {
             "test": "testLiveDesktopEmptyProjectJourney",
             "bundleIdentifier": Scenario.bundleIdentifier,
             "work": work.root.path,
-        ], to: work.evidence.appendingPathComponent("xctest-handshake.json"))
+        ], to: work.evidence.appendingPathComponent("xctest-handshake.json"), attachmentName: "bw-xctest-handshake")
         mark("Handshake: XCUITest started against the real packaged app")
     }
 
@@ -168,13 +182,22 @@ final class LiveDesktopTests: XCTestCase {
         print("[QA] \(line)", terminator: "")
         guard let evidence = work?.evidence else { return }
         let url = evidence.appendingPathComponent("xctest-milestones.txt")
-        if FileManager.default.fileExists(atPath: url.path),
-           let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
-        } else {
-            try? line.write(to: url, atomically: true, encoding: .utf8)
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                let handle = try FileHandle(forWritingTo: url)
+                handle.seekToEndOfFile()
+                handle.write(Data(line.utf8))
+                try handle.close()
+            } else {
+                try line.write(to: url, atomically: true, encoding: .utf8)
+            }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            guard let size = values?.fileSize, size > 0 else {
+                logEvidenceWriteError("xctest-milestones.txt has no bytes after write")
+                return
+            }
+        } catch {
+            logEvidenceWriteError("xctest-milestones.txt: \(error as NSError)")
         }
     }
 
@@ -329,19 +352,28 @@ final class LiveDesktopTests: XCTestCase {
         }
 
         mark("S1: Configure the real model through the visible desktop")
-        try waitForText("模型配置", timeout: 60, app: app)
-        try click("使用本机 OMP 配置", app: app)
-        let fields = app.textFields
-        guard fields.count >= 2 else {
-            throw JourneyFailure(
-                stage: stageName,
-                detail: "model configuration exposes \(fields.count) text fields; expected provider and model fields.",
-                manualRequirement: "A human must fill the provider \(Scenario.provider) and model \(Scenario.model) in the real app."
-            )
+        // If the initial model label cannot be observed here, record only this
+        // foreground window before any picker or other window can cover it.
+        do {
+            try waitForText("模型配置", timeout: 60, app: app)
+        } catch {
+            throw initialS1Failure(error, app: app)
         }
-        try fill(fields.element(boundBy: 0), with: Scenario.provider)
-        try fill(fields.element(boundBy: 1), with: Scenario.model)
+        try click("使用本机 OMP 配置", app: app)
+        try fillConfiguration(
+            label: "模型服务提供方",
+            hint: "填写所用服务的名称",
+            value: Scenario.provider,
+            app: app
+        )
+        try fillConfiguration(
+            label: "模型名称",
+            hint: "填写所用模型的名称",
+            value: Scenario.model,
+            app: app
+        )
         try click("我已了解并同意上述数据边界", app: app)
+        try verifyPrivacyConsent(app: app)
         try click("保存配置", app: app)
         try waitForText("主管", timeout: 120, app: app)
         try send(
@@ -415,8 +447,18 @@ final class LiveDesktopTests: XCTestCase {
         let query = app.descendants(matching: .any).matching(predicate)
         let deadline = Date().addingTimeInterval(timeout)
         var lastScroll = Date.distantPast
+        var lastOCR = Date.distantPast
+        var observed: VisibleWindowText?
         while Date() < deadline {
             if query.firstMatch.exists { return }
+            if observed?.contains(needle) == true { return }
+            // OCR reads only the foreground test app's own window, never the
+            // desktop or another process, and at most once every two seconds.
+            if Date().timeIntervalSince(lastOCR) >= 2, let text = observedText(app) {
+                observed = text
+                lastOCR = Date()
+                if text.contains(needle) { return }
+            }
             if scroll, Date().timeIntervalSince(lastScroll) >= 2 {
                 let scroller = app.scrollViews.firstMatch
                 if scroller.exists { scroller.scroll(byDeltaX: 0, deltaY: -320) }
@@ -447,11 +489,234 @@ final class LiveDesktopTests: XCTestCase {
                 Thread.sleep(forTimeInterval: 0.4)
             }
         }
-        throw JourneyFailure(
+        try clickObserved(label, app: app)
+    }
+
+    // MARK: - Foreground-window OCR fallback
+
+    /// Every OCR query observes the foreground test app's own window only.
+    private func observedText(_ app: XCUIApplication) -> VisibleWindowText? {
+        let window = app.windows.firstMatch
+        guard window.exists, window.isHittable else { return nil }
+        // An early or blank frame can yield zero recognized lines; retry
+        // deliberately instead of treating it as a missing label.
+        var last: VisibleWindowText?
+        for _ in 0..<3 {
+            if let text = try? VisibleWindowText(window: window) {
+                last = text
+                if !text.lines().isEmpty { return text }
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        return last
+    }
+
+    private func clickObserved(_ label: String, app: XCUIApplication) throws {
+        let missing = JourneyFailure(
             stage: stageName,
-            detail: "clickable control \"\(label)\" was not exposed by XCUITest.",
+            detail: "control \"\(label)\" was not observed in the foreground app window.",
             manualRequirement: "A human must click \"\(label)\" in the real app and continue the journey manually."
         )
+        guard let text = observedText(app), let point = text.point(for: label) else { throw missing }
+        let window = app.windows.firstMatch
+        guard window.exists, window.isHittable else { throw missing }
+        window.coordinate(withNormalizedOffset: point).click()
+    }
+
+    private func fillConfiguration(label: String, hint: String, value: String, app: XCUIApplication) throws {
+        let manual = "A human must type \(value) into the \(label) field of the real app."
+        let predicate = NSPredicate(
+            format: "label CONTAINS[c] %@ OR placeholderValue CONTAINS[c] %@ OR value CONTAINS[c] %@",
+            label, hint, label
+        )
+        let exposed = app.textFields.matching(predicate).firstMatch
+        if exposed.exists, exposed.isEnabled, exposed.isHittable {
+            try fill(exposed, with: value)
+            return
+        }
+
+        guard let text = observedText(app) else {
+            throw JourneyFailure(
+                stage: stageName,
+                detail: "\(label) is not exposed to XCUITest and the foreground window could not be read.",
+                manualRequirement: manual
+            )
+        }
+        let window = app.windows.firstMatch
+        guard window.exists, window.isHittable else {
+            throw JourneyFailure(
+                stage: stageName,
+                detail: "the foreground app window is not hittable for an observed field click.",
+                manualRequirement: manual
+            )
+        }
+        if let hintPoint = text.point(for: hint) {
+            window.coordinate(withNormalizedOffset: hintPoint).click()
+        } else if let anchor = text.point(for: label) {
+            // The field body sits just below its observed label; keep the
+            // offset small and inside the window instead of clicking blindly.
+            let candidate = CGVector(dx: anchor.dx, dy: min(0.96, anchor.dy + 0.014))
+            guard candidate.dx > 0, candidate.dx < 1, candidate.dy > 0, candidate.dy < 1 else {
+                throw JourneyFailure(
+                    stage: stageName,
+                    detail: "an anchored field location for \(label) fell outside the app window.",
+                    manualRequirement: manual
+                )
+            }
+            window.coordinate(withNormalizedOffset: candidate).click()
+        } else {
+            throw JourneyFailure(
+                stage: stageName,
+                detail: "neither \(label) nor \(hint) was recognized in the app window.",
+                manualRequirement: manual
+            )
+        }
+        app.typeKey("a", modifierFlags: [.command])
+        app.typeText(value)
+
+        let after = app.textFields.matching(predicate).firstMatch
+        if after.exists, let observedValue = after.value as? String, !observedValue.contains(value) {
+            throw JourneyFailure(
+                stage: stageName,
+                detail: "\(label) did not receive \(value) according to XCUITest.",
+                manualRequirement: manual
+            )
+        }
+    }
+
+    private func verifyPrivacyConsent(_ app: XCUIApplication) throws {
+        let checkbox = app.checkBoxes.firstMatch
+        guard checkbox.exists else { return }
+        let value = (checkbox.value as? String) ?? String(describing: checkbox.value ?? "")
+        guard value == "1" || value.localizedCaseInsensitiveContains("true") else {
+            throw JourneyFailure(
+                stage: stageName,
+                detail: "the privacy consent checkbox is not checked after the observed click.",
+                manualRequirement: "A human must check the consent box and continue manually."
+            )
+        }
+    }
+
+    private func composerElement(_ app: XCUIApplication) -> XCUIElement? {
+        let needle = "发消息"
+        let predicate = NSPredicate(
+            format: "placeholderValue CONTAINS[c] %@ OR label CONTAINS[c] %@ OR value CONTAINS[c] %@",
+            needle, needle, needle
+        )
+        let candidates = app.textFields.matching(predicate).allElementsBoundByIndex
+        return candidates.first { $0.exists && $0.isEnabled && $0.isHittable }
+    }
+
+    /// Only the initial S1 foreground window is recorded, before any system
+    /// picker or other window can cover it. Later stages never write a PNG.
+    private func initialS1Failure(_ error: Error, app: XCUIApplication) -> JourneyFailure {
+        let base: JourneyFailure
+        if let journeyFailure = error as? JourneyFailure {
+            base = journeyFailure
+        } else {
+            base = JourneyFailure(
+                stage: stageName,
+                detail: "unexpected error: \(error)",
+                manualRequirement: nil,
+                evidence: nil
+            )
+        }
+        var enriched = enrichFailure(base, app: app)
+        guard !didCaptureInitialS1Window else { return enriched }
+        didCaptureInitialS1Window = true
+
+        let window = app.windows.firstMatch
+        var screenshotPath: String?
+        var lines: [String] = []
+        if window.exists, window.isHittable {
+            guard app.wait(for: .runningForeground, timeout: 2) else {
+                logEvidenceWriteError("desktop-failure PNG skipped: the test app is not foreground")
+                return enriched
+            }
+            if let png = try? VisibleWindowText.pngData(for: window), !png.isEmpty {
+                // Direct file save and the named attachment are independent:
+                // the runner extracts this attachment if the save is missing.
+                addEvidenceAttachment(
+                    png,
+                    name: "desktop-failure",
+                    uniformTypeIdentifier: "public.png"
+                )
+                if let work = work {
+                    let url = work.evidence.appendingPathComponent("desktop-failure.png")
+                    do {
+                        try png.write(to: url, options: .atomic)
+                        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+                        guard let size = values?.fileSize, size > 0 else {
+                            logEvidenceWriteError("desktop-failure.png has no bytes after write")
+                        }
+                        screenshotPath = url.path
+                    } catch {
+                        logEvidenceWriteError("desktop-failure.png: \(error as NSError)")
+                    }
+                }
+            }
+            if let text = try? VisibleWindowText(window: window) {
+                lines = sanitizeOCRLines(text.lines(), work: work)
+            }
+        }
+        enriched.evidence = FailureEvidence(
+            screenshotPath: screenshotPath,
+            ocrLines: lines,
+            xctestChildCount: enriched.evidence?.xctestChildCount ?? app.descendants(matching: .any).count
+        )
+        return enriched
+    }
+
+    private func enrichFailure(_ failure: JourneyFailure, app: XCUIApplication?) -> JourneyFailure {
+        var enriched = failure
+        let count = app?.descendants(matching: .any).count ?? 0
+        if var evidence = enriched.evidence {
+            evidence.xctestChildCount = count
+            enriched.evidence = evidence
+        } else {
+            enriched.evidence = FailureEvidence(
+                screenshotPath: nil,
+                ocrLines: [],
+                xctestChildCount: count
+            )
+        }
+        return enriched
+    }
+
+    /// Whitelisted static labels only: no typed values, paths or arbitrary text
+    /// from the window can reach the stage result.
+    private func sanitizeOCRLines(_ lines: [String], work: Work?) -> [String] {
+        let safePhrases = [
+            "模型配置", "使用本机 OMP 配置", "为此应用配置", "模型服务提供方",
+            "填写所用服务的名称", "模型名称", "填写所用模型的名称", "隐私说明",
+            "我已了解并同意上述数据边界", "保存配置", "主管", "发消息…", "发送",
+            "选择项目目录", "确认设岗", "引用事项", "确认实施范围", "确认实施",
+            "等待确认应用", "查看变更", "检查交付变更", "关闭", "确认应用到项目", "已应用",
+        ]
+        let dynamicValues = [
+            Scenario.provider, Scenario.model, Scenario.owner, Scenario.projectName,
+            Scenario.title, Scenario.readyMarker, Scenario.handoffMarker,
+            work?.root.path, work?.project.path, work?.data.path, work?.home.path,
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        var result: [String] = []
+        for raw in lines {
+            let trimmed = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            let folded = canonicalOCRLine(trimmed)
+            guard safePhrases.contains(where: { canonicalOCRLine($0) == folded }) else { continue }
+            var safe = trimmed
+            for value in dynamicValues { safe = safe.replacingOccurrences(of: value, with: "<redacted>") }
+            if !result.contains(safe) { result.append(safe) }
+            if result.count == 8 { break }
+        }
+        return result
+    }
+
+    private func canonicalOCRLine(_ value: String) -> String {
+        let folded = value
+            .replacingOccurrences(of: "…", with: "...")
+            .replacingOccurrences(of: "⋯", with: "...")
+            .lowercased()
+        return String(folded.filter { !$0.isWhitespace })
     }
 
     private func fill(_ field: XCUIElement, with text: String) throws {
@@ -468,46 +733,94 @@ final class LiveDesktopTests: XCTestCase {
     }
 
     private func send(_ text: String, marker: String?, app: XCUIApplication) throws {
-        let fields = app.textFields
-        guard fields.count > 0 else {
-            throw JourneyFailure(
-                stage: stageName,
-                detail: "composer text field was not exposed by XCUITest.",
-                manualRequirement: "A human must send the prepared message in the real app."
-            )
-        }
-        let composer = fields.element(boundBy: fields.count - 1)
-        guard composer.exists, composer.isEnabled, composer.isHittable else {
-            throw JourneyFailure(
-                stage: stageName,
-                detail: "composer text field is not interactive.",
-                manualRequirement: "A human must send the prepared message in the real app."
-            )
-        }
-        composer.click()
-        composer.typeKey("a", modifierFlags: [.command])
-        composer.typeText(text)
-        let sendButton = app.buttons["发送"]
-        if !sendButton.exists || !sendButton.isEnabled || !sendButton.isHittable {
-            let sendPredicate = NSPredicate(format: "label == %@ OR identifier == %@", "发送", "发送")
-            let alternative = app.descendants(matching: .any).matching(sendPredicate).firstMatch
-            if alternative.exists && alternative.isEnabled && alternative.isHittable {
-                alternative.click()
-                if let marker = marker { try waitForText(marker, timeout: 150, app: app, scroll: true) }
-                return
+        let manual = "A human must send the prepared message in the real app."
+        let prefix = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+        let composer = composerElement(app)
+        if let composer = composer {
+            guard composer.isEnabled, composer.isHittable else {
+                throw JourneyFailure(
+                    stage: stageName,
+                    detail: "composer text field is not interactive.",
+                    manualRequirement: manual
+                )
+            }
+            composer.click()
+        } else {
+            guard let observed = observedText(app) else {
+                throw JourneyFailure(
+                    stage: stageName,
+                    detail: "composer is not exposed to XCUITest and the foreground window could not be read.",
+                    manualRequirement: manual
+                )
+            }
+            let window = app.windows.firstMatch
+            guard window.exists, window.isHittable else {
+                throw JourneyFailure(
+                    stage: stageName,
+                    detail: "the foreground app window is not hittable for an observed composer click.",
+                    manualRequirement: manual
+                )
+            }
+            if let hintPoint = observed.point(for: "发消息…") {
+                window.coordinate(withNormalizedOffset: hintPoint).click()
+            } else if let sendPoint = observed.point(for: "发送") {
+                // The composer sits immediately left of the Send icon; keep
+                // the derived input point inside the observed window.
+                let aligned = CGVector(dx: max(0.06, sendPoint.dx - 0.07), dy: sendPoint.dy)
+                guard aligned.dx > 0, aligned.dx < sendPoint.dx, aligned.dy > 0, aligned.dy < 1 else {
+                    throw JourneyFailure(
+                        stage: stageName,
+                        detail: "the observed Send area has no safe composer location to the left.",
+                        manualRequirement: manual
+                    )
+                }
+                window.coordinate(withNormalizedOffset: aligned).click()
+            } else {
+                throw JourneyFailure(
+                    stage: stageName,
+                    detail: "neither the composer hint nor a Send control was observed in the app window.",
+                    manualRequirement: manual
+                )
             }
         }
-        guard sendButton.exists, sendButton.isEnabled, sendButton.isHittable else {
+
+        app.typeKey("a", modifierFlags: [.command])
+        app.typeText(text)
+
+        // No submit without observable draft state.
+        var draftVisible = composer != nil
+        if !draftVisible,
+           let after = observedText(app),
+           !prefix.isEmpty,
+           after.contains(prefix) {
+            draftVisible = true
+        }
+        guard draftVisible else {
             throw JourneyFailure(
                 stage: stageName,
-                detail: "composer send button did not become enabled after typing.",
-                manualRequirement: "A human must send the prepared message in the real app."
+                detail: "composer draft was not observable after typing; refusing to submit.",
+                manualRequirement: manual
             )
         }
-        sendButton.click()
+
+        // composer.dart:73-86 sends on unmodified Return; the visible Send
+        // control is icon-only, so the documented keyboard path is used.
+        app.typeKey(.return, modifierFlags: [])
+
+        // Proof of the posted prompt prefix is best-effort here; every caller
+        // also waits for its marker or the next conversation state.
+        _ = verifyPostedPrompt(prefix, app: app)
         if let marker = marker {
             try waitForText(marker, timeout: 150, app: app, scroll: true)
         }
+    }
+
+    private func verifyPostedPrompt(_ prefix: String, app: XCUIApplication) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        let predicate = NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", prefix, prefix)
+        if app.descendants(matching: .any).matching(predicate).firstMatch.exists { return true }
+        if let observed = observedText(app), observed.contains(prefix) { return true }
+        return false
     }
 
     /// Uses only the native macOS directory picker's own keyboard actions.
@@ -639,6 +952,25 @@ final class LiveDesktopTests: XCTestCase {
         return values.isSymbolicLink ?? false
     }
 
+    // MARK: - Evidence write diagnostics
+
+    private func logEvidenceWriteError(_ detail: String) {
+        let message = "[QA] EVIDENCE WRITE ERROR: \(detail)"
+        print(message)
+        NSLog("%@", message)
+        if evidenceWriteErrors.count < 8 {
+            evidenceWriteErrors.append(String(detail.prefix(300)))
+        }
+    }
+
+    private func addEvidenceAttachment(_ data: Data, name: String, uniformTypeIdentifier: String) {
+        guard !data.isEmpty else { return }
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: uniformTypeIdentifier)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     private func createDirectoryIfMissing(_ url: URL) throws {
         guard !isDirectory(url) else { return }
         do {
@@ -648,9 +980,30 @@ final class LiveDesktopTests: XCTestCase {
         }
     }
 
-    private func writeJSON(_ payload: [String: Any], to url: URL) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
-        try? data.write(to: url, options: .atomic)
+    private func writeJSON(_ payload: [String: Any], to url: URL, attachmentName: String? = nil) {
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        } catch {
+            logEvidenceWriteError("JSON serialization for \(url.lastPathComponent): \(error as NSError)")
+            return
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            guard let size = values?.fileSize, size > 0 else {
+                logEvidenceWriteError("\(url.lastPathComponent) has no bytes after write")
+                if let attachmentName = attachmentName {
+                    addEvidenceAttachment(data, name: attachmentName, uniformTypeIdentifier: "public.json")
+                }
+                return
+            }
+        } catch {
+            logEvidenceWriteError("\(url.lastPathComponent): \(error as NSError)")
+            if let attachmentName = attachmentName {
+                addEvidenceAttachment(data, name: attachmentName, uniformTypeIdentifier: "public.json")
+            }
+        }
     }
 
     private func writeResult(status: String, failure: JourneyFailure?) {
@@ -665,7 +1018,19 @@ final class LiveDesktopTests: XCTestCase {
         if let failure = failure {
             payload["detail"] = failure.detail
             payload["manualRequirement"] = failure.manualRequirement ?? "none"
+            if let evidence = failure.evidence {
+                payload["failureScreenshot"] = evidence.screenshotPath ?? "none"
+                payload["ocrLines"] = evidence.ocrLines
+                payload["xctestChildCount"] = evidence.xctestChildCount
+            }
         }
-        writeJSON(payload, to: work.evidence.appendingPathComponent("xctest-result.json"))
+        if !evidenceWriteErrors.isEmpty {
+            payload["evidenceWriteErrors"] = Array(evidenceWriteErrors.suffix(4))
+        }
+        writeJSON(
+            payload,
+            to: work.evidence.appendingPathComponent("xctest-result.json"),
+            attachmentName: "bw-xctest-result"
+        )
     }
 }

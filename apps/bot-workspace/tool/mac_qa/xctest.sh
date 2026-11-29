@@ -22,14 +22,16 @@ qa_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 template="$qa_dir/xctest"
 app="$work/bot_workspace.app"
 evidence="$work/evidence"
-swift_source="$qa_dir/LiveDesktopTests.swift"
+swift_sources=("$qa_dir/LiveDesktopTests.swift" "$qa_dir/VisibleWindowText.swift")
 snapshot=${BW_QA_SNAPSHOT:-$qa_dir/../test/e2e/snapshot.sh}
 
 for dir in "$work/data" "$work/home" "$work/project" "$evidence"; do
   [[ -d $dir && ! -L $dir ]] || die "missing work directory: $dir"
 done
 [[ -d $app && ! -L $app && -x "$app/Contents/MacOS/bot_workspace" ]] || die "missing packaged app: $app"
-[[ -r $swift_source ]] || die "missing XCTest source: $swift_source"
+for source in "${swift_sources[@]}"; do
+  [[ -r $source ]] || die "missing XCTest source: $source"
+done
 [[ -r $template/LiveQA.xcodeproj/project.pbxproj && -r $template/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme ]] || die 'missing static Xcode project template'
 [[ -r $snapshot ]] || die "missing snapshot helper: $snapshot"
 snapshot=$(cd -- "$(dirname -- "$snapshot")" && pwd -P)/$(basename -- "$snapshot")
@@ -41,7 +43,7 @@ rm -rf -- "$scratch"
 mkdir -p -- "$scratch/LiveQA.xcodeproj/xcshareddata/xcschemes" "$scratch/LiveDesktopTests"
 cp -- "$template/LiveQA.xcodeproj/project.pbxproj" "$scratch/LiveQA.xcodeproj/project.pbxproj"
 cp -- "$template/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme" "$scratch/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme"
-cp -- "$swift_source" "$scratch/LiveDesktopTests/LiveDesktopTests.swift"
+cp -- "${swift_sources[@]}" "$scratch/LiveDesktopTests/"
 derived="$scratch/DerivedData"
 result_bundle="$scratch/LiveQA.xcresult"
 
@@ -147,6 +149,48 @@ test_rc=$?
 set -e
 
 result_json="$evidence/xctest-result.json"
+# The test runner can return evidence through XCTest even when its process
+# cannot write directly to our scratch directory. Never publish the whole
+# xcresult, automatic screenshots, or other attachments.
+if [[ -d $result_bundle ]] && { ((test_rc != 0)) || [[ ! -r $result_json || ! -r $evidence/xctest-handshake.json ]]; }; then
+  attachments="$scratch/attachments"
+  if xcrun xcresulttool export attachments --path "$result_bundle" --output-path "$attachments"; then
+    python3 - "$attachments" "$evidence" <<'PY' || true
+import json
+from pathlib import Path
+import sys
+
+source, evidence = map(Path, sys.argv[1:])
+allowed = {
+    'bw-xctest-handshake': ('xctest-handshake.json', 64 * 1024),
+    'bw-xctest-result': ('xctest-result.json', 64 * 1024),
+    'desktop-failure': ('desktop-failure.png', 20 * 1024 * 1024),
+}
+manifest = source / 'manifest.json'
+if not manifest.is_file():
+    sys.exit(0)
+for test in json.loads(manifest.read_text(encoding='utf-8')):
+    for attachment in test['attachments']:
+        name = attachment['suggestedHumanReadableName']
+        for label, (filename, limit) in allowed.items():
+            if name != label and not name.startswith((label + '_', label + '.')):
+                continue
+            dest = evidence / filename
+            item = source / attachment['exportedFileName']
+            if dest.exists() or item.parent != source or item.is_symlink() or not item.is_file():
+                break
+            if 0 < item.stat().st_size <= limit:
+                data = item.read_bytes()
+                if filename.endswith('.json'):
+                    json.loads(data)
+                elif not data.startswith(b'\x89PNG\r\n\x1a\n'):
+                    break
+                dest.write_bytes(data)
+                print(f'Recovered {filename} from named XCTest attachment')
+            break
+PY
+  fi
+fi
 if ((test_rc != 0)); then
   if [[ -r $result_json ]]; then
     python3 - "$result_json" <<'PY' >&2 || true
@@ -155,7 +199,11 @@ import sys
 with open(sys.argv[1], encoding='utf-8') as stream:
     report = json.load(stream)
 print('xctest failure stage: %s' % report.get('stage', 'unknown'))
-print('xctest failure message: %s' % report.get('message', ''))
+print('xctest failure detail: %s' % report.get('detail', ''))
+print('xctest failure manual requirement: %s' % report.get('manualRequirement', 'none'))
+if 'xctestChildCount' in report:
+    print('xctest failure descendant count: %s' % report['xctestChildCount'])
+    print('xctest failure observed labels: %s' % report.get('ocrLines', []))
 PY
   fi
   exit "$test_rc"
@@ -192,5 +240,5 @@ report = read_json(result_path)
 status = str(report.get('status', '')).strip().lower()
 if status not in ('passed', 'pass', 'success', 'ok'):
     raise SystemExit('xctest: result status %r at stage %s: %s' % (
-        report.get('status'), report.get('stage', 'unknown'), report.get('message', '')))
+        report.get('status'), report.get('stage', 'unknown'), report.get('detail', '')))
 PY

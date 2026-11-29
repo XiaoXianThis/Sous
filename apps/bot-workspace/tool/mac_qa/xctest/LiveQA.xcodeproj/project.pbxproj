@@ -8,10 +8,12 @@
 
 /* Begin PBXBuildFile section */
 		AA0000000000000000000005 /* LiveDesktopTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000006 /* LiveDesktopTests.swift */; };
+		AA0000000000000000000011 /* VisibleWindowText.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* VisibleWindowText.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000006 /* LiveDesktopTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LiveDesktopTests.swift; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* VisibleWindowText.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = VisibleWindowText.swift; sourceTree = "<group>"; };
 		AA0000000000000000000007 /* LiveDesktopTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LiveDesktopTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -38,6 +40,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000006 /* LiveDesktopTests.swift */,
+				AA0000000000000000000012 /* VisibleWindowText.swift */,
 			);
 			path = LiveDesktopTests;
 			sourceTree = "<group>";
@@ -102,6 +105,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000005 /* LiveDesktopTests.swift in Sources */,
+				AA0000000000000000000011 /* VisibleWindowText.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
