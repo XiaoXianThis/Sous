@@ -44,7 +44,6 @@
 param(
     [string]$OutFile = $env:WOK_OUT,
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
-    [string]$LockFile,
     [string]$ReleaseDir,
     [string]$FlutterBat = 'flutter.bat',
     [string]$InnoSetup,
@@ -80,7 +79,7 @@ requirements on the build host:
 if ($Help) { Show-Help; return }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($LockFile)) { $LockFile = Join-Path $PSScriptRoot 'omp.lock' }
+$LockFile = Join-Path $PSScriptRoot 'omp.lock'
 if (-not (Test-Path -LiteralPath $LockFile)) { throw "OMP lock file not found: $LockFile" }
 
 function Read-Lock {

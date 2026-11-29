@@ -16,12 +16,10 @@ local vs distribution artifact (printed again in the completion summary):
   LOCAL TEST PACKAGE (default): no signing/notarization inputs. The .app is at most
     ad-hoc signed and is NOT notarized. It is for local testing on the build machine;
     macOS Gatekeeper will block or quarantine it on other Macs. Do not ship it.
-  DISTRIBUTION PACKAGE: supply --sign-identity (Developer ID Application) plus either
-    a stored `xcrun notarytool` keychain profile (--notary-profile / WOK_NOTARY_PROFILE)
-    or the credentials in WOK_APPLE_ID / WOK_APP_PASSWORD / WOK_TEAM_ID. Secrets are
-    never accepted as arguments to this script. The nested OMP binary and the .app are
-    Developer ID signed with the hardened runtime, the .dmg is notarized with --wait
-    and stapled. Incomplete notarization inputs are a hard error, never a downgrade.
+  DISTRIBUTION PACKAGE: supply --sign-identity (Developer ID Application) and
+    a stored `xcrun notarytool` keychain profile (--notary-profile / WOK_NOTARY_PROFILE).
+    The nested OMP binary and the .app are signed with the hardened runtime.
+    The .dmg is notarized and stapled. Signing credentials stay in Keychain.
 
 options:
   --out <path>              .dmg path, or a directory (created if absent) receiving a versioned .dmg name; default: $WOK_OUT, then build/package/BotWorkspace-<version>-<local|dist>.dmg
@@ -34,10 +32,7 @@ options:
   --notary-profile <name>   notarytool keychain profile name (or WOK_NOTARY_PROFILE)
   --help, -h                print this help and exit
 
-  Notary credentials come only from a keychain profile or environment variables:
-  WOK_NOTARY_PROFILE, WOK_APPLE_ID, WOK_APP_PASSWORD (app-specific), WOK_TEAM_ID.
-  WOK_SIGN_IDENTITY supplies the Developer ID Application identity on hosted runners.
-  There is deliberately no --apple-id / --app-password / --team-id CLI option.
+  WOK_SIGN_IDENTITY and WOK_NOTARY_PROFILE can supply the identity and profile.
 
 result:
   a .dmg containing Bot Workspace.app (with the pinned OMP at
@@ -61,9 +56,6 @@ skip_build=0
 app_version=''
 sign_identity="${WOK_SIGN_IDENTITY:-}"
 notary_profile="${WOK_NOTARY_PROFILE:-}"
-apple_id="${WOK_APPLE_ID:-}"
-app_password="${WOK_APP_PASSWORD:-}"
-team_id="${WOK_TEAM_ID:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -136,15 +128,8 @@ if [ -z "$app_version" ]; then
 fi
 
 distribution=0
-if [ -n "$notary_profile" ] || [ -n "$apple_id" ] || [ -n "$app_password" ] || [ -n "$team_id" ]; then
-  [ -n "$sign_identity" ] || die 'notarization inputs require --sign-identity (Developer ID Application)'
-  if [ -n "$notary_profile" ]; then
-    { [ -z "$apple_id" ] && [ -z "$app_password" ] && [ -z "$team_id" ]; } || \
-      die 'use either a keychain profile or WOK_APPLE_ID/WOK_APP_PASSWORD/WOK_TEAM_ID, not both'
-  else
-    { [ -n "$apple_id" ] && [ -n "$app_password" ] && [ -n "$team_id" ]; } || \
-      die 'notarization requires WOK_APPLE_ID, WOK_APP_PASSWORD and WOK_TEAM_ID together'
-  fi
+if [ -n "$notary_profile" ]; then
+  [ -n "$sign_identity" ] || die '--notary-profile requires a Developer ID --sign-identity'
   distribution=1
 fi
 if [ "$distribution" -eq 1 ]; then channel='dist'; else channel='local'; fi
@@ -280,11 +265,7 @@ hdiutil create -volname 'Bot Workspace' -srcfolder "$stage_root/dmg" -ov -format
 
 if [ "$distribution" -eq 1 ]; then
   log 'Submitting distribution artifact to notarytool (waiting for result).'
-  if [ -n "$notary_profile" ]; then
-    xcrun notarytool submit "$out" --keychain-profile "$notary_profile" --wait || die 'notarytool submit failed'
-  else
-    xcrun notarytool submit "$out" --apple-id "$apple_id" --password "$app_password" --team-id "$team_id" --wait || die 'notarytool submit failed'
-  fi
+  xcrun notarytool submit "$out" --keychain-profile "$notary_profile" --wait || die 'notarytool submit failed'
   xcrun stapler staple "$out" || die 'stapler staple failed'
   xcrun stapler validate "$out" || die 'stapler validate failed'
 fi
@@ -293,6 +274,6 @@ log "OK: $out"
 if [ "$distribution" -eq 1 ]; then
   log 'Channel: DISTRIBUTION - Developer ID signed, notarized and stapled; suitable for sharing.'
 else
-  log 'Channel: LOCAL TEST ONLY - not Developer ID signed or notarized; Gatekeeper will block or quarantine it on other Macs. Supply --sign-identity plus a keychain profile or WOK_* notary credentials for a distribution package.'
+  log 'Channel: LOCAL TEST ONLY - not notarized. Supply --sign-identity and --notary-profile for distribution.'
 fi
 log "Installed runtime: <app>/Contents/Frameworks/OMP/omp (OMP $omp_version, $license_name, $entrypoint)."
