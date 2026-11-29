@@ -1,0 +1,77 @@
+name: bot-workspace live macOS desktop QA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/bot-workspace-live-mac.yml'
+      - 'apps/bot-workspace/tool/mac_qa/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package macOS arm64 DMG
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/bot-workspace
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.1'
+          channel: stable
+          cache: true
+      - name: Verify toolchain and package the production runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          flutter --version
+          xcodebuild -version
+          rustup show active-toolchain
+          bash tool/package-macos.sh --arch arm64 --out "$RUNNER_TEMP/bot-workspace-live.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot-workspace-live-dmg
+          path: ${{ runner.temp }}/bot-workspace-live.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  live:
+    name: Run real-model delivery through the macOS desktop
+    needs: package
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: apps/bot-workspace
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-workspace-live-dmg
+          path: ${{ runner.temp }}
+      - name: Prepare an isolated non-Git project and install the built app
+        run: bash tool/mac_qa/run.sh prepare
+      - name: Provision a real runner-local model and drive the visible desktop
+        run: bash tool/mac_qa/run.sh desktop
+      - name: Upload only synthetic file snapshots and milestones
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-workspace-live-mac-evidence
+          path: ${{ runner.temp }}/bot-workspace-live-${{ github.run_id }}-${{ github.run_attempt }}/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove the isolated model and scratch files
+        if: always()
+        run: bash tool/mac_qa/run.sh cleanup
