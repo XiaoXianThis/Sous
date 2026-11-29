@@ -223,7 +223,7 @@ if (-not (Test-Path -LiteralPath $mainExe)) { throw "Expected Flutter executable
 function Copy-AppLocalMsvcRuntime {
     param([string]$TargetDir, [string]$TargetArch)
 
-    $vswhere = Join-Path ${env:'ProgramFiles(x86)'} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere)) {
         throw "vswhere.exe not found at $vswhere. Install the Visual Studio 2022 installer tools before packaging."
     }
@@ -278,7 +278,7 @@ Copy-AppLocalMsvcRuntime -TargetDir $ReleaseDir -TargetArch $Arch
 
 if ([string]::IsNullOrWhiteSpace($InnoSetup)) {
     $candidates = @(
-        (Join-Path ${env:'ProgramFiles(x86)'} 'Inno Setup 6\ISCC.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
         (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
     )
