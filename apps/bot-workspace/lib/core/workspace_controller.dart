@@ -1257,6 +1257,7 @@ final class WorkspaceController extends ChangeNotifier {
   }
 
   void _completeExecution(_Execution execution, {required bool stopped}) {
+    const missingHandoffResult = '接单 Bot 没有回传处理结果。';
     _store.transaction(() {
       for (final input in execution.inputs) {
         if (_input(input.id).state != _InputState.delivered) continue;
@@ -1267,7 +1268,7 @@ final class WorkspaceController extends ChangeNotifier {
           _updateHandoff(
             input,
             HandoffStatus.uncertain,
-            detail: '接单 Bot 没有回传处理结果。',
+            detail: missingHandoffResult,
           );
         }
       }
@@ -1290,6 +1291,7 @@ final class WorkspaceController extends ChangeNotifier {
                   : implementing && !deliveryReady
                   ? WorkStatus.pending
                   : WorkStatus.completed,
+              detail: reported ? work.detail : missingHandoffResult,
             ),
           );
         }
