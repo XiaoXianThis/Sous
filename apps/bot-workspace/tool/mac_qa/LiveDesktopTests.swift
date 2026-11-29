@@ -373,7 +373,7 @@ final class LiveDesktopTests: XCTestCase {
             app: app
         )
         try click("我已了解并同意上述数据边界", app: app)
-        try verifyPrivacyConsent(app: app)
+        try verifyPrivacyConsent(app)
         try click("保存配置", app: app)
         try waitForText("主管", timeout: 120, app: app)
         try send(

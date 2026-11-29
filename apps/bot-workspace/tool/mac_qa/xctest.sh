@@ -128,6 +128,8 @@ target = targets[0]
 print(f'Bound xctestrun format {version} to the packaged macOS app')
 # Bind the run to the exact DMG copy, never to another installed build.
 target['UITargetAppPath'] = app
+# Keep only explicit, app-window-scoped evidence from the test.
+target['SystemAttachmentLifetime'] = 'keepNever'
 environment = target.setdefault('EnvironmentVariables', {})
 environment['BW_QA_WORK'] = work
 environment['BW_QA_SNAPSHOT'] = snapshot
