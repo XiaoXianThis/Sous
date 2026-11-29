@@ -31,6 +31,35 @@ const Set<String> supportedImageMimeTypes = <String>{
 bool isSupportedImageMime(String mimeType) =>
     supportedImageMimeTypes.contains(mimeType.trim().toLowerCase());
 
+/// Largest text attachment accepted for inline quoting, per file.
+const int maxAttachmentTextBytes = 1024 * 1024;
+
+/// Text formats that may be quoted into a prompt. Binaries, archives and
+/// executables are deliberately absent and must be reported as unsupported.
+const Set<String> supportedTextMimeTypes = <String>{
+  'application/json',
+  'application/ld+json',
+  'application/xml',
+  'application/xhtml+xml',
+  'application/javascript',
+  'application/typescript',
+  'application/yaml',
+  'application/x-yaml',
+  'application/x-sh',
+  'application/x-shellscript',
+  'application/x-python',
+  'application/x-perl',
+  'application/x-ruby',
+  'application/sql',
+};
+
+/// Whether [mimeType] is declarative text that can be quoted verbatim.
+bool isSupportedTextMime(String mimeType) {
+  final normalized = mimeType.trim().toLowerCase();
+  return normalized.startsWith('text/') ||
+      supportedTextMimeTypes.contains(normalized);
+}
+
 /// An attachment whose kind the model cannot process.
 ///
 /// [names] and [mimeTypes] let a controller say exactly which attachments
@@ -139,12 +168,47 @@ String detectAttachmentMime(String name, Uint8List bytes) =>
 String? sniffAttachmentMime(Uint8List bytes) =>
     bytes.isEmpty ? null : lookupMimeType('', headerBytes: _header(bytes));
 
+/// Decodes validated UTF-8 text, dropping an optional BOM. Binary bytes and
+/// malformed UTF-8 are reported rather than replaced with U+FFFD.
+String decodeAttachmentText(String name, Uint8List bytes) {
+  if (bytes.isEmpty) return '';
+  if (bytes.length > maxAttachmentTextBytes) {
+    throw InvalidAttachment(
+      name,
+      'text exceeds $maxAttachmentTextBytes bytes',
+    );
+  }
+  var start = 0;
+  if (bytes.length >= 3 &&
+      bytes[0] == 0xEF &&
+      bytes[1] == 0xBB &&
+      bytes[2] == 0xBF) {
+    start = 3;
+  }
+  for (var index = start; index < bytes.length; index++) {
+    final byte = bytes[index];
+    if (byte == 0 ||
+        byte == 0x7F ||
+        (byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D)) {
+      throw InvalidAttachment(name, 'binary control byte in text attachment');
+    }
+  }
+  try {
+    return utf8.decode(
+      Uint8List.sublistView(bytes, start),
+      allowMalformed: false,
+    );
+  } on FormatException {
+    throw InvalidAttachment(name, 'text attachment is not valid UTF-8');
+  }
+}
+
 Uint8List _header(Uint8List bytes) => bytes.length > defaultMagicNumbersMaxLength
     ? Uint8List.sublistView(bytes, 0, defaultMagicNumbersMaxLength)
     : bytes;
 
 /// Copies user-selected files into `<dataDirectory>/attachments` and exposes
-/// them to the model only as validated inline images.
+/// them to the model only as validated inline images or quoted text.
 class WorkspaceAttachments {
   WorkspaceAttachments(this.dataDirectory)
       : attachmentsDirectory = Directory(
@@ -225,43 +289,102 @@ class WorkspaceAttachments {
   Future<List<Map<String, Object?>>> images(
     List<Attachment> attachments,
   ) async {
-    final rejected = classify(attachments).unsupported;
-    if (rejected.isNotEmpty) {
-      throw UnsupportedAttachment(
-        rejected.map((attachment) => attachment.name).toList(growable: false),
-        mimeTypes: rejected
-            .map((attachment) => attachment.mimeType)
-            .toList(growable: false),
-        detail: <String, String>{
-          for (final attachment in rejected)
-            attachment.name: 'unsupported MIME ${attachment.mimeType}',
-        },
-      );
-    }
-
+    _throwUnsupported(classify(attachments).unsupported);
     final parts = <Map<String, Object?>>[];
     for (final attachment in attachments) {
-      final bytes = await _readValidated(attachment);
-      parts.add(<String, Object?>{
-        'type': 'image',
-        'data': base64Encode(bytes),
-        'mimeType': attachment.mimeType.trim().toLowerCase(),
-      });
+      parts.add(await _imagePart(attachment));
     }
     return parts;
   }
 
-  Future<Uint8List> _readValidated(Attachment attachment) async {
+  /// Builds the full model payload: inline images plus safely quoted text
+  /// files. Unsupported kinds are reported by name; paths and bytes are
+  /// re-validated for both groups.
+  Future<({
+    List<Map<String, Object?>> images,
+    List<({String name, String text})> files,
+  })> payload(List<Attachment> attachments) async {
+    final rejected = <Attachment>[];
+    for (final attachment in attachments) {
+      if (!isSupportedImageMime(attachment.mimeType) &&
+          !isSupportedTextMime(attachment.mimeType)) {
+        rejected.add(attachment);
+      }
+    }
+    _throwUnsupported(rejected);
+
+    final images = <Map<String, Object?>>[];
+    final files = <({String name, String text})>[];
+    for (final attachment in attachments) {
+      if (isSupportedImageMime(attachment.mimeType)) {
+        images.add(await _imagePart(attachment));
+      } else {
+        final bytes = await _readStored(
+          attachment,
+          maxBytes: maxAttachmentTextBytes,
+        );
+        files.add((
+          name: attachment.name,
+          text: decodeAttachmentText(attachment.name, bytes),
+        ));
+      }
+    }
+    return (images: images, files: files);
+  }
+
+  void _throwUnsupported(List<Attachment> rejected) {
+    if (rejected.isEmpty) return;
+    throw UnsupportedAttachment(
+      rejected.map((attachment) => attachment.name).toList(growable: false),
+      mimeTypes: rejected
+          .map((attachment) => attachment.mimeType)
+          .toList(growable: false),
+      detail: <String, String>{
+        for (final attachment in rejected)
+          attachment.name: 'unsupported MIME ${attachment.mimeType}',
+      },
+    );
+  }
+
+  Future<Map<String, Object?>> _imagePart(Attachment attachment) async {
+    final bytes = await _readStored(attachment);
+    final declaredMime = attachment.mimeType.trim().toLowerCase();
+    final actualMime = sniffAttachmentMime(bytes);
+    if (actualMime == null ||
+        !isSupportedImageMime(actualMime) ||
+        actualMime != declaredMime) {
+      throw InvalidAttachment(
+        attachment.name,
+        'content does not match ${attachment.mimeType}',
+      );
+    }
+    return <String, Object?>{
+      'type': 'image',
+      'data': base64Encode(bytes),
+      'mimeType': declaredMime,
+    };
+  }
+
+  Future<Uint8List> _readStored(
+    Attachment attachment, {
+    int? maxBytes,
+  }) async {
     final path = _ownPath(attachment);
     final file = File(path);
-    late final FileSystemEntityType type;
+    late final FileStat stat;
     try {
-      type = (await file.stat()).type;
+      stat = await file.stat();
     } on FileSystemException {
       throw InvalidAttachment(attachment.name, 'stored file is missing');
     }
-    if (type != FileSystemEntityType.file) {
+    if (stat.type != FileSystemEntityType.file) {
       throw InvalidAttachment(attachment.name, 'stored file is missing');
+    }
+    if (maxBytes != null && stat.size > maxBytes) {
+      throw InvalidAttachment(
+        attachment.name,
+        'text exceeds $maxBytes bytes',
+      );
     }
 
     // A symlink inside our tree must not lead to a file outside it.
@@ -273,18 +396,7 @@ class WorkspaceAttachments {
         'stored path leaves the attachments directory',
       );
     }
-
-    final bytes = await file.readAsBytes();
-    final actualMime = sniffAttachmentMime(bytes);
-    if (actualMime == null ||
-        !isSupportedImageMime(actualMime) ||
-        actualMime != attachment.mimeType.trim().toLowerCase()) {
-      throw InvalidAttachment(
-        attachment.name,
-        'content does not match ${attachment.mimeType}',
-      );
-    }
-    return bytes;
+    return file.readAsBytes();
   }
 
   String _ownPath(Attachment attachment) {

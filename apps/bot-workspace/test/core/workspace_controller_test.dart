@@ -1,0 +1,271 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:bot_workspace/core/workspace_controller.dart';
+import 'package:bot_workspace/core/workspace_delivery.dart';
+import 'package:bot_workspace/core/workspace_store.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+
+Future<void> _observe(
+  WorkspaceController controller,
+  bool Function() condition,
+) async {
+  if (condition()) return;
+  final completer = Completer<void>();
+  void listener() {
+    if (!completer.isCompleted && condition()) completer.complete();
+  }
+
+  controller.addListener(listener);
+  try {
+    await completer.future.timeout(const Duration(seconds: 3));
+  } finally {
+    controller.removeListener(listener);
+  }
+}
+
+void main() {
+  late Directory temp;
+  late Directory data;
+
+  setUp(() async {
+    temp = await Directory.systemTemp.createTemp('workspace-controller-');
+    data = await Directory(p.join(temp.path, 'data')).create();
+  });
+  tearDown(() => temp.delete(recursive: true));
+
+  test(
+    'a launcher failure leaves one reusable identity and original attachments',
+    () async {
+      var launches = 0;
+      final host = await WorkspaceController.open(
+        data,
+        startRuntime: (_) async {
+          launches++;
+          throw StateError('Runtime unavailable before any child was launched');
+        },
+      );
+      addTearDown(host.close);
+      final bot = host.bots.single;
+      final attachment = await host.importAttachmentBytes(
+        'sample.png',
+        Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      final original = await host.send(bot.id, 'Original context');
+      final id = await host.send(
+        bot.id,
+        'Find this needle',
+        replyToMessageId: original,
+        attachments: [attachment],
+      );
+      await _observe(
+        host,
+        () => host.messages(bot.id).last.status == MessageStatus.failed,
+      );
+      expect(host.messages(bot.id).map((message) => message.id), [
+        original,
+        id,
+      ]);
+      expect(host.connected, isFalse);
+      expect(launches, 2);
+
+      await host.retry(id);
+      await _observe(
+        host,
+        () => host.messages(bot.id).last.status == MessageStatus.failed,
+      );
+      final matches = host.searchMessages('NEEDLE', botId: bot.id);
+      expect(matches.single.id, id);
+      expect(matches.single.replyToMessageId, original);
+      expect(matches.single.attachments.single.id, attachment.id);
+      expect(launches, 3);
+      expect(host.items(bot.id), isEmpty);
+
+      await host.close();
+      final restored = await WorkspaceController.open(
+        data,
+        startRuntime: (_) async {
+          launches++;
+          throw StateError('User retry must not be automatic');
+        },
+      );
+      addTearDown(restored.close);
+      expect(restored.messages(bot.id).last.id, id);
+      expect(restored.messages(bot.id).last.status, MessageStatus.failed);
+      await Future<void>.delayed(Duration.zero);
+      expect(launches, 3);
+    },
+  );
+
+  test('recovery distinguishes an absent send, lost receipt, and interrupted Bot reply', () async {
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    final now = DateTime.now().toUtc();
+    for (final (id, state, status) in [
+      ('waiting', 'starting', MessageStatus.pending),
+      ('unknown', 'sending', MessageStatus.sending),
+      ('accepted', 'delivered', MessageStatus.delivered),
+    ]) {
+      final chat = ChatMessage(
+        id: id,
+        botId: 'supervisor',
+        author: MessageAuthor.user,
+        text: id,
+        createdAt: now,
+        status: status,
+      );
+      store.put(
+        'message',
+        id,
+        chat.toJson(),
+        ownerId: chat.botId,
+        searchText: chat.text,
+      );
+      store.put('input', id, {
+        'id': id,
+        'kind': 'user',
+        'botId': 'supervisor',
+        'originBotId': 'supervisor',
+        'text': id,
+        'sourceMessageId': id,
+        'state': state,
+      });
+    }
+    store.put(
+      'message',
+      'reply',
+      ChatMessage(
+        id: 'reply',
+        botId: 'supervisor',
+        author: MessageAuthor.bot,
+        text: 'partial',
+        status: MessageStatus.streaming,
+        createdAt: now,
+        replyToMessageId: 'accepted',
+      ).toJson(),
+      ownerId: 'supervisor',
+    );
+    store.close();
+    var started = false;
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        started = true;
+        throw StateError('There is no replay authorization');
+      },
+    );
+    addTearDown(host.close);
+    expect(host.messages('supervisor').map((message) => message.status), [
+      MessageStatus.failed,
+      MessageStatus.uncertain,
+      MessageStatus.delivered,
+      MessageStatus.interrupted,
+    ]);
+    expect(host.messages('supervisor').last.text, 'partial');
+    await expectLater(host.retry('unknown'), throwsStateError);
+    await host.reconcile('unknown');
+    expect(started, isFalse);
+  });
+
+  test('set-up confirmation grants only the selected directory, then records and revokes a decision', () async {
+    final original = Directory(p.join(temp.path, 'suggested'));
+    final chosen = await Directory(p.join(temp.path, 'confirmed')).create();
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    final proposal = BotProposal(
+      id: 'role',
+      botId: 'supervisor',
+      name: 'Director',
+      persona: 'Project owner',
+      projectName: 'Project',
+      projectPath: original.path,
+      createdAt: DateTime.now().toUtc(),
+      status: ProposalStatus.pending,
+    );
+    store.put('proposal', proposal.id, proposal.toJson());
+    store.close();
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        throw StateError(
+          'No OMP process is required for an explicit user business decision',
+        );
+      },
+    );
+    addTearDown(host.close);
+    await expectLater(host.confirmProposal(proposal.id), throwsArgumentError);
+    expect(host.bots, hasLength(1));
+    expect(host.projects, isEmpty);
+    await host.confirmProposal(proposal.id, projectPath: chosen.path);
+    final project = host.projects.single;
+    expect(project.path, await chosen.resolveSymbolicLinks());
+    expect(host.proposals('supervisor').single.projectPath, project.path);
+    final director = host.bots.singleWhere(
+      (bot) => bot.projectId == project.id,
+    );
+    final messageId = await host.send(director.id, 'Use a directory, not Git');
+    expect(host.decisions(project.id), isEmpty);
+    final decisionId = await host.markDecision(project.id, messageId);
+    expect(
+      host.searchDecisions('not git', projectId: project.id).single.messageId,
+      messageId,
+    );
+    await host.revokeDecision(decisionId);
+    expect(host.decisions(project.id).single.revoked, isTrue);
+    expect(await original.exists(), isFalse);
+    expect(await chosen.list().toList(), isEmpty);
+  });
+
+  test('reopen finishes a proven review without replaying OMP or writing the project', () async {
+    final project = await Directory(p.join(temp.path, 'ordinary-project'))
+        .create();
+    final bridge = WorkspaceDelivery(data);
+    final workcopy = await bridge.createCopy('review', project.path);
+    await File(p.join(workcopy.path, 'result.txt'))
+        .writeAsString('review bytes\n');
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    const work = WorkItem(
+      id: 'review',
+      title: 'Recovery review',
+      originBotId: 'supervisor',
+      ownerBotId: 'supervisor',
+      projectId: 'project',
+      status: WorkStatus.running,
+      authorization: WorkAuthorization.implementation,
+    );
+    store.put('item', work.id, work.copyWith(copyPath: workcopy.path).toJson());
+    store.put('candidate', work.id, {
+      'itemId': work.id,
+      'inputId': 'recorded-turn',
+      'settled': true,
+      'summary': 'Recovery summary',
+      'verification': ['Previously recorded terminal observation'],
+    });
+    store.close();
+
+    var launches = 0;
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        launches++;
+        throw StateError('Recovery must not start OMP for a settled review');
+      },
+    );
+    addTearDown(host.close);
+    final delivery = host.deliveries(work.id).single;
+    expect(delivery.status, DeliveryStatus.pending);
+    expect(host.messages(work.originBotId).single.deliveryId, delivery.id);
+    final diff = await host.deliveryDiff(delivery.id, 'result.txt');
+    expect(diff.before, isNull);
+    expect(diff.after, 'review bytes\n'.codeUnits);
+    expect(await project.list().toList(), isEmpty);
+    expect(launches, 0);
+
+    await host.applyDelivery(delivery.id);
+    expect(host.deliveries(work.id).single.status, DeliveryStatus.applied);
+    expect(
+      await File(p.join(project.path, 'result.txt')).readAsString(),
+      'review bytes\n',
+    );
+  });
+}

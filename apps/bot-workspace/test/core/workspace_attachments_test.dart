@@ -172,6 +172,126 @@ void main() {
       throwsA(isA<InvalidAttachment>()),
     );
   });
+
+  test('payload quotes well-known text files beside inline images', () async {
+    final image = await attachments.importBytes('shot.png', _pngBytes());
+    final json = await attachments.importBytes(
+      'config.json',
+      Uint8List.fromList('{"ok": true}\n'.codeUnits),
+    );
+    final csv = await attachments.importBytes(
+      'rows.csv',
+      Uint8List.fromList('a,b\n1,2\n'.codeUnits),
+    );
+    final source = await attachments.importBytes(
+      'main.dart',
+      Uint8List.fromList('void main() {}\n'.codeUnits),
+    );
+
+    final result = await attachments.payload(<Attachment>[
+      image,
+      json,
+      csv,
+      source,
+    ]);
+
+    expect(result.images.length, 1);
+    expect(result.images.single['type'], 'image');
+    expect(result.images.single['mimeType'], 'image/png');
+    expect(
+      base64.decode(result.images.single['data'] as String),
+      _pngBytes(),
+    );
+    expect(
+      result.files.map((file) => file.name).toList(),
+      <String>['config.json', 'rows.csv', 'main.dart'],
+    );
+    expect(
+      result.files.map((file) => file.text).toList(),
+      <String>['{"ok": true}\n', 'a,b\n1,2\n', 'void main() {}\n'],
+    );
+    expect(await attachments.images(<Attachment>[image]), result.images);
+  });
+
+  test('payload strips a UTF-8 BOM and enforces the per-file text bound',
+      () async {
+    final withBom = await attachments.importBytes(
+      'bom.txt',
+      Uint8List.fromList(<int>[
+        0xEF, 0xBB, 0xBF, //
+        ...'hello 世界'.codeUnits,
+      ]),
+    );
+    final bomResult = await attachments.payload(<Attachment>[withBom]);
+    expect(bomResult.images, isEmpty);
+    expect(bomResult.files.single.name, 'bom.txt');
+    expect(bomResult.files.single.text, 'hello 世界');
+
+    final oversized = await attachments.importBytes(
+      'big.txt',
+      Uint8List.fromList(List<int>.filled(maxAttachmentTextBytes + 1, 0x61)),
+    );
+    await expectLater(
+      attachments.payload(<Attachment>[oversized]),
+      throwsA(isA<InvalidAttachment>()),
+    );
+  });
+
+  test('payload rejects malformed UTF-8 and binary text', () async {
+    final malformed = await attachments.importBytes(
+      'bad.txt',
+      Uint8List.fromList(<int>[0xC3, 0x28]),
+    );
+    final binary = await attachments.importBytes(
+      'program.txt',
+      Uint8List.fromList(<int>[0x4D, 0x5A, 0x00, 0x01, 0x0B]),
+    );
+    await expectLater(
+      attachments.payload(<Attachment>[malformed]),
+      throwsA(isA<InvalidAttachment>()),
+    );
+    await expectLater(
+      attachments.payload(<Attachment>[binary]),
+      throwsA(isA<InvalidAttachment>()),
+    );
+  });
+
+  test('payload reports unsupported types and validates text paths', () async {
+    final text = await attachments.importBytes(
+      'notes.txt',
+      Uint8List.fromList('ok'.codeUnits),
+    );
+    final pdf = await attachments.importBytes(
+      'notes.pdf',
+      Uint8List.fromList('%PDF-1.4'.codeUnits),
+    );
+    try {
+      await attachments.payload(<Attachment>[text, pdf]);
+      fail('unsupported attachment must not be silently dropped');
+    } on UnsupportedAttachment catch (error) {
+      expect(error.names, <String>['notes.pdf']);
+      expect(error.mimeTypes, <String>['application/pdf']);
+    }
+    // The existing images API still rejects text rather than embedding it.
+    await expectLater(
+      attachments.images(<Attachment>[text]),
+      throwsA(isA<UnsupportedAttachment>()),
+    );
+
+    final outside = File(p.join(dataDirectory.path, 'outside.txt'));
+    await outside.writeAsString('secret');
+    final forged = Attachment(
+      id: 'foreign-text',
+      name: 'outside.txt',
+      path: outside.path,
+      mimeType: 'text/plain',
+      size: outside.lengthSync(),
+    );
+    await expectLater(
+      attachments.payload(<Attachment>[forged]),
+      throwsA(isA<InvalidAttachment>()),
+    );
+  });
 }
 
 Uint8List _pngBytes() => Uint8List.fromList(<int>[
