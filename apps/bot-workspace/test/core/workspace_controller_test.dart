@@ -154,6 +154,7 @@ void main() {
       ('waiting', 'starting', MessageStatus.pending),
       ('unknown', 'sending', MessageStatus.sending),
       ('accepted', 'delivered', MessageStatus.delivered),
+      ('accepted-no-reply', 'delivered', MessageStatus.delivered),
     ]) {
       final chat = ChatMessage(
         id: id,
@@ -208,9 +209,20 @@ void main() {
       MessageStatus.failed,
       MessageStatus.uncertain,
       MessageStatus.delivered,
+      MessageStatus.delivered,
       MessageStatus.interrupted,
+      MessageStatus.complete,
     ]);
-    expect(host.messages('supervisor').last.text, 'partial');
+    final recovered = host.messages('supervisor');
+    expect(
+      recovered.firstWhere((message) => message.id == 'reply').text,
+      'partial',
+    );
+    final notice = recovered.last;
+    expect(notice.author, MessageAuthor.system);
+    expect(notice.replyToMessageId, 'accepted-no-reply');
+    expect(notice.text, contains('OMP 已接收'));
+    await expectLater(host.retry('accepted-no-reply'), throwsStateError);
     await expectLater(host.retry('unknown'), throwsStateError);
     await host.reconcile('unknown');
     final unresolved = host
@@ -219,6 +231,20 @@ void main() {
     expect(unresolved.status, MessageStatus.uncertain);
     expect(unresolved.detail, contains('不会重复投递'));
     expect(started, isFalse);
+    await host.close();
+    final reopened = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async => throw StateError('Do not replay'),
+    );
+    addTearDown(reopened.close);
+    expect(
+      reopened
+          .messages('supervisor')
+          .where((message) => message.author == MessageAuthor.system)
+          .single
+          .id,
+      notice.id,
+    );
   });
 
   test('set-up confirmation grants only the selected directory, then records and revokes a decision', () async {

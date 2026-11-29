@@ -91,6 +91,9 @@ final class WorkspaceController extends ChangeNotifier {
   Future<void>? _closing;
 
   bool get connected => _connected;
+  bool modelAuthenticationRejected(String botId) =>
+      _store.get('modelFailure', botId)?['reason'] ==
+      OmpPromptFailure.authentication.name;
   List<Bot> get bots => _all('bot', Bot.fromJson);
   List<Project> get projects => _all('project', Project.fromJson);
   List<ChatMessage> messages(String botId) => searchMessages('', botId: botId);
@@ -587,6 +590,13 @@ final class WorkspaceController extends ChangeNotifier {
       _store.put('bot', supervisor.id, supervisor.toJson());
     }
     _store.transaction(() {
+      final messages = _all('message', ChatMessage.fromJson);
+      final visibleReplies = {
+        for (final message in messages)
+          if (message.author == MessageAuthor.bot &&
+              message.replyToMessageId != null)
+            message.replyToMessageId,
+      };
       for (final input in _all('input', _Input.fromJson)) {
         if (input.kind == _InputKind.handoff &&
             _get('handoff', input.id, Handoff.fromJson)?.status ==
@@ -606,13 +616,22 @@ final class WorkspaceController extends ChangeNotifier {
           case _InputState.sending:
           case _InputState.delivered:
             _interrupt(input, '运行结果待核对，未重复投递。');
+            if (input.state == _InputState.delivered &&
+                !(input.kind == _InputKind.user &&
+                    visibleReplies.contains(input.sourceMessageId))) {
+              _outcomeNotice(
+                input,
+                '应用退出前 OMP 已接收；运行结果待核对，未重复投递。',
+                itemId: input.itemId,
+              );
+            }
           case _InputState.done:
           case _InputState.failed:
           case _InputState.uncertain:
             break;
         }
       }
-      for (final message in _all('message', ChatMessage.fromJson)) {
+      for (final message in messages) {
         if (message.status == MessageStatus.streaming) {
           _putMessage(
             message.copyWith(
@@ -742,7 +761,15 @@ final class WorkspaceController extends ChangeNotifier {
         if (terminal == 'complete') await _stageCandidate(execution);
         _completeExecution(execution, stopped: terminal == 'stopped');
       } else {
-        _finishUncertain(execution, '回复中断；未确认运行结果。');
+        final detail = switch (execution.promptFailure) {
+          OmpPromptFailure.authentication =>
+            '模型服务未通过身份验证。请检查模型设置；已接收的消息不会自动重发。',
+          OmpPromptFailure.provider => '模型服务未能完成请求。已接收的消息不会自动重发；运行结果仍待核对。',
+          OmpPromptFailure.costCap => 'OMP 运行达到费用上限。已接收的消息不会自动重发；运行结果仍待核对。',
+          null when terminal == 'error' => 'OMP 已接收消息，但模型请求失败；运行结果待核对。',
+          null => '回复中断；未确认运行结果。',
+        };
+        _finishUncertain(execution, detail);
       }
     } on UnsupportedAttachment catch (error) {
       _failInput(input, '$error', definitelyNotSent: true);
@@ -951,9 +978,9 @@ final class WorkspaceController extends ChangeNotifier {
     final requestId = event.requestId;
     if (event.type == 'prompt_result' && requestId != null) {
       if (execution.results.containsKey(requestId)) {
-        _applyPromptResult(execution, requestId, event.data);
+        _applyPromptResult(execution, requestId, event);
       } else {
-        execution.earlyResults[requestId] = event.data;
+        execution.earlyResults[requestId] = event;
       }
     } else if (event.type == 'session_settled') {
       execution.sessionSettled = true;
@@ -1028,9 +1055,13 @@ final class WorkspaceController extends ChangeNotifier {
   void _applyPromptResult(
     _Execution execution,
     String requestId,
-    Map<String, Object?> result,
+    OmpEvent event,
   ) {
+    final result = event.data;
     final status = result['status'];
+    if (execution.promptFailure != OmpPromptFailure.authentication) {
+      execution.promptFailure = event.promptFailure ?? execution.promptFailure;
+    }
     execution.results[requestId] = status is String ? status : 'unknown';
     if (result['sessionSettled'] == true) execution.sessionSettled = true;
     _checkTerminal(execution);
@@ -1047,6 +1078,8 @@ final class WorkspaceController extends ChangeNotifier {
       execution.finish('stopped');
     } else if (results.every((v) => v == 'completed')) {
       execution.finish('complete');
+    } else if (results.contains('error')) {
+      execution.finish('error');
     } else {
       execution.finish('lost');
     }
@@ -1269,20 +1302,35 @@ final class WorkspaceController extends ChangeNotifier {
 
   void _finishUncertain(_Execution execution, String detail) {
     _store.transaction(() {
+      final messages = execution.messageIds.values
+          .map((id) => _get('message', id, ChatMessage.fromJson))
+          .nonNulls;
+      final repliedTo = <String?>{};
+      for (final message in messages) {
+        if (message.text.isNotEmpty) repliedTo.add(message.replyToMessageId);
+        if (message.status == MessageStatus.streaming ||
+            message.status == MessageStatus.interrupted) {
+          _putMessage(
+            message.copyWith(status: MessageStatus.interrupted, detail: detail),
+          );
+        }
+      }
       for (final input in execution.inputs) {
         final status = _input(input.id).state;
-        if (status == _InputState.sending || status == _InputState.delivered)
+        if (status == _InputState.sending || status == _InputState.delivered) {
           _interrupt(input, detail);
+        }
+        if (status == _InputState.delivered &&
+            !repliedTo.contains(input.sourceMessageId)) {
+          _outcomeNotice(input, detail, itemId: execution.itemId);
+        }
       }
-      for (final id in execution.messageIds.values) {
-        final message = _get('message', id, ChatMessage.fromJson);
-        if (message?.status == MessageStatus.streaming) {
-          _putMessage(
-            message!.copyWith(
-              status: MessageStatus.interrupted,
-              detail: detail,
-            ),
-          );
+      if (execution.promptFailure case final OmpPromptFailure reason) {
+        final botId = execution.input.botId;
+        final diagnostic = {'reason': reason.name, 'runtimeBotId': botId};
+        _store.put('modelFailure', botId, diagnostic);
+        if (execution.input.originBotId != botId) {
+          _store.put('modelFailure', execution.input.originBotId, diagnostic);
         }
       }
       if (execution.itemId case final String id) {
@@ -1300,6 +1348,14 @@ final class WorkspaceController extends ChangeNotifier {
     });
     _changed();
   }
+
+  void _outcomeNotice(_Input input, String detail, {String? itemId}) => _system(
+    input.originBotId,
+    detail,
+    id: _linkId('input-outcome', input.id),
+    itemId: itemId,
+    replyTo: input.sourceMessageId,
+  );
 
   void _interrupt(_Input input, String detail) {
     final previous = _input(input.id);
@@ -1321,6 +1377,14 @@ final class WorkspaceController extends ChangeNotifier {
   void _completeExecution(_Execution execution, {required bool stopped}) {
     const missingHandoffResult = '接单 Bot 没有回传处理结果。';
     _store.transaction(() {
+      if (!stopped) {
+        final botId = execution.input.botId;
+        for (final chat in {botId, execution.input.originBotId}) {
+          if (_store.get('modelFailure', chat)?['runtimeBotId'] == botId) {
+            _store.delete('modelFailure', chat);
+          }
+        }
+      }
       for (final input in execution.inputs) {
         if (_input(input.id).state != _InputState.delivered) continue;
         _putInput(input.withState(_InputState.done));
@@ -2476,7 +2540,8 @@ final class _Execution {
   int mutationRevision = 0;
   String? itemId;
   final results = <String, String?>{};
-  final earlyResults = <String, Map<String, Object?>>{};
+  final earlyResults = <String, OmpEvent>{};
+  OmpPromptFailure? promptFailure;
   bool sessionSettled = false;
   final taskParents = <String, Set<String?>>{};
   final tasks = <String, OmpTaskEvidence>{};
