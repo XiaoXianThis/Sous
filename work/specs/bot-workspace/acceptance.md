@@ -41,6 +41,8 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 - Windows 自然语言复验（含宿主修正 `f814e95d14`）：用户未指定工具名。收件人实际调用只读项目工具并完成结构化 `workspace_report_handoff`；原私聊出现正确事项的正式结果，交接状态为已完成。随后另一个可写运行实际写和读成功，两次出现 stage 工具终局，但截止前未收到写运行终局／会话收束，没有可检查的交付卡，也没有应用。这次仅通过自然语言交接和引用确认，不以工具 ACK 代替成果。
 - Windows 新一轮宿主（自然交接＋收到暂存回执后结束模型轮次）**通过 1/1，62 秒**。观察独立实现运行写、读，宿主真实暂存回执 `pending`，再观察 `prompt_result: completed (settled=true)`；审查前源仍空、差异正确，显式应用及重开再次通过。
 - Windows 实际安装候选 `f814e95d14`（setup SHA-256 `2ffea8b779ebcb862cba28e27be9a2c3e7503666ad10c8f1343e96fb1189a2bd`）：新数据目录与隔离安装，显式复用已授权本机 OMP 认证。GUI 实际收到首次回复、系统选择空项目、正式交接回主管、引用确认实施。团队现场显示 `workspace-lead` 下有 `workspace-member`，均完成并显示同一合成发现；主管交接在独立「往来」区。窄窗引用成员发现自动收起检查器，重开恢复所选事项且保留引用；按正式回传标记搜索并点击能回到原话。通过系统选择器附加合成 txt，真实模型正确返回只存在于附件内的标记。差异对话框显示新增 `report.txt`、11 字节与验证证据；确认前源清单为空，点击原私聊「确认应用到项目」后卡为已应用、源只有固定 SHA-256 的 `report.txt`。主要证据：`native-installed-end-with-delivery.png`、`native-installed-task-quote-closes.png`、`native-installed-search-matches.png`、`native-installed-review-before-apply.png`、`native-installed-applied.png`、`native-installed-attachment-reply.png`。
+- [归档 Windows 成功截图](../../assets/design/bot-workspace/windows-accepted.png)。同一安装包另通过取消设岗（卡显示「已取消」，未新增联系人）；普通非 Git 目录通过 C2/C3，审查前后确认源不变，点击应用后恰有 `report.txt` 和写入 `status: done\n` 的 `README.md`，`obsolete.txt` 移除。独立冲突场景有三项暂存变更；模型在该场景把副本 README 写成了 `done\n`，不是期望文本，未应用。用户在交付后改源 README，再点击应用，界面提示 README 冲突并保留差异入口，源清单精确等于用户修改后的版本、未新增 report、未删除 obsolete。证据：`native-installed-canceled.png`、`native-installed-normal-review.png`、`native-installed-normal-applied.png`、`native-installed-conflict-preserved.png`。
+- 同一安装包在冲突事项运行中关窗，原 PID 保持；托盘还原同一窗口时仍在输出，随后交付卡出现。空闲时托盘退出窗口消失，但 Windows 返回 **`0xc000041d`**，不是干净退出；Application Error 1000 记录 `flutter_windows.dll+0x1e220` 同地址先报 `0xc0000005` 后报 `0xc000041d`。退出前空闲时未见派生进程。新进程重开后联系人、历史及应用／冲突卡仍保留，三个源目录哈希不变；未验证在途显式退出、异常中止后的未决动作对账。
 
 ## 首发场景签收
 
@@ -48,11 +50,11 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 
 | 场景 | Windows | macOS |
 |---|---|---|
-| S1 首次配置、真模型私聊、设岗/取消 | 新安装包本机：配置后仅主管、真实首轮、设岗确认、系统选择目录、txt 附件真实读取；独立首次凭据及取消仍需验收。 | 未验证 |
+| S1 首次配置、真模型私聊、设岗/取消 | 新安装包本机：首次仅主管、真实首轮、确认/取消设岗、系统选择目录及模型读取 txt 已验证；独立首次凭据、原生输入法组字、拖放和截图粘贴未签收。 | 未验证 |
 | S2 定向交接、结果回原私聊 | 新安装包非 Git 空项目 GUI 通过自然语言交接、正式回传，正确显示从主管到项目负责人。 | 未验证 |
 | S3 两级任务树 | 新安装包 GUI 验证两级完成节点及交接不作为祖先；并行同名、失败和中途消息未签收。 | 未验证 |
 | S4 事项内引用补充 | 新安装包 GUI 验证引用补充、窄窗任务引用自动收起并可重开，搜索回原话；寻址歧义澄清未签收。 | 未验证 |
-| S5 副本成果、源未改写 | 新安装包非 Git 空项目 GUI 通过 C1/C2：审查差异，有验证证据，源清单仍空；普通目录另验。 | 未验证 |
-| S6 确认应用 | 新安装包非 Git 空项目 GUI 通过 C3：仅新增文件且哈希精确，卡为已应用；普通目录增改删与应用中断未签收。 | 未验证 |
-| S7 用户冲突 | 未验证安装包 GUI 的源冲突保留。 | 未验证 |
-| S8 生命周期 | 本机部分：窗口隐藏、托盘恢复、正常退出已实际观察；在途关窗、子进程收尾、异常终止与重启对账未签收。 | 未验证 |
+| S5 副本成果、源未改写 | 新安装包的空目录及普通非 Git 目录 GUI 均通过 C1/C2。 | 未验证 |
+| S6 确认应用 | 新安装包空目录与普通目录 GUI 均通过 C3：新增、修改、删除精确；应用中断未签收。 | 未验证 |
+| S7 用户冲突 | 新安装包 GUI 通过 C4：检测 README 冲突，保留可审查成果，源逐项等于用户编辑后清单。 | 未验证 |
+| S8 生命周期 | 在途关窗、同一窗口托盘恢复与重开持久记录已观察；新安装包空闲托盘退出异常（`0xc000041d`），在途收尾与意外终止对账未签收。 | 未验证 |
