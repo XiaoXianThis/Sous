@@ -9,7 +9,7 @@ String bundledOmpExecutable() {
     return p.join(executableDirectory, 'runtime', 'omp.exe');
   }
   if (Platform.isMacOS) {
-    return p.join(p.dirname(executableDirectory), 'Frameworks', 'OMP', 'omp');
+    return p.join(p.dirname(executableDirectory), 'Helpers', 'omp');
   }
   throw UnsupportedError('No bundled OMP for ${Platform.operatingSystem}');
 }

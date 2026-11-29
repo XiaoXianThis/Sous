@@ -161,10 +161,17 @@ jobs:
             Write-Host "OMP $($check.Arg) OK: $text"
           }
           $appProcess = Start-Process -FilePath $appExe -PassThru
+          $database = Join-Path $dataDir 'workspace.sqlite3'
           $deadline = [DateTime]::UtcNow.AddSeconds(30)
-          do { Start-Sleep -Milliseconds 500; $appProcess.Refresh() } while ($appProcess.MainWindowHandle -eq 0 -and -not $appProcess.HasExited -and [DateTime]::UtcNow -lt $deadline)
-          if ($appProcess.HasExited -or $appProcess.MainWindowHandle -eq 0) { throw 'GUI host did not stay alive with a native window' }
-          Write-Host "GUI liveness OK: pid=$($appProcess.Id), hwnd=$($appProcess.MainWindowHandle)"
+          do {
+            Start-Sleep -Milliseconds 300
+            $appProcess.Refresh()
+          } while (-not $appProcess.HasExited -and [DateTime]::UtcNow -lt $deadline -and
+            ($appProcess.MainWindowHandle -eq 0 -or -not (Test-Path -LiteralPath $database)))
+          if ($appProcess.HasExited -or $appProcess.MainWindowHandle -eq 0 -or -not (Test-Path -LiteralPath $database)) {
+            throw 'GUI host did not open a native window and initialize its local database'
+          }
+          Write-Host "GUI and SQLite startup OK: pid=$($appProcess.Id), hwnd=$($appProcess.MainWindowHandle)"
           $second = Start-Process -FilePath $appExe -PassThru
           $deadline = [DateTime]::UtcNow.AddSeconds(20)
           do { Start-Sleep -Milliseconds 250; $second.Refresh() } while (-not $second.HasExited -and [DateTime]::UtcNow -lt $deadline)
@@ -208,10 +215,10 @@ jobs:
           apps=("$work/mount"/*.app)
           [ "${#apps[@]}" -eq 1 ] || { echo "Expected one .app, got ${#apps[@]}"; exit 1; }
           app="$work/$(basename "${apps[0]}")"
-          cp -R "${apps[0]}" "$app"
+          ditto "${apps[0]}" "$app"
           hdiutil detach "$work/mount"
           trap - EXIT
-          omp="$app/Contents/Frameworks/OMP/omp"
+          omp="$app/Contents/Helpers/omp"
           exe="$app/Contents/MacOS/$(basename "$app" .app)"
           [ -x "$omp" ] && [ -x "$exe" ] || { echo 'Missing bundled binaries'; exit 1; }
           lipo -verify_arch arm64 "$exe"
@@ -229,9 +236,12 @@ jobs:
           "$exe" >"$work/gui.log" 2>&1 &
           pid=$!
           deadline=$((SECONDS + 30))
-          while alive "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
-          if ! alive "$pid"; then echo "GUI host exited early"; cat "$work/gui.log"; exit 1; fi
-          echo "GUI liveness OK: pid=$pid"
+          database="$BOT_WORKSPACE_DATA_DIR/workspace.sqlite3"
+          while alive "$pid" && [ ! -s "$database" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.3; done
+          if ! alive "$pid" || [ ! -s "$database" ]; then
+            echo 'GUI host did not initialize its local database'; cat "$work/gui.log"; exit 1
+          fi
+          echo "Host and SQLite startup OK: pid=$pid"
           "$exe" >"$work/gui2.log" 2>&1 &
           pid2=$!
           deadline=$((SECONDS + 20))

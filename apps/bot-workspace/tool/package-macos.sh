@@ -36,7 +36,7 @@ options:
 
 result:
   a .dmg containing Bot Workspace.app (with the pinned OMP at
-  Contents/Frameworks/OMP/omp) and a /Applications symlink. The installed app needs
+  Contents/Helpers/omp) and a /Applications symlink. The installed app needs
   no Dart, Bun, Flutter, Git or terminal at runtime.
 EOF
 }
@@ -204,13 +204,14 @@ fi
 [ -d "$app_path" ] || die "built .app not found: $app_path"
 
 staged_app="$stage_root/dmg/$(basename "$app_path")"
-cp -R "$app_path" "$staged_app"
-omp_dir="$staged_app/Contents/Frameworks/OMP"
-mkdir -p "$omp_dir"
+ditto "$app_path" "$staged_app"
+omp_dir="$staged_app/Contents/Helpers"
+resources="$staged_app/Contents/Resources"
+mkdir -p "$omp_dir" "$resources"
 cp "$staged_omp" "$omp_dir/omp"
 chmod 755 "$omp_dir/omp"
-cp "$staged_license" "$omp_dir/LICENSE"
-printf 'OMP %s (%s) - %s, entrypoint: %s\n' "$omp_version" "$arch" "$license_name" "$entrypoint" > "$omp_dir/OMP_VERSION.txt"
+cp "$staged_license" "$resources/omp-LICENSE.txt"
+printf 'OMP %s (%s) - %s, entrypoint: %s\n' "$omp_version" "$arch" "$license_name" "$entrypoint" > "$resources/omp-version.txt"
 ln -s /Applications "$stage_root/dmg/Applications"
 lipo_arch='arm64'
 [ "$arch" != 'x64' ] || lipo_arch='x86_64'
@@ -231,7 +232,6 @@ sign_nested_code() {
   # selected; pure resource .bundle trees stay under the parent bundle's seal.
   while IFS= read -r item; do
     [ -n "$item" ] || continue
-    case "$item" in "$omp_dir"/*) continue ;; esac
     if [ "$identity" = '-' ]; then
       codesign --force --sign - "$item" || die "ad-hoc codesign failed for $item"
     else
@@ -264,6 +264,7 @@ hdiutil create -volname 'Bot Workspace' -srcfolder "$stage_root/dmg" -ov -format
 [ -s "$out" ] || die "expected output missing or empty: $out"
 
 if [ "$distribution" -eq 1 ]; then
+  codesign --force --timestamp --sign "$sign_identity" "$out" || die 'codesign failed for disk image'
   log 'Submitting distribution artifact to notarytool (waiting for result).'
   xcrun notarytool submit "$out" --keychain-profile "$notary_profile" --wait || die 'notarytool submit failed'
   xcrun stapler staple "$out" || die 'stapler staple failed'
@@ -276,4 +277,4 @@ if [ "$distribution" -eq 1 ]; then
 else
   log 'Channel: LOCAL TEST ONLY - not notarized. Supply --sign-identity and --notary-profile for distribution.'
 fi
-log "Installed runtime: <app>/Contents/Frameworks/OMP/omp (OMP $omp_version, $license_name, $entrypoint)."
+log "Installed runtime: <app>/Contents/Helpers/omp (OMP $omp_version, $license_name, $entrypoint)."
