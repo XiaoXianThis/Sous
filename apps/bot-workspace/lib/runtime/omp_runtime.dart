@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'omp_environment.dart';
+import 'omp_protocol.dart';
+import 'omp_team.dart';
 import 'omp_transport.dart';
 
 export 'omp_transport.dart' show OmpRpcException, OmpRpcDelivery;
@@ -22,9 +24,11 @@ final class OmpEvent {
   String? get requestId => type == 'prompt_result' || type == 'response'
       ? _string(data['id'])
       : null;
-  String? get parentToolCallId => _string(
-    data['parentToolCallId'] ?? _asMap(data['payload'])?['parentToolCallId'],
-  );
+  String? get parentToolCallId => OmpProtocol.rootParentId(data);
+  String? get subagentId => OmpProtocol.subagentId(data);
+  String? get toolCallId => OmpProtocol.toolCallId(data);
+  String? get toolName => OmpProtocol.toolName(data);
+  Map<String, Object?>? get nestedEvent => OmpProtocol.nestedEvent(data);
 }
 
 final class OmpCapabilities {
@@ -78,12 +82,13 @@ final class OmpBusinessTool {
 /// One OMP process for exactly one caller-owned session/work scope. OMP's
 /// native tool allowlist is not a filesystem or a process sandbox.
 final class OmpRuntime {
-  OmpRuntime._(this._transport, this._businessTools) {
+  OmpRuntime._(this._transport, this._businessTools, this._team) {
     _subscription = _transport.frames.listen(_onFrame, onDone: _onDone);
   }
 
   final OmpTransport _transport;
   final Map<String, OmpBusinessTool> _businessTools;
+  final OmpTeam? _team;
   final _events = StreamController<OmpEvent>.broadcast();
   final _approvals = <String, ({String method, Set<String>? options})>{};
   final _toolCalls = <String, bool>{};
@@ -111,6 +116,7 @@ final class OmpRuntime {
     String? profile,
     String? managedHome,
     String? configOverlay,
+    bool team = false,
   }) async {
     if (!File(executable).isAbsolute ||
         !Directory(workingDirectory).isAbsolute ||
@@ -120,6 +126,9 @@ final class OmpRuntime {
     }
     if (managedHome != null && (profile == null || profile.trim().isEmpty || profile.trim() == 'default')) {
       throw ArgumentError('Managed OMP home requires a named profile.');
+    }
+    if (team && configOverlay != null) {
+      throw ArgumentError('Implementation team and research modes are mutually exclusive.');
     }
     String? overlay;
     if (configOverlay != null) {
@@ -158,27 +167,43 @@ final class OmpRuntime {
     if (resume != null && !_isWithin(root, resume)) {
       throw ArgumentError('OMP session is outside its session directory.');
     }
-    final transport = await OmpTransport.start(
-      executable: executable,
-      workingDirectory: workingDirectory,
-      arguments: [
-        '--mode=rpc-ui',
-        '--session-dir=$root',
-        // --restore restarts interrupted work; --resume only loads history.
-        if (resume != null) '--resume=$resume',
-        if (profile != null) '--profile=$profile',
-        if (overlay != null) '--config=$overlay',
-        if (model != null) '--model=$model',
-        if (systemPrompt != null) '--append-system-prompt=$systemPrompt',
-        '--no-tools',
-        if (tools.isNotEmpty) '--tools=${tools.join(',')}',
-        '--no-skills',
-        '--no-rules',
-        '--no-context-files',
-      ],
-      environment: processEnvironment,
-    );
-    final runtime = OmpRuntime._(transport, callbacks);
+    final teamPackage = team ? await OmpTeam.prepare(
+      sessionDirectory: Directory(root),
+      workingDirectory: Directory(workingDirectory),
+      tools: tools,
+      profile: profile,
+      managedHome: managedHome,
+    ) : null;
+    final effectivePrompt = teamPackage == null ? systemPrompt :
+        [if (systemPrompt != null) systemPrompt, teamPackage.systemPrompt].join('\n\n');
+    final OmpTransport transport;
+    try {
+      transport = await OmpTransport.start(
+        executable: executable,
+        workingDirectory: workingDirectory,
+        arguments: [
+          '--mode=rpc-ui',
+          '--session-dir=$root',
+          // --restore restarts interrupted work; --resume only loads history.
+          if (resume != null) '--resume=$resume',
+          if (profile != null) '--profile=$profile',
+          if (overlay != null) '--config=$overlay',
+          if (model != null) '--model=$model',
+          if (effectivePrompt != null) '--append-system-prompt=$effectivePrompt',
+          '--no-tools',
+          if (tools.isNotEmpty) '--tools=${tools.join(',')}',
+          '--no-skills',
+          '--no-rules',
+          '--no-context-files',
+          if (teamPackage != null) ...teamPackage.arguments,
+        ],
+        environment: processEnvironment,
+      );
+    } catch (_) {
+      await teamPackage?.close();
+      rethrow;
+    }
+    final runtime = OmpRuntime._(transport, callbacks, teamPackage);
     try {
       final state = await transport.command('get_state');
       final file = _string(state['sessionFile']);
@@ -211,6 +236,9 @@ final class OmpRuntime {
         'set_subagent_subscription',
         {'level': 'events'},
       );
+      if (teamPackage != null && subagents?['level'] != 'events') {
+        throw StateError('OMP did not expose native team events.');
+      }
       final pages = await runtime._optionalCommand('get_messages_page', {
         'limit': 1,
       });
@@ -397,6 +425,7 @@ final class OmpRuntime {
     } finally {
       await _subscription.cancel();
       _onDone();
+      await _team?.close();
     }
   }
 }
