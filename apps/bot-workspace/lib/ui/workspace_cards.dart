@@ -232,6 +232,10 @@ extension _WorkspaceCards on _WorkspaceState {
     for (final change in delivery.changes) {
       counts.update(change.kind, (count) => count + 1, ifAbsent: () => 1);
     }
+    final check = _deliveryChecks[delivery.id];
+    final uncertain = delivery.status == DeliveryStatus.uncertain;
+    final busy = _actions.contains(delivery.id);
+    final canContinue = uncertain && check != null && check.canContinue;
     return ConfirmationCard(
       title: '成果交付',
       summary: delivery.summary,
@@ -240,21 +244,55 @@ extension _WorkspaceCards on _WorkspaceState {
         for (final record in delivery.verification) '验证：$record',
         if (delivery.verification.isEmpty) '没有提供验证记录。',
         if (delivery.detail case final String detail when detail.isNotEmpty) detail,
+        if (canContinue)
+          '已核对：已应用 ${check.appliedPaths.length} 项 · 剩余 ${check.remainingPaths.length} 项',
       ],
       status: switch (delivery.status) {
         DeliveryStatus.pending => '等待确认应用',
         DeliveryStatus.applying => '正在应用',
         DeliveryStatus.applied => '已应用',
         DeliveryStatus.conflict => '与原目录的后续修改冲突，成果已保留',
+        DeliveryStatus.uncertain when canContinue => '剩余变更待确认',
+        DeliveryStatus.uncertain when check != null => '仍无法确认应用结果，未继续写入',
         DeliveryStatus.uncertain => '应用结果待核对',
       },
-      confirmLabel: '确认应用到项目',
+      confirmLabel: canContinue ? '确认继续应用剩余变更' : '确认应用到项目',
       onInspect: () => _reviewDelivery(delivery),
-      onConfirm: !fromInspector && delivery.status == DeliveryStatus.pending && !_actions.contains(delivery.id)
-          ? () => _perform(delivery.id, () async { await _controller.applyDelivery(delivery.id); })
-          : null,
+      checkLabel: uncertain ? '核对应用进度' : '查看核对结果',
+      onCheck: busy ? null : uncertain
+          ? () => _checkDeliveryApplication(delivery.id)
+          : check == null ? null : () => _showDeliveryCheck(check),
+      onConfirm: fromInspector || busy ? null : switch (delivery.status) {
+        DeliveryStatus.pending => () => _perform(delivery.id, () async {
+          await _controller.applyDelivery(delivery.id);
+        }),
+        DeliveryStatus.uncertain when canContinue => () => _perform(delivery.id, () async {
+          _deliveryChecks.remove(delivery.id);
+          await _controller.continueDeliveryApplication(check);
+        }),
+        _ => null,
+      },
     );
   }
+
+  Future<void> _checkDeliveryApplication(String id) => _perform(id, () async {
+    _deliveryChecks.remove(id);
+    final check = await _controller.inspectDeliveryApplication(id);
+    if (!mounted) return;
+    _deliveryChecks[id] = check;
+    await _showDeliveryCheck(check);
+  });
+
+  Future<void> _showDeliveryCheck(DeliveryApplicationCheck check) =>
+      showDeliveryRecoveryDialog(
+        context: context,
+        appliedPaths: check.appliedPaths,
+        remainingPaths: check.remainingPaths,
+        conflictingPaths: check.conflictPaths,
+        canContinue: check.canContinue,
+        isApplied: check.status == DeliveryStatus.applied,
+        isPending: check.status == DeliveryStatus.pending,
+      );
 
   Future<void> _reviewDelivery(Delivery delivery) => showDeliveryReviewDialog(
     context: context,

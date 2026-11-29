@@ -259,15 +259,6 @@ class _DeliveryReviewState extends State<DeliveryReview> {
     );
   }
 
-  Widget _sectionTitle(String label) => Text(
-        label,
-        style: const TextStyle(
-          fontSize: 14,
-          fontWeight: FontWeight.w600,
-          color: _fg,
-        ),
-      );
-
   Widget _changeTile(DeliveryChangeView change, int index) {
     final kind = _normalizeKind(change.kind);
     return ListTile(
@@ -476,7 +467,230 @@ class _EmptyHint extends StatelessWidget {
         child: Text(text, style: const TextStyle(fontSize: 13, color: _muted)),
       );
 }
+Widget _sectionTitle(String label) => Text(
+      label,
+      style: const TextStyle(
+        fontSize: 14,
+        fontWeight: FontWeight.w600,
+        color: _fg,
+      ),
+    );
 
+
+/// A read-only summary of a checked delivery application.
+///
+/// The host opens this only after its own read-only inspection. There is no
+/// apply/confirm action: when continuation is possible it must be confirmed
+/// separately on the original in-chat card, after this summary is closed.
+/// An applied result is reported as such even though it cannot continue.
+/// A proven pending result is reported as pending, not as unreliable.
+class _DeliveryRecoveryView extends StatelessWidget {
+  const _DeliveryRecoveryView({
+    required this.remainingPaths,
+    required this.conflictingPaths,
+    required this.appliedPaths,
+    required this.canContinue,
+    required this.isApplied,
+    required this.isPending,
+  });
+
+  final List<String> remainingPaths;
+  final List<String> conflictingPaths;
+  final List<String> appliedPaths;
+  final bool canContinue;
+  final bool isApplied;
+  final bool isPending;
+
+  @override
+  Widget build(BuildContext context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 10),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    isApplied ? '交付应用结果' : '交付应用进度',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: _fg,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '关闭',
+                  icon: const Icon(Icons.close, size: 20),
+                  color: _muted,
+                  focusColor: _accentTint,
+                  hoverColor: _accentTint,
+                  onPressed: () => Navigator.of(context).maybePop(),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1, color: _border),
+          // The whole summary, not individual rows, scrolls: every path stays
+          // reachable when the window is narrower or shorter than the dialog.
+          Flexible(
+            child: SingleChildScrollView(
+              key: const ValueKey<String>('delivery_recovery_scroll'),
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _statusHint(),
+                  const SizedBox(height: 14),
+                  _section(
+                    '剩余变更',
+                    remainingPaths,
+                    isApplied ? '没有剩余变更' : '尚未确认有剩余变更',
+                    const ValueKey<String>('delivery_recovery_remaining'),
+                  ),
+                  const SizedBox(height: 14),
+                  _section(
+                    '冲突路径',
+                    conflictingPaths,
+                    '尚未确认有冲突路径',
+                    const ValueKey<String>('delivery_recovery_conflicting'),
+                  ),
+                  if (conflictingPaths.isNotEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text(
+                        '与项目后续修改冲突或基线缺失的路径，均保留原文件，不覆盖。',
+                        style: TextStyle(fontSize: 11, color: _muted),
+                      ),
+                    ),
+                  const SizedBox(height: 14),
+                  _section(
+                    '已应用',
+                    appliedPaths,
+                    '尚未确认有已应用路径',
+                    const ValueKey<String>('delivery_recovery_applied'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+
+  Widget _statusHint() {
+    final IconData icon;
+    final Color color;
+    final String text;
+    if (isApplied) {
+      icon = Icons.check_circle_outline;
+      color = _success;
+      text = '已核对：成果已全部应用，没有待写入的变更。';
+    } else if (isPending) {
+      icon = Icons.check_circle_outline;
+      color = _success;
+      text = '已核对：尚未应用，可回到原对话确认应用。';
+    } else if (canContinue) {
+      icon = Icons.info_outline;
+      color = _accent;
+      text = '已核对：基线可靠，剩余变更需回原对话单独确认。';
+    } else {
+      icon = Icons.warning_amber_outlined;
+      color = _warning;
+      text = '无法继续应用：基线不可靠或结果未知；冲突已保留，未覆盖原文件。';
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: _surface,
+        border: Border.all(color: _border),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(fontSize: 13, color: color),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _section(String label, List<String> paths, String empty, Key key) =>
+      Column(
+        key: key,
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _sectionTitle('$label (${paths.length})'),
+          const SizedBox(height: 6),
+          if (paths.isEmpty)
+            _EmptyHint(empty)
+          else
+            for (final path in paths) _pathRow(path),
+        ],
+      );
+
+  /// Full, selectable path text: truncation would hide the exact path the
+  /// user has to compare against the project.
+  Widget _pathRow(String path) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Icon(Icons.description_outlined, size: 16, color: _muted),
+            const SizedBox(width: 8),
+            Expanded(
+              child: SelectableText(
+                path,
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: _fg,
+                  fontFamily: 'monospace',
+                  fontFamilyFallback: _monoFallback,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+}
+
+/// Open a read-only summary of a checked application. The host decides when
+/// to inspect and when (or whether) to ask for consent on the original card.
+Future<void> showDeliveryRecoveryDialog({
+  required BuildContext context,
+  required List<String> remainingPaths,
+  required List<String> conflictingPaths,
+  required List<String> appliedPaths,
+  required bool canContinue,
+  required bool isApplied,
+  required bool isPending,
+}) {
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    builder: (context) => Dialog(
+      clipBehavior: Clip.antiAlias,
+      constraints: const BoxConstraints(maxWidth: 720, maxHeight: 640),
+      child: _DeliveryRecoveryView(
+        remainingPaths: remainingPaths,
+        conflictingPaths: conflictingPaths,
+        appliedPaths: appliedPaths,
+        canContinue: canContinue,
+        isApplied: isApplied,
+        isPending: isPending,
+      ),
+    ),
+  );
+}
 /// Open [review] as a non-confirming dialog.
 ///
 /// Only a close affordance is provided. Per requirements §21 and stage 3,

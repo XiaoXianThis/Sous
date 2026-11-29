@@ -59,6 +59,7 @@ class _Draft {
 class _WorkspaceState extends State<Workspace> {
   final _drafts = <String, _Draft>{};
   final _actions = <String>{};
+  final _deliveryChecks = <String, DeliveryApplicationCheck>{};
   final _proposalDirectories = <String, String>{};
   String? _activeBotId;
   bool _dropping = false;
@@ -390,7 +391,17 @@ class _WorkspaceState extends State<Workspace> {
         ]),
       )),
       const Divider(height: 1),
-      if (!_controller.connected)
+      if (_controller.modelAuthenticationRejected(bot.id))
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: Row(children: [
+            const Icon(Icons.warning_amber_outlined, size: 16),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('模型服务拒绝了当前凭据。', style: TextStyle(fontSize: 12))),
+            TextButton(onPressed: widget.onSettings, child: const Text('打开模型设置')),
+          ]),
+        )
+      else if (!_controller.connected)
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           child: Row(children: [Icon(Icons.cloud_off, size: 16), SizedBox(width: 8),
