@@ -64,8 +64,8 @@ prepare() {
   ditto "$mount/bot_workspace.app" "$app"
   hdiutil detach "$mount"
   [[ -x $exe && -x $omp ]]
-  lipo -verify_arch arm64 "$exe"
-  lipo -verify_arch arm64 "$omp"
+  lipo "$exe" -verify_arch arm64
+  lipo "$omp" -verify_arch arm64
   codesign --verify --deep --strict "$app"
   trap - ERR
 }
