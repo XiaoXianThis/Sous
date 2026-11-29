@@ -1,18 +1,22 @@
 name: bot-workspace live macOS host QA
 
-# Independent hosted arm64 Flutter host lane: a real runner-local model
-# exercises SQLite and OMP delivery, without an installed app, native desktop
-# configuration, deployment credentials or any upload of project contents.
-# The probe isolates its own HOME and redacts the evidence it leaves behind.
+# Independent arm64 lanes: a real runner-local model for host setup/handoff,
+# or real journal recovery with no model. Neither is an installed GUI test.
+# The probes isolate their fixtures and upload only redacted evidence.
 
 on:
   workflow_dispatch:
+    inputs:
+      run_journal:
+        description: Run independent Darwin file recovery instead of the model probe
+        type: boolean
+        default: false
   push:
     paths:
       - '.github/workflows/bot-workspace-live-mac-host.yml'
       - 'apps/bot-workspace/tool/qa/live_delivery_test.dart'
-      - 'apps/bot-workspace/tool/qa/delivery_interrupt_probe.dart'
       - 'apps/bot-workspace/tool/qa/live_macos_host.sh'
+      - 'apps/bot-workspace/tool/qa/ollama_failure_summary.py'
       - 'apps/bot-workspace/tool/mac_qa/model_ollama.py'
       - 'apps/bot-workspace/tool/omp.lock'
 
@@ -21,7 +25,8 @@ permissions:
 
 jobs:
   live-host:
-    name: live host - macos-15 arm64 (credential-free)
+    name: Real setup and handoff - macos-15 arm64
+    if: github.event_name != 'workflow_dispatch' || !inputs.run_journal
     runs-on: macos-15
     timeout-minutes: 45
     defaults:
@@ -41,7 +46,7 @@ jobs:
       # into the job-local scratch directory and reads PUB_CACHE from there.
       - name: Resolve Dart dependencies before isolating HOME
         run: flutter pub get --enforce-lockfile
-      - name: Run the real-model live host probe
+      - name: Run focused real-model setup and handoff
         run: bash tool/qa/live_macos_host.sh
       # The probe preserves its own failure and cleanup; this step only keeps
       # the redacted evidence, never logs or checkout contents.
@@ -55,6 +60,7 @@ jobs:
           retention-days: 7
 
   darwin-journal:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_journal
     name: Darwin filesystem journal - macos-15 arm64
     runs-on: macos-15
     timeout-minutes: 8

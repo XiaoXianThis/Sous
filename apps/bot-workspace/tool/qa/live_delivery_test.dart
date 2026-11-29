@@ -13,19 +13,41 @@ import 'package:path/path.dart' as p;
 // Scenario source: work/specs/bot-workspace/acceptance.md lines 35-43 (S2-S6).
 
 const _defaultDeadlineSeconds = 95;
+const _defaultHandoffDeadlineSeconds = 900;
 const _maxDeadlineSeconds = 600;
+const _maxHandoffDeadlineSeconds = 1200;
+const _defaultStageSeconds = 420;
+const _maxStageSeconds = 480;
 const _cleanupBufferSeconds = 25;
+
+const _stageProposal = 'proposal';
+const _stageHandoff = 'handoff';
+const _stageReceipt = 'receipt';
+const _scenarioHandoff = 'handoff';
+const _milestoneProposal = 'real model produced proposal';
+const _milestoneHandoff = 'real directional handoff';
+const _milestoneReceipt = 'recipient result in originating private chat';
 
 // Fixed by the synthetic report bytes below; never a model- or host-derived hash.
 const _expectedReportSha256 =
     '3a968899703427b110da0537e1d868d3a57b4ab1ce141d30771eb5b4238bc46a';
 
-int _qaDeadlineSeconds() {
+int _qaDeadlineSeconds({required bool handoff}) {
   final raw = Platform.environment['BOT_WORKSPACE_QA_DEADLINE_SECONDS'];
-  if (raw == null || raw.isEmpty) return _defaultDeadlineSeconds;
+  final defaultSeconds = handoff ? _defaultHandoffDeadlineSeconds : _defaultDeadlineSeconds;
+  final maxSeconds = handoff ? _maxHandoffDeadlineSeconds : _maxDeadlineSeconds;
+  if (raw == null || raw.isEmpty) return defaultSeconds;
   final seconds = int.tryParse(raw.trim());
-  if (seconds == null || seconds < 1) return _defaultDeadlineSeconds;
-  return seconds > _maxDeadlineSeconds ? _maxDeadlineSeconds : seconds;
+  if (seconds == null || seconds < 1) return defaultSeconds;
+  return seconds > maxSeconds ? maxSeconds : seconds;
+}
+
+int _qaStageSeconds() {
+  final raw = Platform.environment['BOT_WORKSPACE_QA_STAGE_SECONDS'];
+  if (raw == null || raw.isEmpty) return _defaultStageSeconds;
+  final seconds = int.tryParse(raw.trim());
+  if (seconds == null || seconds < 1) return _defaultStageSeconds;
+  return seconds > _maxStageSeconds ? _maxStageSeconds : seconds;
 }
 
 void _stateLine(String phase, String deliveryStatus, List<String> sourceFiles) {
@@ -46,8 +68,37 @@ void _waitLine(String milestone, String outcome, {int? elapsedMs}) {
   })}');
 }
 
+final class _StageClock {
+  _StageClock(this.label, this.milestone);
+
+  final String label;
+  final String milestone;
+  final _clock = Stopwatch()..start();
+  int get elapsedMs => _clock.elapsedMilliseconds;
+  Duration get elapsed => _clock.elapsed;
+
+  void waitStarted() => _line('started', 'pending');
+  void succeeded() => _line('ok', 'observed');
+  void ended() => _line('run-ended', 'missing');
+  void timedOut() => _line('deadline', 'missing');
+  void failed() => _line('failed', 'missing');
+
+  void _line(String outcome, String receipt) {
+    print('QA_STATE ${jsonEncode({
+      'phase': 'stage-wait',
+      'stage': label,
+      'milestone': milestone,
+      'outcome': outcome,
+      'receipt': receipt,
+      'elapsedMs': elapsedMs,
+    })}');
+  }
+}
+
 void main() {
-  final deadlineSeconds = _qaDeadlineSeconds();
+  final handoffOnly = Platform.environment['BOT_WORKSPACE_QA_SCENARIO'] == _scenarioHandoff;
+  final deadlineSeconds = _qaDeadlineSeconds(handoff: handoffOnly);
+  final stageDeadline = handoffOnly ? Duration(seconds: _qaStageSeconds()) : null;
   test('real OMP hands off and delivers to an initially empty non-Git project',
       () async {
     final exe = Platform.environment['BOT_WORKSPACE_QA_OMP'];
@@ -81,7 +132,7 @@ void main() {
     final observation = _Observation(Duration(seconds: deadlineSeconds));
     final runs = <_RunEvidence>[];
 
-    var step = 'private-reply';
+    var step = handoffOnly ? 'proposal' : 'private-reply';
     var closingHost = false;
 
     Future<WorkspaceController> open() async {
@@ -153,22 +204,27 @@ void main() {
       final controller = host = await open();
       final supervisor = controller.bots.single;
       expect(supervisor.name, '主管');
-      final hello = await controller.send(supervisor.id, 'Reply with exactly QA_PRIVATE_CHAT. No tools.');
-      await observation.waitFor('real first private reply', () => controller.messages(supervisor.id)
-          .where((message) => message.author == MessageAuthor.bot &&
-              message.status == MessageStatus.complete && message.text.contains('QA_PRIVATE_CHAT'))
-          .firstOrNull);
-      expect(controller.messages(supervisor.id).singleWhere((message) => message.id == hello).status,
-          MessageStatus.delivered);
-      print('QA private chat: live reply and correlated input delivery');
+      if (!handoffOnly) {
+        final hello = await controller.send(
+            supervisor.id, 'Reply with exactly QA_PRIVATE_CHAT. No tools.');
+        await observation.waitFor('real first private reply', () => controller.messages(supervisor.id)
+            .where((message) => message.author == MessageAuthor.bot &&
+                message.status == MessageStatus.complete && message.text.contains('QA_PRIVATE_CHAT'))
+            .firstOrNull);
+        expect(controller.messages(supervisor.id).singleWhere((message) => message.id == hello).status,
+            MessageStatus.delivered);
+        print('QA private chat: live reply and correlated input delivery');
+      }
 
       step = 'proposal';
+      final proposalStage = _StageClock(_stageProposal, _milestoneProposal)..waitStarted();
       await controller.send(supervisor.id, 'Use workspace_propose_bot (do not just write a reply) '
           'to propose the contact "$ownerName", with projectName "QA Empty Project", '
           'projectPath ${jsonEncode(source.path)} and the persona: Project director who handles '
           'synthetic test work, waits for implementation approval, and follows authorized scope.');
-      final proposal = await observation.waitFor('real model produced proposal', () =>
-          controller.proposals(supervisor.id).where((proposal) => proposal.name == ownerName).firstOrNull);
+      final proposal = await observation.waitFor(_milestoneProposal, () =>
+          controller.proposals(supervisor.id).where((proposal) => proposal.name == ownerName).firstOrNull,
+          stage: proposalStage, stageDeadline: stageDeadline);
       expect(proposal.status, ProposalStatus.pending);
       expect(controller.bots, hasLength(1));
       await controller.confirmProposal(proposal.id, projectPath: source.path);
@@ -178,28 +234,62 @@ void main() {
       print('QA setup: proposal persisted; contact created only after approval');
 
       step = 'handoff';
-      await controller.send(supervisor.id, 'Use workspace_handoff with '
+      final handoffStage = _StageClock(_stageHandoff, _milestoneHandoff)..waitStarted();
+      final handoffInput = await controller.send(supervisor.id, 'Use workspace_handoff with '
           'recipientBotId ${owner.id} and title "$title" to send one read-only '
           'handoff to $ownerName, with text exactly '
           '${jsonEncode(recipientInstruction)}. Then wait for my next '
           'referenced message. Neither of you should request implementation '
           'permission or modify files yet.');
-      final item = await observation.waitFor('real directional handoff', () => controller.items(supervisor.id)
-          .where((item) => item.title == title && item.ownerBotId == owner.id).firstOrNull);
+      final item = await observation.waitFor(_milestoneHandoff, () => controller.items(supervisor.id)
+          .where((item) => item.title == title && item.ownerBotId == owner.id).firstOrNull,
+          stage: handoffStage, stageDeadline: stageDeadline);
+      if (handoffOnly) {
+        expect(controller.items(supervisor.id).where((candidate) =>
+            candidate.title == title && candidate.ownerBotId == owner.id), hasLength(1),
+            reason: 'exactly one matching handoff');
+      }
       final handoff = controller.handoffs(item.id).single;
       expect(handoff.fromBotId, supervisor.id);
       expect(handoff.toBotId, owner.id);
       expect(item.authorization, WorkAuthorization.readOnly);
+      if (handoffOnly) {
+        expect(controller.handoffs(item.id), hasLength(1),
+            reason: 'exactly one handoff record');
+      }
       final card = controller.messages(supervisor.id).lastWhere((message) => message.itemId == item.id);
-      await observation.waitFor('recipient result in originating private chat', () {
+      if (handoffOnly) step = 'receipt';
+      final expectedReceipt = '$marker $assessment';
+      final receiptStage = _StageClock(_stageReceipt, _milestoneReceipt)..waitStarted();
+      await observation.waitFor(_milestoneReceipt, () {
         final result = controller.handoffs(item.id).single;
-        return result.status == HandoffStatus.completed && controller.messages(supervisor.id).any(
-          (message) => message.itemId == item.id && message.author == MessageAuthor.system &&
-              message.text.contains(marker),
+        if (result.status != HandoffStatus.completed) return null;
+        if (handoffOnly && result.detail != expectedReceipt) return null;
+        return controller.messages(supervisor.id).any((message) =>
+          message.itemId == item.id && message.author == MessageAuthor.system &&
+          (handoffOnly
+            ? message.replyToMessageId == handoffInput &&
+                message.text == '${owner.name} 回传：$expectedReceipt'
+            : message.text.contains(marker)),
         ) ? result : null;
-      });
+      }, stage: receiptStage, stageDeadline: stageDeadline);
       print('QA directional handoff: recipient result returned to supervisor');
       expect(card.id, isNotEmpty);
+      if (handoffOnly) {
+        expect(item.sourceMessageId, handoffInput);
+        expect(controller.items(supervisor.id).where((candidate) =>
+            candidate.title == title && candidate.ownerBotId == owner.id), hasLength(1));
+        await sourceUnchanged();
+        print('QA_STATE ${jsonEncode({
+          'phase': 'scenario',
+          'scenario': _scenarioHandoff,
+          'outcome': 'passed',
+          'receipt': 'observed',
+          'deliveryE2E': false,
+          'claim': 'handoff-receipt-only',
+        })}');
+        return;
+      }
       step = 'implementation';
       final input = await controller.send(supervisor.id, 'Please use workspace_request_implementation '
           'with the scope below and wait for my approval. Do not implement until I confirm. Scope: $scope',
@@ -305,6 +395,8 @@ final class _Observation {
     T? Function() inspect, {
     String? Function()? ended,
     String Function()? deadlineEvidence,
+    _StageClock? stage,
+    Duration? stageDeadline,
   }) async {
     final result = Completer<T>();
     void check() {
@@ -313,27 +405,44 @@ final class _Observation {
         final observed = inspect();
         if (observed != null) {
           _waitLine(milestone, 'ok');
+          stage?.succeeded();
           result.complete(observed);
           return;
         }
         final completion = ended?.call();
         if (completion != null) {
           _waitLine(milestone, 'run-ended');
+          stage?.ended();
           result.completeError(TestFailure('Run ended before $milestone: $completion'));
         }
       } catch (error, stack) {
+        stage?.failed();
         result.completeError(error, stack);
       }
     }
 
     final subscription = _updates.stream.listen((_) => check());
     check();
-    final remaining = overallDeadline - _clock.elapsed;
+    var remaining = overallDeadline - _clock.elapsed;
+    if (remaining.isNegative) remaining = Duration.zero;
+    var stageLimited = false;
+    if (stage != null && stageDeadline != null) {
+      final stageRemaining = stageDeadline - stage.elapsed;
+      if (stageRemaining < remaining) {
+        remaining = stageRemaining.isNegative ? Duration.zero : stageRemaining;
+        stageLimited = true;
+      }
+    }
     try {
       return await result.future.timeout(
-        remaining.isNegative ? Duration.zero : remaining,
+        remaining,
         onTimeout: () {
           _waitLine(milestone, 'deadline', elapsedMs: elapsedMs);
+          stage?.timedOut();
+          if (stageLimited) {
+            fail('Stage ${stage!.label} deadline before $milestone. '
+                '${deadlineEvidence?.call() ?? "No matching evidence."}');
+          }
           fail('Overall deadline before $milestone. '
               '${deadlineEvidence?.call() ?? "No matching evidence."}');
         },
