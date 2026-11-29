@@ -338,11 +338,16 @@ final class LiveDesktopTests: XCTestCase {
             throw initialS1Failure(error, app: app)
         }
         mark("S1: Local OMP and the real provider/model persisted after reopening")
-        try send(
-            "Return only the result of joining the words BW, NATIVE, and READY with underscores. Do not call any tools.",
-            marker: Scenario.readyMarker,
-            app: app
-        )
+        mark("S1: Send the first real chat and wait for its reply")
+        do {
+            try send(
+                "Return only the result of joining the words BW, NATIVE, and READY with underscores. Do not call any tools.",
+                marker: Scenario.readyMarker,
+                app: app
+            )
+        } catch {
+            throw initialS1Failure(error, app: app)
+        }
 
         mark("S1: Confirm a model-proposed project role using the system directory picker")
         try send(
@@ -563,8 +568,8 @@ final class LiveDesktopTests: XCTestCase {
         return candidates.first { $0.exists && $0.isEnabled && $0.isHittable }
     }
 
-    /// Only the initial S1 foreground window is recorded, before any system
-    /// picker or other window can cover it. Later stages never write a PNG.
+    /// Only synthetic setup or the first chat window is recorded, before opening
+    /// a native picker. Capture requires the test app to own the foreground.
     private func initialS1Failure(_ error: Error, app: XCUIApplication) -> JourneyFailure {
         let base: JourneyFailure
         if let journeyFailure = error as? JourneyFailure {
