@@ -57,6 +57,7 @@ void main() {
               systemPrompt: request.systemPrompt,
               tools: request.tools,
               businessTools: request.businessTools,
+              team: request.team,
             );
             run.ready = true;
             runtime.events.listen((event) {
