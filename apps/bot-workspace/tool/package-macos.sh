@@ -218,8 +218,8 @@ lipo_arch='arm64'
 command -v lipo >/dev/null 2>&1 || die 'lipo not found; Xcode command line tools are required'
 app_exec=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$staged_app/Contents/Info.plist") || die 'cannot read CFBundleExecutable from the staged .app'
 [ -n "$app_exec" ] || die 'empty CFBundleExecutable in the staged .app'
-lipo -verify_arch "$lipo_arch" "$staged_app/Contents/MacOS/$app_exec" || die "app binary is not $lipo_arch (requested $arch)"
-lipo -verify_arch "$lipo_arch" "$omp_dir/omp" || die "OMP binary is not $lipo_arch (requested $arch)"
+lipo "$staged_app/Contents/MacOS/$app_exec" -verify_arch "$lipo_arch" || die "app binary is not $lipo_arch (requested $arch)"
+lipo "$omp_dir/omp" -verify_arch "$lipo_arch" || die "OMP binary is not $lipo_arch (requested $arch)"
 log "Verified $lipo_arch slices in the app and OMP binaries."
 
 entitlements_file="$project_root/tool/omp-macos-entitlements.plist"

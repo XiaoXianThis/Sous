@@ -221,10 +221,12 @@ jobs:
           hdiutil detach "$work/mount"
           trap - EXIT
           omp="$app/Contents/Helpers/omp"
-          exe="$app/Contents/MacOS/$(basename "$app" .app)"
+          app_exec=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          [ -n "$app_exec" ] || { echo 'Missing CFBundleExecutable'; exit 1; }
+          exe="$app/Contents/MacOS/$app_exec"
           [ -x "$omp" ] && [ -x "$exe" ] || { echo 'Missing bundled binaries'; exit 1; }
-          lipo -verify_arch arm64 "$exe"
-          lipo -verify_arch arm64 "$omp"
+          lipo "$exe" -verify_arch arm64
+          lipo "$omp" -verify_arch arm64
           codesign --verify --deep --strict "$app"
           codesign --verify --strict "$omp"
           echo 'Verified arm64 app and OMP and their signatures'
