@@ -62,9 +62,9 @@ jobs:
           path: ${{ runner.temp }}
       - name: Prepare an isolated non-Git project and install the built app
         run: bash tool/mac_qa/run.sh prepare
-      - name: Provision a real runner-local model and drive the visible desktop
+      - name: Provision a real runner-local model and run Apple Xcode UI Testing
         run: bash tool/mac_qa/run.sh desktop
-      - name: Upload only synthetic file snapshots and milestones
+      - name: Upload synthetic snapshots and XCTest stage results
         if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Official XCUITest runner for the unpacked-but-already-packaged DMG app.
+# Uses xcodebuild + xctestrun only: no Accessibility/TCC writes, no AX client,
+# no copies of the real app and no injection into its process.
+set -Eeuo pipefail
+umask 077
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 2
+}
+
+[[ $# -eq 1 ]] || die 'Usage: bash tool/mac_qa/xctest.sh WORK_ROOT'
+[[ $(uname -s) == Darwin ]] || die 'XCUITest requires macOS'
+for tool in xcodebuild python3; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool not found; install Xcode"
+done
+
+work=$(cd -- "$1" && pwd -P)
+[[ $work != / ]] || die 'refusing to use / as work root'
+qa_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+template="$qa_dir/xctest"
+app="$work/bot_workspace.app"
+evidence="$work/evidence"
+swift_source="$qa_dir/LiveDesktopTests.swift"
+snapshot=${BW_QA_SNAPSHOT:-$qa_dir/../test/e2e/snapshot.sh}
+
+for dir in "$work/data" "$work/home" "$work/project" "$evidence"; do
+  [[ -d $dir && ! -L $dir ]] || die "missing work directory: $dir"
+done
+[[ -d $app && ! -L $app && -x "$app/Contents/MacOS/bot_workspace" ]] || die "missing packaged app: $app"
+[[ -r $swift_source ]] || die "missing XCTest source: $swift_source"
+[[ -r $template/LiveQA.xcodeproj/project.pbxproj && -r $template/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme ]] || die 'missing static Xcode project template'
+[[ -r $snapshot ]] || die "missing snapshot helper: $snapshot"
+snapshot=$(cd -- "$(dirname -- "$snapshot")" && pwd -P)/$(basename -- "$snapshot")
+
+# Everything generated lives outside evidence: only synthetic, reviewed files
+# are uploaded from that directory. The result bundle stays in scratch.
+scratch="$work/xctest-build"
+rm -rf -- "$scratch"
+mkdir -p -- "$scratch/LiveQA.xcodeproj/xcshareddata/xcschemes" "$scratch/LiveDesktopTests"
+cp -- "$template/LiveQA.xcodeproj/project.pbxproj" "$scratch/LiveQA.xcodeproj/project.pbxproj"
+cp -- "$template/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme" "$scratch/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme"
+cp -- "$swift_source" "$scratch/LiveDesktopTests/LiveDesktopTests.swift"
+derived="$scratch/DerivedData"
+result_bundle="$scratch/LiveQA.xcresult"
+
+# WWDC22 documents TEST_RUNNER_ as the supported way to forward CI variables
+# into the XCTest runner. Put the unprefixed names in the generated xctestrun
+# too, so local xcodebuild runs get the exact same contract.
+export BW_QA_WORK="$work"
+export BW_QA_SNAPSHOT="$snapshot"
+export TEST_RUNNER_BW_QA_WORK="$work"
+export TEST_RUNNER_BW_QA_SNAPSHOT="$snapshot"
+
+# Bounded execution: kill the whole xcodebuild process group, including the
+# test runner, instead of leaving a stuck UI test on the hosted runner.
+run_limited() {
+  local seconds=$1
+  shift
+  python3 - "$seconds" "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+limit = float(sys.argv[1])
+child = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    code = child.wait(timeout=limit)
+except subprocess.TimeoutExpired:
+    sys.stderr.write('xctest: timeout after %g seconds; terminating process group\n' % limit)
+    os.killpg(child.pid, signal.SIGTERM)
+    try:
+        code = child.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        code = child.wait()
+sys.exit(code)
+PY
+}
+
+build_timeout=${BW_QA_XCTEST_BUILD_TIMEOUT:-300}
+test_timeout=${BW_QA_XCTEST_TEST_TIMEOUT:-1200}
+[[ $build_timeout =~ ^[0-9]+$ && $test_timeout =~ ^[0-9]+$ ]] || die 'timeouts must be whole seconds'
+
+run_limited "$build_timeout" xcodebuild \
+  -project "$scratch/LiveQA.xcodeproj" \
+  -scheme LiveQA \
+  -configuration Debug \
+  -destination 'platform=macOS' \
+  -derivedDataPath "$derived" \
+  build-for-testing
+
+xctestrun=$(find "$derived" -type f -name '*.xctestrun' -print -quit)
+[[ -n $xctestrun ]] || die 'build-for-testing produced no xctestrun'
+# __TESTROOT__ expands relative to the xctestrun's own directory, so edit in
+# place instead of moving the file away from DerivedData/Build/Products.
+patched="$xctestrun"
+
+python3 - "$patched" "$app" "$work" "$snapshot" <<'PY'
+import os
+import plistlib
+import sys
+
+path, app, work, snapshot = sys.argv[1:5]
+with open(path, 'rb') as stream:
+    data = plistlib.load(stream)
+configs = data.get('TestConfigurations') or []
+targets = configs[0].get('TestTargets') or [] if configs else []
+if not targets:
+    raise SystemExit('xctestrun has no UI test target')
+target = targets[0]
+# Bind the run to the exact DMG copy, never to another installed build.
+target['UITargetAppPath'] = app
+environment = target.setdefault('EnvironmentVariables', {})
+environment['BW_QA_WORK'] = work
+environment['BW_QA_SNAPSHOT'] = snapshot
+app_environment = target.setdefault('UITargetAppEnvironmentVariables', {})
+app_environment['HOME'] = os.path.join(work, 'home')
+app_environment['BOT_WORKSPACE_DATA_DIR'] = os.path.join(work, 'data')
+with open(path, 'wb') as stream:
+    plistlib.dump(data, stream)
+PY
+
+set +e
+run_limited "$test_timeout" xcodebuild \
+  -xctestrun "$patched" \
+  -destination 'platform=macOS' \
+  -derivedDataPath "$derived" \
+  -resultBundlePath "$result_bundle" \
+  test-without-building
+test_rc=$?
+set -e
+
+result_json="$evidence/xctest-result.json"
+if ((test_rc != 0)); then
+  if [[ -r $result_json ]]; then
+    python3 - "$result_json" <<'PY' >&2 || true
+import json
+import sys
+with open(sys.argv[1], encoding='utf-8') as stream:
+    report = json.load(stream)
+print('xctest failure stage: %s' % report.get('stage', 'unknown'))
+print('xctest failure message: %s' % report.get('message', ''))
+PY
+  fi
+  exit "$test_rc"
+fi
+
+python3 - "$work" "$evidence/xctest-handshake.json" "$result_json" <<'PY'
+import json
+import os
+import sys
+
+work, handshake_path, result_path = sys.argv[1:4]
+
+
+def read_json(path):
+    if not os.path.isfile(path):
+        raise SystemExit('xctest: missing required artifact %s' % path)
+    with open(path, encoding='utf-8') as stream:
+        try:
+            return json.load(stream)
+        except ValueError as error:
+            raise SystemExit('xctest: invalid JSON in %s: %s' % (path, error))
+
+
+handshake = read_json(handshake_path)
+if handshake.get('status') != 'started':
+    raise SystemExit('xctest: handshake status %r is not "started"' % handshake.get('status'))
+if handshake.get('bundleIdentifier') != 'dev.botworkspace.botWorkspace':
+    raise SystemExit('xctest: handshake bundleIdentifier %r is not the packaged app'
+                     % handshake.get('bundleIdentifier'))
+if os.path.realpath(str(handshake.get('work', ''))) != os.path.realpath(work):
+    raise SystemExit('xctest: handshake work root %r is not %s' % (handshake.get('work'), work))
+
+report = read_json(result_path)
+status = str(report.get('status', '')).strip().lower()
+if status not in ('passed', 'pass', 'success', 'ok'):
+    raise SystemExit('xctest: result status %r at stage %s: %s' % (
+        report.get('status'), report.get('stage', 'unknown'), report.get('message', '')))
+PY

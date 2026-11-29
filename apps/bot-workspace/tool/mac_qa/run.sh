@@ -78,11 +78,6 @@ stop_desktop() {
 desktop() {
   [[ -d $evidence && -x $exe && -x $omp ]]
   trap stop_desktop EXIT
-  milestone 'Verify a supported desktop test runner is available'
-  if [[ ! -f $qa_dir/xctest.sh ]]; then
-    echo 'No supported desktop test runner is installed. Native desktop QA was NOT run.' >&2
-    return 1
-  fi
   milestone 'Verify bundled OMP version'
   [[ $(HOME="$work/home" "$omp" --version) == 'omp/19.3.0' ]]
   milestone 'Provision Ollama and verify model discovery and a real tool call'
