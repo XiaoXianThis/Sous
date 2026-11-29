@@ -646,10 +646,11 @@ final class LiveDesktopTests: XCTestCase {
                     do {
                         try png.write(to: url, options: .atomic)
                         let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-                        guard let size = values?.fileSize, size > 0 else {
+                        if let size = values?.fileSize, size > 0 {
+                            screenshotPath = url.path
+                        } else {
                             logEvidenceWriteError("desktop-failure.png has no bytes after write")
                         }
-                        screenshotPath = url.path
                     } catch {
                         logEvidenceWriteError("desktop-failure.png: \(error as NSError)")
                     }
