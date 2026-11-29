@@ -1,6 +1,6 @@
 # 多 Bot 工作台 · 架构设计评审稿
 
-依据：[定稿需求](requirements.md) · [开发计划](tasks.md) · [选定的 C 稿](../../assets/design/bot-workspace/c-team.svg)。这是独立产品，不依赖旧 Sous。本文约定的是可观察行为；具体 OMP 版本、协议字段映射、打包和凭据接入路径待阶段 0 实测后冻结。未获准开工。
+依据：[定稿需求](requirements.md) · [开发计划](tasks.md) · [选定的 C 稿](../../assets/design/bot-workspace/c-team.svg)。这是独立产品，不依赖旧 Sous。用户已明确授权开发；本文约定可观察行为，具体 OMP 版本、协议字段映射、打包和凭据接入路径以阶段 0 实测为准。
 
 ## 一条消息穿过哪些边界
 

@@ -17,6 +17,7 @@ Each subdirectory is an independent app that follows its own language's conventi
 | web | Hub 同源工作台：聊天、项目、任务、记忆、设置 | React | core（契约 core-hub-http、core-desktop-sandbox-dispatch、core-cloud-work、core-external-mcp） |
 | desktop | 桌面本机工作台、原生登录和可选沙盒审阅 | Go, Wails v3 | core（build/core 的 `sous`、可选 `sous-sandbox`；契约 core-hub-http、core-sandbox-cli、core-desktop-sandbox-dispatch）、web（`build/web`） |
 | site | 官网 + 文档站 | Astro, Tailwind CSS | none |
+| bot-workspace | 独立多 Bot 聊天工作台 | Flutter、Dart、SQLite、OMP | none |
 
 ## App AGENTS.md template
 
