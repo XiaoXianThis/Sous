@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -36,6 +37,52 @@ void main() {
     data = await Directory(p.join(temp.path, 'data')).create();
   });
   tearDown(() => temp.delete(recursive: true));
+
+  /// Freezes a two-path delivery in private storage, then simulates a crash
+  /// after the first durable write: `a` is applied, `b` is still original.
+  /// The SQLite card is stored as [status] (`applying` by default, as mid-call).
+  Future<File> stageInterruptedApply({
+    required String id,
+    required Directory project,
+    DeliveryStatus status = DeliveryStatus.applying,
+  }) async {
+    final a = File(p.join(project.path, 'a'));
+    final b = File(p.join(project.path, 'b'));
+    await a.writeAsString('old a');
+    await b.writeAsString('old b');
+    final bridge = WorkspaceDelivery(data);
+    final copy = await bridge.createCopy(id, project.path);
+    await File(p.join(copy.path, 'a')).writeAsString('new a');
+    await File(p.join(copy.path, 'b')).writeAsString('new b');
+    final work = WorkItem(
+      id: id,
+      title: 'Recovery work',
+      originBotId: 'supervisor',
+      ownerBotId: 'supervisor',
+      projectId: 'project',
+      status: WorkStatus.running,
+      authorization: WorkAuthorization.implementation,
+    );
+    final delivery = await bridge.stage(
+      work,
+      summary: 'Recovered result',
+      verification: ['Previously recorded verification'],
+    );
+    final journal = File(p.join(copy.parent.path, 'application.json'));
+    await journal.writeAsString(
+      jsonEncode({'completed': 1, 'inFlight': false, 'finished': false}),
+      flush: true,
+    );
+    await a.writeAsString('new a');
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    store.put(
+      'delivery',
+      delivery.id,
+      delivery.copyWith(status: status).toJson(),
+    );
+    store.close();
+    return journal;
+  }
 
   test(
     'a launcher failure leaves one reusable identity and original attachments',
@@ -634,5 +681,183 @@ void main() {
       release.complete();
       await closing;
     }
+  });
+
+  test('an interrupted partial apply opens uncertain and needs explicit continuation', () async {
+    final project = await Directory(p.join(temp.path, 'project')).create();
+    final journal = await stageInterruptedApply(
+      id: 'recover',
+      project: project,
+    );
+    final a = File(p.join(project.path, 'a'));
+    final b = File(p.join(project.path, 'b'));
+    var launches = 0;
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        launches++;
+        throw StateError('Recovery must not launch OMP');
+      },
+    );
+    addTearDown(host.close);
+
+    final stored = host.deliveries('recover').single;
+    expect(stored.id, 'recover');
+    expect(stored.status, DeliveryStatus.uncertain);
+    expect(await b.readAsString(), 'old b');
+    final journalBefore = await journal.readAsString();
+    final appliedMtime = await a.lastModified();
+
+    // The original confirmation only accepts pending deliveries: it cannot
+    // resume a partially written application.
+    await host.applyDelivery(stored.id);
+    expect(host.deliveries('recover').single.status, DeliveryStatus.uncertain);
+    expect(await b.readAsString(), 'old b');
+    expect(await journal.readAsString(), journalBefore);
+
+    final check = await host.inspectDeliveryApplication(stored.id);
+    expect(check.deliveryId, stored.id);
+    expect(check.status, DeliveryStatus.uncertain);
+    expect(check.appliedPaths, ['a']);
+    expect(check.remainingPaths, ['b']);
+    expect(check.conflictPaths, isEmpty);
+    expect(check.canContinue, isTrue);
+    expect(await journal.readAsString(), journalBefore);
+    expect(await a.lastModified(), appliedMtime);
+    expect(await b.readAsString(), 'old b');
+
+    await host.continueDeliveryApplication(check);
+    expect(await a.lastModified(), appliedMtime);
+    expect(await b.readAsString(), 'new b');
+    expect(host.deliveries('recover').single.status, DeliveryStatus.applied);
+    expect(launches, 0);
+  });
+
+  test(
+    'a stale check cannot re-apply an applied path after it changes',
+    () async {
+      final project = await Directory(p.join(temp.path, 'project')).create();
+      final journal = await stageInterruptedApply(
+        id: 'stale',
+        project: project,
+      );
+      final a = File(p.join(project.path, 'a'));
+      final b = File(p.join(project.path, 'b'));
+      var launches = 0;
+      final host = await WorkspaceController.open(
+        data,
+        startRuntime: (_) async {
+          launches++;
+          throw StateError('Recovery must not launch OMP');
+        },
+      );
+      addTearDown(host.close);
+      final id = host.deliveries('stale').single.id;
+      expect(host.deliveries('stale').single.status, DeliveryStatus.uncertain);
+
+      final check = await host.inspectDeliveryApplication(id);
+      expect(check.canContinue, isTrue);
+      final journalBefore = await journal.readAsString();
+
+      await a.writeAsString('hand edited a');
+      try {
+        await host.continueDeliveryApplication(check);
+      } catch (_) {
+        // Stale progress may be rejected by returning or by throwing; the
+        // contract under test is that neither the edit nor the remaining path
+        // is written again.
+      }
+      expect(await a.readAsString(), 'hand edited a');
+      expect(await b.readAsString(), 'old b');
+      expect(await journal.readAsString(), journalBefore);
+      final statusAfter = host.deliveries('stale').single.status;
+      expect(statusAfter, isNot(DeliveryStatus.applied));
+      expect(statusAfter, isNot(DeliveryStatus.applying));
+      expect(launches, 0);
+    },
+  );
+
+  test('a conflicting remaining path blocks continuation and writes', () async {
+    final project = await Directory(p.join(temp.path, 'project')).create();
+    final journal = await stageInterruptedApply(
+      id: 'conflict',
+      project: project,
+    );
+    final a = File(p.join(project.path, 'a'));
+    final b = File(p.join(project.path, 'b'));
+    await b.writeAsString('hand edited b');
+    var launches = 0;
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        launches++;
+        throw StateError('Recovery must not launch OMP');
+      },
+    );
+    addTearDown(host.close);
+    final id = host.deliveries('conflict').single.id;
+
+    final check = await host.inspectDeliveryApplication(id);
+    expect(check.deliveryId, id);
+    expect(check.conflictPaths, contains('b'));
+    expect(check.canContinue, isFalse);
+    final journalBefore = await journal.readAsString();
+    try {
+      await host.continueDeliveryApplication(check);
+    } catch (_) {
+      // Explicit continuation of a conflicting check must not write either.
+    }
+    expect(await a.readAsString(), 'new a');
+    expect(await b.readAsString(), 'hand edited b');
+    expect(await journal.readAsString(), journalBefore);
+    expect(
+      host.deliveries('conflict').single.status,
+      isNot(DeliveryStatus.applied),
+    );
+    expect(launches, 0);
+  });
+
+  test('a pending card with an interrupted journal is not applied by the original confirmation', () async {
+    final project = await Directory(p.join(temp.path, 'project')).create();
+    final journal = await stageInterruptedApply(
+      id: 'pending',
+      project: project,
+      status: DeliveryStatus.pending,
+    );
+    final a = File(p.join(project.path, 'a'));
+    final b = File(p.join(project.path, 'b'));
+    var launches = 0;
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async {
+        launches++;
+        throw StateError('Recovery must not launch OMP');
+      },
+    );
+    addTearDown(host.close);
+
+    // Startup only reconciles applying/uncertain cards, so this card stays
+    // pending even though the private journal already records a partial apply.
+    final stored = host.deliveries('pending').single;
+    expect(stored.status, DeliveryStatus.pending);
+    expect(await b.readAsString(), 'old b');
+    final journalBefore = await journal.readAsString();
+
+    await host.applyDelivery(stored.id);
+    expect(host.deliveries('pending').single.status, DeliveryStatus.uncertain);
+    expect(await a.readAsString(), 'new a');
+    expect(await b.readAsString(), 'old b');
+    expect(await journal.readAsString(), journalBefore);
+
+    final check = await host.inspectDeliveryApplication(stored.id);
+    expect(check.deliveryId, stored.id);
+    expect(check.appliedPaths, ['a']);
+    expect(check.remainingPaths, ['b']);
+    expect(check.canContinue, isTrue);
+
+    await host.continueDeliveryApplication(check);
+    expect(await b.readAsString(), 'new b');
+    expect(host.deliveries('pending').single.status, DeliveryStatus.applied);
+    expect(launches, 0);
   });
 }

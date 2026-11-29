@@ -19,6 +19,7 @@ import 'workspace_store.dart';
 import 'workspace_tool_schemas.dart';
 
 export 'workspace_models.dart';
+export 'workspace_delivery.dart' show DeliveryApplicationCheck;
 
 /// Platform-provided process construction keeps credentials out of this layer.
 final class RuntimeRequest {
@@ -83,6 +84,7 @@ final class WorkspaceController extends ChangeNotifier {
   final Set<Future<void>> _background = {};
   final Set<String> _failedBots = {};
   final Set<String> _applying = {};
+  final _checkedApplications = <String, DeliveryApplicationCheck>{};
   bool _connected = true;
   bool _closed = false;
   bool _scheduled = false;
@@ -455,30 +457,90 @@ final class WorkspaceController extends ChangeNotifier {
     ChangeKind? kind,
   }) => _delivery.diff(deliveryId, path, kind: kind);
 
+  /// Observes disk and journal state without touching the project.
+  Future<DeliveryApplicationCheck> inspectDeliveryApplication(
+    String deliveryId,
+  ) async {
+    _requireOpen();
+    final delivery = _findDelivery(deliveryId);
+    if (!_applying.add(deliveryId)) throw StateError('此成果正在核对或应用。');
+    _checkedApplications.remove(deliveryId);
+    final operation = _inspectDeliveryApplication(delivery);
+    await _track(operation.then<void>((_) {}));
+    return operation;
+  }
+
+  Future<DeliveryApplicationCheck> _inspectDeliveryApplication(
+    Delivery delivery,
+  ) async {
+    final id = delivery.id;
+    try {
+      final result = await _delivery.inspectApplication(delivery);
+      _putDelivery(result.delivery);
+      if (result.check.canContinue) _checkedApplications[id] = result.check;
+      return result.check;
+    } catch (_) {
+      final unknown = delivery.copyWith(
+        status: DeliveryStatus.uncertain,
+        detail: '无法核对上次应用，未重新写入项目。',
+      );
+      _putDelivery(unknown);
+      return _delivery.unknownApplication(unknown);
+    } finally {
+      _applying.remove(id);
+      _changed();
+    }
+  }
+
   Future<void> applyDelivery(String deliveryId) async {
     _requireOpen();
     final delivery = _findDelivery(deliveryId);
     if (delivery.status != DeliveryStatus.pending || !_applying.add(deliveryId))
       return;
-    await _track(() async {
-      _putDelivery(delivery.copyWith(status: DeliveryStatus.applying));
+    _checkedApplications.remove(deliveryId);
+    await _track(_applyDelivery(delivery));
+  }
+
+  /// Consumes the review shown to the user; the service rechecks it before writing.
+  Future<void> continueDeliveryApplication(
+    DeliveryApplicationCheck check,
+  ) async {
+    _requireOpen();
+    final id = check.deliveryId;
+    final delivery = _findDelivery(id);
+    if (delivery.status != DeliveryStatus.uncertain ||
+        !check.canContinue ||
+        !identical(_checkedApplications[id], check) ||
+        !_applying.add(id)) {
+      throw StateError('应用进度已变更，请重新核对后确认。');
+    }
+    _checkedApplications.remove(id);
+    await _track(_applyDelivery(delivery, expected: check));
+  }
+
+  Future<void> _applyDelivery(
+    Delivery delivery, {
+    DeliveryApplicationCheck? expected,
+  }) async {
+    _putDelivery(delivery.copyWith(status: DeliveryStatus.applying));
+    _changed();
+    try {
+      final result = expected == null
+          ? await _delivery.apply(delivery)
+          : (await _delivery.continueApplication(delivery, expected)).delivery;
+      _putDelivery(result);
+    } catch (_) {
+      _putDelivery(
+        delivery.copyWith(
+          status: DeliveryStatus.uncertain,
+          detail: '应用未能完成；保留成果并核对已写入路径。',
+        ),
+      );
+      rethrow;
+    } finally {
+      _applying.remove(delivery.id);
       _changed();
-      try {
-        final result = await _delivery.apply(delivery);
-        _putDelivery(result);
-      } catch (_) {
-        _putDelivery(
-          delivery.copyWith(
-            status: DeliveryStatus.uncertain,
-            detail: '应用未能完成；保留成果并核对已写入路径。',
-          ),
-        );
-        rethrow;
-      } finally {
-        _applying.remove(deliveryId);
-        _changed();
-      }
-    }());
+    }
   }
 
   Future<void> respondApproval(String id, Object? value) async {
@@ -578,7 +640,7 @@ final class WorkspaceController extends ChangeNotifier {
       if (delivery.status == DeliveryStatus.applying ||
           delivery.status == DeliveryStatus.uncertain) {
         try {
-          _putDelivery(await _delivery.inspect(delivery));
+          _putDelivery((await _delivery.inspectApplication(delivery)).delivery);
         } catch (_) {
           _putDelivery(
             delivery.copyWith(
@@ -1639,7 +1701,8 @@ final class WorkspaceController extends ChangeNotifier {
           existing.copyWith(status: HandoffStatus.completed, detail: text),
         );
         if (existing.status == HandoffStatus.uncertain &&
-            existing.detail != null && current.detail == existing.detail) {
+            existing.detail != null &&
+            current.detail == existing.detail) {
           _putItem(current.copyWith(detail: existing.text));
         }
         if (existing.id != input.id)
