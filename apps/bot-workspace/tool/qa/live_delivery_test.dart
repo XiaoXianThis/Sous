@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -33,13 +34,20 @@ void main() {
         'and call workspace_stage_delivery with those actual verification IDs. '
         'Do not access the original project directory or use any other tool.';
     WorkspaceController? host;
+    final observation = _Observation();
+    final runs = <_RunEvidence>[];
 
-    Future<WorkspaceController> open() => WorkspaceController.open(
+    Future<WorkspaceController> open() async {
+      final controller = await WorkspaceController.open(
           data,
           startRuntime: (request) async {
             final cwd = request.workingDirectory;
             expect(p.isWithin(root.path, cwd), isTrue, reason: 'child cwd belongs to fixture');
             expect(p.equals(cwd, source.path), isFalse, reason: 'OMP must not run in source');
+            final run = _RunEvidence(runs.length + 1, writable: !request.readOnly);
+            runs.add(run);
+            print('QA ${run.label} runtime start requested (resume=${request.sessionId != null})');
+            observation.changed();
             final runtime = await OmpRuntime.start(
               executable: exe,
               workingDirectory: cwd,
@@ -50,10 +58,18 @@ void main() {
               tools: request.tools,
               businessTools: request.businessTools,
             );
-            runtime.events.listen(_recordEvidence);
+            run.ready = true;
+            runtime.events.listen((event) {
+              run.record(event);
+              observation.changed();
+            });
+            observation.changed();
             return runtime;
           },
         );
+      controller.addListener(observation.changed);
+      return controller;
+    }
     Future<void> sourceUnchanged() async {
       expect(await source.list().toList(), isEmpty,
           reason: 'no file or .git may appear before confirmation');
@@ -69,7 +85,7 @@ void main() {
       final supervisor = controller.bots.single;
       expect(supervisor.name, '主管');
       final hello = await controller.send(supervisor.id, 'Reply with exactly QA_PRIVATE_CHAT. No tools.');
-      await awaitObservation('real first private reply', () => controller.messages(supervisor.id)
+      await observation.waitFor('real first private reply', () => controller.messages(supervisor.id)
           .where((message) => message.author == MessageAuthor.bot &&
               message.status == MessageStatus.complete && message.text.contains('QA_PRIVATE_CHAT'))
           .firstOrNull);
@@ -81,7 +97,7 @@ void main() {
           'to propose the contact "$ownerName", with projectName "QA Empty Project", '
           'projectPath ${jsonEncode(source.path)} and the persona: Project director who handles '
           'synthetic test work, waits for implementation approval, and follows authorized scope.');
-      final proposal = await awaitObservation('real model produced proposal', () =>
+      final proposal = await observation.waitFor('real model produced proposal', () =>
           controller.proposals(supervisor.id).where((proposal) => proposal.name == ownerName).firstOrNull);
       expect(proposal.status, ProposalStatus.pending);
       expect(controller.bots, hasLength(1));
@@ -96,14 +112,14 @@ void main() {
           '"Report the read-only assessment using workspace_report_handoff with text '
           'QA_HANDOFF_RECEIVED, then wait for my next referenced message. Do not request '
           'permission or modify files yet." Do not create a different work item.');
-      final item = await awaitObservation('real directional handoff', () => controller.items(supervisor.id)
+      final item = await observation.waitFor('real directional handoff', () => controller.items(supervisor.id)
           .where((item) => item.title == title && item.ownerBotId == owner.id).firstOrNull);
       final handoff = controller.handoffs(item.id).single;
       expect(handoff.fromBotId, supervisor.id);
       expect(handoff.toBotId, owner.id);
       expect(item.authorization, WorkAuthorization.readOnly);
       final card = controller.messages(supervisor.id).lastWhere((message) => message.itemId == item.id);
-      await awaitObservation('recipient result in originating private chat', () {
+      await observation.waitFor('recipient result in originating private chat', () {
         final result = controller.handoffs(item.id).single;
         return result.status == HandoffStatus.completed && controller.messages(supervisor.id).any(
           (message) => message.itemId == item.id && message.author == MessageAuthor.system &&
@@ -115,7 +131,7 @@ void main() {
       final input = await controller.send(supervisor.id, 'Please use workspace_request_implementation '
           'with the scope below and wait for my approval. Do not implement until I confirm. Scope: $scope',
           replyToMessageId: card.id, itemId: item.id);
-      final request = await awaitObservation('referenced implementation confirmation', () =>
+      final request = await observation.waitFor('referenced implementation confirmation', () =>
           controller.implementationRequests(supervisor.id).where((request) =>
               request.itemId == item.id && request.status == ProposalStatus.pending).firstOrNull);
       expect(controller.messages(supervisor.id).singleWhere((message) => message.id == input).replyToMessageId,
@@ -123,10 +139,28 @@ void main() {
       expect(controller.item(item.id)!.copyPath, isNull);
       await sourceUnchanged();
       await controller.confirmImplementation(request.id);
+      expect(controller.item(item.id)!.authorization, WorkAuthorization.implementation);
       print('QA handoff: origin and scope survived a referenced follow-up');
 
-      final delivery = await awaitObservation('real OMP write/read and staged delivery', () =>
-          controller.deliveries(item.id).firstOrNull);
+      String implementationEvidence() {
+        final work = controller.item(item.id)!;
+        final run = runs.where((run) => run.writable).lastOrNull;
+        return '${run?.description ?? "No start of a writable runtime observed"}; '
+            'item=${work.status.name}, copyCreated=${work.copyPath != null}';
+      }
+
+      final delivery = await observation.waitFor(
+        'real OMP write/read and staged delivery',
+        () => controller.deliveries(item.id).firstOrNull,
+        ended: () {
+          final run = runs.where((run) => run.writable).lastOrNull;
+          if (run != null && (run.failed || run.settled && !run.staged)) {
+            return implementationEvidence();
+          }
+          return null;
+        },
+        deadlineEvidence: implementationEvidence,
+      );
       expect(delivery.status, DeliveryStatus.pending);
       expect(delivery.verification, isNotEmpty);
       expect(delivery.changes, hasLength(1));
@@ -154,40 +188,112 @@ void main() {
       print('QA apply: exact bytes written by confirmation; same handoff and delivery after reopen');
     } finally {
       await host?.close();
+      await observation.close();
       await root.delete(recursive: true);
     }
   }, timeout: const Timeout(Duration(seconds: 120)));
 }
 
-Future<T> awaitObservation<T>(String milestone, T? Function() inspect) async {
-  final clock = Stopwatch()..start();
-  while (clock.elapsed < const Duration(seconds: 20)) {
-    final observed = inspect();
-    if (observed != null) return observed;
-    await Future<void>.delayed(const Duration(milliseconds: 100));
+final class _Observation {
+  final _clock = Stopwatch()..start();
+  final _updates = StreamController<void>.broadcast();
+
+  void changed() => _updates.add(null);
+  Future<void> close() => _updates.close();
+
+  Future<T> waitFor<T>(
+    String milestone,
+    T? Function() inspect, {
+    String? Function()? ended,
+    String Function()? deadlineEvidence,
+  }) async {
+    final result = Completer<T>();
+    void check() {
+      if (result.isCompleted) return;
+      try {
+        final observed = inspect();
+        if (observed != null) {
+          result.complete(observed);
+          return;
+        }
+        final completion = ended?.call();
+        if (completion != null) {
+          result.completeError(TestFailure('Run ended before $milestone: $completion'));
+        }
+      } catch (error, stack) {
+        result.completeError(error, stack);
+      }
+    }
+
+    final subscription = _updates.stream.listen((_) => check());
+    check();
+    try {
+      return await result.future.timeout(
+        const Duration(seconds: 95) - _clock.elapsed,
+        onTimeout: () => fail('Overall deadline before $milestone. '
+            '${deadlineEvidence?.call() ?? "No matching evidence."}'),
+      );
+    } finally {
+      await subscription.cancel();
+    }
   }
-  fail('No real host evidence for $milestone within the observation window.');
 }
 
-void _recordEvidence(OmpEvent event) {
-  switch (event.type) {
-    case 'host_tool_call':
-    case 'tool_execution_end':
-      final tool = event.data['toolName'];
-      if (tool is String && RegExp(r'^[a-z][a-z0-9_]{0,48}$').hasMatch(tool)) {
-        final error = event.data['isError'];
-        final result = error is bool ? ' (isError=$error)' : '';
-        print('QA RPC ${event.type}: $tool$result');
-      }
-    case 'prompt_result':
-      final status = event.data['status'];
-      if (const {'completed', 'aborted', 'error'}.contains(status)) {
-        print('QA RPC prompt_result: $status (settled=${event.data['sessionSettled'] == true})');
-      }
-    case 'extension_ui_request':
-      final method = event.data['method'];
-      if (method == 'confirm' || method == 'select') {
-        print('QA RPC native approval pending: $method');
-      }
+final class _RunEvidence {
+  _RunEvidence(this.number, {required this.writable});
+
+  final int number;
+  final bool writable;
+  bool ready = false;
+  bool admitted = false;
+  bool wrote = false;
+  bool verifiedRead = false;
+  bool settled = false;
+  bool staged = false;
+  bool approval = false;
+  String? terminal;
+  bool get failed => terminal == 'error' || terminal == 'aborted';
+
+  String get label => '#$number ${writable ? "write" : "read"}';
+  String get description => '$label readiness=$ready, promptObserved=$admitted, '
+      'terminal=${terminal ?? "not observed"}, settled=$settled, '
+      'writeSucceeded=$wrote, verifyReadSucceeded=$verifiedRead, '
+      'stageToolSucceeded=$staged, approvalObserved=$approval';
+
+  void record(OmpEvent event) {
+    switch (event.type) {
+      case 'agent_start':
+        admitted = true;
+        print('QA $label RPC agent_start');
+      case 'host_tool_call':
+      case 'tool_execution_end':
+        final tool = event.data['toolName'];
+        if (tool is String && RegExp(r'^[a-z][a-z0-9_]{0,48}$').hasMatch(tool)) {
+          final error = event.data['isError'];
+          if (event.type == 'tool_execution_end' && error == false) {
+            if (tool == 'write') wrote = true;
+            if (tool == 'read') verifiedRead = true;
+            if (tool == 'workspace_stage_delivery') staged = true;
+          }
+          final result = error is bool ? ' (isError=$error)' : '';
+          print('QA $label RPC ${event.type}: $tool$result');
+        }
+      case 'prompt_result':
+        final status = event.data['status'];
+        if (status is String && const {'completed', 'aborted', 'error'}.contains(status)) {
+          admitted = true;
+          terminal = status;
+          settled = event.data['sessionSettled'] == true;
+          print('QA $label RPC prompt_result: $status (settled=$settled)');
+        }
+      case 'session_settled':
+        if (terminal != null) settled = true;
+      case 'extension_ui_request':
+        final method = event.data['method'];
+        if (method == 'confirm' || method == 'select') {
+          approval = true;
+          print('QA $label RPC native approval pending: $method');
+        }
+    }
   }
 }

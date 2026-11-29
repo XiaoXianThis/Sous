@@ -6,7 +6,7 @@
 
 Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，运行文件 SHA-256 `b8361858a0232c01dd852e51ed2be313990b6b68cdf8253760cb9a78cd0c4931`。真实模型 `opencode-go/kimi-k2.7-code`，只通过已有本机认证入口使用，不读、导出或同步凭据；每次用不同的 OS 临时目录作为 cwd 和会话根，不恢复现有会话。记录仅包含合成标记、事件名称、状态和临时标识。
 
-| 卡 | Windows 独立 QA | macOS |
+| 卡 | Windows（注明证据来源） | macOS |
 |---|---|---|
 | 0A 启动/权限 | **部分。** 绝对路径在空项目目录启动，独立空 HOME 无凭据：进程退出 1，无 JSON 帧，诊断 `No default model selected`。隔离 HOME 下配置 `openai/gpt-4o-mini` 和合成无效 key：`get_state`、prompt ACK 均成功，终局 `error`，未捕获可细分原因的受控错误码；两件测试源目录都保持空。本机已有认证返回真实模型输出。独立审批 `Approve` 生成标记一次；`Deny`、不答后中止、断 stdin、`--no-ui` 均零次。干净设备首次认证未签收。 | 未验证 |
 | 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。不能用裸 `messageId` 作跨会话主键。适配组 [adapter_smoke.dart](../../../apps/bot-workspace/tool/probe/adapter_smoke.dart) 报告真实结构化宿主工具调用一次、ACK 与终局同请求，以及精确会话文件重开后 4 条持久消息。未签收消费方重复帧和切换私聊。 | 未验证 |
@@ -33,3 +33,5 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 - macOS：未发现本项目明确指定的可用 QA Mac，未连接非指定 SSH 主机。发现时远端仓库公开 Actions API 返回工作流数 `0`，runner 枚举要求认证（HTTP 401），本机无 `gh`；官方 hosted runner 是可行接入方式，但工作流设计或提交不是实际运行。个人 OMP 凭据不会上传 CI。正式验收仍需可访问的 Mac 或已运行的 CI 作业，以及适合该端的专用真实模型认证。
 - [GUI 执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md) 与 [独立合成夹具](../../../apps/bot-workspace/tool/qa/project_fixture.py) 不触及真实项目。另有 [真实模型宿主测试](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart)，其证据不能替代桌面真实点击、系统文件选择器或安装环境。
 - Windows 第一次宿主实测：真实流式私聊回复与已投递用户消息同属主管；模型调用设岗工具，确认后才出现项目负责人；主管到负责人交接记录的来源和目标匹配，空源目录在初始化及设岗后保持空。该次引用后的实施确认卡未在 20 秒观察窗出现，没有据此认定是模型选择还是路由。未执行应用动作。这是宿主集成证据，不是 GUI 证据。
+- Windows 第二次宿主实测：[同一场景](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart) 观察 `workspace_handoff`、收件者 `workspace_report_handoff`、结果回主管、引用同一事项后 `workspace_request_implementation` 均成功，确认前原目录仍空；调用了业务确认。之后原 20 秒观测窗内没有交付，记录中没有成功的 `write`/`read`/`workspace_stage_delivery`，未带写路径及请求归属，不能据此判断没发 prompt、模型自然终局未执行还是超时。未应用。验证程序现区分只读/写路径，使用应用状态或真实 RPC 终局推进并设单一总截止，不重发旧事项。
+- Windows 合成期望 `report.txt` 字节为 `e2e-sample` 加一个 LF，SHA-256 `3a968899703427b110da0537e1d868d3a57b4ab1ce141d30771eb5b4238bc46a`；空夹具确实没有文件，Windows 快照端校验了空/缺文件/正确文件三种判定。该哈希不是模型交付已应用的证据。
