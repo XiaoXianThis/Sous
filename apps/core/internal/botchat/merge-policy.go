@@ -62,7 +62,7 @@ type MergeReview struct {
 	Candidate                           MergeCandidatePin
 	Seq, PolicyVersion                  int64
 	HardGateOK, Verified, IndependentOK bool
-	RequireIndependent                  bool // Conflict repairs need both independent and owner review.
+	RequireIndependent                  bool // Set for conflict repairs, new rework revisions and review retries.
 }
 
 // ManualMergeApproval is the policy view of A's persisted approval. Actor

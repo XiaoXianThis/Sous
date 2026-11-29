@@ -959,6 +959,53 @@ func WriteStoreCandidateIntent(w *store.Writer, e DeliveryEntry, source store.Ch
 	})
 }
 
+// VerifyGitCandidateArtifact binds the on-disk report and its bytes to the
+// immutable Git candidate and the exact final checkpoint's changed paths.
+// It does not consult the current agent or the mutable task result projection.
+func (s *Service) VerifyGitCandidateArtifact(ctx context.Context, c store.MergeCandidate, r guestwork.Result, checkpointPaths []string) (localrun.Report, error) {
+	if c.TargetRef == "" || len(c.ManifestDigest) != 64 || !validCommit.MatchString(c.ManifestDigest) ||
+		!validResultMetadata(&r) || r.VerifyExit != 0 || r.Changes <= 0 || r.Changes != len(checkpointPaths) {
+		return localrun.Report{}, ErrDeliveryTreeMismatch
+	}
+	report, err := s.manifest(r)
+	if err != nil {
+		return localrun.Report{}, err
+	}
+	body, err := json.Marshal(report)
+	if err != nil || digestHex(body) != c.ManifestDigest {
+		return localrun.Report{}, errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	paths := make([]string, len(report.Changes))
+	for i, change := range report.Changes {
+		paths[i] = change.Path
+	}
+	slices.Sort(paths)
+	if !slices.Equal(paths, checkpointPaths) {
+		return localrun.Report{}, ErrDeliveryTreeMismatch
+	}
+	root, err := s.resultRoot()
+	if err != nil {
+		return localrun.Report{}, err
+	}
+	defer root.Close()
+	for i, change := range report.Changes {
+		if err := ctx.Err(); err != nil {
+			return localrun.Report{}, err
+		}
+		if change.Operation != "added" {
+			if _, err := readArtifact(root, r.Directory, i, change.BeforeFile, change.Before, "before"); err != nil {
+				return localrun.Report{}, err
+			}
+		}
+		if change.Operation != "removed" {
+			if _, err := readArtifact(root, r.Directory, i, change.AfterFile, change.After, "after"); err != nil {
+				return localrun.Report{}, err
+			}
+		}
+	}
+	return report, nil
+}
+
 // PublishGitCandidate creates the initial branch or CAS-updates only its
 // explicitly registered predecessor. The caller supplies the durable intent,
 // physical lock and live directory/execution authorization.
@@ -993,6 +1040,164 @@ func PublishGitCandidate(ctx context.Context, dir string, e DeliveryEntry, previ
 
 func ObserveGitCandidate(ctx context.Context, dir string, e DeliveryEntry) bool {
 	return checkCandidateBranch(ctx, dir, e) == nil
+}
+
+// GitBranchObservation describes the ref now, not whether a crashed process
+// executed CAS. In particular, unchanged is never permission to retry it.
+type GitBranchObservation struct {
+	Outcome, OID, TreeOID string
+}
+
+// readDirectDeliveryRef distinguishes a missing ref from a broken ref or a
+// command failure. Git versions without --exists fail closed on missing refs.
+func readDirectDeliveryRef(ctx context.Context, dir, ref string) (string, error) {
+	if _, err := deliveryGit(ctx, dir, nil, "check-ref-format", ref); err != nil {
+		return "", err
+	}
+	if _, err := deliveryValue(ctx, dir, "symbolic-ref", "-q", ref); !gitExitCode(err, 1) {
+		return "", errors.Join(ErrDeliveryUncertain, err)
+	}
+	oid, err := deliveryValue(ctx, dir, "show-ref", "--hash", "--verify", "--", ref)
+	if err == nil && validCommit.MatchString(oid) {
+		return oid, nil
+	}
+	if _, existsErr := deliveryGit(ctx, dir, nil, "show-ref", "--exists", ref); gitExitCode(existsErr, 2) {
+		return "", nil
+	}
+	return "", errors.Join(ErrDeliveryUncertain, err)
+}
+
+func gitExitCode(err error, code int) bool {
+	var exited *exec.ExitError
+	return errors.As(err, &exited) && exited.ExitCode() == code
+}
+
+// ObserveGitBranchIntent is read-only. The caller supplies the exact persisted
+// intent and attested predecessor under the physical repository lock. Check
+// artifact evidence and repository identity separately before settling it.
+func ObserveGitBranchIntent(ctx context.Context, dir string, intent store.MergeCandidate, previousOID string) (GitBranchObservation, error) {
+	uncertain := GitBranchObservation{Outcome: "uncertain"}
+	if intent.State != "branch_intended" || intent.Version <= 0 || intent.Revision <= 0 || !validCandidateBranchRef(intent.BranchRef) ||
+		!validCommit.MatchString(intent.CandidateOID) || !validCommit.MatchString(intent.SourceTreeOID) ||
+		(intent.Revision == 1 && previousOID != "") || (intent.Revision > 1 && (!validCommit.MatchString(previousOID) ||
+		len(previousOID) != len(intent.CandidateOID) || previousOID == intent.CandidateOID)) {
+		return uncertain, ErrDeliveryUncertain
+	}
+	oid, err := readDirectDeliveryRef(ctx, dir, intent.BranchRef)
+	if err != nil {
+		return uncertain, err
+	}
+	switch oid {
+	case intent.CandidateOID:
+		if err := verifyDeliveryCommit(ctx, dir, oid, intent.SourceTreeOID, intent.SourceBaseOID); err != nil {
+			return uncertain, err
+		}
+		return GitBranchObservation{Outcome: "applied", OID: oid, TreeOID: intent.SourceTreeOID}, nil
+	case previousOID:
+		return GitBranchObservation{Outcome: "unchanged", OID: oid}, nil
+	default:
+		return GitBranchObservation{Outcome: "conflict", OID: oid}, nil
+	}
+}
+
+// Use the commit object itself, not ancestry traversal (which can be affected
+// by shallow boundaries or grafts). A generated candidate has exactly one parent.
+func verifyDeliveryCommit(ctx context.Context, dir, oid, tree, parent string) error {
+	if !validCommit.MatchString(oid) || !validCommit.MatchString(tree) || !validCommit.MatchString(parent) {
+		return ErrDeliveryTreeMismatch
+	}
+	kind, err := deliveryValue(ctx, dir, "cat-file", "-t", oid)
+	if err != nil || kind != "commit" {
+		return errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	raw, err := deliveryGit(ctx, dir, nil, "cat-file", "commit", oid)
+	header := []byte("tree " + tree + "\nparent " + parent + "\n")
+	rest, match := bytes.CutPrefix(raw, header)
+	if err != nil || !match || bytes.HasPrefix(rest, []byte("parent ")) {
+		return errors.Join(ErrDeliveryTreeMismatch, err)
+	}
+	return nil
+}
+
+func reworkRetainedRef(source store.MergeCandidate) string {
+	return fmt.Sprintf("refs/sous/retained/%s/%d", digestHex([]byte(source.TaskID)), source.Revision)
+}
+
+// preserveReworkGitCandidate is only called from the authorized host gate,
+// under the physical Git lock. It never moves the user-visible branch or target.
+func preserveReworkGitCandidate(ctx context.Context, dir string, source store.MergeCandidate, targetOID string) error {
+	if err := checkReworkGitSource(ctx, dir, source, targetOID); err != nil {
+		return err
+	}
+	ref := reworkRetainedRef(source)
+	retained, err := readDirectDeliveryRef(ctx, dir, ref)
+	if err != nil || retained != "" && retained != source.CandidateOID {
+		return errors.Join(ErrDeliveryUncertain, err)
+	}
+	op := "create " + ref + " " + source.CandidateOID
+	if retained != "" {
+		op = "verify " + ref + " " + retained
+	}
+	return reworkRefTransaction(ctx, dir, "verify "+source.TargetRef+" "+targetOID,
+		"verify "+source.BranchRef+" "+source.CandidateOID, op)
+}
+
+func checkReworkGitSource(ctx context.Context, dir string, source store.MergeCandidate, targetOID string) error {
+	if source.TaskID == "" || source.Revision <= 0 || source.Version <= 0 || !allowedTarget(source.TargetRef) ||
+		!validCandidateBranchRef(source.BranchRef) || !validCommit.MatchString(targetOID) {
+		return ErrDeliveryUncertain
+	}
+	if err := verifyDeliveryCommit(ctx, dir, source.CandidateOID, source.SourceTreeOID, source.SourceBaseOID); err != nil {
+		return err
+	}
+	for _, pin := range [][2]string{{source.TargetRef, targetOID}, {source.BranchRef, source.CandidateOID}} {
+		got, err := readDirectDeliveryRef(ctx, dir, pin[0])
+		if err != nil || got != pin[1] {
+			return errors.Join(ErrDeliveryMoved, err)
+		}
+	}
+	return nil
+}
+
+// publishReworkGitCandidate requires an existing retention pin. Target and
+// retention refs are verified in the same ref transaction as the branch CAS.
+func publishReworkGitCandidate(ctx context.Context, dir string, source, next store.MergeCandidate, targetOID string) error {
+	if next.State != "branch_intended" || next.Version <= source.Version || next.TaskID != source.TaskID || next.ProjectID != source.ProjectID ||
+		next.CopyID != source.CopyID || next.Revision != source.Revision+1 || next.RuntimeEpoch <= source.RuntimeEpoch ||
+		next.BranchRef != source.BranchRef || next.TargetRef != source.TargetRef || next.SourceBaseOID != targetOID ||
+		next.CandidateOID == source.CandidateOID || next.SourceCheckpointSeq <= source.SourceCheckpointSeq {
+		return ErrDeliveryUncertain
+	}
+	if err := checkReworkGitSource(ctx, dir, source, targetOID); err != nil {
+		return err
+	}
+	if err := verifyDeliveryCommit(ctx, dir, next.CandidateOID, next.SourceTreeOID, next.SourceBaseOID); err != nil {
+		return err
+	}
+	ref := reworkRetainedRef(source)
+	retained, err := readDirectDeliveryRef(ctx, dir, ref)
+	if err != nil || retained != source.CandidateOID {
+		return errors.Join(ErrDeliveryUncertain, err)
+	}
+	worktrees, err := deliveryGit(ctx, dir, nil, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	for field := range bytes.SplitSeq(worktrees, []byte{0}) {
+		if string(field) == "branch "+next.BranchRef {
+			return errors.New("candidate branch is checked out")
+		}
+	}
+	return reworkRefTransaction(ctx, dir, "verify "+source.TargetRef+" "+targetOID,
+		"verify "+ref+" "+retained, "update "+next.BranchRef+" "+next.CandidateOID+" "+source.CandidateOID)
+}
+
+func reworkRefTransaction(ctx context.Context, dir string, commands ...string) error {
+	// All fields have been validated as Git ref names or exact hexadecimal IDs.
+	// The no-deref option applies to the next command only.
+	input := "start\noption no-deref\n" + strings.Join(commands, "\noption no-deref\n") + "\nprepare\ncommit\n"
+	_, err := deliveryGit(ctx, dir, []byte(input), "update-ref", "--stdin")
+	return err
 }
 
 func validCandidateBranchRef(ref string) bool {

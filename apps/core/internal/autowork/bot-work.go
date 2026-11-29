@@ -715,7 +715,7 @@ type AgentJobAuthority struct {
 // AuthorizeAgentJob resolves policy and directory authority for a P3 action
 // in the caller's writer. It never starts work, sends frames or opens a writer.
 func (b *BotBridge) AuthorizeAgentJob(ctx context.Context, w *store.Writer, taskID string, action botchat.AgentAction) (AgentJobAuthority, error) {
-	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || action == "" || action == agentJobPublish {
+	if w == nil || !b.enabled() || !b.s.log.Store.BotAgentsEnabled() || action == "" || action == agentJobPublish || action == agentJobRework {
 		return AgentJobAuthority{}, botchat.ErrDenied
 	}
 	j, err := readJob(w.Tx().QueryRowContext(ctx, `SELECT `+jobCols+` FROM auto_work WHERE id=?`, taskID))
@@ -780,6 +780,10 @@ func agentJobState(w *store.Writer, j job, state, status string, action botchat.
 		allow = (queued || running || interrupted) && (a.State == "interrupted" || a.State == "recovering")
 	case agentJobPublish:
 		allow = bound && state == StateDone && status == event.TaskDone && a.State == "ended"
+	case agentJobRework:
+		// Only ReworkAuthority exposes this case, after checking a rework
+		// intent and its exact phase against the live execution generation.
+		allow = bound && state == StateDone && status == event.TaskDone && (a.State == "ended" || a.State == "running")
 	case botchat.AgentSend, botchat.AgentSteer, botchat.AgentStop:
 		allow = bound && (queued || running || interrupted) && slices.Contains([]string{"ready", "running", "idle", "waiting_quota", "waiting_answer", "recovering", "interrupted"}, a.State)
 	case botchat.AgentPrompt:
@@ -808,6 +812,11 @@ func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, 
 		c, err := readMergeApplyIntent(w, e, p, review)
 		if err != nil {
 			return err
+		}
+		if _, rework, err := w.BotReworkDelivery(c.TaskID, c.Revision); err != nil {
+			return err
+		} else if rework {
+			return botchat.ErrDenied
 		}
 		if c.ManualReviewAfter > 0 {
 			return ErrDeliveryTreeMismatch
@@ -842,6 +851,11 @@ func (b *BotBridge) WithBotMergeAuthority(ctx context.Context, e DeliveryEntry, 
 }
 
 func readMergeApplyIntent(w *store.Writer, e DeliveryEntry, p PreparedDelivery, review DeliveryReview) (store.MergeCandidate, error) {
+	// Both automatic and manual effects recheck this inside the final writer;
+	// a cached approval or the first manual writer's consume is not authority.
+	if err := w.CheckDeliveryUnfrozen(e.TaskID, e.Revision); err != nil {
+		return store.MergeCandidate{}, errors.Join(botchat.ErrDenied, err)
+	}
 	c, err := w.MergeCandidate(e.TaskID, e.Revision)
 	if err != nil || c.State != MergeApplying || c.Version != e.Version || c.SourceBaseOID != e.SourceBaseOID || c.ProjectID != e.ProjectID || c.CopyID != e.CopyID || c.SourceCheckpointSeq != e.SourceCheckpointSeq || c.TargetRef != e.TargetRef || c.CandidateOID != e.CandidateOID || c.SourceTreeOID != e.SourceTreeOID || c.BranchRef != e.BranchRef || c.RuntimeEpoch != e.RuntimeEpoch || c.ManifestDigest != e.ManifestDigest || c.ExpectedTargetOID != p.TargetOID || c.ExpectedResultOID != p.ResultOID || c.ReviewSeq != review.Seq || c.PolicyVersion != review.PolicyVersion {
 		return c, botchat.ErrDenied
@@ -869,6 +883,9 @@ func (b *BotBridge) WithManualMergeAuthority(ctx context.Context, e DeliveryEntr
 		_, err := b.s.log.Write(ctx, func(w *store.Writer) error {
 			c, err := readMergeApplyIntent(w, e, p, review)
 			if err != nil {
+				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
+			}
+			if err := w.CheckBotReworkWriteback(c, e.ManualApprovalID); err != nil {
 				return errors.Join(botchat.ErrManualMergeNeedsReview, err)
 			}
 			if c.ManualReviewAfter > 0 {

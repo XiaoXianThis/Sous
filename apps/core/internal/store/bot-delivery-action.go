@@ -246,6 +246,9 @@ func projectDeliveryAction(w *Writer, ev event.Event, a deliveryAction) error {
 	if err != nil || c.Version != a.Version || !agentOneOf(c.State, "blocked", "conflict") || c.RuntimeEpoch <= 0 {
 		return errOrConflict(err)
 	}
+	if err := w.CheckDeliveryUnfrozen(c.TaskID, c.Revision); err != nil {
+		return err
+	}
 	owner, err := w.agentWorkOwner(c.TaskID)
 	if err != nil || !owner.p3() || !owner.Active || owner.State != "done" || owner.ProjectID != c.ProjectID {
 		if a.Action == "refresh_review" && (err == nil || errors.Is(err, ErrNotFound)) {

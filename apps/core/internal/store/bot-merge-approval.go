@@ -26,6 +26,7 @@ type ManualMergeApproval struct {
 	TargetRef, CandidateOID, CandidateTreeOID string
 	TargetOID                                 string `json:",omitempty"` // Approved Git target tip, independent of the result tree.
 	ManifestDigest, ConsumedBy                string
+	ReviewSeq                                 int64 `json:",omitempty"` // Store-stamped for rework only
 }
 
 type manualMergeApprovalUse struct {
@@ -35,6 +36,18 @@ type manualMergeApprovalUse struct {
 // RecordManualMergeApproval is only for the authenticated user entry point.
 // The caller resolves the exact pins approved by the user, not model inputs.
 func (w *Writer) RecordManualMergeApproval(a ManualMergeApproval) error {
+	if a.ReviewSeq != 0 {
+		return ErrBotConflict
+	}
+	if _, rework, err := w.BotReworkDelivery(a.TaskID, a.Revision); err != nil {
+		return err
+	} else if rework {
+		c, err := w.MergeCandidate(a.TaskID, a.Revision)
+		if err != nil {
+			return err
+		}
+		a.ReviewSeq = c.ReviewSeq
+	}
 	ev := event.New(event.BotAgentMergeApproved, event.ActorUser, "", a)
 	ev.TaskID, ev.TS = a.TaskID, a.At
 	_, err := w.Append(ev)
@@ -81,11 +94,34 @@ func projectManualMergeApproval(w *Writer, ev event.Event, a ManualMergeApproval
 	if err != nil {
 		return errOrConflictUnlessDB(err)
 	}
+	if err := w.CheckDeliveryUnfrozen(c.TaskID, c.Revision); err != nil {
+		return err
+	}
 	// An unchanged result tree does not prove that the target tip is unchanged.
 	// Seal the displayed target now so the final writer can compare both pins.
 	if c.ProjectID != a.ProjectID || c.RuntimeEpoch <= 0 || c.TargetRef != a.TargetRef || c.CandidateOID != a.CandidateOID ||
 		a.TargetRef != "" && (c.State != "blocked" || c.ExpectedTargetOID != a.TargetOID) ||
 		a.TargetRef == "" && c.ManifestDigest != a.ManifestDigest {
+		return ErrBotConflict
+	}
+	i, rework, err := w.BotReworkDelivery(c.TaskID, c.Revision)
+	if err != nil {
+		return err
+	}
+	if rework {
+		if i.State != BotReworkAwaitingApproval || c.BlockedCode != mergeReviewRequired || c.ExpectedResultOID != "" || a.ReviewSeq != c.ReviewSeq ||
+			a.ReviewSeq <= i.BranchAttemptSeq || a.ReviewSeq >= ev.Seq || !matchesReworkApproval(c, a) {
+			return ErrBotConflict
+		}
+		if err := w.checkBotReworkReview(c); err != nil {
+			return err
+		}
+		var duplicate bool
+		if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM bot_merge_approvals m JOIN events e ON e.seq=m.approval_seq
+ WHERE m.task_id=? AND m.candidate_rev=? AND json_extract(e.payload,'$.ReviewSeq')=?)`, c.TaskID, c.Revision, a.ReviewSeq).Scan(&duplicate); err != nil || duplicate {
+			return errOrConflict(err)
+		}
+	} else if a.ReviewSeq != 0 {
 		return ErrBotConflict
 	}
 	return w.agentExec(`INSERT INTO bot_merge_approvals(id,task_id,candidate_rev,approval_seq) VALUES(?,?,?,?)
@@ -96,6 +132,16 @@ func projectManualMergeApprovalUse(w *Writer, ev event.Event, p manualMergeAppro
 	if !agentKey(p.ID) || !agentKey(p.MergeEntryID) {
 		return ErrBotConflict
 	}
+	a, err := w.ManualMergeApproval(p.ID)
+	if err != nil {
+		return errOrConflictUnlessDB(err)
+	}
+	if a.TaskID != ev.TaskID {
+		return ErrBotConflict
+	}
+	if err := w.CheckDeliveryUnfrozen(a.TaskID, a.Revision); err != nil {
+		return err
+	}
 	// Older Git approvals have no target tip to compare. They remain readable
 	// as history, but can't be spent. Legacy plain-directory approvals can.
 	return w.agentExec(`UPDATE bot_merge_approvals SET consumed_by=? WHERE id=? AND task_id=? AND consumed_by='' AND approval_seq<?
@@ -103,4 +149,9 @@ func projectManualMergeApprovalUse(w *Writer, ev event.Event, p manualMergeAppro
  AND CASE WHEN json_extract(e.payload,'$.TargetRef')='' THEN COALESCE(json_extract(e.payload,'$.TargetOID'),'')=''
  ELSE json_extract(e.payload,'$.TargetOID')<>'' END)`,
 		p.MergeEntryID, p.ID, ev.TaskID, ev.Seq)
+}
+
+func matchesReworkApproval(c MergeCandidate, a ManualMergeApproval) bool {
+	return a.TaskID == c.TaskID && a.ProjectID == c.ProjectID && a.Revision == c.Revision && a.TargetRef == c.TargetRef &&
+		a.TargetOID == c.ExpectedTargetOID && a.CandidateOID == c.CandidateOID && a.CandidateTreeOID == c.CandidateTreeOID && a.PolicyRev == c.PolicyVersion
 }

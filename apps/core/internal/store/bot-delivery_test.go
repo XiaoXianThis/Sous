@@ -12,12 +12,17 @@ import (
 
 func (f agentStoreFixture) deliveryCandidate(t *testing.T, a AgentRef) MergeCandidate {
 	t.Helper()
+	return f.deliveryCandidateWithOID(t, a, "commit-"+a.TaskID)
+}
+
+func (f agentStoreFixture) deliveryCandidateWithOID(t *testing.T, a AgentRef, oid string) MergeCandidate {
+	t.Helper()
 	copy, err := f.st.CopyLease(t.Context(), a.CopyID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := MergeCandidate{TaskID: a.TaskID, ProjectID: a.ProjectID, CopyID: a.CopyID, Revision: 1, RuntimeEpoch: a.RuntimeEpoch,
-		TargetRef: copy.TargetRef, BranchRef: "refs/heads/sous/" + a.TaskID, SourceBaseOID: copy.SourceBaseOID, CandidateOID: "commit-" + a.TaskID,
+		TargetRef: copy.TargetRef, BranchRef: "refs/heads/sous/" + a.TaskID, SourceBaseOID: copy.SourceBaseOID, CandidateOID: oid,
 		SourceTreeOID: "source-tree-" + a.TaskID, ManifestDigest: "manifest-" + a.TaskID, State: "branch_intended"}
 	botWrite(t, f.st, func(w *Writer) error {
 		var err error
