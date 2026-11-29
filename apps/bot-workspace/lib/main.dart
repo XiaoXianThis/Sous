@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'core/workspace_controller.dart';
 import 'platform/bundled_runtime.dart';
 import 'platform/desktop_lifecycle.dart';
+import 'research/research_profile.dart';
 import 'runtime/omp_credentials.dart';
 import 'runtime/omp_runtime.dart';
 import 'ui/model_settings.dart';
@@ -148,20 +149,10 @@ class _DesktopHost {
   final Directory _dataDirectory;
   final File _configurationFile;
   final String _profile;
-  late final _managedHome = _createManagedHome();
+  late final _managed = ResearchProfile.open(_dataDirectory);
 
   _ModelConfiguration? configuration;
   late final WorkspaceController controller;
-
-  Future<String> _createManagedHome() async {
-    final home = Directory(path.join(_dataDirectory.path, 'omp-managed-home'));
-    await home.create(recursive: true);
-    final resolved = await home.resolveSymbolicLinks();
-    if (!path.equals(home.path, resolved)) {
-      throw StateError('应用的专用 OMP 目录不能重定向到其他位置。');
-    }
-    return resolved;
-  }
 
   static Future<_DesktopHost> open() async {
     final override = Platform.environment['BOT_WORKSPACE_DATA_DIR'];
@@ -220,7 +211,7 @@ class _DesktopHost {
           provider: cleanedProvider,
           apiKey: key,
           profile: _profile,
-          managedHome: await _managedHome,
+          managedHome: (await _managed).managedHome,
         );
       } catch (_) {
         throw StateError('无法保存服务密钥。请检查服务提供方和 OMP 运行时。');
@@ -240,24 +231,53 @@ class _DesktopHost {
     if (request.team && request.researchTeam) {
       throw StateError('不能同时启用实施团队和只读研究团队。');
     }
-    final managedHome = configured.authSource == ModelAuthSource.workspace
-        ? await _managedHome
+    final executable = bundledOmpExecutable();
+    final managed = configured.authSource == ModelAuthSource.workspace
+        ? await _managed
         : null;
-    if (request.researchTeam) request.onResearchFallback?.call();
+    final research = request.researchTeam && managed != null
+        ? await _prepareResearch(managed, executable, configured, request)
+        : null;
+    if (request.researchTeam && research == null) {
+      request.onResearchFallback?.call();
+    }
     return OmpRuntime.start(
-      executable: bundledOmpExecutable(),
-      workingDirectory: request.workingDirectory,
+      executable: executable,
+      workingDirectory: research?.workingDirectory ?? request.workingDirectory,
       sessionDirectory: request.sessionDirectory,
       sessionId: request.sessionId,
       model: configured.qualifiedModel,
-      profile: managedHome == null ? null : _profile,
-      managedHome: managedHome,
+      profile: managed == null ? null : _profile,
+      managedHome: managed?.managedHome,
+      configOverlay: research?.configOverlay,
       team: request.team,
       systemPrompt: request.researchTeam
-          ? '${request.systemPrompt}\n\n原生只读研究团队尚未启用。请作为单一负责人在既有只读授权内处理，并明确告知用户没有委派。'
+          ? '${request.systemPrompt}\n\n${research?.systemPrompt ?? ResearchProfile.fallbackPrompt}'
           : request.systemPrompt,
-      tools: request.researchTeam ? const [] : request.tools,
-      businessTools: request.businessTools,
+      tools: request.researchTeam ? research?.tools ?? const [] : request.tools,
+      businessTools: request.researchTeam
+          ? request.businessTools.where((tool) => tool.name == 'workspace_read_project').toList()
+          : request.businessTools,
     );
+  }
+
+  Future<ResearchLaunch?> _prepareResearch(
+    ResearchProfile managed,
+    String executable,
+    _ModelConfiguration configured,
+    RuntimeRequest request,
+  ) async {
+    try {
+      await managed.verifyRuntime(executable);
+      return await managed.prepareResearch(
+        profile: _profile,
+        model: configured.qualifiedModel,
+        sessionKey: request.sessionKey,
+      );
+    } on ResearchProfileException {
+      return null;
+    } on FileSystemException {
+      return null;
+    }
   }
 }
