@@ -66,6 +66,15 @@ Future<void> main(List<String> argv) async {
   }
 
   record('argv', argv);
+  // Keys only, plus the four home paths the test itself created. Credential
+  // values are never read, recorded or emitted.
+  record('env', <String, Object?>{
+    'keys': Platform.environment.keys.toList()..sort(),
+    'home': Platform.environment['HOME'],
+    'userprofile': Platform.environment['USERPROFILE'],
+    'appdata': Platform.environment['APPDATA'],
+    'localappdata': Platform.environment['LOCALAPPDATA'],
+  });
 
   final sessionDirectory = _option(argv, '--session-dir');
   final resume = _option(argv, '--resume');

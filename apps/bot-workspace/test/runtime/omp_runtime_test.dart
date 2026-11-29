@@ -99,14 +99,28 @@ void main() {
     Map<String, Object?> script = const <String, Object?>{},
     List<OmpBusinessTool> businessTools = const <OmpBusinessTool>[],
     String? sessionId,
+    String? workingDirectory,
+    String? profile,
+    String? managedHome,
+    String? configOverlay,
+    List<String> tools = const <String>[],
   }) async {
+    // The child resolves its script and record from its own cwd, which may be
+    // the managed home's project directory rather than the default work dir.
+    final actualWork = workingDirectory ?? workDirectory;
+    scriptPath = p.join(actualWork, 'fake_omp_script.json');
+    recordPath = p.join(actualWork, 'fake_omp_record.ndjson');
     await File(scriptPath).writeAsString(jsonEncode(script));
     final active = await OmpRuntime.start(
       executable: fixtureExecutable,
-      workingDirectory: workDirectory,
+      workingDirectory: actualWork,
       sessionDirectory: sessionDirectory,
       sessionId: sessionId,
+      tools: tools,
       businessTools: businessTools,
+      profile: profile,
+      managedHome: managedHome,
+      configOverlay: configOverlay,
     );
     runtime = active;
     return active;
@@ -130,6 +144,11 @@ void main() {
   List<Object?> _argv() {
     final entry = _records().firstWhere((record) => record['phase'] == 'argv');
     return (entry['value'] as List).cast<Object?>();
+  }
+
+  Map<String, Object?> _childEnvironment() {
+    final entry = _records().firstWhere((record) => record['phase'] == 'env');
+    return entry['value'] as Map<String, Object?>;
   }
 
   Future<void> waitForInbound(int count, String type) async {
@@ -777,5 +796,159 @@ void main() {
       isEmpty,
       reason: 'a disabled native command must not reach the child stdin',
     );
+  });
+
+  test('managed home rejects missing, blank and default profiles', () async {
+    final home =
+        await Directory(p.join(caseDirectory.path, 'managed-home')).create();
+    for (final profile in <String?>[null, '', '   ', 'default']) {
+      await expectRejected(
+        () => OmpRuntime.start(
+          executable: fixtureExecutable,
+          workingDirectory: workDirectory,
+          sessionDirectory: sessionDirectory,
+          managedHome: home.path,
+          profile: profile,
+        ),
+        'named profile',
+      );
+    }
+  });
+
+  test('research overlay requires task-only tools and a managed home', () async {
+    final home =
+        await Directory(p.join(caseDirectory.path, 'managed-home')).create();
+    final config = await Directory(p.join(home.path, 'config')).create();
+    final overlay = File(p.join(config.path, 'overlay.json'))
+      ..writeAsStringSync('{}\n');
+    final inside =
+        (await Directory(p.join(home.path, 'project')).create()).path;
+    Future<void> reject(
+      Future<OmpRuntime> Function() start,
+      String fragment,
+    ) =>
+        expectRejected(start, fragment);
+
+    await reject(
+      () => OmpRuntime.start(
+        executable: fixtureExecutable,
+        workingDirectory: inside,
+        sessionDirectory: sessionDirectory,
+        managedHome: home.path,
+        profile: 'research',
+        configOverlay: overlay.path,
+        tools: const <String>['bash'],
+      ),
+      'task-only',
+    );
+    await reject(
+      () => OmpRuntime.start(
+        executable: fixtureExecutable,
+        workingDirectory: inside,
+        sessionDirectory: sessionDirectory,
+        managedHome: home.path,
+        profile: 'research',
+        configOverlay: overlay.path,
+        tools: const <String>['task', 'bash'],
+      ),
+      'task-only',
+    );
+    await reject(
+      () => OmpRuntime.start(
+        executable: fixtureExecutable,
+        workingDirectory: inside,
+        sessionDirectory: sessionDirectory,
+        profile: 'research',
+        configOverlay: overlay.path,
+        tools: const <String>['task'],
+      ),
+      'task-only',
+    );
+  });
+
+  test('research overlay and cwd must be inside the managed home', () async {
+    final home =
+        await Directory(p.join(caseDirectory.path, 'managed-home')).create();
+    final config = await Directory(p.join(home.path, 'config')).create();
+    final overlay = File(p.join(config.path, 'overlay.json'))
+      ..writeAsStringSync('{}\n');
+    final inside =
+        (await Directory(p.join(home.path, 'project')).create()).path;
+    final foreign = File(p.join(caseDirectory.path, 'foreign-overlay.json'))
+      ..writeAsStringSync('{}\n');
+
+    await expectRejected(
+      () => OmpRuntime.start(
+        executable: fixtureExecutable,
+        workingDirectory: inside,
+        sessionDirectory: sessionDirectory,
+        managedHome: home.path,
+        profile: 'research',
+        configOverlay: foreign.path,
+        tools: const <String>['task'],
+      ),
+      'inside its managed home',
+    );
+    await expectRejected(
+      () => OmpRuntime.start(
+        executable: fixtureExecutable,
+        workingDirectory: workDirectory,
+        sessionDirectory: sessionDirectory,
+        managedHome: home.path,
+        profile: 'research',
+        configOverlay: overlay.path,
+        tools: const <String>['task'],
+      ),
+      'inside its managed home',
+    );
+  });
+
+  test('managed task-only launch keeps scoped args and leaks no secret env',
+      () async {
+    final home =
+        await Directory(p.join(caseDirectory.path, 'managed-home')).create();
+    final config = await Directory(p.join(home.path, 'config')).create();
+    final overlay = File(p.join(config.path, 'overlay.json'))
+      ..writeAsStringSync('{}\n');
+    final inside =
+        (await Directory(p.join(home.path, 'project')).create()).path;
+    final active = await startFixture(
+      workingDirectory: inside,
+      profile: 'research',
+      managedHome: home.path,
+      configOverlay: overlay.path,
+      tools: const <String>['task'],
+    );
+
+    final argv = _argv();
+    expect(argv, contains('--mode=rpc-ui'));
+    expect(argv, contains('--no-tools'));
+    expect(argv, contains('--profile=research'));
+    expect(argv, contains('--config=${await overlay.resolveSymbolicLinks()}'));
+    expect(argv, contains('--tools=task'));
+    expect(
+      argv.where((argument) => '$argument'.startsWith('--tools=')),
+      hasLength(1),
+    );
+
+    final environment = _childEnvironment();
+    final keys = (environment['keys'] as List).cast<String>();
+    final secretish = RegExp(
+      'key|token|secret|password|credential|api',
+      caseSensitive: false,
+    );
+    expect(
+      keys.where(secretish.hasMatch),
+      isEmpty,
+      reason: 'no provider credential variables reach the child',
+    );
+    final canonicalHome = await home.resolveSymbolicLinks();
+    expect(environment['home'], canonicalHome);
+    if (Platform.isWindows) {
+      expect(environment['userprofile'], canonicalHome);
+      expect(environment['appdata'], canonicalHome);
+      expect(environment['localappdata'], canonicalHome);
+    }
+    expect(active.isClosed, isFalse);
   });
 }
