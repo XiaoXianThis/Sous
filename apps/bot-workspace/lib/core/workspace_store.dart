@@ -200,13 +200,42 @@ class WorkspaceStore {
     return result;
   }
 
+  /// Returns up to eight completed assistant replies from [botId]'s workspace.
+  ///
+  /// Only messages authored by [authorBotId] with `status = 'complete'` are
+  /// considered, and [itemId] is matched exactly: `null` selects records with
+  /// no `itemId` in their JSON body. Results are ordered newest first. All
+  /// filtering, ordering and limiting happens in SQL, so the full chat history
+  /// is never decoded.
+  List<Map<String, dynamic>> recentCompletedReplies({
+    required String botId,
+    required String authorBotId,
+    required String? itemId,
+  }) {
+    _requireOpen();
+    final result = <Map<String, dynamic>>[];
+    for (final row in _db.select(
+      'SELECT body FROM workspace_records '
+      "WHERE kind = 'message' AND owner_id = ? "
+      "AND json_extract(body, '\$.author') = 'bot' "
+      "AND json_extract(body, '\$.authorBotId') = ? "
+      "AND json_extract(body, '\$.status') = 'complete' "
+      "AND json_extract(body, '\$.itemId') IS ? "
+      'ORDER BY seq DESC LIMIT 8',
+      [botId, authorBotId, itemId],
+    )) {
+      result.add(_decode(row[0] as String));
+    }
+    return result;
+  }
+
   /// Removes one record; used for controller-owned technical state.
   void delete(String kind, String id) {
     _requireOpen();
-    _db.execute(
-      'DELETE FROM workspace_records WHERE kind = ? AND id = ?',
-      [kind, id],
-    );
+    _db.execute('DELETE FROM workspace_records WHERE kind = ? AND id = ?', [
+      kind,
+      id,
+    ]);
   }
 
   void close() {

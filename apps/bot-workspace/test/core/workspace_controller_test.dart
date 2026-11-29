@@ -165,6 +165,11 @@ void main() {
     expect(host.messages('supervisor').last.text, 'partial');
     await expectLater(host.retry('unknown'), throwsStateError);
     await host.reconcile('unknown');
+    final unresolved = host
+        .messages('supervisor')
+        .firstWhere((message) => message.id == 'unknown');
+    expect(unresolved.status, MessageStatus.uncertain);
+    expect(unresolved.detail, contains('不会重复投递'));
     expect(started, isFalse);
   });
 
@@ -343,4 +348,148 @@ void main() {
       expect(await source.list().toList(), isEmpty);
     },
   );
+
+  test('structured corrections update only the original owned reply and preserve recorded decisions', () async {
+    final project = Project(id: 'project', name: 'Project', path: temp.path);
+    final director = Bot(
+      id: 'director',
+      name: 'Director',
+      persona: 'Director',
+      projectId: project.id,
+    );
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    store.put('bot', director.id, director.toJson());
+    store.put('project', project.id, project.toJson());
+    final created = DateTime.utc(2026, 1, 1);
+    for (final (id, author, authorBotId, itemId) in [
+      ('user', MessageAuthor.user, null, null),
+      ('reply', MessageAuthor.bot, director.id, null),
+      ('other-author', MessageAuthor.bot, 'other', null),
+      ('other-item', MessageAuthor.bot, director.id, 'work'),
+    ]) {
+      final message = ChatMessage(
+        id: id,
+        botId: director.id,
+        author: author,
+        authorBotId: authorBotId,
+        text: 'Original $id',
+        createdAt: created,
+        status: MessageStatus.complete,
+        itemId: itemId,
+        replyToMessageId: id == 'reply' ? 'user' : null,
+      );
+      store.put(
+        'message',
+        id,
+        message.toJson(),
+        ownerId: director.id,
+        searchText: message.text,
+      );
+    }
+    store.close();
+
+    final ready = Completer<RuntimeRequest>();
+    final release = Completer<void>();
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (request) async {
+        ready.complete(request);
+        await release.future;
+        throw StateError('End boundary test before launching the child');
+      },
+    );
+    addTearDown(host.close);
+    final oldDecision = await host.markDecision(project.id, 'reply');
+    const explicit = 'I explicitly decide that the public feed is read-only.';
+    final sourceId = await host.send(
+      director.id,
+      explicit,
+      replyToMessageId: 'reply',
+    );
+    try {
+      final request = await ready.future.timeout(const Duration(seconds: 3));
+      var callId = 0;
+      Future<Map<String, Object?>> call(
+        String name,
+        Map<String, Object?> args,
+      ) async => request.businessTools
+          .singleWhere((tool) => tool.name == name)
+          .executeWithId!(args, '${callId++}');
+      final before = await call('workspace_list_context', {
+        'replyMessageId': 'reply',
+      });
+      expect(before['reply'], {'messageId': 'reply', 'text': 'Original reply'});
+      expect(before['priorReplies'], [
+        {'messageId': 'reply', 'preview': 'Original reply'},
+      ]);
+      for (final forbidden in ['user', 'other-author', 'other-item']) {
+        final result = await call('workspace_update_reply', {
+          'messageId': forbidden,
+          'text': 'Not allowed',
+        });
+        expect(result['error'], isNotNull);
+      }
+      final order = host
+          .messages(director.id)
+          .map((message) => message.id)
+          .toList();
+      expect(
+        await call('workspace_update_reply', {
+          'messageId': 'reply',
+          'text': 'Corrected answer',
+        }),
+        {'messageId': 'reply', 'updated': true},
+      );
+      final found = host
+          .searchMessages('Corrected answer', botId: director.id)
+          .single;
+      expect(
+        (found.id, found.createdAt, found.replyToMessageId, found.updated),
+        ('reply', created, 'user', true),
+      );
+      expect(host.messages(director.id).map((message) => message.id), order);
+      expect(host.decisions(project.id).single.text, 'Original reply');
+      final replacement = await call('workspace_record_decision', {
+        'messageId': sourceId,
+        'text': 'Public feed is read-only.',
+        'evidenceQuote': explicit,
+        'replacesId': oldDecision,
+      });
+      final replacementId = replacement['decisionId'] as String;
+      final saved = host.decisions(project.id);
+      expect(saved.first.revoked, isTrue);
+      expect(
+        (saved.last.replacesId, saved.last.messageId),
+        (oldDecision, sourceId),
+      );
+      await host.revokeDecision(replacementId);
+      final after = await call('workspace_list_context', {
+        'replyMessageId': 'reply',
+      });
+      expect(after['reply'], {
+        'messageId': 'reply',
+        'text': 'Corrected answer',
+      });
+      expect(after['projectDecisions'], isEmpty);
+    } finally {
+      release.complete();
+    }
+    await host.close();
+    final reopened = await WorkspaceController.open(
+      data,
+      startRuntime: (_) async => throw StateError('No replay'),
+    );
+    addTearDown(reopened.close);
+    expect(
+      reopened
+          .searchMessages('Corrected answer', botId: director.id)
+          .single
+          .updated,
+      isTrue,
+    );
+    expect(
+      reopened.decisions(project.id).every((decision) => decision.revoked),
+      isTrue,
+    );
+  });
 }
