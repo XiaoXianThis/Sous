@@ -35,7 +35,7 @@ void main() {
     expect(quotes, 1);
   });
 
-  testWidgets('ConfirmationCard inspect is inline and never confirms or opens a dialog',
+  testWidgets('ConfirmationCard inspect and check stay inline without confirming or opening a dialog',
       (tester) async {
     final calls = <String>[];
     await tester.pumpWidget(
@@ -51,6 +51,8 @@ void main() {
             onConfirm: () => calls.add('confirm'),
             onCancel: () => calls.add('cancel'),
             onInspect: () => calls.add('inspect'),
+            onCheck: () => calls.add('check'),
+            checkLabel: '查应用进度',
           ),
         ),
       ),
@@ -60,6 +62,9 @@ void main() {
     expect(find.byKey(ConfirmationCard.inspectKey), findsOneWidget);
     expect(find.byKey(ConfirmationCard.confirmKey), findsOneWidget);
     expect(find.byKey(ConfirmationCard.cancelKey), findsOneWidget);
+    expect(find.text('查看变更'), findsOneWidget);
+    expect(find.text('查应用进度'), findsOneWidget);
+    expect(find.byKey(ConfirmationCard.checkKey), findsOneWidget);
 
     await tester.tap(find.byKey(ConfirmationCard.inspectKey));
     await tester.pump();
@@ -67,13 +72,72 @@ void main() {
     expect(find.byType(Dialog), findsNothing);
     expect(find.text('应用成果'), findsOneWidget);
 
+    await tester.tap(find.byKey(ConfirmationCard.checkKey));
+    await tester.pump();
+    expect(calls, <String>['inspect', 'check']);
+    expect(find.byType(Dialog), findsNothing);
+
     await tester.tap(find.byKey(ConfirmationCard.confirmKey));
     await tester.pump();
-    expect(calls, <String>['inspect', 'confirm']);
+    expect(calls, <String>['inspect', 'check', 'confirm']);
 
     await tester.tap(find.byKey(ConfirmationCard.cancelKey));
     await tester.pump();
-    expect(calls, <String>['inspect', 'confirm', 'cancel']);
+    expect(calls, <String>['inspect', 'check', 'confirm', 'cancel']);
     expect(find.byType(Dialog), findsNothing);
+  });
+
+  testWidgets('ConfirmationCard defaults the check label and keeps check separate from confirm',
+      (tester) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConfirmationCard(
+            title: '交付成果待确认',
+            summary: '改动已在独立副本验证，尚未写回原目录。',
+            onInspect: () => calls.add('inspect'),
+            onCheck: () => calls.add('check'),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('查看变更'), findsOneWidget);
+    expect(find.text('核对应用进度'), findsOneWidget);
+    expect(find.byKey(ConfirmationCard.checkKey), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.byKey(ConfirmationCard.checkKey),
+        matching: find.byType(Wrap),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(ConfirmationCard.checkKey));
+    await tester.pump();
+    expect(calls, <String>['check']);
+    expect(find.byKey(ConfirmationCard.confirmKey), findsNothing);
+  });
+
+  testWidgets('ConfirmationCard omits read-only actions when callbacks are absent',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConfirmationCard(
+            title: '交付成果待确认',
+            summary: '改动已在独立副本验证，尚未写回原目录。',
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('查看变更'), findsNothing);
+    expect(find.text('核对应用进度'), findsNothing);
+    expect(find.byKey(ConfirmationCard.inspectKey), findsNothing);
+    expect(find.byKey(ConfirmationCard.checkKey), findsNothing);
+    expect(find.byKey(ConfirmationCard.confirmKey), findsNothing);
+    expect(find.byKey(ConfirmationCard.cancelKey), findsNothing);
   });
 }

@@ -106,8 +106,8 @@ class ItemCard extends StatelessWidget {
   }
 }
 
-/// 聊天内的业务确认卡：查看变更、确认、取消是三个独立动作，
-/// 「查看变更」只用于检查，不触发确认，也不弹出模态框。
+/// 聊天内的业务确认卡：查看变更、核对应用进度、确认、取消是各自独立的动作，
+/// 「查看变更」「核对应用进度」只用于检查，不触发确认，也不弹出模态框。
 class ConfirmationCard extends StatelessWidget {
   const ConfirmationCard({
     super.key,
@@ -120,6 +120,8 @@ class ConfirmationCard extends StatelessWidget {
     this.onConfirm,
     this.onCancel,
     this.onInspect,
+    this.onCheck,
+    this.checkLabel = '核对应用进度',
   });
 
   final String title;
@@ -131,9 +133,12 @@ class ConfirmationCard extends StatelessWidget {
   final VoidCallback? onConfirm;
   final VoidCallback? onCancel;
   final VoidCallback? onInspect;
+  final VoidCallback? onCheck;
+  final String checkLabel;
 
   static const Key cardKey = Key('confirmation-card');
   static const Key inspectKey = Key('confirmation-card-inspect');
+  static const Key checkKey = Key('confirmation-card-check');
   static const Key confirmKey = Key('confirmation-card-confirm');
   static const Key cancelKey = Key('confirmation-card-cancel');
   static const Key statusKey = Key('confirmation-card-status');
@@ -198,7 +203,7 @@ class ConfirmationCard extends StatelessWidget {
               style: const TextStyle(fontSize: 11, color: _kMuted),
             ),
           ],
-          if (onInspect != null || onCancel != null || onConfirm != null) ...<Widget>[
+          if (onInspect != null || onCheck != null || onCancel != null || onConfirm != null) ...<Widget>[
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -213,6 +218,17 @@ class ConfirmationCard extends StatelessWidget {
                       onPressed: onInspect,
                       icon: const Icon(Icons.visibility_outlined, size: 15),
                       label: const Text('查看变更'),
+                      style: TextButton.styleFrom(foregroundColor: _kAccent),
+                    ),
+                  ),
+                if (onCheck != null)
+                  Tooltip(
+                    message: '$checkLabel（不执行确认）',
+                    child: TextButton.icon(
+                      key: checkKey,
+                      onPressed: onCheck,
+                      icon: const Icon(Icons.fact_check_outlined, size: 15),
+                      label: Text(checkLabel),
                       style: TextButton.styleFrom(foregroundColor: _kAccent),
                     ),
                   ),
