@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import type { BotTodo, BotMergeTodo } from '../lib/bot-api'
 import { botSession } from '../lib/bot-session'
-import { helperApi, lockCandidateAction, useCandidateActionPending, type DeliveryAction } from '../lib/helper-tasks'
+import { helperApi, type DeliveryAction } from '../lib/helper-tasks'
 import { mergeReason } from '../lib/bot-work-view'
 import { Ring } from './BotParts'
 import { PathListPopup } from './BotWorkParts'

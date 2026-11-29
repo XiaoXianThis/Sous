@@ -721,7 +721,11 @@ func checkStoreMergePreparation(ctx context.Context, w *store.Writer, e Delivery
 			return err
 		}
 	}
-	requireIndependent := linkErr == nil || e.RetryReviewAfter > 0 || plainReviewRefreshed(e)
+	_, rework, err := w.BotReworkDelivery(e.TaskID, e.Revision)
+	if err != nil {
+		return err
+	}
+	requireIndependent := rework || linkErr == nil || e.RetryReviewAfter > 0 || plainReviewRefreshed(e)
 	if requireIndependent != r.RequireIndependent || !r.Pass || !r.IndependentOK {
 		return botchat.ErrManualMergeNeedsReview
 	}

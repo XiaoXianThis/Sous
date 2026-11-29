@@ -101,7 +101,13 @@ func (f agentStoreFixture) reworkRetrySource(t *testing.T, code string) (BotRewo
 			return nil
 		}
 		verdict := event.New(event.TaskReviewed, event.ActorSupervisor, "", map[string]any{
-			"candidate": c, "hard_gate_ok": true, "verified": true, "require_independent": true, "independent_ok": false,
+			"candidate": map[string]any{
+				"TaskID": c.TaskID, "ProjectID": c.ProjectID, "Revision": c.Revision,
+				"ManifestDigest": c.ManifestDigest, "TargetRef": c.TargetRef, "CandidateOID": c.CandidateOID,
+				"TargetOID": "fixture-target", "CandidateTreeOID": "fixture-tree",
+			},
+			"policy_version": 1, "hard_gate_ok": true, "verified": true,
+			"require_independent": true, "independent_ok": false, "pass": false,
 		})
 		verdict.TaskID = c.TaskID
 		e, err := w.Append(verdict)
