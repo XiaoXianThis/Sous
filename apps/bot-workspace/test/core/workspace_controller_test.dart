@@ -514,4 +514,125 @@ void main() {
       isTrue,
     );
   });
+
+  test('only the selected received handoff returns a formal result', () async {
+    const owner = Bot(id: 'owner', name: 'Director', persona: 'Director');
+    const missingResult = '接单 Bot 没有回传处理结果。';
+    const work = WorkItem(
+      id: 'work',
+      title: 'Assessment',
+      originBotId: 'supervisor',
+      ownerBotId: 'owner',
+      sourceMessageId: 'origin',
+      status: WorkStatus.uncertain,
+      authorization: WorkAuthorization.readOnly,
+      detail: missingResult,
+    );
+    final now = DateTime.utc(2026, 1, 1);
+    final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+    store.put('bot', owner.id, owner.toJson());
+    const supervisor = Bot(
+      id: 'supervisor',
+      name: '主管',
+      persona: 'Coordinator',
+    );
+    store.put('bot', supervisor.id, supervisor.toJson());
+    store.put('item', work.id, work.toJson());
+    for (final (id, recipient, itemId, state) in [
+      ('received', owner.id, work.id, HandoffStatus.uncertain),
+      ('waiting', owner.id, work.id, HandoffStatus.pending),
+      ('different-recipient', 'other', work.id, HandoffStatus.uncertain),
+      ('different-item', owner.id, 'other-work', HandoffStatus.uncertain),
+    ]) {
+      final handoff = Handoff(
+        id: id,
+        itemId: itemId,
+        fromBotId: supervisor.id,
+        toBotId: recipient,
+        text: 'Read-only assessment',
+        createdAt: now,
+        status: state,
+        detail: id == 'received' ? missingResult : null,
+      );
+      store.put('handoff', id, handoff.toJson());
+      store.put('input', id, {
+        'id': id,
+        'kind': 'handoff',
+        'botId': recipient,
+        'originBotId': supervisor.id,
+        'itemId': itemId,
+        'text': handoff.text,
+        'state': state.name,
+      });
+    }
+    store.close();
+
+    final started = Completer<RuntimeRequest>();
+    final release = Completer<void>();
+    final host = await WorkspaceController.open(
+      data,
+      startRuntime: (request) async {
+        if (!started.isCompleted) started.complete(request);
+        await release.future;
+        throw StateError('End test at the structured callback boundary');
+      },
+    );
+    addTearDown(host.close);
+    try {
+      await host.send(
+        supervisor.id,
+        'Bring back the assessment already done.',
+        itemId: work.id,
+      );
+      final request = await started.future.timeout(const Duration(seconds: 3));
+      final report = request.businessTools
+          .singleWhere((tool) => tool.name == 'workspace_report_handoff')
+          .executeWithId!;
+      expect(
+        host
+            .messages(supervisor.id)
+            .where((message) => message.author == MessageAuthor.system),
+        isEmpty,
+      );
+      for (final (target, callId) in [
+        (null, 'missing'),
+        ('waiting', 'pending'),
+        ('different-recipient', 'wrong-recipient'),
+        ('different-item', 'wrong-item'),
+      ]) {
+        final result = await report({
+          if (target != null) 'handoffId': target,
+          'text': 'not a result',
+        }, callId);
+        expect(result['error'], isNotNull);
+      }
+      const evidence = 'Assessment found no existing entries.';
+      const target = {'handoffId': 'received', 'text': evidence};
+      expect(await report(target, 'first'), {
+        'handoffId': 'received',
+        'status': 'completed',
+      });
+      expect(await report(target, 'second'), {
+        'handoffId': 'received',
+        'status': 'completed',
+      });
+      final stored = host
+          .handoffs(work.id)
+          .firstWhere((handoff) => handoff.id == 'received');
+      expect(
+        (stored.status, stored.text, stored.detail),
+        (HandoffStatus.completed, 'Read-only assessment', evidence),
+      );
+      expect(host.item(work.id)?.detail, 'Read-only assessment');
+      final origin = host.searchMessages(evidence, botId: supervisor.id).single;
+      expect((origin.itemId, origin.replyToMessageId), (work.id, 'origin'));
+      expect(host.searchMessages(evidence, botId: owner.id), isEmpty);
+    } finally {
+      // Stop scheduling before ending the controlled launcher. An expressly
+      // unreceived queued transfer is not part of this scoped test.
+      final closing = host.close();
+      release.complete();
+      await closing;
+    }
+  });
 }

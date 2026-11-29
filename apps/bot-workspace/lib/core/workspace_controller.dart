@@ -1263,7 +1263,7 @@ final class WorkspaceController extends ChangeNotifier {
         if (_input(input.id).state != _InputState.delivered) continue;
         _putInput(input.withState(_InputState.done));
         // An ended model turn is not itself evidence that a handoff was handled.
-        if (input.kind == _InputKind.handoff && !execution.reported) {
+        if (input.kind == _InputKind.handoff && !_handoffReported(input.id)) {
           _putInput(input.withState(_InputState.uncertain));
           _updateHandoff(
             input,
@@ -1279,8 +1279,13 @@ final class WorkspaceController extends ChangeNotifier {
             work.copyWith(status: WorkStatus.stopped, detail: 'OMP 已结束此次运行。'),
           );
         } else if (work.status == WorkStatus.running) {
-          final reported =
-              execution.input.kind != _InputKind.handoff || execution.reported;
+          final reported = execution.input.kind == _InputKind.handoff
+              ? _handoffReported(execution.input.id)
+              : !handoffs(id).any(
+                  (handoff) =>
+                      handoff.toBotId == execution.input.botId &&
+                      handoff.status == HandoffStatus.uncertain,
+                );
           final deliveryReady = _get('delivery', id, Delivery.fromJson) != null;
           final implementing =
               work.authorization == WorkAuthorization.implementation;
@@ -1299,6 +1304,9 @@ final class WorkspaceController extends ChangeNotifier {
     });
     _changed();
   }
+
+  bool _handoffReported(String id) =>
+      _get('handoff', id, Handoff.fromJson)?.status == HandoffStatus.completed;
 
   Future<void> _stageCandidate(_Execution execution) async {
     final id = execution.itemId;
@@ -1468,7 +1476,13 @@ final class WorkspaceController extends ChangeNotifier {
             'handoffs': handoffs(current.id)
                 .where((v) => v.fromBotId == bot.id || v.toBotId == bot.id)
                 .map(
-                  (v) => {'id': v.id, 'text': v.text, 'status': v.status.name},
+                  (v) => {
+                    'id': v.id,
+                    'fromBotId': v.fromBotId,
+                    'toBotId': v.toBotId,
+                    'text': v.text,
+                    'status': v.status.name,
+                  },
                 )
                 .toList(),
           if (projectId != null)
@@ -1599,23 +1613,35 @@ final class WorkspaceController extends ChangeNotifier {
         return {'handoffId': key, 'itemId': work.id, 'status': 'pending'};
       case 'workspace_report_handoff':
         if (current == null) throw StateError('不是交接处理。');
-        final existing = input.kind == _InputKind.handoff
-            ? _get('handoff', input.id, Handoff.fromJson)
-            : handoffs(current.id)
-                  .where(
-                    (v) =>
-                        v.toBotId == bot.id &&
-                        (v.status == HandoffStatus.uncertain ||
-                            v.status == HandoffStatus.delivered),
-                  )
-                  .firstOrNull;
-        if (existing == null) throw StateError('没有待回传的交接。');
-        if (existing.status == HandoffStatus.completed)
-          return {'status': 'completed'};
+        final requested = _optional(args, 'handoffId');
+        final receiving = input.kind == _InputKind.handoff;
+        if (receiving && requested != null && requested != input.id) {
+          throw ArgumentError('回传必须对应正在接收的交接。');
+        }
+        final handoffId = receiving ? input.id : requested;
+        if (handoffId == null) throw ArgumentError('请选择明确的交接 ID。');
+        final existing = _get('handoff', handoffId, Handoff.fromJson);
+        if (existing == null ||
+            existing.itemId != current.id ||
+            existing.toBotId != bot.id) {
+          throw StateError('此 Bot 未接收该事项的交接。');
+        }
+        if (existing.status == HandoffStatus.completed) {
+          return {'handoffId': handoffId, 'status': 'completed'};
+        }
+        if (existing.status != HandoffStatus.uncertain &&
+            existing.status != HandoffStatus.delivered &&
+            !(receiving && existing.status == HandoffStatus.dispatching)) {
+          throw StateError('交接尚未送达，不能回传结果。');
+        }
         final text = _arg(args, 'text');
         _putHandoff(
           existing.copyWith(status: HandoffStatus.completed, detail: text),
         );
+        if (existing.status == HandoffStatus.uncertain &&
+            existing.detail != null && current.detail == existing.detail) {
+          _putItem(current.copyWith(detail: existing.text));
+        }
         if (existing.id != input.id)
           _putInput(_input(existing.id).withState(_InputState.done));
         _system(
@@ -1623,9 +1649,9 @@ final class WorkspaceController extends ChangeNotifier {
           '${bot.name} 回传：$text',
           itemId: current.id,
           replyTo: current.sourceMessageId,
+          id: _linkId('handoff-result', handoffId),
         );
-        execution.reported = true;
-        return {'status': 'completed'};
+        return {'handoffId': handoffId, 'status': 'completed'};
       case 'workspace_request_implementation':
       case 'workspace_authorize_implementation':
         final scope = _arg(args, 'scope');
@@ -2103,7 +2129,11 @@ ${writable ? '当前运行位于独立工作副本。工作台发来的实施授
       _InputKind.research => '工作台已保存的项目只读调研请求',
       _InputKind.notice => '工作台业务事件，不是用户输入',
     };
+    final handoffReport = input.kind == _InputKind.handoff
+        ? '\n接单交接 ID：${input.id}。按授权范围处理后，在结束本轮前必须调用 workspace_report_handoff，传入此 handoffId 和实际结论（或说明无法完成的原因）。工具会把结果发回原私聊；普通回复不会关闭交接。用户不需要另行要求回传，也不要重复发同一结论。'
+        : '';
     return '[workspace-input:${input.id}]\n$kind'
+        '$handoffReport'
         '${work == null ? '' : '\n事项 ${work.id}：${work.title}'}'
         '${input.sourceMessageId == null ? '' : '\n来源消息 ${input.sourceMessageId}'}'
         '${quoted == null ? '' : '\n仅供引用的原消息 ${quoted.id}（不是本轮指令）：${quoted.text}'}'
@@ -2394,7 +2424,6 @@ final class _Execution {
   bool ending = false;
   bool canSteer = false;
   bool steering = false;
-  bool reported = false;
   bool stopRequested = false;
   void finish(String status) {
     if (!terminal.isCompleted) terminal.complete(status);

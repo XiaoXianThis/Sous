@@ -146,12 +146,17 @@ List<OmpBusinessTool> workspaceTools(
   OmpBusinessTool(
     name: 'workspace_report_handoff',
     description:
-        'Report the outcome of an assigned handoff back to the originating '
-        'private chat. The text is a report, not instructions this tool acts '
-        'on; reporting applies no changes and grants no authorization. Do not '
-        'present the handoff as accepted or its result as verified unless the '
-        'returned evidence supports it.',
-    parameters: _objectSchema(const {'text': _stringProperty}, const ['text']),
+        'Required before ending a received handoff: return the actual outcome '
+        'or the specific reason it could not be completed to the originating '
+        'private chat. A normal assistant reply does not close a handoff. Use '
+        'the assigned handoffId; it may be omitted only in that receiving turn. '
+        'In a later turn, name the exact handoff from workspace_list_context '
+        'and only report already known results; do not replay uncertain work. '
+        'Reporting applies no changes and grants no authorization.',
+    parameters: _objectSchema(
+      const {'handoffId': _stringProperty, 'text': _stringProperty},
+      const ['text'],
+    ),
     executeWithId: (args, toolCallId) =>
         invoke('workspace_report_handoff', args, toolCallId),
   ),
