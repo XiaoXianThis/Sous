@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'omp_environment.dart';
 import 'omp_transport.dart';
 
 export 'omp_transport.dart' show OmpRpcException, OmpRpcDelivery;
@@ -104,11 +105,12 @@ final class OmpRuntime {
     required String sessionDirectory,
     String? sessionId,
     String? model,
-    Map<String, String> environment = const {},
     String? systemPrompt,
     List<String> tools = const [],
     List<OmpBusinessTool> businessTools = const [],
     String? profile,
+    String? managedHome,
+    String? configOverlay,
   }) async {
     if (!File(executable).isAbsolute ||
         !Directory(workingDirectory).isAbsolute ||
@@ -116,6 +118,24 @@ final class OmpRuntime {
         (sessionId != null && !File(sessionId).isAbsolute)) {
       throw ArgumentError('OMP paths must be absolute.');
     }
+    if (managedHome != null && (profile == null || profile.trim().isEmpty || profile.trim() == 'default')) {
+      throw ArgumentError('Managed OMP home requires a named profile.');
+    }
+    String? overlay;
+    if (configOverlay != null) {
+      final file = File(configOverlay);
+      if (managedHome == null || !file.isAbsolute || tools.length != 1 || tools.single != 'task' ||
+          await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file) {
+        throw ArgumentError('Research OMP requires a scoped task-only profile and overlay.');
+      }
+      final home = await Directory(managedHome).resolveSymbolicLinks();
+      overlay = await file.resolveSymbolicLinks();
+      final cwd = await Directory(workingDirectory).resolveSymbolicLinks();
+      if (!_isWithin(home, overlay) || !_isWithin(home, cwd)) {
+        throw ArgumentError('Research OMP overlay and cwd must be inside its managed home.');
+      }
+    }
+    final processEnvironment = ompProcessEnvironment(managedHome: managedHome);
     final callbacks = <String, OmpBusinessTool>{};
     for (final tool in businessTools) {
       if (!_toolName(tool.name) ||
@@ -147,6 +167,7 @@ final class OmpRuntime {
         // --restore restarts interrupted work; --resume only loads history.
         if (resume != null) '--resume=$resume',
         if (profile != null) '--profile=$profile',
+        if (overlay != null) '--config=$overlay',
         if (model != null) '--model=$model',
         if (systemPrompt != null) '--append-system-prompt=$systemPrompt',
         '--no-tools',
@@ -155,7 +176,7 @@ final class OmpRuntime {
         '--no-rules',
         '--no-context-files',
       ],
-      environment: _childEnvironment(environment),
+      environment: processEnvironment,
     );
     final runtime = OmpRuntime._(transport, callbacks);
     try {
@@ -407,29 +428,4 @@ bool _samePath(String left, String right) =>
 bool _isWithin(String directory, String file) {
   final base = _comparablePath(directory);
   return _comparablePath(file).startsWith(base.endsWith('/') ? base : '$base/');
-}
-
-Map<String, String> _childEnvironment(Map<String, String> configured) {
-  // The child needs platform paths to find its own auth/profile. Never pass
-  // ambient provider keys, unrelated application secrets, or debug switches.
-  const systemNames = {
-    'appdata', 'comspec', 'home', 'homedrive', 'homepath', 'lang', 'lc_all',
-    'lc_ctype', 'localappdata', 'path', 'pathext', 'programdata', 'systemroot',
-    'temp', 'tmp', 'tmpdir', 'user', 'userprofile', 'windir', 'xdg_cache_home',
-    'xdg_config_home', 'xdg_data_home', 'xdg_state_home',
-  };
-  final result = <String, String>{};
-  for (final entry in Platform.environment.entries) {
-    if (systemNames.contains(entry.key.toLowerCase())) {
-      result[entry.key] = entry.value;
-    }
-  }
-  for (final entry in configured.entries) {
-    if (Platform.isWindows) {
-      final lower = entry.key.toLowerCase();
-      result.removeWhere((key, _) => key.toLowerCase() == lower);
-    }
-    result[entry.key] = entry.value;
-  }
-  return result;
 }
