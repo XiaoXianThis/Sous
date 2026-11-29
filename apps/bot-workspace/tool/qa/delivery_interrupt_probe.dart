@@ -1,14 +1,15 @@
-// Independent Windows QA for the durable delivery journal. Host-side,
+// Independent Windows/Darwin QA for the durable delivery journal. Host-side,
 // service-level fault injection only: a large first write widens the window
 // between the persisted in-flight journal record and its source mutation, then
-// THIS QA PROCESS KILLS ITS OWN CHILD with Process.kill() (Windows
-// TerminateProcess). No production hook, model, desktop UI or installer is
-// involved, no other process is enumerated or signalled.
+// THIS QA PROCESS KILLS ITS OWN CHILD (Windows TerminateProcess, macOS SIGKILL).
+// No production hook, model, desktop UI or installer is involved, no other
+// process is enumerated or signalled.
 //
 // Run from apps/bot-workspace with the Flutter SDK Dart (>=3.13):
 //   dart run tool/qa/delivery_interrupt_probe.dart --case after
 //   dart run tool/qa/delivery_interrupt_probe.dart --case before
 // All evidence is stdout JSON lines; no files are written in the checkout.
+// On Darwin every emitted record is redacted to a fixed, safe field allowlist.
 //
 // `after`: real plan [delete obsolete.txt, add added.txt, modify modified.txt];
 //          kill after completed=1 in-flight journal and the delete on disk.
@@ -46,7 +47,41 @@ void check(bool ok, String message) {
   if (!ok) throw QaFailure(message);
 }
 
+const darwinSafeFields = <String, Set<String>>{
+  'fixture': {'case', 'os', 'hostVsNative', 'signal', 'syntheticOutcome'},
+  'child_prepared': {'case', 'changes', 'addedDigest'},
+  'child_apply_returned': {'case', 'state', 'applied'},
+  'scratch_checkpoint': {'case', 'payloadBytes'},
+  'scratch_verified_after_kill': {
+    'case', 'payloadBytes', 'digestMatchesReview',
+  },
+  'owned_child_terminated': {
+    'case', 'exitCode', 'signal', 'sigkillIssued', 'exitCodeIsSigkill',
+    'completedAtKill', 'inFlightAtKill',
+  },
+  'no_automatic_replay': {'case', 'settleMs', 'projectEntries'},
+  'readonly_inspect_unchanged': {
+    'case', 'unchanged', 'sourcePaths', 'journalPath',
+  },
+  'inspect_interrupted': {'case', 'state', 'appliedPaths', 'conflictPaths'},
+  'explicit_reconcile_applied': {
+    'case', 'state', 'appliedPaths', 'addedDigest', 'persistedState',
+    'completed', 'finished', 'inFlight',
+  },
+  'verdict': {'case', 'ok'},
+  'fixture_cleanup_failed': {'case'},
+};
+
 void emit(String event, [Map<String, Object?> fields = const {}]) {
+  if (Platform.isMacOS) {
+    final allowed = darwinSafeFields[event] ?? const <String>{};
+    stdout.writeln(jsonEncode(<String, Object?>{
+      'event': event,
+      for (final entry in fields.entries)
+        if (allowed.contains(entry.key)) entry.key: entry.value,
+    }));
+    return;
+  }
   stdout.writeln(jsonEncode(<String, Object?>{
     'event': event,
     'ts': DateTime.now().toUtc().toIso8601String(),
@@ -124,6 +159,14 @@ bool sameSnapshot(Map<String, String> a, Map<String, String> b) {
   return true;
 }
 
+bool sameBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 Future<void> runChild(String rootPath, String caseName) async {
   final root = Directory(rootPath);
   final storage = Directory(p.join(root.path, 'delivery'));
@@ -170,9 +213,11 @@ Future<void> runParent(String caseName) async {
     'project': project.path,
     'storage': storage.path,
     'faultInjection':
-        'owned child Process.kill() after journal-verified crash point; '
-        'large payload widens the window; no production hook exists',
+        'owned child termination after real durable journal checkpoint; '
+        'large payload widens the window; no synthetic outcome or hook exists',
     'hostVsNative': 'host-side DeliveryService only, not desktop UI/native app',
+    if (Platform.isMacOS) 'signal': 'SIGKILL',
+    if (Platform.isMacOS) 'syntheticOutcome': false,
   });
   Process? ownedChild;
   var childTerminated = false;
@@ -307,10 +352,29 @@ Future<void> runParent(String caseName) async {
     // payload: this is the checkpoint production can safely continue from.
     final scratchName = killPoint['scratchName'] as String;
     final payload = File(p.join(project.path, scratchName, 'payload'));
+    Map<String, dynamic> preparedRecord = const <String, dynamic>{};
+    final preparedDeadline = DateTime.now().add(const Duration(seconds: 10));
+    while (DateTime.now().isBefore(preparedDeadline)) {
+      final lines = childLines
+          .where((line) => line.contains('"event":"child_prepared"'))
+          .toList();
+      if (lines.isNotEmpty) {
+        preparedRecord = jsonDecode(lines.first) as Map<String, dynamic>;
+        break;
+      }
+      await Future.delayed(const Duration(milliseconds: 5));
+    }
+    final expectedDigest = preparedRecord['addedDigest'] as String?;
+    check(
+      expectedDigest != null && expectedDigest.isNotEmpty,
+      'child_prepared event with addedDigest was not observed',
+    );
     final payloadDeadline = DateTime.now().add(const Duration(seconds: 25));
+    var fullLength = false;
     while (DateTime.now().isBefore(payloadDeadline)) {
       try {
         if (await payload.exists() && await payload.length() == payloadBytes) {
+          fullLength = true;
           break;
         }
       } catch (_) {
@@ -322,18 +386,23 @@ Future<void> runParent(String caseName) async {
       );
       await Future.delayed(const Duration(milliseconds: 2));
     }
-    check(
-      await payload.exists(),
-      'deadline before full scratch payload was staged',
-    );
+    check(fullLength, 'deadline before the reviewed scratch payload was staged');
     emit('scratch_checkpoint', <String, Object?>{
       'case': caseName,
       'scratchName': scratchName,
       'payloadBytes': await payload.length(),
     });
 
-    // Fault injection: terminate only the process this parent created.
-    child.kill(); // Windows: TerminateProcess; no signal, no enumeration.
+    // Fault injection: terminate immediately at the observed checkpoint. No
+    // pre-kill read of the 128 MiB payload: APFS can finish the rename while
+    // this parent hashes. Darwin: real SIGKILL; Windows: TerminateProcess.
+    var sigkillIssued = false;
+    if (Platform.isMacOS) {
+      child.kill(ProcessSignal.sigkill);
+      sigkillIssued = true;
+    } else {
+      child.kill();
+    }
     childTerminated = true;
     final exitCode = await child.exitCode.timeout(const Duration(seconds: 10));
     check(
@@ -344,13 +413,41 @@ Future<void> runParent(String caseName) async {
       (await readJournal())?['finished'] != true,
       'journal was finished before termination: kill point missed',
     );
+    if (Platform.isMacOS) {
+      check(sigkillIssued, 'SIGKILL was not issued to the owned child');
+      check(exitCode == -9, 'expected SIGKILL exit -9, got $exitCode');
+      check(
+        await journalStamp() == killStamp,
+        'journal advanced before SIGKILL; checkpoint window missed',
+      );
+    }
     emit('owned_child_terminated', <String, Object?>{
       'case': caseName,
       'pid': child.pid,
       'exitCode': exitCode,
       'killPointJournal': killPoint,
       'scratchName': scratchName,
+      if (Platform.isMacOS) 'signal': 'SIGKILL',
+      if (Platform.isMacOS) 'sigkillIssued': sigkillIssued,
+      if (Platform.isMacOS) 'exitCodeIsSigkill': exitCode == -9,
+      if (Platform.isMacOS) 'completedAtKill': killPoint['completed'],
+      if (Platform.isMacOS) 'inFlightAtKill': killPoint['inFlight'],
     });
+    if (Platform.isMacOS) {
+      // Read-only verification of the now-quiescent durable scratch: no writer
+      // survives SIGKILL, and the journal still owns this exact checkpoint.
+      final stagedDigest =
+          sha256.convert(await readWithRetry(payload)).toString();
+      check(
+        stagedDigest == expectedDigest,
+        'durable scratch payload after SIGKILL differs from reviewed digest',
+      );
+      emit('scratch_verified_after_kill', <String, Object?>{
+        'case': caseName,
+        'payloadBytes': await payload.length(),
+        'digestMatchesReview': true,
+      });
+    }
 
     final projectAtKill = await snapshot(project);
     final journalAtKill = await readJournal();
@@ -372,7 +469,30 @@ Future<void> runParent(String caseName) async {
     });
 
     final fresh = svc.DeliveryService(storage);
+    // A freshly opened service must be observably read-only: compare the
+    // source manifest and the raw journal bytes across inspectApplication.
+    final manifestBeforeInspect = await snapshot(project);
+    final journalBeforeInspect = await readWithRetry(journal);
     final interrupted = await fresh.inspectApplication(workId);
+    final manifestAfterInspect = await snapshot(project);
+    final journalAfterInspect = await readWithRetry(journal);
+    final readOnlyUnchanged =
+        sameSnapshot(manifestBeforeInspect, manifestAfterInspect) &&
+        sameBytes(journalBeforeInspect, journalAfterInspect);
+    check(
+      readOnlyUnchanged,
+      'read-only inspect changed the source manifest or journal bytes',
+    );
+    emit('readonly_inspect_unchanged', <String, Object?>{
+      'case': caseName,
+      'unchanged': readOnlyUnchanged,
+      'sourcePaths': (manifestBeforeInspect.keys
+              .where((path) =>
+                  !path.split('/').any((part) => part.startsWith('.bot-workspace-')))
+              .toList()
+            ..sort()),
+      'journalPath': 'application.json',
+    });
     check(
       interrupted.state == svc.DeliveryApplyState.interrupted,
       'expected interrupted, got ${interrupted.state.name}',
@@ -452,6 +572,9 @@ Future<void> runParent(String caseName) async {
       'finalJournal': finalJournal,
       'addedDigest': finalDigest,
       'persistedState': persisted.state.name,
+      'completed': finalJournal['completed'],
+      'finished': finalJournal['finished'],
+      'inFlight': finalJournal['inFlight'],
     });
 
     emit('verdict', <String, Object?>{'case': caseName, 'ok': true});

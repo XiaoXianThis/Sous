@@ -69,7 +69,7 @@ printf 'os=macOS %s\narchitecture=arm64\nomp=%s\nomp_sha256=%s\n' "$(sw_vers -pr
 milestone 'Verify real Ollama tool call and isolated OMP model discovery'
 provisioned=1
 result=0
-python3 "$helper" provision --home "$home" --omp "$omp" --num-ctx 12288 \
+python3 "$helper" provision --home "$home" --omp "$omp" --num-ctx 8192 \
   --status-out "$work/model-raw.json" > "$work/provision.log" 2>&1 || result=$?
 if [[ -f $work/model-raw.json ]]; then
   python3 - "$work/model-raw.json" > "$evidence/model.json" <<'PY'
@@ -84,11 +84,28 @@ for name in ('phase', 'status', 'reason', 'model', 'provider', 'tool_probe', 'om
     value = raw.get(name)
     if isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', value):
         safe[name] = value
+if raw.get('num_ctx') == 8192:
+    safe['num_ctx'] = raw['num_ctx']
 json.dump(safe, sys.stdout, sort_keys=True)
 print()
 PY
 fi
 (( result == 0 )) || exit "$result"
+
+milestone 'Verify local Ollama model context'
+PYTHONDONTWRITEBYTECODE=1 python3 - "$helper" > "$evidence/context.txt" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from model_ollama import DEFAULT_PORT, derived_model_parameters
+
+params = derived_model_parameters(DEFAULT_PORT)
+if params is None or not re.search(r'^num_ctx[ \t]+8192[ \t]*$', params, re.MULTILINE):
+    sys.exit('Ollama did not report the requested model context')
+print('ollama_model_num_ctx=8192')
+PY
 
 milestone 'Run Flutter host, SQLite and real OMP delivery assertions'
 export BOT_WORKSPACE_QA_OMP="$omp"

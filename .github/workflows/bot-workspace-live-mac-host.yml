@@ -11,6 +11,7 @@ on:
     paths:
       - '.github/workflows/bot-workspace-live-mac-host.yml'
       - 'apps/bot-workspace/tool/qa/live_delivery_test.dart'
+      - 'apps/bot-workspace/tool/qa/delivery_interrupt_probe.dart'
       - 'apps/bot-workspace/tool/qa/live_macos_host.sh'
       - 'apps/bot-workspace/tool/mac_qa/model_ollama.py'
       - 'apps/bot-workspace/tool/omp.lock'
@@ -50,5 +51,46 @@ jobs:
         with:
           name: bot-workspace-live-mac-host-evidence
           path: ${{ runner.temp }}/bot-workspace-live-mac-host-${{ github.run_id }}-${{ github.run_attempt }}/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+  darwin-journal:
+    name: Darwin filesystem journal - macos-15 arm64
+    runs-on: macos-15
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: apps/bot-workspace
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.1'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Interrupt and recover the real DeliveryService on Darwin
+        run: |
+          set -euo pipefail
+          test "$(uname -s)-$(uname -m)" = Darwin-arm64
+          work=$(mktemp -d "$RUNNER_TEMP/botws-journal.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          evidence="$RUNNER_TEMP/botws-darwin-journal-evidence"
+          mkdir "$evidence"
+          printf 'os=macOS %s\narchitecture=arm64\n' "$(sw_vers -productVersion)" > "$evidence/environment.txt"
+          result=0
+          TMPDIR="$work" dart run tool/qa/delivery_interrupt_probe.dart --case after > "$work/probe.log" 2>&1 || result=$?
+          jq -Rc 'fromjson? | select(type == "object") | del(.reason, .stack, .fixture, .project, .storage, .pid)' \
+            "$work/probe.log" | tee "$evidence/journal.jsonl"
+          printf 'probe_exit=%s\n' "$result" > "$evidence/result.txt"
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bot-workspace-darwin-journal-evidence
+          path: ${{ runner.temp }}/botws-darwin-journal-evidence/
           if-no-files-found: warn
           retention-days: 7

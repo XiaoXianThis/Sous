@@ -37,11 +37,12 @@ void _stateLine(String phase, String deliveryStatus, List<String> sourceFiles) {
   })}');
 }
 
-void _waitLine(String milestone, String outcome) {
+void _waitLine(String milestone, String outcome, {int? elapsedMs}) {
   print('QA_STATE ${jsonEncode({
     'phase': 'wait',
     'milestone': milestone,
     'outcome': outcome,
+    if (elapsedMs != null) 'elapsedMs': elapsedMs,
   })}');
 }
 
@@ -91,7 +92,11 @@ void main() {
             final cwd = request.workingDirectory;
             expect(p.isWithin(root.path, cwd), isTrue, reason: 'child cwd belongs to fixture');
             expect(p.equals(cwd, source.path), isFalse, reason: 'OMP must not run in source');
-            final run = _RunEvidence(runs.length + 1, writable: !request.readOnly);
+            final run = _RunEvidence(
+              runs.length + 1,
+              writable: !request.readOnly,
+              elapsedMs: () => observation.elapsedMs,
+            );
             runs.add(run);
             print('QA ${run.label} runtime start requested (resume=${request.sessionId != null})');
             observation.changed();
@@ -289,6 +294,7 @@ final class _Observation {
 
   final Duration overallDeadline;
   final _clock = Stopwatch()..start();
+  int get elapsedMs => _clock.elapsedMilliseconds;
   final _updates = StreamController<void>.broadcast();
 
   void changed() => _updates.add(null);
@@ -327,7 +333,7 @@ final class _Observation {
       return await result.future.timeout(
         remaining.isNegative ? Duration.zero : remaining,
         onTimeout: () {
-          _waitLine(milestone, 'deadline');
+          _waitLine(milestone, 'deadline', elapsedMs: elapsedMs);
           fail('Overall deadline before $milestone. '
               '${deadlineEvidence?.call() ?? "No matching evidence."}');
         },
@@ -339,10 +345,11 @@ final class _Observation {
 }
 
 final class _RunEvidence {
-  _RunEvidence(this.number, {required this.writable});
+  _RunEvidence(this.number, {required this.writable, required this.elapsedMs});
 
   final int number;
   final bool writable;
+  final int Function() elapsedMs;
   bool ready = false;
   bool admitted = false;
 
@@ -428,12 +435,12 @@ final class _RunEvidence {
         final update = event.data['assistantMessageEvent'];
         if (!firstDelta && update is Map && update['type'] == 'text_delta') {
           firstDelta = true;
-          print('QA $label RPC first_text_delta');
+          print('QA $label RPC first_text_delta elapsedMs=${elapsedMs()}');
         }
       case 'first_text_delta':
         if (!firstDelta) {
           firstDelta = true;
-          print('QA $label RPC first_text_delta');
+          print('QA $label RPC first_text_delta elapsedMs=${elapsedMs()}');
         }
       case 'message_end':
         if (!messageEnded) {
