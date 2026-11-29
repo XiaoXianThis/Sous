@@ -10,7 +10,35 @@ import 'package:path/path.dart' as p;
 // Run explicitly with an authorized OMP executable and model in the environment.
 // This exercises the real product host/SQLite/OMP/delivery path, not desktop UI
 // or installer acceptance. No model or filesystem results are simulated.
+// Scenario source: work/specs/bot-workspace/acceptance.md lines 35-43 (S2-S6).
+
+const _defaultDeadlineSeconds = 95;
+const _maxDeadlineSeconds = 600;
+const _cleanupBufferSeconds = 25;
+
+// Fixed by the synthetic report bytes below; never a model- or host-derived hash.
+const _expectedReportSha256 =
+    '3a968899703427b110da0537e1d868d3a57b4ab1ce141d30771eb5b4238bc46a';
+
+int _qaDeadlineSeconds() {
+  final raw = Platform.environment['BOT_WORKSPACE_QA_DEADLINE_SECONDS'];
+  if (raw == null || raw.isEmpty) return _defaultDeadlineSeconds;
+  final seconds = int.tryParse(raw.trim());
+  if (seconds == null || seconds < 1) return _defaultDeadlineSeconds;
+  return seconds > _maxDeadlineSeconds ? _maxDeadlineSeconds : seconds;
+}
+
+void _stateLine(String phase, String deliveryStatus, List<String> sourceFiles) {
+  print('QA_STATE ${jsonEncode({
+    'phase': phase,
+    'source': sourceFiles,
+    'sha256': _expectedReportSha256,
+    'delivery': deliveryStatus,
+  })}');
+}
+
 void main() {
+  final deadlineSeconds = _qaDeadlineSeconds();
   test('real OMP hands off and delivers to an initially empty non-Git project',
       () async {
     final exe = Platform.environment['BOT_WORKSPACE_QA_OMP'];
@@ -28,14 +56,20 @@ void main() {
     final reportBytes = utf8.encode('e2e-sample\n');
     const ownerName = 'QA Project Director';
     const title = 'QA Empty Directory Handoff';
-    const scope = 'In the current independent working copy only, create report.txt '
-        'with exactly the UTF-8 text e2e-sample followed by one LF. Read report.txt '
-        'to verify it, call workspace_list_context for verificationToolCallIds, '
-        'and call workspace_stage_delivery with those actual verification IDs. '
-        'Once staging is accepted, finish the turn without any more tools. '
-        'Do not access the original project directory or use any other tool.';
+    const assessment = 'QA_ASSESSMENT_EMPTY_SOURCE';
+    const marker = 'QA_HANDOFF_RECEIVED';
+    final recipientInstruction = 'Call workspace_report_handoff now with text '
+        'exactly "$marker $assessment". Do not modify files or request '
+        'implementation permission.';
+    const scope = 'In the current independent working copy only, use the write '
+        'tool to create report.txt with exactly the UTF-8 text e2e-sample '
+        'followed by one LF, then use the read tool to verify it. Call '
+        'workspace_list_context, then call workspace_stage_delivery with the '
+        'actual verificationToolCallIds from that result. Once staging is '
+        'accepted, finish the turn without any more tools. Do not access the '
+        'original project directory or use any other tool.';
     WorkspaceController? host;
-    final observation = _Observation();
+    final observation = _Observation(Duration(seconds: deadlineSeconds));
     final runs = <_RunEvidence>[];
 
     Future<WorkspaceController> open() async {
@@ -77,6 +111,14 @@ void main() {
           reason: 'no file or .git may appear before confirmation');
     }
 
+    Future<List<String>> sourceNames() async {
+      final names = (await source.list().toList())
+          .map((file) => p.basename(file.path))
+          .toList();
+      names.sort();
+      return names;
+    }
+
     try {
       for (var current = source; current.path != current.parent.path; current = current.parent) {
         expect(await FileSystemEntity.type(p.join(current.path, '.git'), followLinks: false),
@@ -109,11 +151,12 @@ void main() {
       await sourceUnchanged();
       print('QA setup: proposal persisted; contact created only after approval');
 
-      await controller.send(supervisor.id, 'Hand off a read-only assessment to '
-          '$ownerName as a single new work item titled "$title". Ask the recipient '
-          'to send the assessment result back to this private chat with marker '
-          'QA_HANDOFF_RECEIVED and wait for my next referenced message. Neither '
-          'of you should request implementation permission or modify files yet.');
+      await controller.send(supervisor.id, 'Use workspace_handoff with '
+          'recipientBotId ${owner.id} and title "$title" to send one read-only '
+          'handoff to $ownerName, with text exactly '
+          '${jsonEncode(recipientInstruction)}. Then wait for my next '
+          'referenced message. Neither of you should request implementation '
+          'permission or modify files yet.');
       final item = await observation.waitFor('real directional handoff', () => controller.items(supervisor.id)
           .where((item) => item.title == title && item.ownerBotId == owner.id).firstOrNull);
       final handoff = controller.handoffs(item.id).single;
@@ -125,7 +168,7 @@ void main() {
         final result = controller.handoffs(item.id).single;
         return result.status == HandoffStatus.completed && controller.messages(supervisor.id).any(
           (message) => message.itemId == item.id && message.author == MessageAuthor.system &&
-              message.text.contains('QA_HANDOFF_RECEIVED'),
+              message.text.contains(marker),
         ) ? result : null;
       });
       print('QA directional handoff: recipient result returned to supervisor');
@@ -178,25 +221,39 @@ void main() {
       await sourceUnchanged();
       print('QA review: exact bytes in independent copy and diff, source still empty');
 
+      _stateLine('pre', delivery.status.name, await sourceNames());
       await controller.applyDelivery(delivery.id);
-      expect(controller.deliveries(item.id).single.status, DeliveryStatus.applied);
+      final applied = controller.deliveries(item.id).single;
+      expect(applied.status, DeliveryStatus.applied);
       expect(await output.readAsBytes(), reportBytes);
-      expect((await source.list().toList()).map((file) => p.basename(file.path)), ['report.txt']);
+      final appliedNames = await sourceNames();
+      expect(appliedNames, ['report.txt']);
+      _stateLine('post', applied.status.name, appliedNames);
+      final runsBeforeReopen = runs.length;
       await controller.close();
       host = await open();
+      expect(runs, hasLength(runsBeforeReopen),
+          reason: 'reopen must not start a new runtime');
       expect(host.handoffs(item.id).single.id, handoff.id);
-      expect(host.deliveries(item.id).single.status, DeliveryStatus.applied);
+      final reopened = host.deliveries(item.id).single;
+      expect(reopened.status, DeliveryStatus.applied);
       expect(await output.readAsBytes(), reportBytes);
+      final reopenedNames = await sourceNames();
+      expect(reopenedNames, ['report.txt']);
+      _stateLine('reopen', reopened.status.name, reopenedNames);
       print('QA apply: exact bytes written by confirmation; same handoff and delivery after reopen');
     } finally {
       await host?.close();
       await observation.close();
       await root.delete(recursive: true);
     }
-  }, timeout: const Timeout(Duration(seconds: 120)));
+  }, timeout: Timeout(Duration(seconds: deadlineSeconds + _cleanupBufferSeconds)));
 }
 
 final class _Observation {
+  _Observation(this.overallDeadline);
+
+  final Duration overallDeadline;
   final _clock = Stopwatch()..start();
   final _updates = StreamController<void>.broadcast();
 
@@ -229,9 +286,10 @@ final class _Observation {
 
     final subscription = _updates.stream.listen((_) => check());
     check();
+    final remaining = overallDeadline - _clock.elapsed;
     try {
       return await result.future.timeout(
-        const Duration(seconds: 95) - _clock.elapsed,
+        remaining.isNegative ? Duration.zero : remaining,
         onTimeout: () => fail('Overall deadline before $milestone. '
             '${deadlineEvidence?.call() ?? "No matching evidence."}'),
       );
