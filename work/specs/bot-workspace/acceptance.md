@@ -13,7 +13,7 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 | 0C 插话/停止 | **运行时样例通过，产品语义部分。** 见下方六格。独立 B 会话在每个样例完成其自己的合成标记，未收到 A 标记；没有据此验证产品在同一私聊中的事项寻址或自然语言歧义处理。 | 未验证 |
 | 0D 两级任务树 | **部分（适配组）。** [probe_advanced.py](../../../apps/bot-workspace/tool/probe/probe_advanced.py) 在合成角色和深度 2 下，根 `task_0_64aabd54` 对应 lead `GreasyFrog`；lead 的嵌套 `subagent_event` 中 `task_0_b7350851` 对应 member `GreasyFrog.DisturbedQuelea` 的 `parentToolCallId`。顺序为 lead 开始 → member 开始 → member 完成 → lead 完成；同一会话三条同角色并行分支可用 id/边区分。第二私聊同名、失败、在途消息和重启恢复未验证。 | 未验证 |
 | 0E 断线/重发/交接 | **运行时样例部分。** 已保存单次无害副作用，客户端丢弃回执后杀掉自有进程；原 `prompt_result` 尚未观察。新进程 `open_session` 成功，10 条转录条目包含同一合成输入，本次动作计数前后都是 1，无重放工具帧。仅证明此查询式重开未重放；不证明应用 DB 意图对账、原位手动重发或交接去重。 | 未验证 |
-| 0F 生命周期 | **Windows 样例通过。** 在途关窗隐藏、托盘恢复同一进程；已接收的真实模型请求在途时经托盘显式退出，返回 0、原宿主及两派生进程退出，重开不重放；另实测只读事项强停和部分应用中断的重开核对。未据此保证任意上游动作的副作用。 | 未验证 |
+| 0F 生命周期 | **Windows 样例通过。** 在途关窗隐藏、托盘恢复同一进程；已接收的真实模型请求在途时经托盘显式退出，返回 0、原宿主及两派生进程退出，重开不重放；另实测只读事项强停和部分应用中断的重开核对。未据此保证任意上游动作的副作用。 | **文件服务分项通过。** 部分应用后强停、只读重开及显式继续已实测；桌面宿主及 OMP 生命周期未验证。 |
 
 Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety.py`。审批仅针对合成标记命令，强制询问通过临时配置，不改用户默认。拒绝及禁用 UI 的调用也可能有 `tool_execution_start/end`，判断依据是失败终局和没有副作用，不能用「未出现 tool 帧」代替。0E 故障探针只重开并查询，不主动重发旧动作。
 
@@ -37,6 +37,7 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 - [独立 macOS Flutter 宿主作业 #2](https://github.com/XiaoXianThis/Sous/actions/runs/46309312174/job/141491838409) 的[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46309312174/artifacts/15329940817) 记录了真实私聊回复、原输入送达关联和 `prompt_result: completed (settled=true)`；下一次设岗请求到达 `agent_start`，随后测试退出 `1`。仅签收该宿主私聊样例，未签收设岗、交付或安装态。
 - [独立 macOS Flutter 宿主作业 #3](https://github.com/XiaoXianThis/Sous/actions/runs/46310718009/job/141496244303) 的[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46310718009/artifacts/15330581058) 记录一次本地模型 HTTP `200`，OMP 有首个文本增量，但未观察到 `prompt_result`，也未满足完整私聊回复断言。测试达到等待截止、按计划关闭宿主后退出 `1`；未观察到运行时提前断开传输，未到设岗阶段。此结果不撤销 #2 已通过的私聊样例。
 - #3 首个文本增量与截止只按顺序写在工件中；GitHub 日志时间戳是测试结束后批量转发时刻，不是实际事件间隔。所用 `Qwen3-4B-Instruct-2507` [模型本身只支持非思考模式](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)，因此后续对照仅将 QA Ollama 与 OMP 模型上下文由 12,288 改为 8,192，以单调时钟记录增量和截止，并保留真实工具预检、精确文件和重开断言。不改生产超时。
+- [macOS 8,192 上下文真实宿主作业 #4](https://github.com/XiaoXianThis/Sous/actions/runs/46312524311/job/141501947778) 的[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46312524311/artifacts/15331111413) 确认 Ollama 报告 `num_ctx=8192`，真实工具及 OMP 模型发现预检均通过。首个私聊文本增量在测试开始后 `395.438 s`，随后完整回复、送达关联与已稳定 `prompt_result: completed` 均通过。模型实际调用 `workspace_propose_bot`，宿主受理为待确认，确认后才创建联系人；定向交接在测试总时钟 `540.021 s` 达到截止（距首个私聊增量 `144.583 s`），未取得交接记录。该阶段共记录模型 HTTP `200` 两次、`500` 两次，计数未关联到具体请求，尚不能定因。整体退出 `1`；仅签收该宿主私聊与设岗样例，不签收交接、交付或安装态 GUI。
 - [Darwin 文件服务独立验收](https://github.com/XiaoXianThis/Sous/actions/runs/46312524311/job/141501947889) 在 macOS 15.8.2 arm64 通过（[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46312524311/artifacts/15330936257)，探针退出 `0`）。生产文件服务实际删除 `obsolete.txt`，下一项在途、日志 `completed=1/inFlight=true` 时仅对探针启动的子进程发送 `SIGKILL`，实得退出 `-9`，中断后 128 MiB 临时文件摘要与审查一致。重开只读检查识别已删除项且无冲突，源内容和日志原始字节不变，无自动重放。显式按已核对检查点继续后，准确新增、修改并保留未涉文件，清除临时文件，日志 `completed=3/finished=true`，再次重开仍为已应用。此为真实文件服务证据，不使用模型、不伪造提议，也不是安装态 GUI 或完整宿主 E2E。
 - [GUI 执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md) 与 [独立合成夹具](../../../apps/bot-workspace/tool/qa/project_fixture.py) 不触及真实项目。另有 [真实模型宿主测试](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart)，其证据不能替代桌面真实点击、系统文件选择器或安装环境。
 - Windows 第一次宿主实测：真实流式私聊回复与已投递用户消息同属主管；模型调用设岗工具，确认后才出现项目负责人；主管到负责人交接记录的来源和目标匹配，空源目录在初始化及设岗后保持空。该次引用后的实施确认卡未在 20 秒观察窗出现，没有据此认定是模型选择还是路由。未执行应用动作。这是宿主集成证据，不是 GUI 证据。
@@ -69,6 +70,6 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 | S3 两级任务树 | 新安装包 GUI 验证两级完成节点及交接不作为祖先；并行同名、失败和中途消息未签收。 | 未验证 |
 | S4 事项内引用补充 | 新安装包 GUI 验证引用补充、窄窗任务引用自动收起并可重开，搜索回原话；寻址歧义澄清未签收。 | 未验证 |
 | S5 副本成果、源未改写 | 新安装包的空目录及普通非 Git 目录 GUI 均通过 C1/C2。 | 未验证 |
-| S6 确认应用 | Windows 安装包空目录与普通目录通过 C3；实装在普通目录部分写入后强停、重开只读核对、显式继续剩余项及再次重开均通过。 | 未验证 |
+| S6 确认应用 | Windows 安装包空目录与普通目录通过 C3；实装在普通目录部分写入后强停、重开只读核对、显式继续剩余项及再次重开均通过。 | 普通目录真实文件服务分项通过；安装包确认应用、空目录端到端仍未签收。 |
 | S7 用户冲突 | 新安装包 GUI 通过 C4：检测 README 冲突，保留可审查成果，源逐项等于用户编辑后清单。 | 未验证 |
 | S8 生命周期 | 在途关窗、同一窗口恢复、只读事项强停不重放、已接收真实模型请求的在途托盘退出与零残留进程、部分应用中断后重开核对均已观察。退出修复候选及更新候选的空闲退出为 `0`。 | 未验证 |
