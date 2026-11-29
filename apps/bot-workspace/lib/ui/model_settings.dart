@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+/// 凭据来源必须显式选择；没有自动回退。
+enum ModelAuthSource { localOmp, workspace }
+
 /// 全局唯一的模型服务配置界面；首次启动与后续重新打开共用。
 ///
 /// 只负责呈现与校验：保存后的导航、凭据落盘由调用方通过 [onSave] 完成。
@@ -8,6 +11,8 @@ class ModelSettings extends StatefulWidget {
     super.key,
     this.provider = '',
     this.model = '',
+    this.authSource,
+    this.workspaceCredentialConfigured = false,
     required this.onSave,
     this.onCancel,
   });
@@ -16,9 +21,20 @@ class ModelSettings extends StatefulWidget {
   final String provider;
   final String model;
 
+  /// null 表示首次启动，必须由用户显式选择；重新打开设置时由宿主预填。
+  final ModelAuthSource? authSource;
+
+  /// 宿主是否已为上面保存的 provider 保存专用凭据。
+  /// 只有此值为 true 且 provider 未改动时，专用凭据的密钥才允许留空。
+  final bool workspaceCredentialConfigured;
+
   /// 保存成功返回；失败请抛出异常，界面会保留输入并显示错误。
-  final Future<void> Function(String provider, String model, String apiKey)
-      onSave;
+  final Future<void> Function(
+    String provider,
+    String model,
+    String apiKey,
+    ModelAuthSource authSource,
+  ) onSave;
 
   final VoidCallback? onCancel;
 
@@ -28,9 +44,12 @@ class ModelSettings extends StatefulWidget {
 
 class _ModelSettingsState extends State<ModelSettings> {
   final _formKey = GlobalKey<FormState>();
+  static const String _keyRequiredMessage =
+      '请填写 API 密钥；已有专用凭据且提供方未变时可留空';
   late final TextEditingController _providerController;
   late final TextEditingController _modelController;
   late final TextEditingController _apiKeyController;
+  ModelAuthSource? _authSource;
 
   bool _obscureKey = true;
   bool _privacyAccepted = false;
@@ -42,7 +61,8 @@ class _ModelSettingsState extends State<ModelSettings> {
     super.initState();
     _providerController = TextEditingController(text: widget.provider);
     _modelController = TextEditingController(text: widget.model);
-    // 凭据永不预填：重新打开设置时密钥也是空白，留空表示沿用原密钥或本机认证。
+    _authSource = widget.authSource;
+    // 凭据永不预填：本机 OMP 方案不显示密钥；专用凭据仅在宿主确认已保存且提供方未变时可留空。
     _apiKeyController = TextEditingController();
   }
 
@@ -59,10 +79,27 @@ class _ModelSettingsState extends State<ModelSettings> {
     setState(() => _error = null);
   }
 
+  bool get _workspaceKeyReusable {
+    if (!widget.workspaceCredentialConfigured) return false;
+    final savedProvider = widget.provider.trim().toLowerCase();
+    return _providerController.text.trim().toLowerCase() == savedProvider;
+  }
+
   Future<void> _submit() async {
     if (_saving) return;
+    final source = _authSource;
+    if (source == null) {
+      setState(() => _error = '请选择凭据来源。');
+      return;
+    }
     if (!_privacyAccepted) {
       setState(() => _error = '请先阅读并勾选下方隐私说明。');
+      return;
+    }
+    if (source == ModelAuthSource.workspace &&
+        !_workspaceKeyReusable &&
+        _apiKeyController.text.trim().isEmpty) {
+      setState(() => _error = _keyRequiredMessage);
       return;
     }
     if (!_formKey.currentState!.validate()) return;
@@ -75,7 +112,10 @@ class _ModelSettingsState extends State<ModelSettings> {
       await widget.onSave(
         _providerController.text.trim(),
         _modelController.text.trim(),
-        _apiKeyController.text.trim(),
+        source == ModelAuthSource.localOmp
+            ? ''
+            : _apiKeyController.text.trim(),
+        source,
       );
     } catch (error) {
       if (!mounted) return;
@@ -119,12 +159,49 @@ class _ModelSettingsState extends State<ModelSettings> {
                     style: muted,
                   ),
                   const SizedBox(height: 24),
+                  RadioGroup<ModelAuthSource>(
+                    key: const Key('model-settings-auth-group'),
+                    groupValue: _authSource,
+                    onChanged: (value) {
+                      if (_saving) return;
+                      setState(() => _authSource = value);
+                      _clearError();
+                    },
+                    child: Column(
+                      children: [
+                        RadioListTile<ModelAuthSource>(
+                          key: const Key('model-settings-auth-local-omp'),
+                          value: ModelAuthSource.localOmp,
+                          enabled: !_saving,
+                          title: const Text('使用本机 OMP 配置'),
+                          subtitle: const Text(
+                            '读取本机 OMP 已有的认证配置，不需在此输入密钥。',
+                          ),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        RadioListTile<ModelAuthSource>(
+                          key: const Key('model-settings-auth-workspace'),
+                          value: ModelAuthSource.workspace,
+                          enabled: !_saving,
+                          title: const Text('为此应用配置'),
+                          subtitle: const Text(
+                            '单独为此应用配置认证，凭据来源不自动回退。',
+                          ),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Text('请明确选择凭据来源，不会自动回退。', style: muted),
+                  const SizedBox(height: 16),
                   TextFormField(
                     key: const Key('model-settings-provider'),
                     controller: _providerController,
                     enabled: !_saving,
                     textInputAction: TextInputAction.next,
-                    onChanged: (_) => _clearError(),
+                    onChanged: (_) {
+                      setState(() => _error = null);
+                    },
                     decoration: const InputDecoration(
                       labelText: '模型服务提供方',
                       hintText: '填写所用服务的名称',
@@ -150,35 +227,44 @@ class _ModelSettingsState extends State<ModelSettings> {
                         ? '请填写模型名称'
                         : null,
                   ),
-                  const SizedBox(height: 16),
-                  TextFormField(
-                    key: const Key('model-settings-api-key'),
-                    controller: _apiKeyController,
-                    obscureText: _obscureKey,
-                    obscuringCharacter: '•',
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    enabled: !_saving,
-                    textInputAction: TextInputAction.done,
-                    onChanged: (_) => _clearError(),
-                    onFieldSubmitted: (_) => _submit(),
-                    decoration: InputDecoration(
-                      labelText: 'API 密钥（可选）',
-                      hintText: '留空表示沿用已保存密钥或使用本机已配置的认证',
-                      helperText: '手动填写时支持 openai、anthropic、google 的密钥；'
-                          '密钥不会预填，也不会写入聊天记录或诊断信息',
-                      border: const OutlineInputBorder(),
-                      suffixIcon: IconButton(
-                        key: const Key('model-settings-toggle-key-visibility'),
-                        tooltip: _obscureKey ? '显示密钥' : '隐藏密钥',
-                        icon: Icon(
-                          _obscureKey ? Icons.visibility_off : Icons.visibility,
+                  if (_authSource == ModelAuthSource.workspace) ...[
+                    const SizedBox(height: 16),
+                    TextFormField(
+                      key: const Key('model-settings-api-key'),
+                      controller: _apiKeyController,
+                      obscureText: _obscureKey,
+                      obscuringCharacter: '•',
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      enabled: !_saving,
+                      textInputAction: TextInputAction.done,
+                      onChanged: (_) => _clearError(),
+                      onFieldSubmitted: (_) => _submit(),
+                      decoration: InputDecoration(
+                        labelText: 'API 密钥',
+                        hintText: _workspaceKeyReusable
+                            ? '留空表示沿用此应用已保存的密钥'
+                            : '请输入此应用使用的 API 密钥',
+                        helperText: '手动填写时支持 openai、anthropic、google 的密钥；'
+                            '留空仅在已有专用凭据且提供方未变时可用。',
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          key: const Key('model-settings-toggle-key-visibility'),
+                          tooltip: _obscureKey ? '显示密钥' : '隐藏密钥',
+                          icon: Icon(
+                            _obscureKey ? Icons.visibility_off : Icons.visibility,
+                          ),
+                          onPressed: () =>
+                              setState(() => _obscureKey = !_obscureKey),
                         ),
-                        onPressed: () =>
-                            setState(() => _obscureKey = !_obscureKey),
                       ),
+                      validator: _workspaceKeyReusable
+                          ? null
+                          : (value) => value == null || value.trim().isEmpty
+                              ? _keyRequiredMessage
+                              : null,
                     ),
-                  ),
+                  ],
                   const SizedBox(height: 24),
                   Container(
                     padding: const EdgeInsets.all(16),
