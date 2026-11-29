@@ -352,30 +352,30 @@ final class LiveDesktopTests: XCTestCase {
         }
 
         mark("S1: Configure the real model through the visible desktop")
-        // If the initial model label cannot be observed here, record only this
-        // foreground window before any picker or other window can cover it.
+        // Preserve only the synthetic configuration window, before opening
+        // the system picker or sending a message.
         do {
             try waitForText("模型配置", timeout: 60, app: app)
+            try click("使用本机 OMP 配置", app: app)
+            try fillConfiguration(
+                label: "模型服务提供方",
+                hint: "填写所用服务的名称",
+                value: Scenario.provider,
+                app: app
+            )
+            try fillConfiguration(
+                label: "模型名称",
+                hint: "填写所用模型的名称",
+                value: Scenario.model,
+                app: app
+            )
+            try click("我已了解并同意上述数据边界", app: app)
+            try verifyPrivacyConsent(app)
+            try click("保存配置", app: app)
+            try waitForText("主管", timeout: 120, app: app)
         } catch {
             throw initialS1Failure(error, app: app)
         }
-        try click("使用本机 OMP 配置", app: app)
-        try fillConfiguration(
-            label: "模型服务提供方",
-            hint: "填写所用服务的名称",
-            value: Scenario.provider,
-            app: app
-        )
-        try fillConfiguration(
-            label: "模型名称",
-            hint: "填写所用模型的名称",
-            value: Scenario.model,
-            app: app
-        )
-        try click("我已了解并同意上述数据边界", app: app)
-        try verifyPrivacyConsent(app)
-        try click("保存配置", app: app)
-        try waitForText("主管", timeout: 120, app: app)
         try send(
             "Return only the result of joining the words BW, NATIVE, and READY with underscores. Do not call any tools.",
             marker: Scenario.readyMarker,
@@ -483,13 +483,18 @@ final class LiveDesktopTests: XCTestCase {
                     return
                 }
             }
+            if clickObserved(label, app: app) { return }
             if attempt < 3 {
                 let scroller = app.scrollViews.firstMatch
                 if scroller.exists { scroller.scroll(byDeltaX: 0, deltaY: -320) }
                 Thread.sleep(forTimeInterval: 0.4)
             }
         }
-        try clickObserved(label, app: app)
+        throw JourneyFailure(
+            stage: stageName,
+            detail: "control \"\(label)\" was not observed in the foreground app window.",
+            manualRequirement: "A human must click \"\(label)\" in the real app and continue the journey manually."
+        )
     }
 
     // MARK: - Foreground-window OCR fallback
@@ -497,7 +502,7 @@ final class LiveDesktopTests: XCTestCase {
     /// Every OCR query observes the foreground test app's own window only.
     private func observedText(_ app: XCUIApplication) -> VisibleWindowText? {
         let window = app.windows.firstMatch
-        guard window.exists, window.isHittable else { return nil }
+        guard app.state == .runningForeground, window.exists, window.isHittable else { return nil }
         // An early or blank frame can yield zero recognized lines; retry
         // deliberately instead of treating it as a missing label.
         var last: VisibleWindowText?
@@ -511,16 +516,12 @@ final class LiveDesktopTests: XCTestCase {
         return last
     }
 
-    private func clickObserved(_ label: String, app: XCUIApplication) throws {
-        let missing = JourneyFailure(
-            stage: stageName,
-            detail: "control \"\(label)\" was not observed in the foreground app window.",
-            manualRequirement: "A human must click \"\(label)\" in the real app and continue the journey manually."
-        )
-        guard let text = observedText(app), let point = text.point(for: label) else { throw missing }
+    private func clickObserved(_ label: String, app: XCUIApplication) -> Bool {
+        guard let text = observedText(app), let point = text.point(for: label) else { return false }
         let window = app.windows.firstMatch
-        guard window.exists, window.isHittable else { throw missing }
+        guard window.exists, window.isHittable else { return false }
         window.coordinate(withNormalizedOffset: point).click()
+        return true
     }
 
     private func fillConfiguration(label: String, hint: String, value: String, app: XCUIApplication) throws {
