@@ -19,7 +19,7 @@ Future<void> main(List<String> args) async {
       workingDirectory: work.path,
       sessionDirectory: sessions.path,
       team: true,
-      tools: const ['task', 'read'],
+      tools: const ['read', 'edit', 'write', 'bash', 'grep', 'find', 'task'],
     );
     runtime = active;
     final model = (await active.command('get_state'))['model'] as Map?;
