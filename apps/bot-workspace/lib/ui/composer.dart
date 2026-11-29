@@ -216,30 +216,36 @@ class Composer extends StatelessWidget {
         if (ref != null || attachments.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                if (ref != null)
-                  InputChip(
-                    key: const Key('composer-reference'),
-                    avatar: const Icon(Icons.reply, size: 16),
-                    label: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 240),
-                      child: Text(
-                        '引用：$ref',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+            child: ConstrainedBox(
+              key: const Key('composer-attachments-view'),
+              constraints: const BoxConstraints(maxHeight: 120),
+              child: SingleChildScrollView(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    if (ref != null)
+                      InputChip(
+                        key: const Key('composer-reference'),
+                        avatar: const Icon(Icons.reply, size: 16),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 240),
+                          child: Text(
+                            '引用：$ref',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        onDeleted: onClearReference,
+                        deleteButtonTooltipMessage: '取消引用',
+                        visualDensity: VisualDensity.compact,
                       ),
-                    ),
-                    onDeleted: onClearReference,
-                    deleteButtonTooltipMessage: '取消引用',
-                    visualDensity: VisualDensity.compact,
-                  ),
-                for (final attachment in attachments)
-                  _attachmentTile(context, attachment),
-              ],
+                    for (final attachment in attachments)
+                      _attachmentTile(context, attachment),
+                  ],
+                ),
+              ),
             ),
           ),
         ValueListenableBuilder<TextEditingValue>(
@@ -277,7 +283,7 @@ class Composer extends StatelessWidget {
                         controller: control,
                         focusNode: focusNode,
                         minLines: 1,
-                        maxLines: null,
+                        maxLines: 4,
                         keyboardType: TextInputType.multiline,
                         textInputAction: TextInputAction.newline,
                         decoration: const InputDecoration(

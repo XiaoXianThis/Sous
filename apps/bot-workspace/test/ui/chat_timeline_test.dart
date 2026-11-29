@@ -178,4 +178,63 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('msg-m7'), findsOneWidget);
   });
+
+  testWidgets('growth of a newer streaming row below the reader does not move an older anchor',
+      (tester) async {
+    final reading = ChatReadingPosition();
+    final heights = <String, double>{
+      'm1': 180,
+      'm2': 180,
+      'm3': 180,
+      'm4': 180,
+      'm5': 180,
+      'm6': 180,
+    };
+    Widget buildTimeline(List<ChatMessage> messages) => MaterialApp(
+          theme: ThemeData(
+            platform: TargetPlatform.windows,
+            splashFactory: InkRipple.splashFactory,
+          ),
+          home: Scaffold(
+            body: ChatTimeline(
+              messages: messages,
+              readingPosition: reading,
+              buildMessage: (context, message) => SizedBox(
+                height: heights[message.id] ?? 180,
+                child: Text('msg-${message.id}'),
+              ),
+            ),
+          ),
+        );
+
+    final messages = <ChatMessage>[
+      for (var i = 1; i <= 6; i++) _message('m$i'),
+    ];
+    await tester.pumpWidget(buildTimeline(messages));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ChatTimeline), const Offset(0, 500));
+    await tester.pumpAndSettle();
+
+    expect(reading.atEnd, isFalse);
+    expect(find.text('msg-m3'), findsOneWidget);
+    final before = tester.getTopLeft(find.text('msg-m3')).dy;
+
+    heights['m6'] = 560;
+    final streaming = ChatMessage(
+      id: 'm6',
+      botId: 'director',
+      author: MessageAuthor.bot,
+      text: 'm6 streamed a much longer reply',
+      createdAt: DateTime(2026, 11, 30),
+      status: MessageStatus.streaming,
+    );
+    await tester.pumpWidget(
+      buildTimeline(<ChatMessage>[...messages.take(5), streaming]),
+    );
+    await tester.pumpAndSettle();
+
+    final after = tester.getTopLeft(find.text('msg-m3')).dy;
+    expect((after - before).abs(), lessThan(2));
+    expect(find.text('查看新内容'), findsOneWidget);
+  });
 }

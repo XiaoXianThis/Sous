@@ -14,7 +14,7 @@ class _ChatCards {
     for (final id in ids) {
       for (final decision in core.decisions(id)) {
         decisionsByMessage.putIfAbsent(decision.messageId, () => []).add(decision);
-        if (!decision.revoked && decision.replacesId != null) {
+        if (decision.replacesId != null) {
           superseded.add(decision.replacesId!);
         }
       }
@@ -105,7 +105,7 @@ extension _WorkspaceCards on _WorkspaceState {
           Align(alignment: Alignment.centerLeft, child: TextButton.icon(
             icon: const Icon(Icons.account_tree_outlined, size: 15),
             label: Text(linkedItem.title),
-            onPressed: () => _update(() => draft.selectedItemId = linkedItem.id),
+            onPressed: () => _selectItem(draft, linkedItem.id),
           )),
         for (final item in items.values) _itemCard(bot, draft, item),
         if (proposal != null) _proposalCard(proposal),
@@ -126,7 +126,7 @@ extension _WorkspaceCards on _WorkspaceState {
           ),
         if (message.replyToTaskId != null)
           TextButton.icon(
-            onPressed: linkedItem == null ? null : () => _update(() => draft.selectedItemId = linkedItem.id),
+            onPressed: linkedItem == null ? null : () => _selectItem(draft, linkedItem.id),
             icon: const Icon(Icons.reply, size: 14),
             label: const Text('引用任务发现'),
           ),
@@ -139,11 +139,11 @@ extension _WorkspaceCards on _WorkspaceState {
     title: item.title,
     summary: '${_botName(item.ownerBotId)}负责${item.detail == null ? '' : ' · ${item.detail}'}',
     status: _workStatus(item.status),
-    onOpen: () => _update(() => draft.selectedItemId = item.id),
+    onOpen: () => _selectItem(draft, item.id),
     onQuote: () => _quote(bot, itemId: item.id, replyId: item.sourceMessageId, label: '事项：${item.title}'),
   );
 
-  Widget _inspector(Bot bot, _Draft draft, WorkItem item) => InspectorPane(
+  Widget _inspector(Bot bot, _Draft draft, WorkItem item, {required bool overlay}) => InspectorPane(
     key: ValueKey(item.id),
     title: item.title,
     owner: _botName(item.ownerBotId),
@@ -157,6 +157,7 @@ extension _WorkspaceCards on _WorkspaceState {
         bot,
         itemId: item.id,
         taskId: task.id,
+        dismissInspector: overlay,
         label: '任务发现：${task.title} · ${_excerpt(task.detail!)}',
       ),
     )],
@@ -169,7 +170,7 @@ extension _WorkspaceCards on _WorkspaceState {
       WorkStatus.awaitingDecision || WorkStatus.failed || WorkStatus.uncertain => item.detail ?? _workStatus(item.status),
       _ => null,
     },
-    onClose: () => _update(() => draft.selectedItemId = null),
+    onClose: () => _update(() => draft.inspectorVisible = false),
   );
 
   Widget _proposalCard(BotProposal proposal) {
@@ -273,7 +274,10 @@ extension _WorkspaceCards on _WorkspaceState {
     runSpacing: 4,
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
-      Text(decision.revoked ? '项目决定 · 已撤销' : superseded ? '项目决定 · 已更正' : '已记为项目决定',
+      Text(switch (_decisionHistoryStatus(decision, superseded)) {
+        final String status => '项目决定 · $status',
+        null => '已记为项目决定',
+      },
         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
       if (!decision.revoked && !superseded) ...[
         if (decision.text != source.text) SelectableText(decision.text),
@@ -402,3 +406,6 @@ String _displayDiff(DeliveryDiff diff) {
     return '此文件不能按 UTF-8 文本预览。\n原文件：${diff.before?.length ?? 0} 字节 · 交付文件：${diff.after?.length ?? 0} 字节';
   }
 }
+
+String? _decisionHistoryStatus(ProjectDecision decision, bool superseded) =>
+    superseded ? '已更正' : decision.revoked ? '已撤销' : null;

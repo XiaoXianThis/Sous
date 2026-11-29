@@ -39,6 +39,7 @@ class _Draft {
   String? reference;
   String? taskId;
   String? selectedItemId;
+  bool inspectorVisible = false;
   String? targetMessageId;
   int navigation = 0;
 
@@ -114,16 +115,23 @@ class _WorkspaceState extends State<Workspace> {
     });
   }
 
-  void _quote(Bot bot, {String? itemId, String? replyId, String? taskId, required String label}) {
+  void _quote(Bot bot, {String? itemId, String? replyId, String? taskId,
+      bool dismissInspector = false, required String label}) {
     final draft = _draft(bot.id);
     setState(() {
       draft.itemId = itemId;
       draft.replyId = replyId;
       draft.reference = label;
       draft.taskId = taskId;
+      if (dismissInspector) draft.inspectorVisible = false;
     });
     draft.focus.requestFocus();
   }
+
+  void _selectItem(_Draft draft, String itemId) => setState(() {
+    draft.selectedItemId = itemId;
+    draft.inspectorVisible = true;
+  });
 
   Future<void> _send(Bot bot, _Draft draft) async {
     final text = draft.text.text.trim();
@@ -232,17 +240,7 @@ class _WorkspaceState extends State<Workspace> {
           child: SearchPanel(
             bots: [for (final bot in _controller.bots) SearchScope(id: bot.id, title: bot.name)],
             projects: [for (final project in _controller.projects) SearchScope(id: project.id, title: project.name)],
-            onSearch: (query, botId, projectId) async => [
-              if (projectId == null)
-                for (final message in _controller.searchMessages(query, botId: botId))
-                  SearchHit(id: 'message:${message.id}', botId: message.botId, messageId: message.id,
-                    title: _botName(message.botId), excerpt: message.text),
-              if (botId == null || projectId != null)
-                for (final decision in _controller.searchDecisions(query, projectId: projectId))
-                  if (botId == null || decision.botId == botId)
-                    SearchHit(id: 'decision:${decision.id}', botId: decision.botId, messageId: decision.messageId,
-                      title: '${decision.revoked ? '已撤销的项目决定' : '项目决定'} · ${_projectName(decision.projectId)}', excerpt: decision.text),
-            ],
+            onSearch: (query, botId, projectId) async => _search(query, botId, projectId),
             onOpen: (hit) {
               Navigator.of(dialogContext).pop();
               _goToMessage(hit.botId, hit.messageId);
@@ -252,6 +250,31 @@ class _WorkspaceState extends State<Workspace> {
       ),
     ),
   );
+
+  List<SearchHit> _search(String query, String? botId, String? projectId) {
+    final replacedByProject = <String, Set<String>>{};
+    String decisionTitle(ProjectDecision decision) {
+      final replaced = decision.revoked && replacedByProject.putIfAbsent(
+        decision.projectId,
+        () => {
+          for (final entry in _controller.decisions(decision.projectId)) ?entry.replacesId,
+        },
+      ).contains(decision.id);
+      final status = _decisionHistoryStatus(decision, replaced);
+      return ['项目决定', _projectName(decision.projectId), ?status].join(' · ');
+    }
+    return [
+      if (projectId == null)
+        for (final message in _controller.searchMessages(query, botId: botId))
+          SearchHit(id: 'message:${message.id}', botId: message.botId, messageId: message.id,
+            title: _botName(message.botId), excerpt: message.text),
+      if (botId == null || projectId != null)
+        for (final decision in _controller.searchDecisions(query, projectId: projectId))
+          if (botId == null || decision.botId == botId)
+            SearchHit(id: 'decision:${decision.id}', botId: decision.botId,
+              messageId: decision.messageId, title: decisionTitle(decision), excerpt: decision.text),
+    ];
+  }
 
   String _projectName(String id) => _controller.projects.where((project) => project.id == id).firstOrNull?.name ?? '项目';
 
@@ -267,13 +290,14 @@ class _WorkspaceState extends State<Workspace> {
           final docked = size.maxWidth >= 1100;
           final draft = active == null ? null : _draft(active.id);
           final item = draft?.selectedItemId == null ? null : _controller.item(draft!.selectedItemId!);
-          final inspector = item == null ? null : _inspector(active!, draft!, item);
+          final inspector = item == null || !draft!.inspectorVisible
+              ? null : _inspector(active!, draft, item, overlay: !docked);
           return CallbackShortcuts(
             bindings: {
               const SingleActivator(LogicalKeyboardKey.keyK, control: true): _openSearch,
               const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openSearch,
               if (inspector != null)
-                const SingleActivator(LogicalKeyboardKey.escape): () => setState(() => draft!.selectedItemId = null),
+                const SingleActivator(LogicalKeyboardKey.escape): () => setState(() => draft!.inspectorVisible = false),
             },
             child: Focus(
               autofocus: true,
@@ -301,7 +325,7 @@ class _WorkspaceState extends State<Workspace> {
     ),
   );
 
-  Widget _sidebar(List<Bot> bots, Bot? active, bool compact) => ColoredBox(
+  Widget _sidebar(List<Bot> bots, Bot? active, bool compact) => Material(
     color: const Color(0xfff6f7f9),
     child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       SizedBox(height: 54, child: Row(children: [
@@ -359,7 +383,8 @@ class _WorkspaceState extends State<Workspace> {
             PopupMenuButton<String>(
               tooltip: '查看会话事项',
               icon: const Icon(Icons.view_sidebar_outlined),
-              onSelected: (id) => setState(() => draft.selectedItemId = id),
+              initialValue: draft.selectedItemId,
+              onSelected: (id) => _selectItem(draft, id),
               itemBuilder: (_) => [for (final item in cards.items) PopupMenuItem(value: item.id, child: Text(item.title))],
             ),
         ]),
