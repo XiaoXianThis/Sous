@@ -25,7 +25,7 @@ options:
   --out <path>              .dmg path, or a directory (created if absent) receiving a versioned .dmg name; default: $WOK_OUT, then build/package/BotWorkspace-<version>-<local|dist>.dmg
   --arch arm64|x64          target architecture (default: arm64)
   --app <path>              existing .app to package instead of running Flutter
-  --flutter <path>          Flutter command (default: flutter); build uses --no-codesign
+  --flutter <path>          Flutter command (default: flutter)
   --skip-build              package an existing build output without running Flutter
   --app-version <version>   dmg version (default: version in pubspec.yaml)
   --sign-identity <name>    Developer ID Application identity for codesign
@@ -191,8 +191,8 @@ if [ "$skip_build" -eq 0 ]; then
   # fresh checkout works without a prior `wok install`/`flutter pub get`.
   log "Resolving locked dependencies: $flutter_cmd pub get --enforce-lockfile"
   (cd "$project_root" && "$flutter_cmd" pub get --enforce-lockfile) || die 'flutter pub get --enforce-lockfile failed; refresh pubspec.lock deliberately before packaging'
-  log "Building Flutter macOS release with $flutter_cmd build macos --release --no-codesign --no-pub"
-  (cd "$project_root" && "$flutter_cmd" build macos --release --no-codesign --no-pub) || die 'flutter build macos --release failed'
+  log "Building Flutter macOS release with $flutter_cmd build macos --release --no-pub"
+  (cd "$project_root" && "$flutter_cmd" build macos --release --no-pub) || die 'flutter build macos --release failed'
 fi
 
 if [ -z "$app_path" ]; then
