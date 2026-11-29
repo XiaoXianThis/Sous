@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:bot_workspace/core/workspace_controller.dart';
 import 'package:bot_workspace/core/workspace_delivery.dart';
 import 'package:bot_workspace/core/workspace_store.dart';
+import 'package:bot_workspace/runtime/omp_runtime.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -325,8 +326,11 @@ void main() {
         data,
         startRuntime: (request) async {
           started.complete(request);
-          throw StateError(
-            'Stop before native process spawn to inspect the dispatch boundary',
+          throw const OmpRpcException(
+            type: 'transport',
+            code: 'process_exit',
+            delivery: OmpRpcDelivery.definitelyNotSent,
+            message: 'OMP exited with code 1 (stderr: 1 line)',
           );
         },
       );
@@ -339,13 +343,31 @@ void main() {
       expect(launch.team, isTrue);
       expect(launch.researchTeam, isFalse);
       expect(launch.sessionKey, startsWith('${owner.id}:${work.id}:'));
-      expect(launch.tools, containsAll(['task', 'write', 'read']));
+      expect(launch.tools, [
+        'read',
+        'edit',
+        'write',
+        'bash',
+        'grep',
+        'find',
+        'task',
+      ]);
       expect(launch.workingDirectory, host.item(work.id)?.copyPath);
       expect(
         p.isWithin(await data.resolveSymbolicLinks(), launch.workingDirectory),
         isTrue,
       );
       expect(await source.list().toList(), isEmpty);
+      await _observe(
+        host,
+        () => host.item(work.id)?.status == WorkStatus.failed,
+      );
+      expect(host.item(work.id)?.detail, contains('transport/process_exit'));
+      expect(host.messages(supervisor.id).last.text, contains('此消息尚未发送'));
+      expect(
+        host.messages(supervisor.id).last.text,
+        contains('OMP exited with code 1'),
+      );
     },
   );
 

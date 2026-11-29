@@ -688,27 +688,35 @@ final class WorkspaceController extends ChangeNotifier {
       _failInput(input, '$error', definitelyNotSent: true);
     } on OmpRpcException catch (error) {
       final state = _input(input.id).state;
-      final definite =
-          state == _InputState.starting || error.delivery.name != 'unknown';
+      final starting = state == _InputState.starting;
+      final definite = starting || error.delivery != OmpRpcDelivery.unknown;
+      final diagnostic = _rpcDiagnostic(error);
       if (definite && state != _InputState.delivered) {
         _failInput(
           input,
-          error.code == 'image_input_unsupported'
-              ? '当前模型不支持图片附件；请更换支持图片的模型后重发。'
-              : 'OMP 未接收此消息。',
+          starting
+              ? '未能启动 OMP；此消息尚未发送。$diagnostic'
+              : error.code == 'image_input_unsupported'
+              ? '当前模型不支持图片附件；请更换支持图片的模型后重发。$diagnostic'
+              : 'OMP 未接收此消息。$diagnostic',
           definitelyNotSent: true,
         );
       } else {
-        _finishUncertain(execution, 'OMP 回执或回复中断；请先核对。');
+        _finishUncertain(execution, 'OMP 回执或回复中断；请先核对。$diagnostic');
       }
-      if (state == _InputState.starting || error.delivery.name == 'unknown') {
+      if (starting || error.delivery == OmpRpcDelivery.unknown) {
         _connectionFailed(input.botId);
       }
-    } catch (_) {
+    } catch (error) {
+      final diagnostic = '诊断：${error.runtimeType}。';
       if (_input(input.id).state == _InputState.starting) {
-        _failInput(input, '未能启动 OMP。请检查模型设置与运行时后重试。', definitelyNotSent: true);
+        _failInput(
+          input,
+          '未能启动 OMP。请检查模型设置与运行时后重试。$diagnostic',
+          definitelyNotSent: true,
+        );
       } else {
-        _finishUncertain(execution, '运行结果待核对。');
+        _finishUncertain(execution, '运行结果待核对。$diagnostic');
       }
       if (!_closed) _connectionFailed(input.botId);
     } finally {
@@ -803,16 +811,7 @@ final class WorkspaceController extends ChangeNotifier {
             : null,
         systemPrompt: _systemPrompt(bot, work, writable),
         tools: writable
-            ? const [
-                'read',
-                'edit',
-                'write',
-                'bash',
-                'grep',
-                'find',
-                'ls',
-                'task',
-              ]
+            ? const ['read', 'edit', 'write', 'bash', 'grep', 'find', 'task']
             : const [],
         businessTools: execution.passive
             ? const []
@@ -2289,6 +2288,9 @@ DateTime _now() => DateTime.now().toUtc();
 String? _string(Object? value) => value is String ? value : null;
 String _bounded(String value, int maxLength) =>
     value.length <= maxLength ? value : '${value.substring(0, maxLength)}…';
+// OmpRpcException contains adapter-generated diagnostics, not child output.
+String _rpcDiagnostic(OmpRpcException error) =>
+    '诊断：${error.type}/${error.code} (${error.delivery.name})：${error.message}';
 String _arg(Map<String, Object?> args, String key) =>
     _optional(args, key) ?? (throw ArgumentError('缺少字段 $key。'));
 String? _optional(Map<String, Object?> args, String key) {
