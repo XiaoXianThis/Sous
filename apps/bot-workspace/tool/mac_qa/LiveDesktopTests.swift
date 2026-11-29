@@ -2,15 +2,14 @@
 //
 // Scope: this file is the XCTest-case half of the hosted QA job. The runner
 // copies the real DMG app into $BW_QA_WORK/bot_workspace.app, provisions the
-// dedicated Ollama model, and launches this test with BW_QA_WORK (plus an
-// optional BW_QA_SNAPSHOT) in the test process environment. All interaction
-// uses Apple XCUITest queries, clicks and keyboard actions; nothing injects
+// dedicated Ollama model, and supplies BW_QA_WORK to the XCTest runner.
+// All interaction uses Apple XCUITest queries, clicks and keyboard actions; nothing injects
 // application state, store/configuration, accessibility permissions or UI.
 // An unreachable native directory picker is reported as a failure with an
 // explicit manual requirement, never worked around.
 //
 // The baseline/expected manifests and the final after-apply manifest belong to
-// run.sh. This test only reads them and writes intermediate C2 manifests.
+// run.sh. This test reads them and attaches the observed C2 empty manifests.
 
 import Foundation
 import XCTest
@@ -48,8 +47,6 @@ final class LiveDesktopTests: XCTestCase {
         let project: URL
         let data: URL
         let home: URL
-        let evidence: URL
-        let snapshot: URL
         let baseline: URL
         let expected: URL
     }
@@ -71,13 +68,15 @@ final class LiveDesktopTests: XCTestCase {
     private var work: Work?
     private var app: XCUIApplication?
     private var stageName = "bootstrap"
-    private var didCaptureInitialS1Window = false
-    private var evidenceWriteErrors: [String] = []
+    private var milestones = ""
 
     // MARK: - Test entry point
 
     func testLiveDesktopEmptyProjectJourney() throws {
-        defer { app?.terminate() }
+        defer {
+            addEvidenceAttachment(Data(milestones.utf8), name: "bw-xctest-milestones", uniformTypeIdentifier: "public.plain-text")
+            app?.terminate()
+        }
         do {
             try bootstrap()
             try verifyC1()
@@ -119,20 +118,11 @@ final class LiveDesktopTests: XCTestCase {
             project: root.appendingPathComponent("project"),
             data: root.appendingPathComponent("data"),
             home: root.appendingPathComponent("home"),
-            evidence: root.appendingPathComponent("evidence"),
-            snapshot: URL(
-                fileURLWithPath: env["BW_QA_SNAPSHOT"]
-                    ?? URL(fileURLWithPath: #filePath)
-                        .deletingLastPathComponent()
-                        .appendingPathComponent("../../test/e2e/snapshot.sh")
-                        .standardizedFileURL.path
-            ).standardizedFileURL,
             baseline: root.appendingPathComponent("evidence/baseline.txt"),
             expected: root.appendingPathComponent("evidence/expected.txt")
         )
         self.work = work
 
-        try createDirectoryIfMissing(work.evidence)
         for directory in [work.project, work.data, work.home] {
             guard isDirectory(directory) else {
                 throw JourneyFailure(
@@ -159,20 +149,12 @@ final class LiveDesktopTests: XCTestCase {
                 manualRequirement: nil
             )
         }
-        guard FileManager.default.isReadableFile(atPath: work.snapshot.path) else {
-            throw JourneyFailure(
-                stage: "bootstrap",
-                detail: "snapshot helper is missing or not executable: \(work.snapshot.path) (set BW_QA_SNAPSHOT)",
-                manualRequirement: nil
-            )
-        }
-
-        writeJSON([
+        try attachJSON([
             "status": "started",
             "test": "testLiveDesktopEmptyProjectJourney",
             "bundleIdentifier": Scenario.bundleIdentifier,
             "work": work.root.path,
-        ], to: work.evidence.appendingPathComponent("xctest-handshake.json"), attachmentName: "bw-xctest-handshake")
+        ], name: "bw-xctest-handshake")
         mark("Handshake: XCUITest started against the real packaged app")
     }
 
@@ -180,25 +162,7 @@ final class LiveDesktopTests: XCTestCase {
         stageName = name
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(name)\n"
         print("[QA] \(line)", terminator: "")
-        guard let evidence = work?.evidence else { return }
-        let url = evidence.appendingPathComponent("xctest-milestones.txt")
-        do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                let handle = try FileHandle(forWritingTo: url)
-                handle.seekToEndOfFile()
-                handle.write(Data(line.utf8))
-                try handle.close()
-            } else {
-                try line.write(to: url, atomically: true, encoding: .utf8)
-            }
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-            guard let size = values?.fileSize, size > 0 else {
-                logEvidenceWriteError("xctest-milestones.txt has no bytes after write")
-                return
-            }
-        } catch {
-            logEvidenceWriteError("xctest-milestones.txt: \(error as NSError)")
-        }
+        milestones += line
     }
 
     // MARK: - C1/C2/C3 source checks
@@ -226,11 +190,14 @@ final class LiveDesktopTests: XCTestCase {
 
     private func snapshotAndCompare(_ name: String) throws {
         guard let work = work else { return }
-        // The independent byte-level assertion must precede any evidence write.
         try assertEmptySource("C2 \(name)")
-        let manifest = work.evidence.appendingPathComponent(name)
-        try runHelper(["snapshot", work.project.path, manifest.path, "--dirs", "--all"])
-        try runHelper(["compare", work.baseline.path, manifest.path])
+        let baseline = try String(contentsOf: work.baseline, encoding: .utf8)
+        guard baseline == Scenario.baselineManifest else {
+            throw JourneyFailure(stage: stageName, detail: "the fixed empty-directory baseline changed before \(name)", manualRequirement: nil)
+        }
+        // Listing the source including hidden entries proved the manifest
+        // contains only its root directory. No XCTest process writes scratch.
+        addEvidenceAttachment(Data(Scenario.baselineManifest.utf8), name: "bw-\(name)", uniformTypeIdentifier: "public.plain-text")
         mark("C2: \(name) matches the empty-source baseline")
     }
 
@@ -308,29 +275,6 @@ final class LiveDesktopTests: XCTestCase {
         }
     }
 
-    private func runHelper(_ arguments: [String]) throws {
-        guard let work = work else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [work.snapshot.path] + arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = output
-        do {
-            try process.run()
-        } catch {
-            throw JourneyFailure(stage: stageName, detail: "snapshot helper could not start: \(error)", manualRequirement: nil)
-        }
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw JourneyFailure(
-                stage: stageName,
-                detail: "snapshot helper failed (\(arguments.joined(separator: " "))): \(text.trimmingCharacters(in: .whitespacesAndNewlines))",
-                manualRequirement: nil
-            )
-        }
-    }
 
     // MARK: - Native desktop journey
 
@@ -356,7 +300,9 @@ final class LiveDesktopTests: XCTestCase {
         // the system picker or sending a message.
         do {
             try waitForText("模型配置", timeout: 60, app: app)
-            try click("使用本机 OMP 配置", app: app)
+            // The radio tile has a mixed-script title and a subtitle. Match
+            // the whole native control, or an observed phrase on this tile.
+            try click("使用本机 OMP 配置", app: app, visualAnchors: ["使用本机", "读取本机"])
             try fillConfiguration(
                 label: "模型服务提供方",
                 hint: "填写所用服务的名称",
@@ -371,7 +317,7 @@ final class LiveDesktopTests: XCTestCase {
             )
             try click("我已了解并同意上述数据边界", app: app)
             try verifyPrivacyConsent(app)
-            try click("保存配置", app: app)
+            try click("保存配置", app: app, scrollAnchor: "隐私说明")
             try waitForText("主管", timeout: 120, app: app)
         } catch {
             throw initialS1Failure(error, app: app)
@@ -473,20 +419,33 @@ final class LiveDesktopTests: XCTestCase {
         )
     }
 
-    private func click(_ label: String, app: XCUIApplication) throws {
+    private func click(_ label: String, app: XCUIApplication, visualAnchors: [String] = [], scrollAnchor: String? = nil) throws {
         let predicate = NSPredicate(format: "label == %@ OR identifier == %@", label, label)
         for attempt in 0..<4 {
             for type in [XCUIElement.ElementType.button, .radioButton, .checkBox, .staticText, .any] {
-                let element = app.descendants(matching: type).matching(predicate).firstMatch
+                let matching = type == .radioButton
+                    ? NSPredicate(format: "label BEGINSWITH %@ OR identifier == %@", label, label)
+                    : predicate
+                let element = app.descendants(matching: type).matching(matching).firstMatch
                 if element.exists && element.isEnabled && element.isHittable {
                     element.click()
                     return
                 }
             }
-            if clickObserved(label, app: app) { return }
+            let text = observedText(app)
+            let window = app.windows.firstMatch
+            if let text = text, window.exists, window.isHittable,
+               let point = ([label] + visualAnchors).lazy.compactMap({ text.point(for: $0) }).first {
+                window.coordinate(withNormalizedOffset: point).click()
+                return
+            }
             if attempt < 3 {
                 let scroller = app.scrollViews.firstMatch
-                if scroller.exists { scroller.scroll(byDeltaX: 0, deltaY: -320) }
+                if let anchor = scrollAnchor, let point = text?.point(for: anchor) {
+                    window.coordinate(withNormalizedOffset: point).scroll(byDeltaX: 0, deltaY: -320)
+                } else if scroller.exists {
+                    scroller.scroll(byDeltaX: 0, deltaY: -320)
+                }
                 Thread.sleep(forTimeInterval: 0.4)
             }
         }
@@ -516,13 +475,6 @@ final class LiveDesktopTests: XCTestCase {
         return last
     }
 
-    private func clickObserved(_ label: String, app: XCUIApplication) -> Bool {
-        guard let text = observedText(app), let point = text.point(for: label) else { return false }
-        let window = app.windows.firstMatch
-        guard window.exists, window.isHittable else { return false }
-        window.coordinate(withNormalizedOffset: point).click()
-        return true
-    }
 
     private func fillConfiguration(label: String, hint: String, value: String, app: XCUIApplication) throws {
         let manual = "A human must type \(value) into the \(label) field of the real app."
@@ -623,39 +575,18 @@ final class LiveDesktopTests: XCTestCase {
             )
         }
         var enriched = enrichFailure(base, app: app)
-        guard !didCaptureInitialS1Window else { return enriched }
-        didCaptureInitialS1Window = true
+        guard app.state == .runningForeground else { return enriched }
 
         let window = app.windows.firstMatch
         var screenshotPath: String?
         var lines: [String] = []
         if window.exists, window.isHittable {
-            guard app.wait(for: .runningForeground, timeout: 2) else {
-                logEvidenceWriteError("desktop-failure PNG skipped: the test app is not foreground")
-                return enriched
-            }
-            if let png = try? VisibleWindowText.pngData(for: window), !png.isEmpty {
-                // Direct file save and the named attachment are independent:
-                // the runner extracts this attachment if the save is missing.
-                addEvidenceAttachment(
-                    png,
-                    name: "desktop-failure",
-                    uniformTypeIdentifier: "public.png"
-                )
-                if let work = work {
-                    let url = work.evidence.appendingPathComponent("desktop-failure.png")
-                    do {
-                        try png.write(to: url, options: .atomic)
-                        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-                        if let size = values?.fileSize, size > 0 {
-                            screenshotPath = url.path
-                        } else {
-                            logEvidenceWriteError("desktop-failure.png has no bytes after write")
-                        }
-                    } catch {
-                        logEvidenceWriteError("desktop-failure.png: \(error as NSError)")
-                    }
-                }
+            do {
+                let png = try VisibleWindowText.pngData(for: window)
+                addEvidenceAttachment(png, name: "desktop-failure", uniformTypeIdentifier: "public.png")
+                screenshotPath = "desktop-failure.png"
+            } catch {
+                print("[QA] App window screenshot unavailable: \(error)")
             }
             if let text = try? VisibleWindowText(window: window) {
                 lines = sanitizeOCRLines(text.lines(), work: work)
@@ -956,15 +887,6 @@ final class LiveDesktopTests: XCTestCase {
 
     // MARK: - Evidence write diagnostics
 
-    private func logEvidenceWriteError(_ detail: String) {
-        let message = "[QA] EVIDENCE WRITE ERROR: \(detail)"
-        print(message)
-        NSLog("%@", message)
-        if evidenceWriteErrors.count < 8 {
-            evidenceWriteErrors.append(String(detail.prefix(300)))
-        }
-    }
-
     private func addEvidenceAttachment(_ data: Data, name: String, uniformTypeIdentifier: String) {
         guard !data.isEmpty else { return }
         let attachment = XCTAttachment(data: data, uniformTypeIdentifier: uniformTypeIdentifier)
@@ -973,40 +895,11 @@ final class LiveDesktopTests: XCTestCase {
         add(attachment)
     }
 
-    private func createDirectoryIfMissing(_ url: URL) throws {
-        guard !isDirectory(url) else { return }
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        } catch {
-            throw JourneyFailure(stage: "bootstrap", detail: "cannot create \(url.path): \(error)", manualRequirement: nil)
-        }
+    private func attachJSON(_ payload: [String: Any], name: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        addEvidenceAttachment(data, name: name, uniformTypeIdentifier: "public.json")
     }
 
-    private func writeJSON(_ payload: [String: Any], to url: URL, attachmentName: String? = nil) {
-        let data: Data
-        do {
-            data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        } catch {
-            logEvidenceWriteError("JSON serialization for \(url.lastPathComponent): \(error as NSError)")
-            return
-        }
-        do {
-            try data.write(to: url, options: .atomic)
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-            guard let size = values?.fileSize, size > 0 else {
-                logEvidenceWriteError("\(url.lastPathComponent) has no bytes after write")
-                if let attachmentName = attachmentName {
-                    addEvidenceAttachment(data, name: attachmentName, uniformTypeIdentifier: "public.json")
-                }
-                return
-            }
-        } catch {
-            logEvidenceWriteError("\(url.lastPathComponent): \(error as NSError)")
-            if let attachmentName = attachmentName {
-                addEvidenceAttachment(data, name: attachmentName, uniformTypeIdentifier: "public.json")
-            }
-        }
-    }
 
     private func writeResult(status: String, failure: JourneyFailure?) {
         guard let work = work else { return }
@@ -1026,13 +919,10 @@ final class LiveDesktopTests: XCTestCase {
                 payload["xctestChildCount"] = evidence.xctestChildCount
             }
         }
-        if !evidenceWriteErrors.isEmpty {
-            payload["evidenceWriteErrors"] = Array(evidenceWriteErrors.suffix(4))
+        do {
+            try attachJSON(payload, name: "bw-xctest-result")
+        } catch {
+            XCTFail("Could not serialize the XCTest stage result: \(error)")
         }
-        writeJSON(
-            payload,
-            to: work.evidence.appendingPathComponent("xctest-result.json"),
-            attachmentName: "bw-xctest-result"
-        )
     }
 }

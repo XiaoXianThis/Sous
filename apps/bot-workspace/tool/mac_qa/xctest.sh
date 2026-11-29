@@ -23,7 +23,6 @@ template="$qa_dir/xctest"
 app="$work/bot_workspace.app"
 evidence="$work/evidence"
 swift_sources=("$qa_dir/LiveDesktopTests.swift" "$qa_dir/VisibleWindowText.swift")
-snapshot=${BW_QA_SNAPSHOT:-$qa_dir/../test/e2e/snapshot.sh}
 
 for dir in "$work/data" "$work/home" "$work/project" "$evidence"; do
   [[ -d $dir && ! -L $dir ]] || die "missing work directory: $dir"
@@ -33,8 +32,6 @@ for source in "${swift_sources[@]}"; do
   [[ -r $source ]] || die "missing XCTest source: $source"
 done
 [[ -r $template/LiveQA.xcodeproj/project.pbxproj && -r $template/LiveQA.xcodeproj/xcshareddata/xcschemes/LiveQA.xcscheme ]] || die 'missing static Xcode project template'
-[[ -r $snapshot ]] || die "missing snapshot helper: $snapshot"
-snapshot=$(cd -- "$(dirname -- "$snapshot")" && pwd -P)/$(basename -- "$snapshot")
 
 # Everything generated lives outside evidence: only synthetic, reviewed files
 # are uploaded from that directory. The result bundle stays in scratch.
@@ -51,9 +48,7 @@ result_bundle="$scratch/LiveQA.xcresult"
 # into the XCTest runner. Put the unprefixed names in the generated xctestrun
 # too, so local xcodebuild runs get the exact same contract.
 export BW_QA_WORK="$work"
-export BW_QA_SNAPSHOT="$snapshot"
 export TEST_RUNNER_BW_QA_WORK="$work"
-export TEST_RUNNER_BW_QA_SNAPSHOT="$snapshot"
 
 # Bounded execution: kill the whole xcodebuild process group, including the
 # test runner, instead of leaving a stuck UI test on the hosted runner.
@@ -100,12 +95,12 @@ xctestrun=$(find "$derived" -type f -name '*.xctestrun' -print -quit)
 # place instead of moving the file away from DerivedData/Build/Products.
 patched="$xctestrun"
 
-python3 - "$patched" "$app" "$work" "$snapshot" <<'PY'
+python3 - "$patched" "$app" "$work" <<'PY'
 import os
 import plistlib
 import sys
 
-path, app, work, snapshot = sys.argv[1:5]
+path, app, work = sys.argv[1:4]
 with open(path, 'rb') as stream:
     data = plistlib.load(stream)
 # Xcode 16.4 emits a top-level target dictionary for schemes without a test
@@ -132,7 +127,6 @@ target['UITargetAppPath'] = app
 target['SystemAttachmentLifetime'] = 'keepNever'
 environment = target.setdefault('EnvironmentVariables', {})
 environment['BW_QA_WORK'] = work
-environment['BW_QA_SNAPSHOT'] = snapshot
 app_environment = target.setdefault('UITargetAppEnvironmentVariables', {})
 app_environment['HOME'] = os.path.join(work, 'home')
 app_environment['BOT_WORKSPACE_DATA_DIR'] = os.path.join(work, 'data')
@@ -151,10 +145,9 @@ test_rc=$?
 set -e
 
 result_json="$evidence/xctest-result.json"
-# The test runner can return evidence through XCTest even when its process
-# cannot write directly to our scratch directory. Never publish the whole
-# xcresult, automatic screenshots, or other attachments.
-if [[ -d $result_bundle ]] && { ((test_rc != 0)) || [[ ! -r $result_json || ! -r $evidence/xctest-handshake.json ]]; }; then
+# Recover only explicit, allowlisted evidence. The UI test process does not
+# have permission to write directly to runner scratch.
+if [[ -d $result_bundle ]]; then
   attachments="$scratch/attachments"
   if xcrun xcresulttool export attachments --path "$result_bundle" --output-path "$attachments"; then
     python3 - "$attachments" "$evidence" <<'PY' || true
@@ -167,6 +160,10 @@ allowed = {
     'bw-xctest-handshake': ('xctest-handshake.json', 64 * 1024),
     'bw-xctest-result': ('xctest-result.json', 64 * 1024),
     'desktop-failure': ('desktop-failure.png', 20 * 1024 * 1024),
+    'bw-xctest-milestones': ('xctest-milestones.txt', 64 * 1024),
+    **{f'bw-{name}.txt': (f'{name}.txt', 4096) for name in (
+        'after-setup', 'before-approval', 'before-apply', 'after-review'
+    )},
 }
 manifest = source / 'manifest.json'
 if not manifest.is_file():
@@ -185,7 +182,7 @@ for test in json.loads(manifest.read_text(encoding='utf-8')):
                 data = item.read_bytes()
                 if filename.endswith('.json'):
                     json.loads(data)
-                elif not data.startswith(b'\x89PNG\r\n\x1a\n'):
+                elif filename.endswith('.png') and not data.startswith(b'\x89PNG\r\n\x1a\n'):
                     break
                 dest.write_bytes(data)
                 print(f'Recovered {filename} from named XCTest attachment')

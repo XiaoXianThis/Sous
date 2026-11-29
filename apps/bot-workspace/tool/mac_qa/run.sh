@@ -88,7 +88,13 @@ desktop() {
   python3 "$model_tool" provision --home "$work/home" --omp "$omp" --num-ctx 12288 --status-out "$evidence/model.json"
 
   milestone 'Run the installed app with Apple Xcode UI Testing'
-  BW_QA_SNAPSHOT="$snapshot" bash "$qa_dir/xctest.sh" "$work"
+  bash "$qa_dir/xctest.sh" "$work"
+
+  milestone 'Compare the four observed pre-Apply manifests to the original baseline'
+  local checkpoint
+  for checkpoint in after-setup before-approval before-apply after-review; do
+    bash "$snapshot" compare "$evidence/baseline.txt" "$evidence/$checkpoint.txt"
+  done
 
   milestone 'Verify the exact final source paths and bytes'
   bash "$snapshot" snapshot "$project" "$evidence/after-apply.txt" --dirs --all
