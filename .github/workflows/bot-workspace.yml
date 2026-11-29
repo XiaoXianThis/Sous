@@ -1,0 +1,249 @@
+name: bot-workspace native packages
+
+# Credential-free sealed smoke for the native installers (requirements 37-52,
+# tasks 0F / phase 3). No model, secrets or personal credentials. Stopping a
+# host at the end is cleanup only, not a tray-exit or 0F lifecycle proof.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'apps/bot-workspace/**'
+      - '.github/workflows/bot-workspace.yml'
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.47.1'
+  OMP_EXPECTED_VERSION: 'omp/19.3.0'
+
+jobs:
+  build-windows:
+    name: build - windows-2022 x64
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Verify native toolchain
+        working-directory: apps/bot-workspace
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw "Expected x64, got $env:PROCESSOR_ARCHITECTURE" }
+          flutter --version
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { throw 'rustup toolchain unavailable' }
+      - name: Package native setup
+        working-directory: apps/bot-workspace
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # ISCC /? banner validation belongs to package-windows.ps1.
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed: $LASTEXITCODE" }
+          }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/bot-workspace/bot-workspace-windows-x64-setup.exe'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tool/package-windows.ps1 -Arch x64 -OutFile $out
+          if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed: $LASTEXITCODE" }
+      # Upload before smoke: a smoke failure cannot suppress it, and it cannot
+      # run without a native package.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot-workspace-windows-x64-setup
+          path: build/bot-workspace/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build - macos-15 arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Verify native toolchain
+        working-directory: apps/bot-workspace
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] || { echo 'Expected arm64 runner'; exit 1; }
+          flutter --version
+          rustup show active-toolchain
+      - name: Package native DMG
+        working-directory: apps/bot-workspace
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/build/bot-workspace/bot-workspace-macos-arm64.dmg"
+          mkdir -p "$(dirname "$out")"
+          bash tool/package-macos.sh --arch arm64 --out "$out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot-workspace-macos-arm64-dmg
+          path: build/bot-workspace/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-windows:
+    name: smoke - installed windows setup (credential-free)
+    needs: build-windows
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-workspace-windows-x64-setup
+          path: build/bot-workspace
+      - name: Silent install, PE/OMP checks, GUI liveness and host lock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = Join-Path $env:GITHUB_WORKSPACE 'build\bot-workspace'
+          $setups = @(Get-ChildItem -LiteralPath $pkgDir -Filter '*.exe' -File)
+          if ($setups.Count -ne 1) { throw "Expected one setup .exe, found $($setups.Count)" }
+          $installDir = Join-Path $env:RUNNER_TEMP 'bot-workspace-install'
+          $dataDir = Join-Path $env:RUNNER_TEMP 'bot-workspace-data'
+          foreach ($dir in @($installDir, $dataDir)) {
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          }
+          $env:BOT_WORKSPACE_DATA_DIR = $dataDir
+          $installLog = Join-Path $env:RUNNER_TEMP 'install.log'
+          $install = Start-Process -FilePath $setups[0].FullName -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+            ('/DIR="{0}"' -f $installDir), ('/LOG="{0}"' -f $installLog))
+          if ($install.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $installLog) { Get-Content -LiteralPath $installLog -Tail 50 }
+            throw "Silent install failed: $($install.ExitCode)"
+          }
+          $appExe = Join-Path $installDir 'bot_workspace.exe'
+          if (-not (Test-Path -LiteralPath $appExe)) { throw "Missing $appExe" }
+          $bytes = [IO.File]::ReadAllBytes($appExe)
+          if ($bytes.Length -lt 0x100) { throw "Not a PE: $appExe" }
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($pe -lt 0 -or ($pe + 0x60) -gt $bytes.Length -or [Text.Encoding]::ASCII.GetString($bytes, $pe, 4) -ne "PE`0`0") { throw "Bad PE: $appExe" }
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x18 + 0x44)
+          if ($machine -ne 0x8664 -or $subsystem -ne 2) { throw ("Expected x64 GUI PE, got 0x{0:X4}/subsystem=$subsystem" -f $machine) }
+          Write-Host "PE OK: x64 GUI (subsystem=$subsystem)"
+          $omp = Join-Path $installDir 'runtime\omp.exe'
+          if (-not (Test-Path -LiteralPath $omp)) { throw "Missing $omp" }
+          $ompHome = Join-Path $env:RUNNER_TEMP 'bot-workspace-omp-home'
+          $env:HOME = $ompHome
+          $env:USERPROFILE = $ompHome
+          $env:LOCALAPPDATA = Join-Path $ompHome 'local'
+          $env:XDG_DATA_HOME = Join-Path $ompHome 'xdg'
+          New-Item -ItemType Directory -Force -Path $env:HOME, $env:LOCALAPPDATA, $env:XDG_DATA_HOME | Out-Null
+          foreach ($check in @(
+            @{ Arg = '--version'; Expect = $env:OMP_EXPECTED_VERSION; Exact = $true },
+            @{ Arg = '--smoke-test'; Expect = 'smoke-test: ok'; Exact = $false }
+          )) {
+            $tag = $check.Arg.Trim('-')
+            $out = Join-Path $env:RUNNER_TEMP "omp-$tag.out"
+            $err = Join-Path $env:RUNNER_TEMP "omp-$tag.err"
+            $run = Start-Process -FilePath $omp -ArgumentList $check.Arg -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            $text = ([string](Get-Content -LiteralPath $out -Raw)).Trim()
+            $all = $text + (Get-Content -LiteralPath $err -Raw)
+            $ok = if ($check.Exact) { $text -eq $check.Expect } else { $all -match [regex]::Escape($check.Expect) }
+            if ($run.ExitCode -ne 0 -or -not $ok) { throw "OMP $($check.Arg) failed: exit=$($run.ExitCode), output='$text'" }
+            Write-Host "OMP $($check.Arg) OK: $text"
+          }
+          $appProcess = Start-Process -FilePath $appExe -PassThru
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          do { Start-Sleep -Milliseconds 500; $appProcess.Refresh() } while ($appProcess.MainWindowHandle -eq 0 -and -not $appProcess.HasExited -and [DateTime]::UtcNow -lt $deadline)
+          if ($appProcess.HasExited -or $appProcess.MainWindowHandle -eq 0) { throw 'GUI host did not stay alive with a native window' }
+          Write-Host "GUI liveness OK: pid=$($appProcess.Id), hwnd=$($appProcess.MainWindowHandle)"
+          $second = Start-Process -FilePath $appExe -PassThru
+          $deadline = [DateTime]::UtcNow.AddSeconds(20)
+          do { Start-Sleep -Milliseconds 250; $second.Refresh() } while (-not $second.HasExited -and [DateTime]::UtcNow -lt $deadline)
+          if (-not $second.HasExited) { Stop-Process -Id $second.Id -Force; throw 'Second host did not short-circuit or restore the window' }
+          if ($second.ExitCode -ne 0) { throw "Second host failed instead of exiting normally: $($second.ExitCode)" }
+          Write-Host "Second host exit result: $($second.ExitCode)"
+          $live = @(Get-Process -Name bot_workspace -ErrorAction SilentlyContinue | Where-Object Path -eq $appExe)
+          if ($live.Count -ne 1) { throw "Expected one live host in $dataDir, got $($live.Count)" }
+          # Window close is expected to hide only; do not wait for exit or
+          # judge explicit quit here (0F lifecycle is out of this smoke's scope).
+          if (-not $appProcess.CloseMainWindow()) { throw 'CloseMainWindow was not accepted' }
+          $hideDeadline = [DateTime]::UtcNow.AddSeconds(15)
+          do { Start-Sleep -Milliseconds 300; $appProcess.Refresh() } while ($appProcess.MainWindowHandle -ne 0 -and -not $appProcess.HasExited -and [DateTime]::UtcNow -lt $hideDeadline)
+          if ($appProcess.HasExited) { throw 'Window close exited the host; expected hide-only' }
+          if ($appProcess.MainWindowHandle -ne 0) { throw 'Window stayed visible after close' }
+          Write-Host "Window close hid the GUI; host still alive: pid=$($appProcess.Id)"
+          Stop-Process -Id $appProcess.Id -Force
+
+  smoke-macos:
+    name: smoke - installed macos dmg (credential-free)
+    needs: build-macos
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-workspace-macos-arm64-dmg
+          path: build/bot-workspace
+      - name: Read-only DMG mount, arch/signature/OMP checks, GUI liveness and host lock
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=("$GITHUB_WORKSPACE"/build/bot-workspace/*.dmg)
+          [ "${#dmgs[@]}" -eq 1 ] || { echo "Expected one .dmg, got ${#dmgs[@]}"; exit 1; }
+          work="$RUNNER_TEMP/bot-workspace-smoke"
+          rm -rf "$work"; mkdir -p "$work/mount" "$work/data" "$work/omp-home" "$work/omp-xdg"
+          export BOT_WORKSPACE_DATA_DIR="$work/data"
+          trap 'hdiutil detach "$work/mount" -force >/dev/null 2>&1 || true' EXIT
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mount" "${dmgs[0]}"
+          apps=("$work/mount"/*.app)
+          [ "${#apps[@]}" -eq 1 ] || { echo "Expected one .app, got ${#apps[@]}"; exit 1; }
+          app="$work/$(basename "${apps[0]}")"
+          cp -R "${apps[0]}" "$app"
+          hdiutil detach "$work/mount"
+          trap - EXIT
+          omp="$app/Contents/Frameworks/OMP/omp"
+          exe="$app/Contents/MacOS/$(basename "$app" .app)"
+          [ -x "$omp" ] && [ -x "$exe" ] || { echo 'Missing bundled binaries'; exit 1; }
+          lipo -verify_arch arm64 "$exe"
+          lipo -verify_arch arm64 "$omp"
+          codesign --verify --deep --strict "$app"
+          codesign --verify --strict "$omp"
+          echo 'Verified arm64 app and OMP and their signatures'
+          omp_env=(env "HOME=$work/omp-home" "XDG_DATA_HOME=$work/omp-xdg")
+          omp_text=$("${omp_env[@]}" "$omp" --version 2>/dev/null) || { echo 'OMP --version failed'; exit 1; }
+          [ "$omp_text" = "$OMP_EXPECTED_VERSION" ] || { echo "OMP version mismatch: $omp_text"; exit 1; }
+          echo "OMP --version OK: $omp_text"
+          smoke_text=$("${omp_env[@]}" "$omp" --smoke-test 2>&1) || { echo "OMP --smoke-test failed: $smoke_text"; exit 1; }
+          case "$smoke_text" in *'smoke-test: ok'*) echo 'OMP --smoke-test OK' ;; *) echo "OMP smoke marker missing: $smoke_text"; exit 1 ;; esac
+          alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o state= -p "$1" | tr -d ' ')" != Z ]; }
+          "$exe" >"$work/gui.log" 2>&1 &
+          pid=$!
+          deadline=$((SECONDS + 30))
+          while alive "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
+          if ! alive "$pid"; then echo "GUI host exited early"; cat "$work/gui.log"; exit 1; fi
+          echo "GUI liveness OK: pid=$pid"
+          "$exe" >"$work/gui2.log" 2>&1 &
+          pid2=$!
+          deadline=$((SECONDS + 20))
+          while alive "$pid2" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.25; done
+          if alive "$pid2"; then kill -TERM "$pid2" 2>/dev/null || true; wait "$pid2" 2>/dev/null || true; echo 'Second host stayed alive'; exit 1; fi
+          set +e; wait "$pid2"; second_code=$?; set -e
+          [ "$second_code" -eq 0 ] || { cat "$work/gui2.log"; echo "Second host did not exit normally: $second_code"; exit 1; }
+          echo "Second host exit result: $second_code"
+          if ! alive "$pid"; then echo 'First host exited after second launch'; exit 1; fi
+          echo 'First host still alive; second host exited via the lock'
+          # Cleanup only; SIGTERM here is not a tray-exit/lifecycle proof.
+          kill -TERM "$pid" 2>/dev/null || true
+          set +e; wait "$pid"; first_code=$?; set -e
+          if alive "$pid"; then echo 'First host still alive after cleanup'; exit 1; fi
+          echo "First host cleanup exit result: $first_code"

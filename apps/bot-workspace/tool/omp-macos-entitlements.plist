@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Pinned from can1357/oh-my-pi v19.3.0 scripts/macos-entitlements.plist.
+	     Required for the Bun single-file executable under the hardened runtime:
+	     JIT, JSC executable memory, Xcode MCP Automation and dlopen of the
+	     extracted native addon (different Team ID). Re-signing OMP without
+	     these makes a notarized binary fail on first real use. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,19 @@
+# Pinned OMP runtime for bot-workspace installers.
+# Source: github.com/can1357/oh-my-pi release v19.3.0 (API asset digests and the
+# release SHA256SUMS.txt agree). Do not change without re-verifying every hash.
+# The installers download these exact assets and verify SHA-256; they never
+# fall back to a PATH entry or a locally installed `omp`.
+OMP_VERSION=v19.3.0
+OMP_RELEASE_URL=https://github.com/can1357/oh-my-pi/releases/download/v19.3.0
+OMP_LICENSE=MIT
+OMP_ENTRYPOINT=--mode=rpc-ui
+OMP_LICENSE_ASSET=LICENSE
+OMP_SHA256_LICENSE=16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63
+OMP_ASSET_WINDOWS_X64=omp-windows-x64.exe
+OMP_SHA256_WINDOWS_X64=b8361858a0232c01dd852e51ed2be313990b6b68cdf8253760cb9a78cd0c4931
+OMP_ASSET_WINDOWS_ARM64=omp-windows-arm64.exe
+OMP_SHA256_WINDOWS_ARM64=99dab6672eacae43dbd8d37e47ec6ea424abf821a76b824995630fed6cf5b02f
+OMP_ASSET_DARWIN_ARM64=omp-darwin-arm64
+OMP_SHA256_DARWIN_ARM64=4272ebfb50198999c5dce3789f431d680d7be53ca782abe3d08da8e186366d83
+OMP_ASSET_DARWIN_X64=omp-darwin-x64
+OMP_SHA256_DARWIN_X64=5ff95f2bda3798c1c2e341f2b201ca9d5a87a9a7b4085adfdad1c9a3b959301d
