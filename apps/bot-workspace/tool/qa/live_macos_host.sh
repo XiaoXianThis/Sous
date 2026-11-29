@@ -94,11 +94,30 @@ milestone 'Run Flutter host, SQLite and real OMP delivery assertions'
 export BOT_WORKSPACE_QA_OMP="$omp"
 export BOT_WORKSPACE_QA_MODEL=ollama-qa/bot-workspace-qwen3-4b
 export BOT_WORKSPACE_QA_DEADLINE_SECONDS=540
+# Store only the new local chat request status counts, never the server log.
+ollama_log="$home/ollama.log"
+local_log_offset=$(wc -c < "$ollama_log")
 result=0
 flutter test --no-pub --reporter expanded tool/qa/live_delivery_test.dart > "$work/flutter.log" 2>&1 || result=$?
 # Runner output can contain diagnostics or paths. Emit only fixed test stage/tool markers.
-LC_ALL=C awk '/^QA_STATE / || /^QA (private chat:|setup:|directional handoff:|handoff:|review:|apply:|#[0-9]+ (read|write) (runtime start requested|RPC |host stage ))/ { print }' \
+LC_ALL=C awk '/^QA_STATE / || /^QA (private chat:|setup:|directional handoff:|handoff:|review:|apply:|#[0-9]+ (read|write) (runtime start requested|RPC |host (stage |proposal )))/ { print }' \
   "$work/flutter.log" | tee "$evidence/host-milestones.txt"
+python3 - "$ollama_log" "$local_log_offset" > "$evidence/local-model-requests.txt" <<'PY'
+import collections
+import re
+import sys
+
+statuses = collections.Counter()
+with open(sys.argv[1], 'rb') as log:
+    log.seek(int(sys.argv[2]))
+    for line in log:
+        match = re.search(rb'\|\s*(\d{3})\s*\|.*\bPOST\s+"/v1/chat/completions"', line)
+        if match:
+            statuses[match[1].decode('ascii')] += 1
+print('local_chat_requests=' + str(sum(statuses.values())))
+for status, count in sorted(statuses.items()):
+    print(f'http_{status}={count}')
+PY
 printf 'flutter_test_exit=%s\n' "$result" > "$evidence/host-result.txt"
 (( result == 0 )) || exit "$result"
 milestone 'PASS: real model completed independent non-Git delivery and persisted it after host reopen'

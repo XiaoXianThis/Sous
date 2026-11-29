@@ -37,6 +37,14 @@ void _stateLine(String phase, String deliveryStatus, List<String> sourceFiles) {
   })}');
 }
 
+void _waitLine(String milestone, String outcome) {
+  print('QA_STATE ${jsonEncode({
+    'phase': 'wait',
+    'milestone': milestone,
+    'outcome': outcome,
+  })}');
+}
+
 void main() {
   final deadlineSeconds = _qaDeadlineSeconds();
   test('real OMP hands off and delivers to an initially empty non-Git project',
@@ -72,7 +80,11 @@ void main() {
     final observation = _Observation(Duration(seconds: deadlineSeconds));
     final runs = <_RunEvidence>[];
 
+    var step = 'private-reply';
+    var closingHost = false;
+
     Future<WorkspaceController> open() async {
+      closingHost = false;
       final controller = await WorkspaceController.open(
           data,
           startRuntime: (request) async {
@@ -95,8 +107,16 @@ void main() {
               team: request.team,
             );
             run.ready = true;
+            print('QA ${run.label} RPC ready');
             runtime.events.listen((event) {
               run.record(event);
+              observation.changed();
+            }, onDone: () {
+              print('QA_STATE ${jsonEncode({
+                'phase': 'runtime',
+                'outcome': closingHost ? 'host-teardown' : 'transport-closed',
+                'run': run.label,
+              })}');
               observation.changed();
             });
             observation.changed();
@@ -137,6 +157,7 @@ void main() {
           MessageStatus.delivered);
       print('QA private chat: live reply and correlated input delivery');
 
+      step = 'proposal';
       await controller.send(supervisor.id, 'Use workspace_propose_bot (do not just write a reply) '
           'to propose the contact "$ownerName", with projectName "QA Empty Project", '
           'projectPath ${jsonEncode(source.path)} and the persona: Project director who handles '
@@ -151,6 +172,7 @@ void main() {
       await sourceUnchanged();
       print('QA setup: proposal persisted; contact created only after approval');
 
+      step = 'handoff';
       await controller.send(supervisor.id, 'Use workspace_handoff with '
           'recipientBotId ${owner.id} and title "$title" to send one read-only '
           'handoff to $ownerName, with text exactly '
@@ -173,6 +195,7 @@ void main() {
       });
       print('QA directional handoff: recipient result returned to supervisor');
       expect(card.id, isNotEmpty);
+      step = 'implementation';
       final input = await controller.send(supervisor.id, 'Please use workspace_request_implementation '
           'with the scope below and wait for my approval. Do not implement until I confirm. Scope: $scope',
           replyToMessageId: card.id, itemId: item.id);
@@ -194,6 +217,7 @@ void main() {
             'item=${work.status.name}, copyCreated=${work.copyPath != null}';
       }
 
+      step = 'delivery';
       final delivery = await observation.waitFor(
         'real OMP write/read and staged delivery',
         () => controller.deliveries(item.id).firstOrNull,
@@ -222,6 +246,7 @@ void main() {
       print('QA review: exact bytes in independent copy and diff, source still empty');
 
       _stateLine('pre', delivery.status.name, await sourceNames());
+      step = 'apply-reopen';
       await controller.applyDelivery(delivery.id);
       final applied = controller.deliveries(item.id).single;
       expect(applied.status, DeliveryStatus.applied);
@@ -230,6 +255,7 @@ void main() {
       expect(appliedNames, ['report.txt']);
       _stateLine('post', applied.status.name, appliedNames);
       final runsBeforeReopen = runs.length;
+      closingHost = true;
       await controller.close();
       host = await open();
       expect(runs, hasLength(runsBeforeReopen),
@@ -242,7 +268,15 @@ void main() {
       expect(reopenedNames, ['report.txt']);
       _stateLine('reopen', reopened.status.name, reopenedNames);
       print('QA apply: exact bytes written by confirmation; same handoff and delivery after reopen');
+    } on TestFailure catch (_) {
+      print('QA_STATE ${jsonEncode({
+        'phase': 'assert',
+        'step': step,
+        'outcome': 'failed',
+      })}');
+      rethrow;
     } finally {
+      closingHost = true;
       await host?.close();
       await observation.close();
       await root.delete(recursive: true);
@@ -272,11 +306,13 @@ final class _Observation {
       try {
         final observed = inspect();
         if (observed != null) {
+          _waitLine(milestone, 'ok');
           result.complete(observed);
           return;
         }
         final completion = ended?.call();
         if (completion != null) {
+          _waitLine(milestone, 'run-ended');
           result.completeError(TestFailure('Run ended before $milestone: $completion'));
         }
       } catch (error, stack) {
@@ -290,8 +326,11 @@ final class _Observation {
     try {
       return await result.future.timeout(
         remaining.isNegative ? Duration.zero : remaining,
-        onTimeout: () => fail('Overall deadline before $milestone. '
-            '${deadlineEvidence?.call() ?? "No matching evidence."}'),
+        onTimeout: () {
+          _waitLine(milestone, 'deadline');
+          fail('Overall deadline before $milestone. '
+              '${deadlineEvidence?.call() ?? "No matching evidence."}');
+        },
       );
     } finally {
       await subscription.cancel();
@@ -306,6 +345,10 @@ final class _RunEvidence {
   final bool writable;
   bool ready = false;
   bool admitted = false;
+
+  bool messageStarted = false;
+  bool firstDelta = false;
+  bool messageEnded = false;
   bool wrote = false;
   bool verifiedRead = false;
   bool settled = false;
@@ -323,7 +366,9 @@ final class _RunEvidence {
       'approvalObserved=$approval';
 
   OmpBusinessTool observeBusinessTool(OmpBusinessTool tool) {
-    if (tool.name != 'workspace_stage_delivery') return tool;
+    final isSetup = tool.name == 'workspace_propose_bot';
+    if (!isSetup && tool.name != 'workspace_stage_delivery') return tool;
+    final activity = isSetup ? 'proposal' : 'stage';
     return OmpBusinessTool(
       name: tool.name,
       description: tool.description,
@@ -333,10 +378,14 @@ final class _RunEvidence {
           final callback = tool.executeWithId;
           final result = await (callback == null ? tool.execute!(args) : callback(args, id));
           final accepted = result['status'] == 'pending';
-          stageAccepted = stageAccepted || accepted;
-          print('QA $label host stage receipt: ${accepted ? "accepted pending" : "not accepted"}');
+          if (!isSetup) stageAccepted = stageAccepted || accepted;
+          print('QA $label host $activity receipt: ${accepted ? "accepted pending" : "not accepted"}');
           return result;
         } catch (error) {
+          if (isSetup) {
+            print('QA $label host proposal callback rejected');
+            rethrow;
+          }
           final kind = switch (error) {
             ArgumentError() => 'invalid verification',
             StateError() => 'invalid work state',
@@ -353,6 +402,9 @@ final class _RunEvidence {
     switch (event.type) {
       case 'agent_start':
         admitted = true;
+        messageStarted = false;
+        firstDelta = false;
+        messageEnded = false;
         print('QA $label RPC agent_start');
       case 'host_tool_call':
       case 'tool_execution_end':
@@ -367,6 +419,29 @@ final class _RunEvidence {
           final result = error is bool ? ' (isError=$error)' : '';
           print('QA $label RPC ${event.type}: $tool$result');
         }
+      case 'message_start':
+        if (!messageStarted) {
+          messageStarted = true;
+          print('QA $label RPC message_start');
+        }
+      case 'message_update':
+        final update = event.data['assistantMessageEvent'];
+        if (!firstDelta && update is Map && update['type'] == 'text_delta') {
+          firstDelta = true;
+          print('QA $label RPC first_text_delta');
+        }
+      case 'first_text_delta':
+        if (!firstDelta) {
+          firstDelta = true;
+          print('QA $label RPC first_text_delta');
+        }
+      case 'message_end':
+        if (!messageEnded) {
+          messageEnded = true;
+          print('QA $label RPC message_end');
+        }
+      case 'response':
+        print('QA $label RPC response');
       case 'prompt_result':
         final status = event.data['status'];
         if (status is String && const {'completed', 'aborted', 'error'}.contains(status)) {
