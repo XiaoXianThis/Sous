@@ -1,8 +1,8 @@
 name: bot-workspace native packages
 
-# Credential-free sealed smoke for the native installers (requirements 37-52,
-# tasks 0F / phase 3). No model, secrets or personal credentials. Stopping a
-# host at the end is cleanup only, not a tray-exit or 0F lifecycle proof.
+# Native installer smoke (requirements 37-52, tasks 0F / phase 3). No real
+# model, secrets or personal credentials. The macOS loopback probe checks role
+# authorization only. Smoke cleanup is not a tray-exit or 0F lifecycle proof.
 
 on:
   workflow_dispatch:
@@ -197,6 +197,8 @@ jobs:
     timeout-minutes: 15
     defaults: { run: { shell: bash } }
     steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@v4
         with:
           name: bot-workspace-macos-arm64-dmg
@@ -232,6 +234,8 @@ jobs:
           echo "OMP --version OK: $omp_text"
           smoke_text=$("${omp_env[@]}" "$omp" --smoke-test 2>&1) || { echo "OMP --smoke-test failed: $smoke_text"; exit 1; }
           case "$smoke_text" in *'smoke-test: ok'*) echo 'OMP --smoke-test OK' ;; *) echo "OMP smoke marker missing: $smoke_text"; exit 1 ;; esac
+          python3 "$GITHUB_WORKSPACE/apps/bot-workspace/tool/research/read_only_team.py" \
+            --omp "$omp" --expect-version "${OMP_EXPECTED_VERSION#omp/}" --timeout 30
           alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o state= -p "$1" | tr -d ' ')" != Z ]; }
           "$exe" >"$work/gui.log" 2>&1 &
           pid=$!

@@ -21,3 +21,4 @@ Commands run in `apps/bot-workspace/`. Leave a command empty to use what `wok` d
 - Windows packaging requires Visual Studio C++ Desktop Development and Inno Setup 6. macOS packaging requires Xcode. Both need the toolchain required by Flutter’s native plugins, including Rust.
 - Windows outputs a setup executable. macOS outputs a drag-to-Applications disk image; without Developer ID signing and notarization, it is for local testing only.
 - The native host owns single-instance enforcement and window visibility. Closing hides the window; use the tray or macOS menu bar to reopen or explicitly quit.
+- For isolated QA, set `BOT_WORKSPACE_DATA_DIR` to an absolute scratch directory before launch. Two launches for the same directory must not start two hosts.
