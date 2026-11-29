@@ -28,18 +28,38 @@ jobs:
           flutter-version: '3.47.1'
           channel: stable
           cache: true
-      - name: Verify toolchain and package the production runner
+      - name: Identify the exact app sources and toolchain
+        id: package-key
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           flutter --version
           xcodebuild -version
-          rustup show active-toolchain
-          bash tool/package-macos.sh --arch arm64 --out "$RUNNER_TEMP/bot-workspace-live.dmg"
+          python3 tool/mac_qa/package_identity.py key "$GITHUB_WORKSPACE" "$RUNNER_TEMP/bot-workspace-package"
+      - uses: actions/cache@v4
+        id: package-cache
+        with:
+          path: ${{ runner.temp }}/bot-workspace-package
+          key: ${{ steps.package-key.outputs.key }}
+      - name: Package the production runner on a cache miss
+        if: steps.package-cache.outputs.cache-hit != 'true'
+        env:
+          PACKAGE_TOOLCHAIN: ${{ steps.package-key.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          folder="$RUNNER_TEMP/bot-workspace-package"
+          mkdir -p "$folder"
+          bash tool/package-macos.sh --arch arm64 --out "$folder/bot-workspace-live.dmg"
+          python3 tool/mac_qa/package_identity.py record "$GITHUB_WORKSPACE" "$folder" "$PACKAGE_TOOLCHAIN"
+      - name: Verify the exact production package and its provenance
+        env:
+          PACKAGE_TOOLCHAIN: ${{ steps.package-key.outputs.toolchain }}
+        run: python3 tool/mac_qa/package_identity.py verify "$GITHUB_WORKSPACE" "$RUNNER_TEMP/bot-workspace-package" "$PACKAGE_TOOLCHAIN"
       - uses: actions/upload-artifact@v4
         with:
           name: bot-workspace-live-dmg
-          path: ${{ runner.temp }}/bot-workspace-live.dmg
+          path: ${{ runner.temp }}/bot-workspace-package/
+          overwrite: true
           if-no-files-found: error
           retention-days: 3
 
@@ -59,7 +79,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: bot-workspace-live-dmg
-          path: ${{ runner.temp }}
+          path: ${{ runner.temp }}/bot-workspace-package
       - name: Prepare an isolated non-Git project and install the built app
         run: bash tool/mac_qa/run.sh prepare
       - name: Provision a real runner-local model and run Apple Xcode UI Testing

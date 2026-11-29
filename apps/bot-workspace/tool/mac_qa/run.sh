@@ -50,8 +50,12 @@ prepare() {
   [[ $(wc -l < "$evidence/baseline.txt") -eq 2 ]]
   bash "$snapshot" snapshot "$work/oracle" "$evidence/expected.txt" --dirs --all
 
+  milestone 'Verify the DMG identity for this checkout and record both build and test SHAs'
+  local package_dir="$runner_temp/bot-workspace-package"
+  python3 "$qa_dir/package_identity.py" verify "$GITHUB_WORKSPACE" "$package_dir" | tee "$evidence/package-identity.json"
+
   milestone 'Copy the arm64 production app from the read-only installer image'
-  hdiutil attach -readonly -noautoopen -nobrowse -mountpoint "$mount" "$runner_temp/bot-workspace-live.dmg"
+  hdiutil attach -readonly -noautoopen -nobrowse -mountpoint "$mount" "$package_dir/bot-workspace-live.dmg"
   ditto "$mount/bot_workspace.app" "$app"
   hdiutil detach "$mount"
   [[ -x $exe && -x $omp ]]
