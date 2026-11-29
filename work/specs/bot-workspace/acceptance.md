@@ -8,12 +8,14 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 
 | 卡 | Windows 独立 QA | macOS |
 |---|---|---|
-| 0A 启动/权限 | **部分。** 绝对路径在空项目目录启动，独立空 HOME 无凭据：进程退出 1，无 JSON 帧，诊断 `No default model selected`，项目仍空。正常本机认证入口可得到 `ready` 及 `get_state` 成功，再得到真实模型输出。干净安装、无效已配置凭据与完整审批矩阵未签收。 | 未验证 |
-| 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。此证据要求按会话作用域区分，不能用裸 `messageId` 作跨会话主键。未签收消费方重复帧、切换私聊、重启对账。 | 未验证 |
+| 0A 启动/权限 | **部分。** 绝对路径在空项目目录启动，独立空 HOME 无凭据：进程退出 1，无 JSON 帧，诊断 `No default model selected`。隔离 HOME 下配置 `openai/gpt-4o-mini` 和合成无效 key：`get_state`、prompt ACK 均成功，终局 `error`，未捕获可细分原因的受控错误码；两件测试源目录都保持空。本机已有认证返回真实模型输出。独立审批 `Approve` 生成标记一次；`Deny`、不答后中止、断 stdin、`--no-ui` 均零次。干净设备首次认证未签收。 | 未验证 |
+| 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。不能用裸 `messageId` 作跨会话主键。适配组 [adapter_smoke.dart](../../../apps/bot-workspace/tool/probe/adapter_smoke.dart) 报告真实结构化宿主工具调用一次、ACK 与终局同请求，以及精确会话文件重开后 4 条持久消息。未签收消费方重复帧和切换私聊。 | 未验证 |
 | 0C 插话/停止 | **运行时样例通过，产品语义部分。** 见下方六格。独立 B 会话在每个样例完成其自己的合成标记，未收到 A 标记；没有据此验证产品在同一私聊中的事项寻址或自然语言歧义处理。 | 未验证 |
-| 0D 两级任务树 | 未验证：需要父工具调用、直属子任务、通知和快照的真实关联证据，不能从模型文案推断。 | 未验证 |
-| 0E 断线/重发/交接 | 未签收：真实断开与交接产品记录分别核验；转录能证明到达，不证明工具副作用或可安全重放。 | 未验证 |
+| 0D 两级任务树 | **部分（适配组）。** [probe_advanced.py](../../../apps/bot-workspace/tool/probe/probe_advanced.py) 在合成角色和深度 2 下，根 `task_0_64aabd54` 对应 lead `GreasyFrog`；lead 的嵌套 `subagent_event` 中 `task_0_b7350851` 对应 member `GreasyFrog.DisturbedQuelea` 的 `parentToolCallId`。顺序为 lead 开始 → member 开始 → member 完成 → lead 完成；同一会话三条同角色并行分支可用 id/边区分。第二私聊同名、失败、在途消息和重启恢复未验证。 | 未验证 |
+| 0E 断线/重发/交接 | **运行时样例部分。** 已保存单次无害副作用，客户端丢弃回执后杀掉自有进程；原 `prompt_result` 尚未观察。新进程 `open_session` 成功，10 条转录条目包含同一合成输入，本次动作计数前后都是 1，无重放工具帧。仅证明此查询式重开未重放；不证明应用 DB 意图对账、原位手动重发或交接去重。 | 未验证 |
 | 0F 生命周期 | 未验证：原生关窗、显式退出、宿主异常终止与重启需各自观察 app/子进程和会话持久化。 | 未验证 |
+
+Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety.py`。审批仅针对合成标记命令，强制询问通过临时配置，不改用户默认。拒绝及禁用 UI 的调用也可能有 `tool_execution_start/end`，判断依据是失败终局和没有副作用，不能用「未出现 tool 帧」代替。0E 故障探针只重开并查询，不主动重发旧动作。
 
 ### Windows 0C：六个独立真实对照
 
@@ -30,3 +32,4 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 - Windows：本机发现 Flutter、Dart 与 VS 2022 MSVC。原生模型可用不代表安装包内首次配置与凭据接入已通过。
 - macOS：未发现本项目明确指定的可用 QA Mac，未连接非指定 SSH 主机。发现时远端仓库公开 Actions API 返回工作流数 `0`，runner 枚举要求认证（HTTP 401），本机无 `gh`；官方 hosted runner 是可行接入方式，但工作流设计或提交不是实际运行。个人 OMP 凭据不会上传 CI。正式验收仍需可访问的 Mac 或已运行的 CI 作业，以及适合该端的专用真实模型认证。
 - [GUI 执行协议](../../../apps/bot-workspace/test/e2e/manual-gui-protocol.md) 与 [独立合成夹具](../../../apps/bot-workspace/tool/qa/project_fixture.py) 不触及真实项目。另有 [真实模型宿主测试](../../../apps/bot-workspace/tool/qa/live_delivery_test.dart)，其证据不能替代桌面真实点击、系统文件选择器或安装环境。
+- Windows 第一次宿主实测：真实流式私聊回复与已投递用户消息同属主管；模型调用设岗工具，确认后才出现项目负责人；主管到负责人交接记录的来源和目标匹配，空源目录在初始化及设岗后保持空。该次引用后的实施确认卡未在 20 秒观察窗出现，没有据此认定是模型选择还是路由。未执行应用动作。这是宿主集成证据，不是 GUI 证据。
