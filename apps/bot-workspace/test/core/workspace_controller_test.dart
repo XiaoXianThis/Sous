@@ -268,4 +268,79 @@ void main() {
       'review bytes\n',
     );
   });
+
+  test(
+    'implementation confirmation opens a copy for its owner, not the source',
+    () async {
+      final source = await Directory(p.join(temp.path, 'project')).create();
+      final path = await source.resolveSymbolicLinks();
+      final store = WorkspaceStore.open(p.join(data.path, 'workspace.sqlite3'));
+      final project = Project(
+        id: 'project',
+        name: 'Ordinary project',
+        path: path,
+      );
+      const supervisor = Bot(
+        id: 'supervisor',
+        name: '主管',
+        persona: 'Coordinator',
+      );
+      final owner = Bot(
+        id: 'owner',
+        name: 'Project owner',
+        persona: 'Director',
+        projectId: project.id,
+      );
+      final work = WorkItem(
+        id: 'work',
+        title: 'Scoped task',
+        originBotId: supervisor.id,
+        ownerBotId: owner.id,
+        projectId: project.id,
+        authorization: WorkAuthorization.readOnly,
+        status: WorkStatus.awaitingDecision,
+      );
+      final request = ImplementationRequest(
+        id: 'request',
+        itemId: work.id,
+        botId: supervisor.id,
+        scope: 'One approved file',
+        sourceMessageId: 'question',
+        status: ProposalStatus.pending,
+      );
+      store.put('bot', supervisor.id, supervisor.toJson());
+      store.put('bot', owner.id, owner.toJson());
+      store.put('project', project.id, project.toJson());
+      store.put('item', work.id, work.toJson());
+      store.put('implementation', request.id, request.toJson());
+      store.close();
+
+      final started = Completer<RuntimeRequest>();
+      final host = await WorkspaceController.open(
+        data,
+        startRuntime: (request) async {
+          started.complete(request);
+          throw StateError(
+            'Stop before native process spawn to inspect the dispatch boundary',
+          );
+        },
+      );
+      addTearDown(host.close);
+      expect(started.isCompleted, isFalse);
+      expect(host.item(work.id)?.copyPath, isNull);
+      await host.confirmImplementation(request.id);
+      final launch = await started.future.timeout(const Duration(seconds: 3));
+      expect(launch.readOnly, isFalse);
+      expect(launch.team, isTrue);
+      expect(launch.researchTeam, isFalse);
+      expect(launch.sessionKey, startsWith('${owner.id}:${work.id}:'));
+      expect(launch.tools, containsAll(['task', 'write', 'read']));
+      expect(launch.workingDirectory, host.item(work.id)?.copyPath);
+      expect(
+        p.isWithin(await data.resolveSymbolicLinks(), launch.workingDirectory),
+        isTrue,
+      );
+      expect(await source.list().toList(), isEmpty);
+    },
+  );
 }

@@ -219,7 +219,7 @@ void main() {
       'bom.txt',
       Uint8List.fromList(<int>[
         0xEF, 0xBB, 0xBF, //
-        ...'hello 世界'.codeUnits,
+        ...utf8.encode('hello 世界'),
       ]),
     );
     final bomResult = await attachments.payload(<Attachment>[withBom]);
