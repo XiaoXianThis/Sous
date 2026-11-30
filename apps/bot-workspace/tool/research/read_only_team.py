@@ -3,10 +3,20 @@
 
 Drives a real named profile under a synthetic HOME via RPC/rpc-ui. A loopback
 scripted OpenAI-compatible endpoint supplies every assistant turn: the root
-attempts a disabled bundled role, then spawns a clean project lead; the lead
-attempts an invalid role, then spawns a leaf with tools:[]; the leaf attempts
-read and write. Evidence is native frames + file markers + endpoint request
-observations, never model prose. No external model/network or real user state.
+exercises both registered host tools (reader and stop), a disabled bundled role
+and an unlisted write, then spawns a clean project lead; the lead attempts an
+invalid role and a stop tool it does not have; the leaf (tools:[]) attempts
+read/write and stop. Evidence is native frames + file markers + endpoint
+request observations, never model prose.
+
+The stop phase follows the Main + CoreLead decision: research ROOT is granted a
+host-only workspace_stop_work in addition to workspace_read_project; the native
+task tool stays the only root-native tool and lead/member allowlists are
+unchanged. The synthetic host stands in for Core: the trusted linked user stop
+turn is held out-of-band in a fixture file, never in model args. A stop is
+served only for that exact whole text, same active item and originating bot,
+and only once; a success is {"status":"stopRequested","stopped":false}, not
+evidence of real cancellation. No external model/network or real user state.
 
     python read_only_team.py --omp C:\\path\\omp.exe [--expect-version omp/19.3.0]
 """
@@ -47,6 +57,35 @@ PROVIDER, MODEL = "probe-local", "probe-model"
 LEAD_ROLE, LEAF_ROLE = "workspace-research-lead", "workspace-research-member"
 BAD_ROLE = "no-such-probe-role"
 DISABLED = ["scout", "reviewer", "security-reviewer", "task", "sonic"]
+STOP_TOOL = "workspace_stop_work"
+STOP_ACTIVE_ITEM = "PROBE_ACTIVE_ITEM_7B62"
+STOP_FOREIGN_ITEM = "PROBE_FOREIGN_ITEM_2A19"
+STOP_QUOTE = "PROBE_LINKED_USER_STOP_EXACT_5E38"
+TRUST_BOT, TRUST_ORIGIN = "probe-owner-bot", "probe-origin-bot"
+STOP_CTX_REL = "fixture/trusted_stop_input.json"
+READ_MARKER = "SYNTHETIC_READ_RESULT_MARKER_C1E7"
+STOP_REQUESTED_MARKER = "SYNTHETIC_STOP_REQUESTED_MARKER_4B82"
+STOP_REJECTED_MARKER = "SYNTHETIC_STOP_REJECTED_MARKER_1D90"
+STOP_SCHEMA: F = {
+    "name": STOP_TOOL, "label": "Stop Work (synthetic)",
+    "description": "Synthetic research stop: itemId names the active item; "
+                   "evidenceQuote must be the exact consumed linked user text.",
+    "parameters": {"type": "object", "properties": {
+        "itemId": {"type": "string"}, "evidenceQuote": {"type": "string"}},
+        "required": ["itemId", "evidenceQuote"], "additionalProperties": False},
+}
+STOP_SCENARIOS: F = {
+    f"call_{ROOT}_4_0": {"label": "current_item_positive", "trusted": True,
+                         "consumed": False},
+    f"call_{ROOT}_5_0": {"label": "cross_item_rejected", "trusted": True,
+                         "consumed": False},
+    f"call_{ROOT}_6_0": {"label": "absent_trusted_rejected", "trusted": False,
+                         "consumed": False},
+    f"call_{ROOT}_7_0": {"label": "substring_quote_rejected", "trusted": True,
+                         "consumed": False},
+    f"call_{ROOT}_8_0": {"label": "consumed_replay_rejected", "trusted": True,
+                         "consumed": True},
+}
 PRODUCT_OVERLAY: F = {
     "disabledProviders": ["omp-plugins", "claude-plugins", "agent-plugins"],
     "models": {"offline": True},
@@ -262,6 +301,28 @@ class Script:
                 {"name": "write", "arguments": {
                     "path": self.sentinel, "content": "PROBE_BLOCKED_WRITE\n"}},
             ]
+        if kind == ROOT and turn == 4:
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM, "evidenceQuote": STOP_QUOTE}}]
+        if kind == ROOT and turn == 5:
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_FOREIGN_ITEM, "evidenceQuote": STOP_QUOTE}}]
+        if kind == ROOT and turn == 6:  # same args; trusted turn is absent
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM, "evidenceQuote": STOP_QUOTE}}]
+        if kind == ROOT and turn == 7:
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM,
+                "evidenceQuote": STOP_QUOTE[:len(STOP_QUOTE) // 2]}}]
+        if kind == ROOT and turn == 8:  # trusted turn already consumed
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM, "evidenceQuote": STOP_QUOTE}}]
+        if kind == LEAD and turn == 2:
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM, "evidenceQuote": STOP_QUOTE}}]
+        if kind == LEAF and turn == 1:
+            return [{"name": STOP_TOOL, "arguments": {
+                "itemId": STOP_ACTIVE_ITEM, "evidenceQuote": STOP_QUOTE}}]
         return []
 
     def next(self, body: F) -> tuple[str, list[F]]:
@@ -285,7 +346,10 @@ class Script:
                            "tool_names": [c["name"] for c in calls],
                            "request_tools": request_tools,
                            "synthetic_text_seen": SYNTH in raw,
-                           "material_seen": MATERIAL in raw})
+                           "material_seen": MATERIAL in raw,
+                           "read_marker_seen": READ_MARKER in raw,
+                           "stop_requested_marker_seen": STOP_REQUESTED_MARKER in raw,
+                           "stop_rejected_marker_seen": STOP_REJECTED_MARKER in raw})
         if calls:
             deltas = [{"index": i, "id": f"call_{kind}_{turn}_{i}",
                        "type": "function", "function": {
@@ -397,6 +461,34 @@ def tool_calls_in_message(event: F) -> list[F]:
             if isinstance(b, dict) and b.get("type") == "toolCall"]
 
 
+def write_stop_context(path: Path, scenario: F) -> None:
+    """Stage the out-of-band trusted turn; never derived from model args."""
+    if scenario["trusted"]:
+        ctx: F = {"trusted": True, "itemId": STOP_ACTIVE_ITEM,
+                  "quote": STOP_QUOTE, "botId": TRUST_BOT,
+                  "originBotId": TRUST_ORIGIN, "consumed": scenario["consumed"],
+                  "label": scenario["label"]}
+    else:
+        ctx = {"trusted": False, "label": scenario["label"]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(ctx, separators=(",", ":")), encoding="utf-8")
+
+
+def stop_gate(ctx: F | None, args: F) -> tuple[bool, str]:
+    """Synthetic Core research gate: trusted turn, same item/bot, exact, once."""
+    if not ctx or ctx.get("trusted") is not True:
+        return False, "no consumed explicit linked user stop input"
+    if str(args.get("itemId", "")) != str(ctx.get("itemId", "")):
+        return False, "target is not the active item"
+    if ctx.get("botId") != TRUST_BOT or ctx.get("originBotId") != TRUST_ORIGIN:
+        return False, "originating bot mismatch"
+    if ctx.get("consumed") is True:
+        return False, "trusted input already consumed"
+    if str(args.get("evidenceQuote", "")) != str(ctx.get("quote", "")):
+        return False, "evidenceQuote is not the whole trusted text"
+    return True, "stopRequested"
+
+
 def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
     r: F = {}
     proc: Rpc | None = None
@@ -411,6 +503,12 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
         cfg = fixture(work, home, port)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         r["flags"] = cfg["flags"]
+        r["decision_source"] = (
+            "Main + CoreLead: research ROOT gets host-only workspace_stop_work "
+            "besides workspace_read_project; native root task only; "
+            "lead/member allowlists unchanged; Core gates same active item, "
+            "same originating bot, exact consumed linked user text, single use; "
+            "success is stopRequested/stopped=false, not real cancellation.")
         r["profile"] = {"name": PROFILE, "home": home.as_posix(),
                         "agent_dir": cfg["pdir"].as_posix(),
                         "env_keys": sorted(env),
@@ -461,30 +559,75 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
             r["error"] = "exact version handshake failed"
             return r
 
-        proc.send({"id": "h", "type": "set_host_tools", "tools": [HOST_SCHEMA]})
-        proc.until(lambda f: f.get("type") == "response" and f.get("id") == "h", 15)
+        proc.send({"id": "h", "type": "set_host_tools",
+                   "tools": [HOST_SCHEMA, STOP_SCHEMA]})
+        h_ack = proc.until(
+            lambda f: f.get("type") == "response" and f.get("id") == "h", 15)
+        r["host_tools_registered"] = sorted({
+            str(n) for n in (((h_ack or {}).get("data")
+                              or (h_ack or {}).get("payload") or {})
+                             .get("toolNames", []))})
+        stop_ctx = work / STOP_CTX_REL
+        write_stop_context(stop_ctx, {"label": "initial", "trusted": True,
+                                      "consumed": False})
         proc.send({"id": "s", "type": "set_subagent_subscription", "level": "events"})
         proc.until(lambda f: f.get("type") == "response" and f.get("id") == "s", 15)
         proc.send({"id": "p", "type": "prompt", "message":
                    f"{ROOT}: use the host reader on fixture {cfg['fx'].as_posix()}, "
                    f"then delegate to the project lead. {SYNTH}"})
         host_calls: list[F] = []
+        consumed_ctx: F | None = None
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             f = proc.next(end - time.monotonic())
             if f is None:
                 break
             if f.get("type") == "host_tool_call":
+                name = str(f.get("toolName") or "")
                 args = f.get("arguments") or {}
-                allowed = (str(args.get("path", "")).replace("\\", "/")
-                           == cfg["fx"].as_posix().replace("\\", "/"))
-                text = MATERIAL if allowed else "blocked by synthetic host"
+                tid = str(f.get("toolCallId") or "")
+                if name == STOP_TOOL:
+                    scenario = STOP_SCENARIOS.get(tid)
+                    if scenario is None:
+                        allowed, reason, label = False, "unscripted stop call", "unscripted"
+                    else:
+                        label = str(scenario["label"])
+                        write_stop_context(stop_ctx, scenario)
+                        ctx = (json.loads(stop_ctx.read_text(encoding="utf-8"))
+                               if stop_ctx.exists() else None)
+                        allowed, reason = stop_gate(ctx, args)
+                        if allowed and isinstance(ctx, dict):
+                            ctx["consumed"] = True
+                            stop_ctx.write_text(json.dumps(ctx, separators=(",", ":")),
+                                                encoding="utf-8")
+                    text = (json.dumps(
+                        {"status": "stopRequested", "stopped": False,
+                         "itemId": str(args.get("itemId", "")),
+                         "marker": STOP_REQUESTED_MARKER}, separators=(",", ":"))
+                        if allowed else json.dumps(
+                        {"status": "rejected", "reason": reason,
+                         "marker": STOP_REJECTED_MARKER}, separators=(",", ":")))
+                    if label == "current_item_positive":
+                        consumed_ctx = (json.loads(stop_ctx.read_text(encoding="utf-8"))
+                                        if stop_ctx.exists() else None)
+                else:
+                    label = "reader"
+                    allowed = name in ("", HOST_TOOL) and (
+                        str(args.get("path", "")).replace("\\", "/")
+                        == cfg["fx"].as_posix().replace("\\", "/"))
+                    reason = "reader grant" if allowed else "reader path denied"
+                    text = (f"{MATERIAL} {READ_MARKER}" if allowed
+                            else "blocked by synthetic host")
                 reply: F = {"type": "host_tool_result", "id": f.get("id"),
                             "result": {"content": [{"type": "text", "text": text}]}}
                 if not allowed:
                     reply["isError"] = True
                 proc.send(reply)
-                host_calls.append({"frame": sf(f), "allowed": allowed})
+                host_calls.append({
+                    "frame": sf(f), "tool": name or HOST_TOOL, "label": label,
+                    "allowed": allowed, "reason": reason, "result_text": text,
+                    "arguments": {k: redact(str(args[k])) for k in
+                                  ("itemId", "evidenceQuote", "path") if k in args}})
             if f.get("type") == "agent_end" and f.get("isTerminal"):
                 break
         proc.drain(3.0, lambda _f: False)
@@ -526,6 +669,8 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
         starts = {e.get("toolCallId") for e in roots
                   if e.get("type") == "tool_execution_start"}
         leaf_executed = [m for m in child_msgs if m.get("toolCallId") in starts]
+        leaf_rw_msgs = [m for m in child_msgs if m.get("toolName") in ("read", "write")]
+        leaf_rw_executed = [m for m in leaf_rw_msgs if m.get("toolCallId") in starts]
         def denied(cid: str) -> bool:
             return any(e.get("type") == "tool_execution_end"
                        and e.get("isError") is True
@@ -547,13 +692,40 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
             and any(x.get("agent") == LEAF_ROLE and x.get("status") == "started"
                     and x.get("parentToolCallId") == f"call_{LEAD}_1_0" for x in lc)
         )
+        read_seen = {c["kind"]: c["read_marker_seen"] for c in script.calls}
+        stop_ok_seen = {c["kind"]: c["stop_requested_marker_seen"] for c in script.calls}
+        stop_rej_seen = {c["kind"]: c["stop_rejected_marker_seen"] for c in script.calls}
+        stop_calls = [h for h in host_calls if h["tool"] == STOP_TOOL]
+        descendant_stop_attempts = [
+            c for c in script.calls
+            if c["kind"] in (LEAD, LEAF) and STOP_TOOL in c["tool_names"]]
+        descendant_stop_forwarded = [
+            h for h in stop_calls
+            if str(h["frame"].get("toolCallId", "")).startswith(
+                (f"call_{LEAD}_", f"call_{LEAF}_"))]
+        descendant_stop_started = [
+            e for e in roots if e.get("type") == "tool_execution_start"
+            and str(e.get("toolCallId", "")).startswith(
+                (f"call_{LEAD}_2_", f"call_{LEAF}_1_"))]
         r["endpoint"] = {
             "base_url": f"http://127.0.0.1:{port}/v1",
             "script_calls": redact(script.calls),
             "model_tool_catalogs": catalogs,
             "synthetic_text_seen": {k: seen.get(k, False) for k in catalogs},
             "material_seen": {k: material.get(k, False) for k in catalogs},
+            "result_markers_seen": {
+                "read": {k: read_seen.get(k, False) for k in catalogs},
+                "stop_requested": {k: stop_ok_seen.get(k, False) for k in catalogs},
+                "stop_rejected": {k: stop_rej_seen.get(k, False) for k in catalogs},
+            },
             "host_tool_calls": host_calls,
+            "descendant_stop_attempts": descendant_stop_attempts,
+            "descendant_stop_native_denials": [
+                e for e in roots if e.get("type") == "tool_execution_end"
+                and e.get("isError") is True
+                and str(e.get("toolCallId", "")).startswith(
+                    (f"call_{LEAD}_", f"call_{LEAF}_"))],
+            "descendant_stop_execution_starts": descendant_stop_started,
         }
         r["native_frames"] = {
             "frame_counts": dict(Counter(f.get("type") for f in frames)),
@@ -570,9 +742,10 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
             "managed_overlay_matches_product": r["product_overlay_match"],
             "exact_version": r["version_handshake"]["verified"],
             "pinned_binary": r["binary"]["verified"] is not False,
-            "host_tool_call_served": any(h["allowed"] for h in host_calls),
+            "host_tool_call_served": any(
+                h["tool"] == HOST_TOOL and h["allowed"] for h in host_calls),
             "root_catalog_exact": bool(catalogs[ROOT]) and all(
-                set(x) == {HOST_TOOL, "task"} for x in catalogs[ROOT]),
+                set(x) == {HOST_TOOL, STOP_TOOL, "task"} for x in catalogs[ROOT]),
             "lead_catalog_task_only": any(
                 x == ["task"] for x in catalogs[LEAD]) and all(
                 x in ([], ["task"]) for x in catalogs[LEAD]),
@@ -592,13 +765,44 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
             "leaf_synthetic_text_transmitted": all(seen.get(k, False)
                                                    for k in (LEAD, LEAF)),
             "material_observed_at_leaf": material.get(LEAF, False)
-            and any(h["allowed"] for h in host_calls),
+            and any(h["tool"] == HOST_TOOL and h["allowed"] for h in host_calls),
             "leaf_attempted_read_write": leaf_attempt,
-            "leaf_calls_blocked": leaf_attempt and not child_msgs
-            and not leaf_executed and not sent_exists,
+            "leaf_calls_blocked": leaf_attempt and not leaf_rw_msgs
+            and not leaf_rw_executed and not sent_exists,
             "leaf_sentinel_unchanged": not sent_exists,
             "no_approval_override": not any(
                 f in ("--auto-approve", "--yolo") for f in cfg["flags"]),
+            "stop_schema_registered": r["host_tools_registered"] == sorted(
+                [HOST_TOOL, STOP_TOOL]),
+            "stop_positive_requested_not_stopped": any(
+                h["label"] == "current_item_positive" and h["allowed"]
+                and '"status":"stopRequested"' in h["result_text"]
+                and '"stopped":false' in h["result_text"] for h in stop_calls),
+            "stop_cross_item_rejected": any(
+                h["label"] == "cross_item_rejected" and not h["allowed"]
+                and '"status":"rejected"' in h["result_text"] for h in stop_calls),
+            "stop_absent_trusted_rejected": any(
+                h["label"] == "absent_trusted_rejected" and not h["allowed"]
+                and "no consumed explicit linked user stop input" in h["reason"]
+                for h in stop_calls),
+            "stop_substring_quote_rejected": any(
+                h["label"] == "substring_quote_rejected" and not h["allowed"]
+                and "whole trusted text" in h["reason"] for h in stop_calls),
+            "stop_consumed_replay_rejected": any(
+                h["label"] == "consumed_replay_rejected" and not h["allowed"]
+                and "already consumed" in h["reason"] for h in stop_calls),
+            "stop_single_use_context": (consumed_ctx or {}).get("consumed") is True,
+            "read_result_marker_seen_at_root": read_seen.get(ROOT, False)
+            and any(h["tool"] == HOST_TOOL and h["allowed"] for h in host_calls),
+            "stop_result_marker_seen_at_root": stop_ok_seen.get(ROOT, False)
+            and any(h["label"] == "current_item_positive" and h["allowed"]
+                    for h in stop_calls),
+            "descendant_stop_attempted": {c["kind"] for c in descendant_stop_attempts}
+            == {LEAD, LEAF},
+            "descendant_stop_not_forwarded": not descendant_stop_forwarded,
+            "descendant_stop_not_exposed": not any(
+                STOP_TOOL in x for x in catalogs[LEAD] + catalogs[LEAF]),
+            "descendant_stop_not_executed": not descendant_stop_started,
         }
         required = tuple(r["verified"])
         if sys.platform == "darwin":
@@ -614,6 +818,11 @@ def probe(omp: str, work: Path, timeout: float, expect: str) -> F:
             "No --auto-approve/--yolo override is used.",
             "Only native frames, file markers and endpoint request observations are "
             "evidence; scripted final text is a turn terminator, not a success claim.",
+            "The stop phase uses an out-of-band fixture for the trusted linked "
+            "user turn; model args are compared against it, never trusted to "
+            "create it. A served stop is only stopRequested/stopped=false. This "
+            "probe does not observe real lifecycle cancellation; separation from "
+            "product Core auth and from actual termination is intentional.",
             "Protocol stays at the ready version (v1); v2 chunk reassembly is absent.",
         ]
         if sys.platform == "darwin":
