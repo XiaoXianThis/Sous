@@ -56,7 +56,8 @@ function Run-VisualFirstChat {
     Record 'ocr=rapidocr/3.10.0+onnxruntime/1.32.0; python=3.12.10; local_inference=true'
     $receipt = Join-Path $work 'visual-receipt.json'
     & $visualPython (Join-Path $PSScriptRoot 'windows_visual_first_chat.py') --pid $app.Id `
-        --exe $appExe --data $data --provider $provider.provider --model $provider.model_id --receipt $receipt
+        --exe $appExe --data $data --provider $provider.provider --model $provider.model_id `
+        --metrics-port $provider.port --receipt $receipt
     $code = $LASTEXITCODE
     Record "visual_exit=$code"
     if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { throw 'Visual driver did not persist its receipt.' }

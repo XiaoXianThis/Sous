@@ -90,6 +90,8 @@ from typing import Any
 
 from ctypes import wintypes
 
+from windows_gui_runtime_receipt import WindowsGuiRuntimeReceipt
+
 EXIT_OK = 0
 EXIT_SKIP = 1
 EXIT_FAIL = 2
@@ -1001,6 +1003,8 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     if not joined_contains(baseline_items, PROMPT_FRAGMENT):
         blocked("baseline", "PROMPT_NOT_CONFIRMED")
     baseline_seq = db_baseline(resolved_data, evidence)
+    witness = WindowsGuiRuntimeReceipt(resolved_data, args.metrics_port)
+    witness.preflight()
 
     confirm_send_affordance(
         api, hwnd, engine, "send", baseline_frame, baseline_items, composer_box, evidence, limits
@@ -1012,27 +1016,33 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     # --- visible marker AND persisted exact reply --------------------------
     deadline = time.monotonic() + REPLY_TIMEOUT_S
     marker_hits, reply_frame, persisted = 0, None, False
-    while time.monotonic() < deadline:
-        frame = capture(api, hwnd, "reply")
-        items = read_ocr(engine, frame, evidence)
-        fresh = [
-            item for item in items
-            if MARKER.casefold() in item.normalized
-            and item.normalized not in baseline_norm
-            and item.box[3] <= composer_box[1] + 12
-        ]
-        if fresh:
-            marker_hits, reply_frame = len(fresh), frame
-        persisted = persisted_reply(resolved_data, baseline_seq, evidence)
-        if marker_hits and persisted:
-            break
-        time.sleep(POLL_S)
+    try:
+        while time.monotonic() < deadline:
+            evidence["runtime"] = witness.sample()
+            persisted = persisted_reply(resolved_data, baseline_seq, evidence)
+            # Do not run OCR on every poll while local inference is using this CPU.
+            # Once the exact completed reply exists, prove it also rendered.
+            if persisted:
+                frame = capture(api, hwnd, "reply")
+                items = read_ocr(engine, frame, evidence)
+                fresh = [
+                    item for item in items
+                    if MARKER.casefold() in item.normalized
+                    and item.normalized not in baseline_norm
+                    and item.box[3] <= composer_box[1] + 12
+                ]
+                if fresh:
+                    marker_hits, reply_frame = len(fresh), frame
+                    break
+            time.sleep(POLL_S)
+    finally:
+        evidence["runtime"] = witness.sample(force=True)
     evidence["marker_hits"] = marker_hits
     evidence["db_reply_confirmed"] = int(persisted)
-    if not marker_hits or reply_frame is None:
-        failed("reply", "MARKER_NOT_OBSERVED")
     if not persisted:
         failed("reply", "PERSISTED_REPLY_NOT_CONFIRMED")
+    if not marker_hits or reply_frame is None:
+        failed("reply", "MARKER_NOT_OBSERVED")
     save_evidence_image(args.image, reply_frame.crop_png(fixed_roi(reply_frame)))
     evidence["roi_saved"] = int(args.image is not None)
 
@@ -1047,6 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider", required=True, help="expected saved provider identifier")
     parser.add_argument("--model", required=True, help="expected saved model identifier")
+    parser.add_argument("--metrics-port", type=int, required=True, help="isolated local model server metrics port")
     parser.add_argument("--receipt", type=Path, required=True, help="absolute output receipt path")
     parser.add_argument("--image", type=Path, help="optional fixed synthetic-only ROI PNG path")
     return parser
