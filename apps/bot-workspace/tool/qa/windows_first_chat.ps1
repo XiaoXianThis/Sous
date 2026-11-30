@@ -19,7 +19,12 @@ $OutputEncoding = [Text.UTF8Encoding]::new($false)
 # user bubble echoing it) can never satisfy the result.
 $script:Instruction = 'Reply with exactly QA_WIN_LOCAL_OK.'
 $script:Marker = 'QA_WIN_LOCAL_OK'
-$script:Helper = Join-Path $PSScriptRoot 'windows_ui.ps1'
+$script:Helpers = [ordered]@{
+    uia = Join-Path $PSScriptRoot 'windows_ui.ps1'
+    msaa = Join-Path $PSScriptRoot 'windows_msaa.ps1'
+}
+$script:Backend = 'uia'
+$script:TreeShapes = [ordered]@{}
 $script:ShellExe = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $script:TreePolls = 0
 $script:BaselineNames = @()
@@ -36,6 +41,8 @@ $script:Evidence = [ordered]@{
     sendInvoked = $false
     markerNodeCount = 0
     treePolls = 0
+    backend = $null
+    treeShape = $script:TreeShapes
 }
 
 # Chinese accessibility labels are built from code points so this script stays
@@ -87,7 +94,7 @@ function Invoke-QaHelper {
     )
     $argList = @(
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', $script:Helper,
+        '-File', $script:Helpers[$script:Backend],
         '-ProcessId', [string]$ProcessId,
         '-Exe', $Exe,
         '-Action', $Action
@@ -110,6 +117,19 @@ function Invoke-QaHelper {
         return $null
     }
     if ($null -eq $parsed) { return @() }
+    $nodes = @($parsed)
+    $roles = [ordered]@{}
+    foreach ($kind in @('RadioButton', 'CheckBox', 'Edit', 'Button', 'Text')) {
+        $roles[$kind] = @($nodes | Where-Object { $_.role -ceq "ControlType.$kind" }).Count
+    }
+    $shape = [ordered]@{
+        nodes = $nodes.Count
+        roles = $roles
+        localOmpLabel = @($nodes | Where-Object { $_.name -is [string] -and $_.name.Contains($script:LocalOmpLabel) }).Count
+        providerLabel = @($nodes | Where-Object { $_.name -is [string] -and $_.name.Contains($script:ProviderLabel) }).Count
+    }
+    $recorded = $script:TreeShapes[$script:Backend]
+    if (-not $recorded -or $shape.nodes -ge $recorded.nodes) { $script:TreeShapes[$script:Backend] = $shape }
     if ($parsed -is [System.Array]) { return @($parsed) }
     return @($parsed)
 }
@@ -171,7 +191,8 @@ function Wait-QaTree {
 }
 
 # Fail closed before any UIA work: exact PID/exe and a visible window.
-if (-not $script:ShellExe -or -not (Test-Path -LiteralPath $script:Helper -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $script:ShellExe -PathType Leaf) -or
+    @($script:Helpers.Values | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count -gt 0) {
     throw 'QA helper or current PowerShell executable is unavailable.'
 }
 if ($Provider -notmatch '^[\x21-\x7E]{1,120}$' -or $Model -notmatch '^[\x21-\x7E]{1,120}$') {
@@ -186,11 +207,19 @@ if ($target.MainWindowHandle -eq [IntPtr]::Zero) {
 }
 
 # Settings: local OMP source, provider/model, privacy acknowledgement, save.
-$radio = Wait-QaTree $SettingsTimeoutSeconds {
+$radio = $null
+$discoverRadio = {
     param($nodes)
-    $hit = Find-QaNode -Nodes $nodes -Contains $script:LocalOmpLabel -RolePart 'RadioButton'
-    if ($hit) { return $hit }
-    return $null
+    Find-QaNode -Nodes $nodes -Contains $script:LocalOmpLabel -RolePart 'RadioButton'
+}
+$perBackend = [Math]::Max(3, [Math]::Ceiling($SettingsTimeoutSeconds / $script:Helpers.Count))
+foreach ($backend in $script:Helpers.Keys) {
+    $script:Backend = $backend
+    $radio = Wait-QaTree $perBackend $discoverRadio
+    if ($radio) {
+        $script:Evidence.backend = $backend
+        break
+    }
 }
 if (-not $radio) { Complete-Run skip settings SETTINGS_NOT_VISIBLE }
 if (-not (Invoke-QaHelper -Action Invoke -Name $radio.name)) {
