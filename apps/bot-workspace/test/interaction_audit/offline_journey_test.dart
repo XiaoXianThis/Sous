@@ -81,7 +81,7 @@ void main() {
       expect(host.bots.single.id, 'supervisor');
 
       final input = find.byKey(const Key('composer-input'));
-      const original = '原始消息 NEEDLE';
+      const original = '    原始消息 NEEDLE\n';
 
       // 28: the composer still sends while the launcher is down.
       await tester.tap(input);
@@ -127,7 +127,7 @@ void main() {
       await mouse.removePointer();
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('composer-reference')), findsOneWidget);
-      expect(find.text('引用：你：$original'), findsOneWidget);
+      expect(find.text('引用：你：${original.trim()}'), findsOneWidget);
       await tester.tap(input);
       await tester.enterText(input, '引用补充：继续 NEEDLE');
       await tester.pump();
@@ -142,8 +142,8 @@ void main() {
       final quoted = host.messages('supervisor').last;
       expect(quoted.id, isNot(messageId));
       expect(quoted.replyToMessageId, messageId);
-      expect(find.text('引用：$original'), findsOneWidget);
-      expect(find.text('引用：你：$original'), findsNothing);
+      expect(find.text('引用：${original.trim()}'), findsOneWidget);
+      expect(find.text('引用：你：${original.trim()}'), findsNothing);
       expect(host.connected, isFalse);
 
       // 32 + 31: local search finds both bubbles and opens the original by id.

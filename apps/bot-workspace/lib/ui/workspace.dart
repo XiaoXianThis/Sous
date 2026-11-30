@@ -135,8 +135,8 @@ class _WorkspaceState extends State<Workspace> {
   });
 
   Future<void> _send(Bot bot, _Draft draft) async {
-    final text = draft.text.text.trim();
-    if (text.isEmpty && draft.attachments.isEmpty) return;
+    final text = draft.text.text;
+    if (text.trim().isEmpty && draft.attachments.isEmpty) return;
     final editingValue = draft.text.value;
     final attachments = List.of(draft.attachments);
     final (itemId, replyId, reference, taskId) = (
