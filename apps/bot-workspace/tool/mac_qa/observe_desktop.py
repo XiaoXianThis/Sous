@@ -4,11 +4,11 @@ from contextlib import closing
 import datetime
 import json
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
 import time
+from urllib.request import ProxyHandler, build_opener
 
 
 work = Path(sys.argv[1])
@@ -16,7 +16,8 @@ app = work / 'bot_workspace.app'
 app_exe = str(app / 'Contents/MacOS/bot_workspace')
 omp_exe = str(app / 'Contents/Helpers/omp')
 database = work / 'data/workspace.sqlite3'
-chat_request = re.compile(r'\|\s*(\d{3})\s*\|[^\n]*\|\s*POST\s+"(/(?:v1/chat/completions|api/chat))"\s*$')
+metrics = {'prompt_tokens_total', 'tokens_predicted_total', 'requests_processing', 'requests_deferred'}
+loopback = build_opener(ProxyHandler({}))
 state_names = {'pending', 'starting', 'sending', 'delivered', 'failed', 'uncertain', 'done'}
 
 
@@ -51,23 +52,26 @@ def child_running():
     return any(len(row) == 3 and row[1] in parents and row[2] == omp_exe for row in rows)
 
 
-with (work / 'home/ollama.log').open(encoding='utf-8', errors='replace') as log:
-    # Provider preflight is already complete; count only subsequent requests.
-    log.seek(0, 2)
-    http = {}
-    previous = None
-    deadline = time.monotonic() + 1500
-    while time.monotonic() < deadline and not (work / 'desktop-observer-stop').exists():
-        for line in log:
-            match = chat_request.search(line)
-            if match:
-                code, endpoint = match.groups()
-                key = f'{endpoint}:{code}'
-                http[key] = http.get(key, 0) + 1
-        inputs, assistant, failures = observe_store()
-        state = json.dumps({'omp_child': child_running(), 'inputs': inputs, 'assistant': assistant,
-                            'model_failures': failures, 'ollama_http_completed': http}, sort_keys=True)
-        if state != previous:
-            print(datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'), state, flush=True)
-            previous = state
-        time.sleep(2)
+def observe_model():
+    try:
+        with loopback.open('http://127.0.0.1:11434/metrics', timeout=1) as response:
+            counters = {}
+            for line in response.read(64 * 1024).decode().splitlines():
+                name, _, value = line.partition(' ')
+                if name.startswith('llamacpp:') and name[9:] in metrics:
+                    counters[name[9:]] = int(float(value))
+            return counters
+    except (OSError, ValueError):
+        return {}
+
+
+previous = None
+deadline = time.monotonic() + 1500
+while time.monotonic() < deadline and not (work / 'desktop-observer-stop').exists():
+    inputs, assistant, failures = observe_store()
+    state = json.dumps({'omp_child': child_running(), 'inputs': inputs, 'assistant': assistant,
+                        'model_failures': failures, 'llama_metrics': observe_model()}, sort_keys=True)
+    if state != previous:
+        print(datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'), state, flush=True)
+        previous = state
+    time.sleep(2)

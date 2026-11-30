@@ -2,7 +2,7 @@
 //
 // Scope: this file is the XCTest-case half of the hosted QA job. The runner
 // copies the real DMG app into $BW_QA_WORK/bot_workspace.app, provisions the
-// dedicated Ollama model, and supplies BW_QA_WORK to the XCTest runner.
+// dedicated llama.cpp model, and supplies BW_QA_WORK to the XCTest runner.
 // All interaction uses Apple XCUITest queries, clicks and keyboard actions; nothing injects
 // application state, store/configuration, accessibility permissions or UI.
 // An unreachable native directory picker is reported as a failure with an
@@ -29,8 +29,8 @@ final class LiveDesktopTests: XCTestCase {
 
     private enum Scenario {
         static let bundleIdentifier = "dev.botworkspace.botWorkspace"
-        static let provider = "ollama-qa"
-        static let model = "bot-workspace-qwen3-4b"
+        static let provider = "llama-qa"
+        static let model = "qwen3-1.7b"
         static let owner = "QA Director"
         static let projectName = "QA Empty Project"
         static let title = "QA Empty Project Handoff"

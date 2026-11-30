@@ -82,7 +82,7 @@ jobs:
           path: ${{ runner.temp }}/bot-workspace-package
       - name: Prepare an isolated non-Git project and install the built app
         run: bash tool/mac_qa/run.sh prepare
-      - name: Provision a real runner-local model and run Apple Xcode UI Testing
+      - name: Verify real inference with native llama.cpp and run Apple Xcode UI Testing
         run: bash tool/mac_qa/run.sh desktop
       - name: Upload synthetic snapshots and XCTest stage results
         if: always()

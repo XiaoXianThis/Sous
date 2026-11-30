@@ -101,16 +101,19 @@ def render_modelfile(num_ctx: int) -> str:
     )
 
 
-def render_models_yaml(port: int, num_ctx: int) -> str:
+def render_models_yaml(
+    port: int, num_ctx: int, *, provider: str = PROVIDER_ID, model: str = DERIVED_MODEL,
+    display_name: str = "QA Ollama qwen3 4B",
+) -> str:
     return (
         "providers:\n"
-        f"  {PROVIDER_ID}:\n"
+        f"  {provider}:\n"
         f"    baseUrl: http://127.0.0.1:{port}/v1\n"
         "    api: openai-completions\n"
         "    auth: none\n"
         "    models:\n"
-        f"      - id: {DERIVED_MODEL}\n"
-        "        name: QA Ollama qwen3 4B\n"
+        f"      - id: {model}\n"
+        f"        name: {display_name}\n"
         "        reasoning: false\n"
         "        input: [text]\n"
         f"        contextWindow: {num_ctx}\n"
@@ -120,9 +123,9 @@ def render_models_yaml(port: int, num_ctx: int) -> str:
     )
 
 
-def tool_probe_body() -> dict[str, Any]:
+def tool_probe_body(*, model: str = DERIVED_MODEL) -> dict[str, Any]:
     return {
-        "model": DERIVED_MODEL,
+        "model": model,
         "messages": [
             {
                 "role": "system",
@@ -471,7 +474,9 @@ def run_ollama(
         fail(phase, "ollama_command_exit", exit_code=result.returncode, log=str(log))
 
 
-def verify_omp(omp: str | None, home: Path) -> str:
+def verify_omp(
+    omp: str | None, home: Path, *, provider: str = PROVIDER_ID, model: str = DERIVED_MODEL,
+) -> str:
     executable = omp or shutil.which("omp")
     if not executable:
         return "skipped_no_omp"
@@ -498,8 +503,8 @@ def verify_omp(omp: str | None, home: Path) -> str:
         return "bad_json"
     if not any(
         isinstance(item, dict)
-        and item.get("provider") == PROVIDER_ID
-        and item.get("id") == DERIVED_MODEL
+        and item.get("provider") == provider
+        and item.get("id") == model
         for item in _walk_dicts(listing)
     ):
         return "model_not_listed"

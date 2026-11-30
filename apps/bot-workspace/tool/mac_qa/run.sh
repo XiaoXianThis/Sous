@@ -17,7 +17,7 @@ work="$runner_temp/bot-workspace-live-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 mount="$work/mount"
 evidence="$work/evidence"
 project="$work/project"
-model_tool="$qa_dir/model_ollama.py"
+source "$qa_dir/model_llama.sh"
 app="$work/bot_workspace.app"
 exe="$app/Contents/MacOS/bot_workspace"
 omp="$app/Contents/Helpers/omp"
@@ -69,13 +69,18 @@ stop_desktop() {
   local code=$?
   trap - EXIT ERR
   if ((code != 0)); then failed "$code"; fi
-  python3 "$model_tool" teardown --home "$work/home" || {
-    if ((code == 0)); then
-      phase='Stop the isolated Ollama process'
-      code=1
-      failed "$code"
+  if [[ -n $llama_pid ]]; then
+    kill "$llama_pid" 2>/dev/null || true
+    local attempt
+    for attempt in {1..20}; do
+      kill -0 "$llama_pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    if kill -0 "$llama_pid" 2>/dev/null; then
+      kill -KILL "$llama_pid" 2>/dev/null || true
     fi
-  }
+    wait "$llama_pid" 2>/dev/null || true
+  fi
   exit "$code"
 }
 
@@ -84,8 +89,11 @@ desktop() {
   trap stop_desktop EXIT
   milestone 'Verify bundled OMP version'
   [[ $(HOME="$work/home" "$omp" --version) == 'omp/19.3.0' ]]
-  milestone 'Provision Ollama and verify model discovery and a real tool call'
-  python3 "$model_tool" provision --home "$work/home" --omp "$omp" --num-ctx 12288 --status-out "$evidence/model.json"
+  milestone 'Provision the verified arm64 llama.cpp release and pinned Qwen3 weights'
+  start_llama "$work"
+  llama_metadata > "$evidence/model-provenance.txt"
+  milestone 'Verify a real tool call and a complete bundled OMP reply on the loopback server'
+  python3 "$qa_dir/model_llama_probe.py" --home "$work/home" --omp "$omp" --evidence "$evidence/model.json"
 
   milestone 'Run the installed app with Apple Xcode UI Testing'
   python3 "$qa_dir/observe_desktop.py" "$work" > "$evidence/desktop-runtime.txt" &
