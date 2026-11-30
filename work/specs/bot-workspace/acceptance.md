@@ -82,6 +82,7 @@ macOS 独立阶段 0 [共享 llama.cpp 复验](https://github.com/XiaoXianThis/S
 - Windows 同 setup 的 [0.6B 首次对照](https://github.com/XiaoXianThis/Sous/actions/runs/46337397797/job/141580803256)（[回执](https://github.com/XiaoXianThis/Sous/actions/runs/46337397797/artifacts/15340363188)，QA `2198513094`）安装、真实 HTTP 预检、工具调用（1.968 秒）通过；原生 OMP 启动和状态检查 1.109 秒、prompt ACK 16 ms、在规定输入 token 范围内取得收束完成终局 154.937 秒。旧提取器误从嵌套 `message` 读 `messageId`，而固定 OMP 的消息标识在事件顶层；零匹配不证明模型没输出。真实回复标记没有验明，未启动 GUI，不签收首聊。
 - 修正提取器后的 [Windows 同包复验](https://github.com/XiaoXianThis/Sous/actions/runs/46337852053/job/141582233116)（[回执](https://github.com/XiaoXianThis/Sous/actions/runs/46337852053/artifacts/15340503987)，QA `5cb9768f9b`）：0.6B 真工具调用通过；原生 OMP 收到 7,415 个输入 token，15 ms 确认请求，在 143.452 秒返回唯一的精确 `MAPLE BRIDGE` 回复及已收束完成终局。重启后端后原生 GUI 已保存且核对配置，但 QA 脚本在调用不存在的归一化函数时报告 `NameError`，未发送 GUI 消息；原生模型对照通过，首聊仍未签收。
 - 修正视觉驱动后的 [Windows 同包终局](https://github.com/XiaoXianThis/Sous/actions/runs/46338377153/job/141583918552)（[回执](https://github.com/XiaoXianThis/Sous/actions/runs/46338377153/artifacts/15341143535)，QA `ed838a76a8`）：核对同一原始 setup 摘要并安装成功；0.6B 真实工具调用及原生 OMP 对照通过（7,416 输入 token、精确 `MAPLE BRIDGE`、已收束完成）。原生 GUI 配置核对通过并只发送一次，02:06:41.318Z 首次观察到已送达和后端处理，02:08:11.437Z 已观察到解码增长，02:09:01.939Z 首次观察到输入 `done`、一条 Bot 消息 `complete`。已完成的 Bot 消息未通过精确标记的持久化检查，因此未进入回复 OCR 检查；不签收可见首聊标记，不把它描述为未收到模型回复，也不晋升安装包。
+- 独立显示断言的 [Windows 同包复验](https://github.com/XiaoXianThis/Sous/actions/runs/46339484935/job/141587487253)（[回执](https://github.com/XiaoXianThis/Sous/actions/runs/46339484935/artifacts/15341537515)，QA `1190fad4541`）：同一原始 setup 安装成功，0.6B 真实工具调用及原生 OMP 精确标记对照通过。原生 GUI 只发送一次，隔离会话含一条明确关联到原话的已完成助手消息；两个发送前未出现的 OCR 片段与该正文匹配，独立验证真实回复已显示。助手正文不等于精确 `MAPLE BRIDGE`，因此精确标记闸门仍失败，未晋升安装包。此证据仅适用于本次复验。
 
 ## 首发场景签收
 
@@ -89,7 +90,7 @@ macOS 独立阶段 0 [共享 llama.cpp 复验](https://github.com/XiaoXianThis/S
 
 | 场景 | Windows | macOS |
 |---|---|---|
-| S1 首次配置、真模型私聊、设岗/取消 | Windows 本机实装通过真模型私聊、确认/取消设岗、原生目录选择、txt 读取、全新专用凭据存储及重开、已接收请求的通用 `403` 失败提示。托管同包通过 GUI 首配和真实回复持久化终局，但未取得精确首聊标记的可见证据；独立有效云凭据、明确 `401`、原生输入法组字、拖放和截图粘贴未签收。 | [macOS 安装态](https://github.com/XiaoXianThis/Sous/actions/runs/46335717366/job/141577566974) 已通过可见界面保存本机 OMP 模型、重开持久化及首次真实模型私聊；设岗请求已受理，但未看到确认卡。确认/取消设岗和原生目录选择未签收。 |
+| S1 首次配置、真模型私聊、设岗/取消 | Windows 本机实装通过真模型私聊、确认/取消设岗、原生目录选择、txt 读取、全新专用凭据存储及重开、已接收请求的通用 `403` 失败提示。托管同包通过 GUI 首配并独立确认关联到原话的真实助手回复可见；精确首聊标记不匹配，独立有效云凭据、明确 `401`、原生输入法组字、拖放和截图粘贴未签收。 | [macOS 安装态](https://github.com/XiaoXianThis/Sous/actions/runs/46335717366/job/141577566974) 已通过可见界面保存本机 OMP 模型、重开持久化及首次真实模型私聊；设岗请求已受理，但未看到确认卡。确认/取消设岗和原生目录选择未签收。 |
 | S2 定向交接、结果回原私聊 | 新安装包非 Git 空项目 GUI 通过自然语言交接、正式回传，正确显示从主管到项目负责人。 | 未验证 |
 | S3 两级任务树 | 新安装包 GUI 验证两级完成节点及交接不作为祖先；并行同名、失败和中途消息未签收。 | 未验证 |
 | S4 事项内引用补充 | 新安装包 GUI 验证引用补充、窄窗任务引用自动收起并可重开，搜索回原话；寻址歧义澄清未签收。 | 未验证 |
