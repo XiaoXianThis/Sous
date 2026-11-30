@@ -838,28 +838,54 @@ def db_baseline(data: Path, marker: str, evidence: dict[str, Any]) -> int:
 
 
 def persisted_reply(
-    data: Path, baseline_seq: int, prompt: str, marker: str, evidence: dict[str, Any]
-) -> bool:
+    data: Path, baseline_seq: int, prompt: str, evidence: dict[str, Any]
+) -> str | None:
     rows = read_records(data, "message", evidence, "db_message_rows_final")
     prompts = [
-        seq for seq, body in rows
+        (seq, body["id"])
+        for seq, body in rows
         if seq > baseline_seq
         and body.get("author") == "user"
         and body.get("botId") == "supervisor"
         and body.get("text") == prompt
+        and isinstance(body.get("id"), str)
+        and body["id"]
     ]
+    evidence["db_prompt_rows"] = len(prompts)
+    evidence["db_reply_rows"] = 0
+    if len(prompts) != 1:
+        return None
+    prompt_seq, prompt_id = prompts[0]
     replies = [
-        seq for seq, body in rows
-        if seq > baseline_seq
+        body["text"]
+        for seq, body in rows
+        if seq > prompt_seq
         and body.get("author") == "bot"
         and body.get("status") == "complete"
         and body.get("botId") == "supervisor"
-        and body.get("text") == marker
+        and body.get("authorBotId") == "supervisor"
+        and body.get("replyToMessageId") == prompt_id
+        and isinstance(body.get("text"), str)
+        and body["text"].strip()
     ]
-    evidence["db_prompt_rows"] = len(prompts)
     evidence["db_reply_rows"] = len(replies)
-    return len(prompts) == len(replies) == 1 and replies[0] > prompts[0]
+    return replies[0] if len(replies) == 1 else None
 
+
+def visible_reply_hits(
+    items: list[OcrItem], reply: str, prompt: str, baseline: set[str], composer_top: int
+) -> list[OcrItem]:
+    body = norm(reply)
+    excluded = baseline | {norm(prompt), norm(SUPERVISOR), norm(COMPOSER_HINT), norm(SEND_LABEL)}
+    # The test prompts and intended replies are English; native status labels are not.
+    return [
+        item for item in items
+        if item.box[3] <= composer_top + 12
+        and (text := item.normalized).isascii()
+        and any(char.isalpha() for char in text)
+        and not any(text in entry for entry in excluded)
+        and ((len(text) >= 4 and text == body) or (len(text) >= 12 and text in body))
+    ]
 
 def read_configuration(data: Path, args: argparse.Namespace) -> None:
     try:
@@ -1026,35 +1052,43 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     send_vk(api, VK_RETURN)  # composer.dart: plain Enter sends; no Shift/Ctrl
     evidence["send_invoked"] = 1
 
-    # --- visible marker AND persisted exact reply --------------------------
+    # Capture a rendered real reply independently of marker obedience.
     deadline = time.monotonic() + REPLY_TIMEOUT_S
-    marker_hits, reply_frame, persisted = 0, None, False
+    visible_hits, marker_hits, reply_frame, reply = 0, 0, None, None
     try:
         while time.monotonic() < deadline:
-            evidence["runtime"] = witness.sample()
-            persisted = persisted_reply(resolved_data, baseline_seq, prompt, marker, evidence)
-            # Do not run OCR on every poll while local inference is using this CPU.
-            # Once the exact completed reply exists, prove it also rendered.
-            if persisted:
+            runtime = evidence["runtime"] = witness.sample()
+            snapshot = runtime.get("latest", {}).get("snapshot", {})
+            reply = persisted_reply(resolved_data, baseline_seq, prompt, evidence)
+            if (
+                reply is not None
+                and snapshot.get("attempt_records") == 1
+                and snapshot.get("input_states") == {"done": 1}
+                and snapshot.get("session_file_records") == 1
+            ):
                 frame = capture(api, hwnd, "reply")
                 items = read_ocr(engine, frame, evidence)
-                fresh = [
-                    item for item in items
-                    if marker_normalized == item.normalized
-                    and item.normalized not in baseline_norm
-                    and item.box[3] <= composer_box[1] + 12
-                ]
+                fresh = visible_reply_hits(items, reply, prompt, baseline_norm, composer_box[1])
                 if fresh:
-                    marker_hits, reply_frame = len(fresh), frame
+                    visible_hits, reply_frame = len(fresh), frame
+                    marker_hits = sum(item.normalized == marker_normalized for item in fresh)
                     break
             time.sleep(POLL_S)
     finally:
         evidence["runtime"] = witness.sample(force=True)
     evidence["marker_hits"] = marker_hits
-    evidence["db_reply_confirmed"] = int(persisted)
-    if not persisted:
+    evidence["db_reply_confirmed"] = int(reply is not None)
+    evidence["db_marker_exact"] = int(reply == marker)
+    evidence["visible_reply_confirmed"] = int(visible_hits > 0)
+    evidence["visible_reply_hits"] = visible_hits
+    if reply is None:
         failed("reply", "PERSISTED_REPLY_NOT_CONFIRMED")
-    if not marker_hits or reply_frame is None:
+    if not visible_hits or reply_frame is None:
+        failed("reply", "VISIBLE_ASSISTANT_BODY_NOT_CONFIRMED")
+    if reply != marker:
+        # Keep mismatching model text out of the uploaded screenshot and receipt.
+        failed("reply", "EXACT_MARKER_MISMATCH")
+    if not marker_hits:
         failed("reply", "MARKER_NOT_OBSERVED")
     save_evidence_image(args.image, reply_frame.crop_png(fixed_roi(reply_frame)))
     evidence["roi_saved"] = int(args.image is not None)
