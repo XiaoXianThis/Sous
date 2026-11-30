@@ -323,7 +323,7 @@ void main() {
                 MessageStatus.delivered) {
               return null;
             }
-            return host!.messages(bot.id)
+            return host.messages(bot.id)
                 .where(
                   (m) =>
                       m.author == MessageAuthor.bot &&
