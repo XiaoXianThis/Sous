@@ -26,6 +26,7 @@ env:
 jobs:
   build-windows:
     name: build - windows-2022 x64
+    if: github.ref != 'refs/heads/ci/bot-workspace-windows-visual-reuse'
     runs-on: windows-2022
     timeout-minutes: 30
     defaults: { run: { shell: pwsh } }
@@ -69,6 +70,7 @@ jobs:
 
   build-macos:
     name: build - macos-15 arm64
+    if: github.ref != 'refs/heads/ci/bot-workspace-windows-visual-reuse'
     runs-on: macos-15
     timeout-minutes: 30
     defaults: { run: { shell: bash } }
@@ -214,6 +216,65 @@ jobs:
           $setups = @(Get-ChildItem -LiteralPath build/bot-workspace -Filter '*.exe' -File)
           if ($setups.Count -ne 1) { throw 'Expected one setup artifact from this run' }
           & apps/bot-workspace/tool/qa/live_windows_first_chat.ps1 -Setup $setups[0].FullName
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-first-chat-evidence
+          path: ${{ runner.temp }}/bot-workspace-first-chat-evidence.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  replay-windows-first-chat:
+    name: live - original Windows setup first chat (visual)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/bot-workspace-windows-visual-reuse'
+    runs-on: windows-2022
+    timeout-minutes: 24
+    permissions:
+      actions: read
+      contents: read
+    defaults: { run: { shell: pwsh } }
+    env:
+      SOURCE_RUN: '46332499045'
+      SOURCE_ARTIFACT: '15338902601'
+      SOURCE_REF: ci/bot-workspace-windows-first-chat
+      SOURCE_SHA: 96ca8a96dbbbc6bbfdf8886acf7db82e8bb9d79c
+      EXPECTED_SETUP_SHA256: d7566dc5bddcbdc1e8c68caa17e368b2e91febd45c52835579756fad018c3c25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Verify original setup provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $run = Invoke-RestMethod "$api/runs/$env:SOURCE_RUN" -Headers $headers -MaximumRedirection 0
+          $artifact = Invoke-RestMethod "$api/artifacts/$env:SOURCE_ARTIFACT" -Headers $headers -MaximumRedirection 0
+          if ($run.id -ne $env:SOURCE_RUN -or $run.status -cne 'completed' -or
+              $run.event -cne 'push' -or $run.path -cne '.github/workflows/bot-workspace.yml' -or
+              $run.repository.id -ne $env:GITHUB_REPOSITORY_ID -or $run.head_repository.id -ne $env:GITHUB_REPOSITORY_ID -or
+              $run.head_branch -cne $env:SOURCE_REF -or $run.head_sha -cne $env:SOURCE_SHA -or
+              $artifact.id -ne $env:SOURCE_ARTIFACT -or $artifact.expired -or
+              $artifact.name -cne 'bot-workspace-windows-x64-setup' -or $artifact.workflow_run.id -ne $run.id -or
+              $artifact.workflow_run.head_sha -cne $env:SOURCE_SHA) {
+            throw 'Original setup provenance does not match the trusted native workflow run.'
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ env.SOURCE_ARTIFACT }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.SOURCE_RUN }}
+          path: ${{ runner.temp }}/original-windows-setup
+          merge-multiple: true
+      - name: Install original setup and verify a completed visible reply
+        run: |
+          $setups = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'original-windows-setup') -Filter '*.exe' -File)
+          if ($setups.Count -ne 1) { throw 'Expected exactly one original setup executable.' }
+          @("build_source_sha=$env:SOURCE_SHA", "build_source_run=$env:SOURCE_RUN", "setup_artifact_id=$env:SOURCE_ARTIFACT") |
+            Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'bot-workspace-first-chat-evidence.txt') -Encoding utf8
+          & apps/bot-workspace/tool/qa/live_windows_first_chat.ps1 -Setup $setups[0].FullName `
+              -Driver visual -ExpectedSetupSha256 $env:EXPECTED_SETUP_SHA256
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,5 +1,9 @@
 # Hosted-only native first-chat gate; all drivers are scoped to the installed QA PID.
-param([Parameter(Mandatory)][string]$Setup)
+param(
+    [Parameter(Mandatory)][string]$Setup,
+    [ValidateSet('accessibility', 'visual')][string]$Driver = 'accessibility',
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSetupSha256
+)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or -not $env:RUNNER_TEMP) {
@@ -67,8 +71,13 @@ $app = $null
 $provisioned = $false
 $cleaned = $true
 try {
-    Record "candidate=$env:GITHUB_SHA"
-    Record ('setup_sha256=' + (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant())
+    Record "qa_commit=$env:GITHUB_SHA"
+    $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Record "setup_sha256=$setupHash"
+    if ($ExpectedSetupSha256 -and $setupHash -ne $ExpectedSetupSha256) {
+        throw 'Refusing to install an artifact that does not match its expected SHA-256.'
+    }
+    Record "driver=$Driver"
     Record "setup_bytes=$((Get-Item -LiteralPath $setupPath).Length)"
     Record "setup_authenticode=$((Get-AuthenticodeSignature -FilePath $setupPath).Status)"
     $installed = Start-Process -FilePath $setupPath -Wait -PassThru -ArgumentList @(
@@ -112,16 +121,11 @@ try {
     }
     if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw 'Installed QA app did not expose a main window.' }
     Record 'native_window_visible=true'
-    try {
+    if ($Driver -eq 'visual') {
+        Run-VisualFirstChat
+    } else {
         & (Join-Path $PSScriptRoot 'windows_first_chat.ps1') -ProcessId $app.Id -Exe $appExe `
             -Provider $provider.provider -Model $provider.model_id | Tee-Object -FilePath $report -Append
-    } catch {
-        # Fall back only if neither accessibility backend found the initial control.
-        # Do not try the visual route after a potentially state-changing action.
-        $last = Get-Content -LiteralPath $report -Tail 1 | ConvertFrom-Json -ErrorAction SilentlyContinue
-        if ($last.schema -cne 'bot-workspace/windows-first-chat/v1' -or $last.status -cne 'skip' -or
-            $last.phase -cne 'settings' -or $last.reason -cne 'SETTINGS_NOT_VISIBLE') { throw }
-        Run-VisualFirstChat
     }
     Record 'first_chat=passed_exact_visible_reply'
 } finally {
