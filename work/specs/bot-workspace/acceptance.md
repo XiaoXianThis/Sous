@@ -8,8 +8,8 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 
 | 卡 | Windows（注明证据来源） | macOS |
 |---|---|---|
-| 0A 启动/权限 | **部分。** 绝对路径在空项目目录启动，独立空 HOME 无凭据：进程退出 1，无 JSON 帧，诊断 `No default model selected`。隔离 HOME 下配置 `openai/gpt-4o-mini` 和合成无效 key：`get_state`、prompt ACK 均成功，终局 `error`，未捕获可细分原因的受控错误码；两件测试源目录都保持空。本机已有认证返回真实模型输出。独立审批 `Approve` 生成标记一次；`Deny`、不答后中止、断 stdin、`--no-ui` 均零次。干净设备首次认证未签收。 | **部分。** 锁定 arm64 OMP 在隔离目录启动，发现本地真实 Ollama，宿主收到 `agent_start`。审批与干净设备首次认证未签收。 |
-| 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。不能用裸 `messageId` 作跨会话主键。适配组 [adapter_smoke.dart](../../../apps/bot-workspace/tool/probe/adapter_smoke.dart) 报告真实结构化宿主工具调用一次、ACK 与终局同请求，以及精确会话文件重开后 4 条持久消息。未签收消费方重复帧和切换私聊。 | **部分。** 独立宿主作业 #2 确认真模型私聊回复、原输入送达与已稳定 `prompt_result: completed`；未签收跨会话流式标识。 |
+| 0A 启动/权限 | **部分。** 绝对路径在空项目目录启动，独立空 HOME 无凭据：进程退出 1，无 JSON 帧，诊断 `No default model selected`。隔离 HOME 下配置 `openai/gpt-4o-mini` 和合成无效 key：`get_state`、prompt ACK 均成功，终局 `error`，未捕获可细分原因的受控错误码；两件测试源目录都保持空。本机已有认证返回真实模型输出。独立审批 `Approve` 生成标记一次；`Deny`、不答后中止、断 stdin、`--no-ui` 均零次。干净设备首次认证未签收。 | **部分。** 隔离 OMP 启动、真实模型及不答后中止通过；三次拒绝均未产生副作用，但单次拒绝后结束用例失败，批准和干净设备首次认证未签收。 |
+| 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。不能用裸 `messageId` 作跨会话主键。适配组 [adapter_smoke.dart](../../../apps/bot-workspace/tool/probe/adapter_smoke.dart) 报告真实结构化宿主工具调用一次、ACK 与终局同请求，以及精确会话文件重开后 4 条持久消息。未签收消费方重复帧和切换私聊。 | **原生运行时样例通过。** 两个真实 OMP 子进程各自首回复内 `msg-2` 开始、增量、结束同 ID，ACK 和已收束终局各自使用准确请求 ID，标记未串。未签收并发生成、消费方重复帧及 GUI 切会话。 |
 | 0C 插话/停止 | **运行时样例通过，产品语义部分。** 见下方六格。独立 B 会话在每个样例完成其自己的合成标记，未收到 A 标记；没有据此验证产品在同一私聊中的事项寻址或自然语言歧义处理。 | 未验证 |
 | 0D 两级任务树 | **部分（适配组）。** [probe_advanced.py](../../../apps/bot-workspace/tool/probe/probe_advanced.py) 在合成角色和深度 2 下，根 `task_0_64aabd54` 对应 lead `GreasyFrog`；lead 的嵌套 `subagent_event` 中 `task_0_b7350851` 对应 member `GreasyFrog.DisturbedQuelea` 的 `parentToolCallId`。顺序为 lead 开始 → member 开始 → member 完成 → lead 完成；同一会话三条同角色并行分支可用 id/边区分。第二私聊同名、失败、在途消息和重启恢复未验证。 | 未验证 |
 | 0E 断线/重发/交接 | **已验证运行时与宿主分项。** 丢失回执后，查询式 `open_session` 重开同一合成输入，动作计数保持 1、无重放工具帧。另见下方独立宿主真模型：发送前故障可在同一气泡显式重发；真实流中断后重开不自动重发。未据此签收外部副作用对账或交接去重。 | 未验证 |
@@ -22,6 +22,8 @@ Windows 普通目录补验：固定 OMP SHA-256 与上表一致，绝对路径�
 Windows 宿主断线复验：[独立真模型测试](../../../apps/bot-workspace/tool/qa/windows_chat_recovery_test.dart) `1/1`，固定 OMP 19.3.0 与本机已授权配置。一次受控启动错误在 OMP 子进程创建前令用户气泡失败；手动重发同一消息后，真实 OMP 流与已稳定终局 `completed` 产出匹配回复。另一次真实流收到首个增量后关闭运行时，输入保持送达、Bot 气泡标为中断且仅留两字符；重开和 8 秒静默窗口内，运行启动次数保持 3，输入只有一个气泡，部分文本未变。此为宿主测试，不代签 GUI 交互或副作用去重。
 
 macOS 独立阶段 0 [Ollama 作业](https://github.com/XiaoXianThis/Sous/actions/runs/46329182749/job/141554817970)（macOS 15.8.2 arm64，OMP 19.3.0，`ollama-qa/bot-workspace-qwen3-4b`，上下文 8192）：两个独立进程均收到各自 `p0-a-prompt` / `p0-b-prompt` 的 ACK、`msg-2` 文本增量及对应的精确合成回复，各自关闭 stdin 后退出 `0`。探针旧版误把更早的用户 `msg-1` 采作 Bot 开始帧，报 `stream_id_mismatch` 并未记录 `prompt_result`；这不是 OMP 串线的证据，完整流判定仍未签收。批准、拒绝、不答三例均未出现审批请求，不能判断是否迟到或模型未发起操作。两探针退出码皆为 `2`；五次 HTTP 结果为两次 `200`、三次 `500`，没有逐请求关联，不能据此归因。
+
+macOS 独立阶段 0 [共享 llama.cpp 复验](https://github.com/XiaoXianThis/Sous/actions/runs/46331995349/job/141563723351)（[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46331995349/artifacts/15338577114)）：macOS 15.8.2 arm64，固定 OMP 19.3.0、`llama-qa/qwen3-1.7b`。两个独立 OMP 进程均取得各自 ACK、准确合成回复、同进程 `msg-2` 开始/增量/结束和 `completed/settled=true` 终局，stdin 关闭后均退出 `0`，流探针退出 `0`。批准未见审批请求；拒绝样例中三个 select 各与 `Deny` ID 配对，三次工具结束均 `isError=true`、标记数为 `0`，但模型多次尝试且观察窗未见终局，故严格单次用例失败，不表示绕过；不答后宿主中止样例通过。审批探针退出 `1`，不代签 GUI 审批或阶段 0 全部。
 
 ### Windows 0C：六个独立真实对照
 
@@ -70,6 +72,7 @@ macOS 独立阶段 0 [Ollama 作业](https://github.com/XiaoXianThis/Sous/action
 - 同候选原生应用中断：用[夹具](../../../apps/bot-workspace/tool/qa/native_recovery_fixture.dart)从普通非 Git 临时目录预置一张真实宿主服务暂存的交付卡，未预置 journal 或模型结果。现场点击「确认应用到项目」，观察真实 journal `completed=1/inFlight=true/finished=false`、`obsolete.txt` 已删除、下一步完整 128 MiB scratch 后仅强停所启动的 QA 应用。重开卡显示待核对，源与 journal 内容未变；只读核对明确显示已应用 `obsolete.txt`、剩余 `added.bin` 与 `modified.txt`、无冲突，不写任何文件。返回原私聊显式确认继续后，剩余项逐字节正确，无关文件不变，scratch 消失，journal `completed=3/finished=true`；再重开卡仍已应用。证据：`candidate-835-recovery-reopened.png`、`candidate-835-recovery-read-only-check.png`、`candidate-835-recovery-explicit-continue.png`、`candidate-835-recovery-applied-reopened.png`。本次只签中断恢复，夹具未调用模型。
 - 同候选真实模型请求已被 OMP 接收、两派生进程仍存活时，从真实系统托盘选择退出：宿主退出码 `0`，逐一核对原宿主和两子进程 PID 均消失。重开保留一条已送达用户消息和「回复中断；未确认运行结果。」提示，记录未改、无派生进程、无自动重投。证据：`candidate-835-active-before-tray-exit.png`、`candidate-835-active-exit-reopened.png`。该请求不使用工具，不主张已流出文本或能自动恢复副作用。
 - Windows 干净托管 runner 的 [首聊作业](https://github.com/XiaoXianThis/Sous/actions/runs/46330178056/job/141562641654) 与 [脱敏证据](https://github.com/XiaoXianThis/Sous/actions/runs/46330178056/artifacts/15338112491)：候选 `48ed66c45834`，setup SHA-256 `7d9af5478be90eee2ce66725b64326a7ba526fb065596d718251ee8b29f2948e`，安装退出 `0`、确认包内 OMP 固定摘要。全新 OMP HOME 中的共享 `llama-qa/qwen3-1.7b`（llama.cpp `b11132`）下载校验、环回真实文本预检及清理均退出 `0`；原生窗口可见。GUI 驱动 41 次只读 UIA 轮询未找到可唯一识别的「使用本机 OMP 配置」单选项（`SETTINGS_NOT_VISIBLE`）；没有操作配置、没有发送首聊，不等于应用或模型请求失败。
+- Windows 本机视觉冻结候选 `683e36494844`：独立复核 `build/bot-workspace/BotWorkspace-Windows-x64-Visual-683e364948.exe` 大小 `128858152`、SHA-256 `e96982ce1cb9a3609baf63ec58f118188b8f7d6a7f42804a7bc94bff6e50f39d`、Authenticode `NotSigned`。本机已有非临时同 AppId 注册，因此未安装或启动这份二进制；其他托管构建的安装证据不得算作该本机包的签收。
 
 ## 首发场景签收
 
