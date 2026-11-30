@@ -414,11 +414,15 @@ final class LiveDesktopTests: XCTestCase {
         let query = app.descendants(matching: .any).matching(predicate)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            // During inference, a full accessibility snapshot can block
-            // XCTest until the UI query times out. Watch the actual pixels.
+            // During inference, avoid full accessibility snapshots and leave
+            // the provider time to run between expensive window/Vision reads.
+            // A successful wait still requires the expected text in the window.
             if observedText(app)?.contains(needle) == true { return }
             if !visualOnly, query.firstMatch.exists { return }
-            Thread.sleep(forTimeInterval: 1)
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0 {
+                Thread.sleep(forTimeInterval: min(visualOnly ? 15 : 1, remaining))
+            }
         }
         throw JourneyFailure(
             stage: stageName,
