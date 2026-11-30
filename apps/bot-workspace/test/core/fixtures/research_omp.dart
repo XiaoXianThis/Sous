@@ -118,15 +118,21 @@ Future<void> main(List<String> argv) async {
       }
     }
 
-    // Test-only hook through a scoped command: no prompt_result is emitted on
-    // ACK, and the aborted terminal is driven only when the test asks for it.
-    if (frame['emulateAbort'] == true) {
+    // Test-only hooks through a scoped command: no prompt_result is emitted on
+    // ACK. The terminal shape is driven only when the test asks for it.
+    // emulateAbort: original completed, last (steer) aborted + settled.
+    // emulateStandaloneAbort: original aborted (steer may be aborted too).
+    // emulateCompletedOnly: every prompt completed + settled.
+    final aborted = frame['emulateAbort'] == true;
+    final standaloneAbort = frame['emulateStandaloneAbort'] == true;
+    final completedOnly = frame['emulateCompletedOnly'] == true;
+    if (aborted || standaloneAbort || completedOnly) {
       for (var index = 0; index < promptIds.length; index++) {
         final last = index == promptIds.length - 1;
         write(<String, Object?>{
           'type': 'prompt_result',
           'id': promptIds[index],
-          'status': last ? 'aborted' : 'completed',
+          'status': standaloneAbort || (aborted && last) ? 'aborted' : 'completed',
           if (last) 'sessionSettled': true,
         });
       }

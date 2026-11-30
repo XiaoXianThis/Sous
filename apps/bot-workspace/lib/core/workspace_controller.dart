@@ -853,11 +853,14 @@ final class WorkspaceController extends ChangeNotifier {
     }
   }
 
+  static final _standaloneStop = RegExp(r'^停[\s。！!．.]*$');
+
   Future<void> _steer(_Execution execution, _Input input) async {
     final completion = execution.steerCompleted = Completer<void>();
     _startAttempt(input, execution.route);
     try {
-      if ((_message(input.sourceMessageId!).attachments).isNotEmpty) {
+      final source = _message(input.sourceMessageId!);
+      if (source.attachments.isNotEmpty) {
         // steer cannot carry attachments; send this input when the run ends.
         _putInput(input.withState(_InputState.pending));
         execution.canSteer = false;
@@ -874,6 +877,26 @@ final class WorkspaceController extends ChangeNotifier {
         streamingBehavior: 'steer',
       );
       _admitted(execution, input, response);
+      final steerRequestId = response['requestId'];
+      if (input.itemId != null &&
+          source.author == MessageAuthor.user &&
+          source.botId == execution.input.originBotId &&
+          _standaloneStop.hasMatch(source.text.trim()) &&
+          steerRequestId is String) {
+        // The command's own terminal is not evidence of interrupting work.
+        final activeRequests = {
+          for (final entry in execution.results.entries)
+            if (entry.key != steerRequestId && entry.value == null) entry.key,
+        };
+        if (activeRequests.isNotEmpty &&
+            _reserveScopedStop(execution, input.id)) {
+          execution.standaloneStop = (
+            steerId: steerRequestId,
+            targets: activeRequests,
+          );
+          unawaited(_track(_requestStop(execution)));
+        }
+      }
     } on OmpRpcException catch (error) {
       if (error.delivery.name == 'unknown') {
         _interrupt(input, '插话是否送达待核对。');
@@ -1138,8 +1161,14 @@ final class WorkspaceController extends ChangeNotifier {
         execution.results.isEmpty ||
         execution.results.values.contains(null))
       return;
-    final results = execution.results.values;
-    if (results.contains('aborted') && execution.stopRequested) {
+    final stop = execution.standaloneStop;
+    final results = execution.results.entries
+        .where((entry) => entry.key != stop?.steerId || entry.value != 'aborted')
+        .map((entry) => entry.value);
+    final aborted = stop == null
+        ? results.contains('aborted')
+        : stop.targets.any((id) => execution.results[id] == 'aborted');
+    if (aborted && execution.abortDispatched && execution.stopRequested) {
       execution.finish('stopped');
     } else if (results.every((v) => v == 'completed')) {
       execution.finish('complete');
@@ -1997,12 +2026,9 @@ final class WorkspaceController extends ChangeNotifier {
           final quote = _arg(args, 'evidenceQuote');
           final source = _authorizedSource(execution, quote);
           if (source.text.trim() != quote ||
-              execution.stopRequested ||
-              execution.researchStopInputId == currentInput.id) {
+              !_reserveScopedStop(execution, currentInput.id)) {
             throw ArgumentError('叫停需完整引用新的当前用户输入，且没有待核对的叫停。');
           }
-          execution.researchStopInputId = currentInput.id;
-          execution.stopRequested = true;
           Timer.run(() => unawaited(_track(_requestStop(execution))));
           return {'status': 'stopRequested', 'stopped': false};
         }
@@ -2067,16 +2093,36 @@ final class WorkspaceController extends ChangeNotifier {
     }
   }
 
+  bool _reserveScopedStop(_Execution execution, String inputId) {
+    if (_closed ||
+        execution.terminal.isCompleted ||
+        execution.stopRequested ||
+        execution.scopedStopInputId == inputId) {
+      return false;
+    }
+    execution.scopedStopInputId = inputId;
+    execution.stopRequested = true;
+    return true;
+  }
+
   Future<void> _requestStop(_Execution execution) async {
-    if (_closed || execution.terminal.isCompleted || execution.runtime == null)
+    final runtime = execution.runtime;
+    if (_closed ||
+        execution.terminal.isCompleted ||
+        execution.abortDispatched ||
+        runtime == null) {
       return;
+    }
+    execution.stopRequested = true;
+    execution.abortDispatched = true;
     try {
-      execution.stopRequested = true;
-      await execution.runtime!.abort();
+      await runtime.abort();
     } catch (error) {
-      if (execution.researchStopInputId == null ||
+      if (execution.scopedStopInputId == null ||
           error is OmpRpcException && error.delivery != OmpRpcDelivery.unknown) {
         execution.stopRequested = false;
+        execution.abortDispatched = false;
+        execution.standaloneStop = null;
       }
       _system(
         execution.input.originBotId,
@@ -2660,7 +2706,9 @@ final class _Execution {
   bool canSteer = false;
   bool steering = false;
   bool stopRequested = false;
-  String? researchStopInputId;
+  bool abortDispatched = false;
+  String? scopedStopInputId;
+  ({String steerId, Set<String> targets})? standaloneStop;
   void finish(String status) {
     if (!terminal.isCompleted) terminal.complete(status);
   }

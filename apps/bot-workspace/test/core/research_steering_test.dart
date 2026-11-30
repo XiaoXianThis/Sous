@@ -103,16 +103,22 @@ final class _Harness {
     return runtime;
   }
 
-  List<Map<String, Object?>> inbound(String workDir) {
+  List<Map<String, Object?>> _frames(String workDir, String phase) {
     final file = File(p.join(workDir, 'research_omp_record.ndjson'));
     if (!file.existsSync()) return <Map<String, Object?>>[];
     return file.readAsLinesSync()
         .where((line) => line.trim().isNotEmpty)
         .map((line) => jsonDecode(line) as Map<String, Object?>)
-        .where((record) => record['phase'] == 'in')
+        .where((record) => record['phase'] == phase)
         .map((record) => record['value'] as Map<String, Object?>)
         .toList();
   }
+
+  List<Map<String, Object?>> inbound(String workDir) => _frames(workDir, 'in');
+  List<Map<String, Object?>> outbound(String workDir) => _frames(workDir, 'out');
+
+  int abortCount(String workDir) =>
+      inbound(workDir).where((frame) => frame['type'] == 'abort').length;
 
   Future<void> waitInbound(String workDir, int count, String type) => _waitFor(
         () => inbound(workDir).where((frame) => frame['type'] == type).length >= count,
@@ -444,6 +450,156 @@ void main() {
         <String>{_itemId, _otherItemId},
         reason: 'no second work item is created on reopen',
       );
+    },
+  );
+
+  Future<({WorkspaceController controller, _Harness harness, RuntimeRequest request})>
+      openResearch() async {
+    final harness = _Harness(fixtureExecutable);
+    final controller = await WorkspaceController.open(
+      data,
+      startRuntime: harness.start,
+    );
+    addTearDown(controller.close);
+    await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
+    final request = harness.requests.single;
+    await harness.waitInbound(request.workingDirectory, 1, 'prompt');
+    return (controller: controller, harness: harness, request: request);
+  }
+
+  // A linked, standalone "停" is a host-side stop instruction: it goes through
+  // the same native steer as any supplement, then one host abort. Trailing
+  // Chinese/ASCII punctuation and surrounding whitespace do not change it.
+  for (final stopText in <String>[
+    '停',
+    '停。',
+    '停！',
+    '停!',
+    '停．',
+    '停.',
+    ' 停 ',
+    '停\n',
+  ]) {
+    test(
+      'exact linked ${jsonEncode(stopText)} steers once and aborts once '
+      'without a model tool',
+      () async {
+        await seed();
+        final opened = await openResearch();
+        final controller = opened.controller;
+        final harness = opened.harness;
+        final request = opened.request;
+        final workDir = request.workingDirectory;
+
+        final messageId = await controller.send(
+          _supervisorId,
+          stopText,
+          itemId: _itemId,
+        );
+        await harness.waitInbound(workDir, 2, 'prompt');
+        final prompts = harness
+            .inbound(workDir)
+            .where((frame) => frame['type'] == 'prompt')
+            .toList();
+        expect(harness.requests, hasLength(1));
+        expect(prompts.last['streamingBehavior'], 'steer');
+        expect(
+          prompts.last['message'],
+          startsWith('[workspace-input:$messageId]\n'),
+        );
+
+        await harness.waitInbound(workDir, 1, 'abort');
+        await _waitFor(() => harness.abortCount(workDir) == 1, 'a single abort');
+        expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped),
+            reason: 'ACK and the abort command are not a stopped terminal');
+        expect(
+          harness.outbound(workDir).where((frame) => frame['type'] == 'host_tool_result'),
+          isEmpty,
+          reason: 'standalone stop must not be routed through a model tool',
+        );
+        expect(
+          harness.inbound(workDir).where((frame) => frame['type'] == 'host_tool_call'),
+          isEmpty,
+        );
+
+        await harness.researchRuntime!.command(
+          'get_session_stats',
+          const <String, Object?>{'emulateStandaloneAbort': true},
+        );
+        await _waitFor(
+          () => controller.item(_itemId)?.status == WorkStatus.stopped,
+          'standalone aborted terminal',
+        );
+        expect(harness.abortCount(workDir), 1);
+      },
+    );
+  }
+
+  test(
+    'original completed with only the stop steer aborted settles completed, '
+    'not stopped',
+    () async {
+      await seed();
+      final opened = await openResearch();
+      final controller = opened.controller;
+      final harness = opened.harness;
+      final workDir = opened.request.workingDirectory;
+
+      await controller.send(_supervisorId, '停', itemId: _itemId);
+      await harness.waitInbound(workDir, 2, 'prompt');
+      await harness.waitInbound(workDir, 1, 'abort');
+      expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped));
+
+      // Completion race: the targeted original turn finished, only the
+      // stop-message steer is aborted and settles.
+      await harness.researchRuntime!.command(
+        'get_session_stats',
+        const <String, Object?>{'emulateAbort': true},
+      );
+      await _waitFor(
+        () => controller.item(_itemId)?.status == WorkStatus.completed,
+        'completed terminal after the stop-steer race',
+      );
+      expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped));
+    },
+  );
+
+  test(
+    'quoted, negated, partial-scope and wrong-chat messages never host-abort',
+    () async {
+      await seed();
+      final opened = await openResearch();
+      final controller = opened.controller;
+      final harness = opened.harness;
+      final workDir = opened.request.workingDirectory;
+      var prompts = 1;
+
+      for (final text in <String>[
+        '“停”',
+        '他说“停”',
+        '不要停',
+        '停页脚',
+        '先别停页脚',
+        '请停下这项研究',
+      ]) {
+        await controller.send(_supervisorId, text, itemId: _itemId);
+        prompts++;
+        await harness.waitInbound(workDir, prompts, 'prompt');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(harness.abortCount(workDir), 0,
+            reason: '${jsonEncode(text)} is not a standalone stop');
+        expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped));
+      }
+
+      // The exact same text from the opposite originating chat is not linked
+      // to this research run: neither steer nor host abort may follow.
+      await controller.send(_directorId, '停', itemId: _itemId);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        harness.inbound(workDir).where((frame) => frame['type'] == 'prompt').length,
+        prompts,
+      );
+      expect(harness.abortCount(workDir), 0);
     },
   );
 }
