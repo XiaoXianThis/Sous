@@ -30,7 +30,7 @@ final class LiveDesktopTests: XCTestCase {
     private enum Scenario {
         static let bundleIdentifier = "dev.botworkspace.botWorkspace"
         static let provider = "llama-qa"
-        static let model = "qwen3-1.7b"
+        static let model = "qwen3-0.6b"
         static let owner = "QA Director"
         static let projectName = "QA Empty Project"
         static let title = "QA Empty Project Handoff"

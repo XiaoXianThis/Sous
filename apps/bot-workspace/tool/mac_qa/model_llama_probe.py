@@ -2,7 +2,7 @@
 """Prove the loopback llama.cpp tool call and a complete bundled OMP reply.
 
 The native server is started by run.sh before this script runs. This probe
-writes the OMP models.yml for the fixed llama-qa/qwen3-1.7b alias, confirms a
+writes the OMP models.yml for the fixed llama-qa/qwen3-0.6b alias, confirms a
 genuine OpenAI-compatible tool call against 127.0.0.1:11434, then drives the
 bundled OMP over its native RPC protocol with about 4k tokens of synthetic
 provider input and requires the assistant's own complete reply carrying a
@@ -33,13 +33,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import model_ollama as mod  # noqa: E402
 
 PROVIDER = "llama-qa"
-MODEL = "qwen3-1.7b"
+MODEL = "qwen3-0.6b"
 MODEL_ID = f"{PROVIDER}/{MODEL}"
 PORT = 11434
 CONTEXT = 8192
 BACKEND = "llama.cpp"
-WEIGHTS = "Qwen3-1.7B"
-DISPLAY_NAME = "QA native llama.cpp Qwen3 1.7B"
+WEIGHTS = "Qwen3-0.6B-Q8_0"
+DISPLAY_NAME = "QA native llama.cpp Qwen3 0.6B"
 
 EXIT_OK = mod.EXIT_OK
 EXIT_LOCAL = mod.EXIT_LOCAL
@@ -49,7 +49,8 @@ TOOL_TIMEOUT = 180
 RPC_TIMEOUT = 180
 RPC_CLOSE_TIMEOUT = 10
 HEALTH_TIMEOUT = 120
-SYNTHETIC_RECORDS = 180
+# Measured 6,183 provider input tokens with 180 lines, including OMP's base prompt.
+SYNTHETIC_RECORDS = 75
 
 
 class ProbeError(Exception):

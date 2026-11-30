@@ -11,12 +11,9 @@
 #     Flag semantics: https://github.com/ggml-org/llama.cpp/blob/b11132/tools/server/README.md
 #     (--host, --port, --alias, --ctx-size, --parallel, --n-gpu-layers, --jinja,
 #      --metrics, --reasoning off, --chat-template-kwargs all documented there).
-#   Model: ggml-org/Qwen3-1.7B-GGUF @ daeb8e2d528a760970442092f6bf1e55c3b659eb,
-#     file Qwen3-1.7B-Q4_K_M.gguf, 1282439264 bytes, LFS sha256 from
-#     https://huggingface.co/api/models/ggml-org/Qwen3-1.7B-GGUF?blobs=true
-#     (the Qwen org's own Qwen3-1.7B-GGUF publishes only Q8_0, so the Q4_K_M
-#      conversion comes from the official llama.cpp (ggml-org) repository).
-#   Served OpenAI-API model id / OMP alias: llama-qa/qwen3-1.7b -> qwen3-1.7b.
+#   Model: ggml-org/Qwen3-0.6B-GGUF @ afe8ad3577aa22500b3cd1c880f153b3b0e1cae8,
+#     file Qwen3-0.6B-Q8_0.gguf, 804753632 bytes, LFS SHA-256 from
+#     https://huggingface.co/api/models/ggml-org/Qwen3-0.6B-GGUF?blobs=true
 
 LLAMA_RELEASE_TAG='b11132'
 LLAMA_BUNDLE_DIR='llama-b11132'
@@ -25,14 +22,14 @@ LLAMA_ARCHIVE_URL='https://github.com/ggml-org/llama.cpp/releases/download/b1113
 LLAMA_ARCHIVE_SHA256='ef3d55c2d587abf31e0709906f0bef3211f57e30c5b9e59c0887b5e3d3d98b52'
 LLAMA_ARCHIVE_BYTES='11199982'
 
-LLAMA_GGUF_REPO='ggml-org/Qwen3-1.7B-GGUF'
-LLAMA_GGUF_REVISION='daeb8e2d528a760970442092f6bf1e55c3b659eb'
-LLAMA_GGUF_FILE='Qwen3-1.7B-Q4_K_M.gguf'
-LLAMA_GGUF_URL='https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/daeb8e2d528a760970442092f6bf1e55c3b659eb/Qwen3-1.7B-Q4_K_M.gguf'
-LLAMA_GGUF_SHA256='d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5'
-LLAMA_GGUF_BYTES='1282439264'
+LLAMA_GGUF_REPO='ggml-org/Qwen3-0.6B-GGUF'
+LLAMA_GGUF_REVISION='afe8ad3577aa22500b3cd1c880f153b3b0e1cae8'
+LLAMA_GGUF_FILE='Qwen3-0.6B-Q8_0.gguf'
+LLAMA_GGUF_URL='https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/afe8ad3577aa22500b3cd1c880f153b3b0e1cae8/Qwen3-0.6B-Q8_0.gguf'
+LLAMA_GGUF_SHA256='361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d'
+LLAMA_GGUF_BYTES='804753632'
 
-LLAMA_MODEL_ALIAS='qwen3-1.7b'
+LLAMA_MODEL_ALIAS='qwen3-0.6b'
 LLAMA_HOST='127.0.0.1'
 LLAMA_PORT='11434'
 LLAMA_CTX='8192'
