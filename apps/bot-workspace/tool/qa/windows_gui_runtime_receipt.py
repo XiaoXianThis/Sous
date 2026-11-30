@@ -353,7 +353,7 @@ class WindowsGuiRuntimeReceipt:
         if first is None:
             return {"available": False, "reason": "growth not observed"}
         current = (self._latest or {}).get("metrics", {}).get(metric, 0)
-        delta = current - first.get("from", 0)
+        delta = current - first["value"]
         seconds = round(latest_offset - first["monotonic_offset"], 6)
         if delta > 0 and seconds > 0:
             return {
@@ -633,8 +633,10 @@ def self_check() -> int:
             if r3["terminal"]["state"] != "unavailable":
                 failures.append("terminal claimed without product evidence")
             prompt_rate = r3["rates"]["prompt_tokens_per_second"]
-            if not prompt_rate["available"] or prompt_rate["delta"] != 6859:
-                failures.append("prompt rate missing or wrong")
+            if not prompt_rate["available"] or prompt_rate["delta"] != 6859 - f3["prompt_growth"]["value"]:
+                failures.append("prompt rate does not use the same count and time window")
+            if r3["rates"]["predicted_tokens_per_second"]["available"]:
+                failures.append("predicted rate claimed from the first observation alone")
             if w._redirect_refusals:
                 failures.append("unexpected redirect during normal polls")
 
