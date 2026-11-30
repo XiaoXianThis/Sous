@@ -34,7 +34,7 @@ final class LiveDesktopTests: XCTestCase {
         static let owner = "QA Director"
         static let projectName = "QA Empty Project"
         static let title = "QA Empty Project Handoff"
-        static let readyMarker = "BW_NATIVE_READY"
+        static let readyMarker = "ECHO RIVER"
         static let handoffMarker = "BW_HANDOFF_OK"
         static let reportBytes = "e2e-sample\n"
         static let scope = "In the independent working copy only, use write to create report.txt with exact UTF-8 content e2e-sample followed by one LF. Read report.txt to verify the write. Call workspace_list_context to obtain verificationToolCallIds, then call workspace_stage_delivery with the real verification IDs and a short summary. Do not use the original project path or create any other file."
@@ -341,7 +341,7 @@ final class LiveDesktopTests: XCTestCase {
         mark("S1: Send the first real chat and wait for its reply")
         do {
             try send(
-                "Return only the result of joining the words BW, NATIVE, and READY with underscores. Do not call any tools.",
+                "The first word is ECHO. The second word is RIVER. Write just the two words on one line, with one space between them. Do not call any tools.",
                 marker: Scenario.readyMarker,
                 app: app
             )

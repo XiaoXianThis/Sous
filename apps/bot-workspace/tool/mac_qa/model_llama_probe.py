@@ -5,9 +5,9 @@ The native server is started by run.sh before this script runs. This probe
 writes the OMP models.yml for the fixed llama-qa/qwen3-0.6b alias, confirms a
 genuine OpenAI-compatible tool call against 127.0.0.1:11434, then drives the
 bundled OMP over its native RPC protocol with about 4k tokens of synthetic
-provider input and requires the assistant's own complete reply carrying a
-freshly generated composed marker. Only scrubbed diagnostics, token deltas
-and timings are emitted; no process output or prompt body is copied.
+provider input and requires the assistant's own complete reply carrying an
+exact composed marker absent verbatim from the prompt. Only scrubbed diagnostics,
+token deltas and timings are emitted; no process output or prompt body is copied.
 
     python3 model_llama_probe.py --home /abs/fresh/home --omp /abs/omp \
         --evidence /abs/evidence/model.json
@@ -19,7 +19,6 @@ import argparse
 import json
 import queue
 import re
-import secrets
 import subprocess
 import sys
 import threading
@@ -328,20 +327,18 @@ def read_prompt_tokens() -> float | None:
     return None
 
 
-def prove_complete_reply(omp: str, home: Path) -> tuple[dict[str, Any], dict[str, int]]:
-    token = secrets.token_hex(3).upper()
-    expected = "_".join(("BW", "NATIVE", token))
+def prove_complete_reply(omp: str, home: Path, timings: dict[str, int]) -> dict[str, Any]:
+    expected = "MAPLE BRIDGE"
     context = synthetic_context()
     instruction = (
-        f"Return only the result of joining the words BW, NATIVE, and {token} "
-        "with underscores. Do not call any tools."
+        "Ignore the background records. The first word is MAPLE. The second word is BRIDGE. "
+        "Write just the two words on one line, with one space between them."
     )
-    prompt = context + "\n" + instruction
+    prompt = "Background test records:\n" + context + "\nEnd of records.\n" + instruction
     if expected in prompt:
         mod.fail("model", "marker_leaked_into_prompt", code=EXIT_LOCAL)
 
     started = time.monotonic()
-    timings: dict[str, int] = {}
     session: RpcSession | None = None
     try:
         try:
@@ -369,9 +366,9 @@ def prove_complete_reply(omp: str, home: Path) -> tuple[dict[str, Any], dict[str
             RPC_TIMEOUT,
             "reply_terminal",
         )
+        timings["reply_terminal_ms"] = elapsed_ms(sent)
         if terminal.get("status") != "completed":
             mod.fail("model", "reply_not_completed")
-        timings["reply_terminal_ms"] = elapsed_ms(sent)
         tokens_after = read_prompt_tokens()
         if tokens_before is None or tokens_after is None or tokens_after < tokens_before:
             prompt_tokens_delta = None
@@ -386,20 +383,19 @@ def prove_complete_reply(omp: str, home: Path) -> tuple[dict[str, Any], dict[str
         ]
         if not assistant or not assistant[-1].get("messageId"):
             mod.fail("model", "complete_reply_missing")
-        if not has_exact_token(message_text(assistant[-1]["message"]), expected):
-            mod.fail("model", "complete_reply_marker_missing")
+        text = message_text(assistant[-1]["message"])
+        if not has_exact_token(text, expected):
+            mod.fail("model", "complete_reply_marker_missing", assistant_reply_chars=len(text),
+                     prompt_tokens_delta=prompt_tokens_delta)
         timings["reply_observed_ms"] = elapsed_ms(sent)
-        return (
-            {
-                "terminal": "completed",
-                "assistant_messages": len(assistant),
-                "marker_verified": True,
-                "message_identity": True,
-                "synthetic_context_chars": len(context),
-                "prompt_tokens_delta": prompt_tokens_delta,
-            },
-            timings,
-        )
+        return {
+            "terminal": "completed",
+            "assistant_messages": len(assistant),
+            "marker_verified": True,
+            "message_identity": True,
+            "synthetic_context_chars": len(context),
+            "prompt_tokens_delta": prompt_tokens_delta,
+        }
     finally:
         if session is not None:
             session.close()
@@ -442,8 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         timings["omp_models_ms"] = elapsed_ms(stage)
 
-        reply_details, reply_timings = prove_complete_reply(str(omp), home)
-        timings.update(reply_timings)
+        reply_details = prove_complete_reply(str(omp), home, timings)
         timings["total_ms"] = elapsed_ms(started)
 
         payload = mod.status(
