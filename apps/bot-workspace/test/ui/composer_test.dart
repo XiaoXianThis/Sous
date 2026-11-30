@@ -123,4 +123,48 @@ void main() {
     await tester.pump();
     expect(calls.last, 'paste-image');
   });
+
+  testWidgets('Composer stays bounded and keeps send reachable inside 800x628',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 628);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final control = TextEditingController();
+    final focus = FocusNode();
+    addTearDown(control.dispose);
+    addTearDown(focus.dispose);
+    control.text = List<String>.generate(
+      30,
+      (i) => '第${i + 1}段：这是一条很长的草稿。',
+    ).join('\n');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Composer(
+            control: control,
+            focusNode: focus,
+            onClearReference: () {},
+            onRemoveAttachment: (_) {},
+            onBrowse: () {},
+            onPasteImage: () async => false,
+            onSend: () {},
+          ),
+        ),
+      ),
+    );
+
+    final input = find.byKey(const Key('composer-input'));
+    final send = find.byKey(const Key('composer-send'));
+    expect(tester.widget<TextField>(input).maxLines, 4);
+    expect(control.text.split('\n'), hasLength(30));
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    final rect = tester.getRect(send);
+    expect(rect.top, greaterThanOrEqualTo(0.0));
+    expect(rect.bottom, lessThanOrEqualTo(628.0));
+  });
 }

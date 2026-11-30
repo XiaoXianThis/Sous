@@ -19,7 +19,7 @@ Future<void> _enterText(WidgetTester tester, Finder finder, String text) async {
 void main() {
   testWidgets('ModelSettings starts with no auth choice; local OMP path sends an empty key',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(800, 680));
+    await tester.binding.setSurfaceSize(const Size(800, 628));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final saves = <Map<String, dynamic>>[];
 
@@ -39,6 +39,10 @@ void main() {
         ),
       ),
     );
+
+    expect(find.byKey(const Key('model-settings-cancel')), findsNothing);
+    expect(find.byKey(const Key('model-settings-save')), findsOneWidget);
+    expect(find.text('模型配置'), findsOneWidget);
 
     expect(find.text('请明确选择凭据来源，不会自动回退。'), findsOneWidget);
     expect(find.byKey(const Key('model-settings-api-key')), findsNothing);
@@ -75,7 +79,7 @@ void main() {
 
   testWidgets('ModelSettings with a saved workspace credential allows a blank key only for the same provider',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(800, 680));
+    await tester.binding.setSurfaceSize(const Size(800, 628));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final saves = <Map<String, dynamic>>[];
 
@@ -135,7 +139,7 @@ void main() {
 
   testWidgets('ModelSettings dedicated credentials require a key until one is supplied',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(800, 680));
+    await tester.binding.setSurfaceSize(const Size(800, 628));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final saves = <Map<String, dynamic>>[];
 
@@ -188,7 +192,7 @@ void main() {
 
   testWidgets('ModelSettings keeps entered values when save fails and cancel is reported',
       (tester) async {
-    await tester.binding.setSurfaceSize(const Size(800, 680));
+    await tester.binding.setSurfaceSize(const Size(800, 628));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     var cancels = 0;
 
@@ -222,5 +226,111 @@ void main() {
 
     await _tap(tester, find.byKey(const Key('model-settings-cancel')));
     expect(cancels, 1);
+  });
+
+  testWidgets('ModelSettings lays out without overflow at 800x628', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 628));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSettings(
+            onSave: (provider, model, apiKey, authSource) async {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('model-settings-save')));
+    await tester.pumpAndSettle();
+
+    await _tap(tester, find.byKey(const Key('model-settings-auth-workspace')));
+    await tester.ensureVisible(find.byKey(const Key('model-settings-save')));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ModelSettings lays out without overflow on a widescreen window',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSettings(
+            provider: 'acme',
+            model: 'saved-model',
+            authSource: ModelAuthSource.workspace,
+            workspaceCredentialConfigured: true,
+            onSave: (provider, model, apiKey, authSource) async {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ModelSettings first-run hides cancel; edit branch keeps prefill and cancel',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 628));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSettings(
+            onSave: (provider, model, apiKey, authSource) async {},
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const Key('model-settings-cancel')), findsNothing);
+    expect(find.text('使用本机 OMP 配置'), findsOneWidget);
+    expect(find.text('为此应用配置'), findsOneWidget);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSettings(
+            key: const Key('model-settings-edit-branch'),
+            provider: 'kept-provider',
+            model: 'kept-model',
+            authSource: ModelAuthSource.localOmp,
+            onCancel: () {},
+            onSave: (provider, model, apiKey, authSource) async {},
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const Key('model-settings-cancel')), findsOneWidget);
+    expect(
+      tester.widget<TextFormField>(
+        find.byKey(const Key('model-settings-provider')),
+      ).controller!.text,
+      'kept-provider',
+    );
+    expect(
+      tester.widget<TextFormField>(
+        find.byKey(const Key('model-settings-model')),
+      ).controller!.text,
+      'kept-model',
+    );
+    expect(
+      tester.widget<Material>(
+        find.byKey(const Key('model-settings-auth-local-omp-surface')),
+      ).color,
+      const Color(0x1A405BC3),
+    );
+    expect(
+      tester.widget<Material>(
+        find.byKey(const Key('model-settings-auth-workspace-surface')),
+      ).color,
+      const Color(0xFFF6F7F9),
+    );
   });
 }

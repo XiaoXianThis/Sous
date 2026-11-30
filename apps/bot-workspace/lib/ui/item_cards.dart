@@ -1,12 +1,32 @@
 import 'package:flutter/material.dart';
 
-// C 稿（c-team.svg）基线色板：内嵌卡片为 warning 色 12% 底色、圆角 9、左侧圆点。
+// C 稿基线色板。表面改为白底 + 1px 细边框（设计核准），强调色只留给主操作。
 const Color _kFg = Color(0xFF20232B);
 const Color _kMuted = Color(0xFF616772);
 const Color _kAccent = Color(0xFF405BC3);
 const Color _kWarning = Color(0xFFB07A17);
-const Color _kWarningFill = Color.fromRGBO(176, 122, 23, 0.12);
+const Color _kBorder = Color(0xFFD5D9DF);
 const double _kMaxWidth = 460.0;
+
+// 核准字阶：标题 15/22/600，正文 14/22/400，元信息 12/18/400。
+const TextStyle _headline = TextStyle(
+  fontSize: 15,
+  height: 22 / 15,
+  fontWeight: FontWeight.w600,
+  color: _kFg,
+);
+const TextStyle _body = TextStyle(
+  fontSize: 14,
+  height: 22 / 14,
+  fontWeight: FontWeight.w400,
+  color: _kFg,
+);
+const TextStyle _meta = TextStyle(
+  fontSize: 12,
+  height: 18 / 12,
+  fontWeight: FontWeight.w400,
+  color: _kMuted,
+);
 
 /// 聊天内的事项 / 交接卡：打开事项与引用事项是两个独立意图。
 class ItemCard extends StatelessWidget {
@@ -38,44 +58,35 @@ class ItemCard extends StatelessWidget {
         key: cardKey,
         constraints: const BoxConstraints(maxWidth: _kMaxWidth),
         decoration: BoxDecoration(
-          color: _kWarningFill,
-          borderRadius: const BorderRadius.all(Radius.circular(9)),
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: _kBorder),
         ),
         child: InkWell(
           key: openKey,
-          borderRadius: const BorderRadius.all(Radius.circular(9)),
+          borderRadius: BorderRadius.circular(12),
           onTap: onOpen,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Icon(Icons.circle, size: 7, color: _kWarning),
-                const SizedBox(width: 8),
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Icon(Icons.circle, size: 6, color: _kWarning),
+                ),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text(
-                        title,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: _kFg,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        summary,
-                        style: const TextStyle(fontSize: 12, color: _kMuted),
-                      ),
+                      Text(title, style: _headline),
+                      const SizedBox(height: 4),
+                      Text(summary, style: _body),
                       if (status != null && status!.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 2),
-                        Text(
-                          status!,
-                          key: statusKey,
-                          style: const TextStyle(fontSize: 11, color: _kMuted),
-                        ),
+                        const SizedBox(height: 4),
+                        Text(status!, key: statusKey, style: _meta),
                       ],
                     ],
                   ),
@@ -83,8 +94,8 @@ class ItemCard extends StatelessWidget {
                 if (onQuote != null) ...<Widget>[
                   const SizedBox(width: 4),
                   SizedBox(
-                    width: 26,
-                    height: 26,
+                    width: 32,
+                    height: 32,
                     child: IconButton(
                       key: quoteKey,
                       tooltip: '引用事项',
@@ -96,6 +107,7 @@ class ItemCard extends StatelessWidget {
                     ),
                   ),
                 ],
+                const SizedBox(width: 4),
                 const Icon(Icons.chevron_right, size: 16, color: _kMuted),
               ],
             ),
@@ -145,13 +157,20 @@ class ConfirmationCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasActions = onInspect != null ||
+        onCheck != null ||
+        onCancel != null ||
+        onConfirm != null;
+    final hasStatus = status != null && status!.isNotEmpty;
+
     return Container(
       key: cardKey,
       constraints: const BoxConstraints(maxWidth: _kMaxWidth),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: _kWarningFill,
-        borderRadius: const BorderRadius.all(Radius.circular(9)),
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _kBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -159,52 +178,40 @@ class ConfirmationCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Icon(Icons.circle, size: 7, color: _kWarning),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: _kFg,
-                  ),
-                ),
+              const Padding(
+                padding: EdgeInsets.only(top: 2),
+                child: Icon(Icons.circle, size: 6, color: _kWarning),
               ),
+              const SizedBox(width: 8),
+              Expanded(child: Text(title, style: _headline)),
             ],
           ),
-          const SizedBox(height: 6),
-          Text(summary, style: const TextStyle(fontSize: 13, color: _kFg)),
+          // 摘要为空时不渲染文本与配套间距：交付系统消息本身就是摘要。
+          if (summary.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(summary, style: _body),
+          ],
           if (details.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             ...details.map(
               (String detail) => Padding(
-                padding: const EdgeInsets.only(left: 15, top: 2),
+                padding: const EdgeInsets.only(left: 12, top: 4),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const Text('· ', style: TextStyle(fontSize: 12, color: _kMuted)),
-                    Expanded(
-                      child: Text(
-                        detail,
-                        style: const TextStyle(fontSize: 12, color: _kMuted),
-                      ),
-                    ),
+                    const Text('· ', style: _meta),
+                    Expanded(child: Text(detail, style: _meta)),
                   ],
                 ),
               ),
             ),
           ],
-          if (status != null && status!.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 6),
-            Text(
-              status!,
-              key: statusKey,
-              style: const TextStyle(fontSize: 11, color: _kMuted),
-            ),
+          if (hasStatus) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(status!, key: statusKey, style: _meta),
           ],
-          if (onInspect != null || onCheck != null || onCancel != null || onConfirm != null) ...<Widget>[
-            const SizedBox(height: 10),
+          if (hasActions) ...<Widget>[
+            const SizedBox(height: 12),
             Wrap(
               spacing: 8,
               runSpacing: 4,
@@ -218,7 +225,7 @@ class ConfirmationCard extends StatelessWidget {
                       onPressed: onInspect,
                       icon: const Icon(Icons.visibility_outlined, size: 15),
                       label: const Text('查看变更'),
-                      style: TextButton.styleFrom(foregroundColor: _kAccent),
+                      style: TextButton.styleFrom(foregroundColor: _kMuted),
                     ),
                   ),
                 if (onCheck != null)
@@ -229,7 +236,7 @@ class ConfirmationCard extends StatelessWidget {
                       onPressed: onCheck,
                       icon: const Icon(Icons.fact_check_outlined, size: 15),
                       label: Text(checkLabel),
-                      style: TextButton.styleFrom(foregroundColor: _kAccent),
+                      style: TextButton.styleFrom(foregroundColor: _kMuted),
                     ),
                   ),
                 if (onCancel != null)
@@ -237,6 +244,7 @@ class ConfirmationCard extends StatelessWidget {
                     key: cancelKey,
                     onPressed: onCancel,
                     child: Text(cancelLabel),
+                    style: TextButton.styleFrom(foregroundColor: _kMuted),
                   ),
                 if (onConfirm != null)
                   FilledButton(

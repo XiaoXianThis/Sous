@@ -94,7 +94,7 @@ class Composer extends StatelessWidget {
         final theme = Theme.of(context);
         return Dialog(
           child: Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(16),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -157,7 +157,7 @@ class Composer extends StatelessWidget {
                 }
               },
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(6, 6, 2, 6),
+                padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
@@ -177,7 +177,7 @@ class Composer extends StatelessWidget {
                         height: 32,
                         child: Icon(Icons.insert_drive_file_outlined, size: 20),
                       ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 8),
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 180),
                       child: Text(
@@ -197,7 +197,7 @@ class Composer extends StatelessWidget {
             tooltip: '移除附件',
             icon: const Icon(Icons.close, size: 16),
             visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            constraints: const BoxConstraints.tightFor(width: 32, height: 32),
             onPressed: () => onRemoveAttachment(attachment.id),
           ),
         ],
@@ -272,6 +272,9 @@ class Composer extends StatelessWidget {
                     style: IconButton.styleFrom(
                       foregroundColor: theme.colorScheme.onSurfaceVariant,
                     ),
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.all(8),
+                    constraints: const BoxConstraints.tightFor(width: 40, height: 40),
                     onPressed: onBrowse,
                   ),
                   Expanded(
@@ -290,22 +293,22 @@ class Composer extends StatelessWidget {
                           hintText: '发消息…',
                           border: InputBorder.none,
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(vertical: 10),
+                          contentPadding: EdgeInsets.symmetric(vertical: 8),
                         ),
                       ),
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 0, 6, 6),
+                    padding: const EdgeInsets.all(4),
                     child: IconButton(
                       key: const Key('composer-send'),
                       tooltip: '发送',
                       icon: const Icon(Icons.arrow_upward),
                       style: IconButton.styleFrom(
-                        backgroundColor: theme.colorScheme.onSurface,
-                        foregroundColor: theme.colorScheme.surface,
+                        backgroundColor: theme.colorScheme.primary,
+                        foregroundColor: theme.colorScheme.onPrimary,
                         disabledBackgroundColor: theme.colorScheme.onSurface
-                            .withValues(alpha: 0.12),
+                            .withValues(alpha: 0.08),
                         disabledForegroundColor: theme.colorScheme.onSurface
                             .withValues(alpha: 0.38),
                         shape: const CircleBorder(),

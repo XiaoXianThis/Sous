@@ -6,7 +6,10 @@ const Color _kFg = Color(0xFF20232B);
 const Color _kMuted = Color(0xFF616772);
 const Color _kAccent = Color(0xFF405BC3);
 const Color _kBubbleFill = Color.fromRGBO(32, 35, 43, 0.07);
-const double _kMaxWidth = 460.0;
+// C 稿基调：正文 14/22/400，作者 15/22/600，元信息 12/18（height 为字号倍率）。
+const double _kBodyHeight = 22 / 14;
+const double _kAuthorHeight = 22 / 15;
+const double _kMetaHeight = 18 / 12;
 
 /// 单条私聊消息：无状态叶节点，位置与身份由调用方持有，不在此处排序或重放。
 class MessageTile extends StatelessWidget {
@@ -76,8 +79,8 @@ class MessageTile extends StatelessWidget {
     required VoidCallback onPressed,
   }) {
     return SizedBox(
-      width: 26,
-      height: 26,
+      width: 24,
+      height: 24,
       child: IconButton(
         key: key,
         tooltip: tooltip,
@@ -92,13 +95,21 @@ class MessageTile extends StatelessWidget {
 
   Widget _authorLine() {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           const Icon(Icons.send_outlined, size: 14, color: _kAccent),
-          const SizedBox(width: 5),
-          Text(author, style: const TextStyle(fontSize: 12, color: _kMuted)),
+          const SizedBox(width: 4),
+          Text(
+            author,
+            style: const TextStyle(
+              fontSize: 15,
+              height: _kAuthorHeight,
+              fontWeight: FontWeight.w600,
+              color: _kFg,
+            ),
+          ),
         ],
       ),
     );
@@ -107,8 +118,9 @@ class MessageTile extends StatelessWidget {
   Widget _bubble() {
     return Container(
       key: bubbleKey,
-      constraints: const BoxConstraints(maxWidth: _kMaxWidth),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      padding: fromUser
+          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 8)
+          : EdgeInsets.zero,
       decoration: fromUser
           ? const BoxDecoration(
               color: _kBubbleFill,
@@ -124,14 +136,19 @@ class MessageTile extends StatelessWidget {
             text,
             key: textKey,
             contextMenuBuilder: _contextMenu,
-            style: const TextStyle(fontSize: 14, color: _kFg, height: 1.5),
+            style: const TextStyle(
+              fontSize: 14,
+              height: _kBodyHeight,
+              fontWeight: FontWeight.w400,
+              color: _kFg,
+            ),
           ),
           if (status != null && status!.isNotEmpty) ...<Widget>[
             const SizedBox(height: 4),
             Text(
               status!,
               key: statusKey,
-              style: const TextStyle(fontSize: 11, color: _kMuted),
+              style: const TextStyle(fontSize: 12, height: _kMetaHeight, color: _kMuted),
             ),
           ],
           if (attachments.isNotEmpty) ...<Widget>[
@@ -204,7 +221,7 @@ class MessageTile extends StatelessWidget {
                   children: <Widget>[
                     Flexible(child: GestureDetector(onTap: onRetry, child: _bubble())),
                     if (onRetry != null) ...<Widget>[
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 8),
                       SizedBox(
                         width: 24,
                         height: 24,
@@ -222,7 +239,7 @@ class MessageTile extends StatelessWidget {
                   ],
                 ),
                 if (actions.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: actions,

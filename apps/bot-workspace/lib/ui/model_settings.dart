@@ -1,5 +1,12 @@
 import 'package:flutter/material.dart';
 
+const Color _fg = Color(0xFF20232B);
+const Color _muted = Color(0xFF616772);
+const Color _border = Color(0xFFD5D9DF);
+const Color _surface = Color(0xFFF6F7F9);
+const Color _accent = Color(0xFF405BC3);
+const Color _accentTint = Color(0x1A405BC3);
+
 /// 凭据来源必须显式选择；没有自动回退。
 enum ModelAuthSource { localOmp, workspace }
 
@@ -136,27 +143,51 @@ class _ModelSettingsState extends State<ModelSettings> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final muted = theme.textTheme.bodyMedium?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
+    const titleStyle = TextStyle(
+      fontSize: 20,
+      height: 28 / 20,
+      fontWeight: FontWeight.w600,
+      color: _fg,
     );
+    const purposeStyle = TextStyle(
+      fontSize: 12,
+      height: 18 / 12,
+      color: _muted,
+    );
+    const bodyStyle = TextStyle(
+      fontSize: 14,
+      height: 22 / 14,
+      color: _fg,
+    );
+    const subheadStyle = TextStyle(
+      fontSize: 14,
+      height: 22 / 14,
+      fontWeight: FontWeight.w600,
+      color: _fg,
+    );
+    const fieldBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.all(Radius.circular(8)),
+    );
+    final firstRun = widget.onCancel == null;
 
     return SafeArea(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 560),
+            constraints: const BoxConstraints(maxWidth: 440),
             child: Form(
               key: _formKey,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text('模型配置', style: theme.textTheme.headlineSmall),
-                  const SizedBox(height: 8),
-                  Text(
+                  _productMark(),
+                  const SizedBox(height: 12),
+                  const Text('模型配置', style: titleStyle),
+                  const SizedBox(height: 4),
+                  const Text(
                     '应用内只配置一次，主管、项目负责人和临时子代理共用；设岗时不再配置模型。',
-                    style: muted,
+                    style: purposeStyle,
                   ),
                   const SizedBox(height: 24),
                   RadioGroup<ModelAuthSource>(
@@ -169,35 +200,42 @@ class _ModelSettingsState extends State<ModelSettings> {
                     },
                     child: Column(
                       children: [
-                        RadioListTile<ModelAuthSource>(
-                          key: const Key('model-settings-auth-local-omp'),
+                        _authChoice(
+                          choiceKey: const Key('model-settings-auth-local-omp'),
+                          surfaceKey: const Key(
+                            'model-settings-auth-local-omp-surface',
+                          ),
                           value: ModelAuthSource.localOmp,
-                          enabled: !_saving,
-                          title: const Text('使用本机 OMP 配置'),
-                          subtitle: const Text(
-                            '读取本机 OMP 已有的认证配置，不需在此输入密钥。',
-                          ),
-                          contentPadding: EdgeInsets.zero,
+                          title: '使用本机 OMP 配置',
+                          subtitle: '读取本机 OMP 已有的认证配置，不需在此输入密钥。',
+                          selected: _authSource == ModelAuthSource.localOmp,
+                          titleStyle: bodyStyle,
+                          subtitleStyle: purposeStyle,
                         ),
-                        RadioListTile<ModelAuthSource>(
-                          key: const Key('model-settings-auth-workspace'),
-                          value: ModelAuthSource.workspace,
-                          enabled: !_saving,
-                          title: const Text('为此应用配置'),
-                          subtitle: const Text(
-                            '单独为此应用配置认证，凭据来源不自动回退。',
+                        const SizedBox(height: 8),
+                        _authChoice(
+                          choiceKey: const Key('model-settings-auth-workspace'),
+                          surfaceKey: const Key(
+                            'model-settings-auth-workspace-surface',
                           ),
-                          contentPadding: EdgeInsets.zero,
+                          value: ModelAuthSource.workspace,
+                          title: '为此应用配置',
+                          subtitle: '单独为此应用配置认证，凭据来源不自动回退。',
+                          selected: _authSource == ModelAuthSource.workspace,
+                          titleStyle: bodyStyle,
+                          subtitleStyle: purposeStyle,
                         ),
                       ],
                     ),
                   ),
-                  Text('请明确选择凭据来源，不会自动回退。', style: muted),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 8),
+                  const Text('请明确选择凭据来源，不会自动回退。', style: purposeStyle),
+                  const SizedBox(height: 24),
                   TextFormField(
                     key: const Key('model-settings-provider'),
                     controller: _providerController,
                     enabled: !_saving,
+                    style: bodyStyle,
                     textInputAction: TextInputAction.next,
                     onChanged: (_) {
                       setState(() => _error = null);
@@ -205,30 +243,35 @@ class _ModelSettingsState extends State<ModelSettings> {
                     decoration: const InputDecoration(
                       labelText: '模型服务提供方',
                       hintText: '填写所用服务的名称',
-                      border: OutlineInputBorder(),
+                      labelStyle: purposeStyle,
+                      hintStyle: purposeStyle,
+                      border: fieldBorder,
                     ),
                     validator: (value) => value == null || value.trim().isEmpty
                         ? '请填写模型服务提供方'
                         : null,
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   TextFormField(
                     key: const Key('model-settings-model'),
                     controller: _modelController,
                     enabled: !_saving,
+                    style: bodyStyle,
                     textInputAction: TextInputAction.next,
                     onChanged: (_) => _clearError(),
                     decoration: const InputDecoration(
                       labelText: '模型名称',
                       hintText: '填写所用模型的名称',
-                      border: OutlineInputBorder(),
+                      labelStyle: purposeStyle,
+                      hintStyle: purposeStyle,
+                      border: fieldBorder,
                     ),
                     validator: (value) => value == null || value.trim().isEmpty
                         ? '请填写模型名称'
                         : null,
                   ),
                   if (_authSource == ModelAuthSource.workspace) ...[
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     TextFormField(
                       key: const Key('model-settings-api-key'),
                       controller: _apiKeyController,
@@ -237,6 +280,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                       autocorrect: false,
                       enableSuggestions: false,
                       enabled: !_saving,
+                      style: bodyStyle,
                       textInputAction: TextInputAction.done,
                       onChanged: (_) => _clearError(),
                       onFieldSubmitted: (_) => _submit(),
@@ -247,12 +291,16 @@ class _ModelSettingsState extends State<ModelSettings> {
                             : '请输入此应用使用的 API 密钥',
                         helperText: '手动填写时支持 openai、anthropic、google 的密钥；'
                             '留空仅在已有专用凭据且提供方未变时可用。',
-                        border: const OutlineInputBorder(),
+                        labelStyle: purposeStyle,
+                        hintStyle: purposeStyle,
+                        helperStyle: purposeStyle,
+                        border: fieldBorder,
                         suffixIcon: IconButton(
                           key: const Key('model-settings-toggle-key-visibility'),
                           tooltip: _obscureKey ? '显示密钥' : '隐藏密钥',
                           icon: Icon(
                             _obscureKey ? Icons.visibility_off : Icons.visibility,
+                            color: _muted,
                           ),
                           onPressed: () =>
                               setState(() => _obscureKey = !_obscureKey),
@@ -266,38 +314,44 @@ class _ModelSettingsState extends State<ModelSettings> {
                     ),
                   ],
                   const SizedBox(height: 24),
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: theme.dividerColor),
+                  Material(
+                    color: _surface,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(color: _border),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('隐私说明', style: theme.textTheme.titleMedium),
-                        const SizedBox(height: 8),
-                        Text(
-                          '使用云模型时，处理请求所需的消息、附件或项目片段会发送给所选模型服务。'
-                          '聊天记录、项目决定和交接记录默认保存在本机，不进行产品云同步。',
-                          style: muted,
-                        ),
-                        CheckboxListTile(
-                          key: const Key('model-settings-privacy-checkbox'),
-                          value: _privacyAccepted,
-                          onChanged: _saving
-                              ? null
-                              : (value) {
-                                  setState(
-                                    () => _privacyAccepted = value ?? false,
-                                  );
-                                  _clearError();
-                                },
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('我已了解并同意上述数据边界'),
-                          controlAffinity: ListTileControlAffinity.leading,
-                        ),
-                      ],
+                    clipBehavior: Clip.antiAlias,
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('隐私说明', style: subheadStyle),
+                          const SizedBox(height: 8),
+                          const Text(
+                            '使用云模型时，处理请求所需的消息、附件或项目片段会发送给所选模型服务。'
+                            '聊天记录、项目决定和交接记录默认保存在本机，不进行产品云同步。',
+                            style: bodyStyle,
+                          ),
+                          CheckboxListTile(
+                            key: const Key('model-settings-privacy-checkbox'),
+                            value: _privacyAccepted,
+                            activeColor: _accent,
+                            onChanged: _saving
+                                ? null
+                                : (value) {
+                                    setState(
+                                      () => _privacyAccepted = value ?? false,
+                                    );
+                                    _clearError();
+                                  },
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('我已了解并同意上述数据边界',
+                                style: bodyStyle),
+                            controlAffinity: ListTileControlAffinity.leading,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   if (_error != null) ...[
@@ -305,41 +359,109 @@ class _ModelSettingsState extends State<ModelSettings> {
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(Icons.error_outline,
-                            size: 18, color: theme.colorScheme.error),
+                        const Icon(Icons.error_outline,
+                            size: 18, color: Color(0xFFB3261E)),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             _error!,
-                            style: TextStyle(color: theme.colorScheme.error),
+                            style: purposeStyle.copyWith(
+                              color: const Color(0xFFB3261E),
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ],
                   const SizedBox(height: 24),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      if (widget.onCancel != null)
+                  if (firstRun)
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        key: const Key('model-settings-save'),
+                        style: FilledButton.styleFrom(backgroundColor: _accent),
+                        onPressed: _saving ? null : _submit,
+                        child: Text(
+                          _saving ? '正在保存…' : '保存配置',
+                          style: bodyStyle.copyWith(color: Colors.white),
+                        ),
+                      ),
+                    )
+                  else
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
                         TextButton(
                           key: const Key('model-settings-cancel'),
                           onPressed: _saving ? null : widget.onCancel,
-                          child: const Text('取消'),
+                          child: const Text('取消', style: bodyStyle),
                         ),
-                      const SizedBox(width: 12),
-                      FilledButton(
-                        key: const Key('model-settings-save'),
-                        onPressed: _saving ? null : _submit,
-                        child: Text(_saving ? '正在保存…' : '保存配置'),
-                      ),
-                    ],
-                  ),
+                        const SizedBox(width: 12),
+                        FilledButton(
+                          key: const Key('model-settings-save'),
+                          style: FilledButton.styleFrom(backgroundColor: _accent),
+                          onPressed: _saving ? null : _submit,
+                          child: Text(
+                            _saving ? '正在保存…' : '保存配置',
+                            style: bodyStyle.copyWith(color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
                 ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _productMark() {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SizedBox.square(
+        dimension: 32,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: _accentTint,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: const Icon(Icons.account_tree_outlined, size: 18, color: _accent),
+        ),
+      ),
+    );
+  }
+
+  Widget _authChoice({
+    required Key choiceKey,
+    required Key surfaceKey,
+    required ModelAuthSource value,
+    required String title,
+    required String subtitle,
+    required bool selected,
+    required TextStyle titleStyle,
+    required TextStyle subtitleStyle,
+  }) {
+    // ListTile paints ink on its nearest Material; the colored surface must be
+    // that Material itself, otherwise a decorative background hides the ink.
+    return Material(
+      key: surfaceKey,
+      color: selected ? _accentTint : _surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: selected ? _accent : _border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: RadioListTile<ModelAuthSource>(
+        key: choiceKey,
+        value: value,
+        enabled: !_saving,
+        selected: selected,
+        activeColor: _accent,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        title: Text(title, style: titleStyle),
+        subtitle: Text(subtitle, style: subtitleStyle),
       ),
     );
   }

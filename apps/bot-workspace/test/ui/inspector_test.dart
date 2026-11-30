@@ -53,6 +53,10 @@ void main() {
     expect(find.text('主管 → 项目总监'), findsOneWidget);
     expect(find.text('交接发版范围'), findsOneWidget);
     expect(find.text('验证证据：无 Git 空目录'), findsOneWidget);
+    // 状态形状之外仍保留状态文字，灰度下也能辨认。
+    expect(find.text('进行中'), findsOneWidget);
+    expect(find.text('完成'), findsOneWidget);
+    expect(find.text('待确认'), findsOneWidget);
 
     expect(
       find.text('未找到可证实的父节点 missing-parent，归属未知'),
@@ -89,6 +93,7 @@ void main() {
     expect(find.text('甲'), findsOneWidget);
     expect(find.text('乙'), findsOneWidget);
     expect(find.text('父子关系成环，未推断归属'), findsNWidgets(2));
+    expect(find.text('未知'), findsNWidgets(2));
     expect(find.text('引用此发现'), findsNothing);
   });
 }

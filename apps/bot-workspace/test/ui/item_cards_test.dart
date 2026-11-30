@@ -140,4 +140,25 @@ void main() {
     expect(find.byKey(ConfirmationCard.confirmKey), findsNothing);
     expect(find.byKey(ConfirmationCard.cancelKey), findsNothing);
   });
+
+  testWidgets('ConfirmationCard omits an empty summary and its spacing', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConfirmationCard(
+            title: '成果交付',
+            summary: '',
+            onConfirm: () {},
+            onCancel: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('成果交付'), findsOneWidget);
+    // 只有标题与两个操作文字，摘要文本与其间距都没有渲染。
+    expect(find.byType(Text), findsNWidgets(3));
+    expect(find.byKey(ConfirmationCard.confirmKey), findsOneWidget);
+    expect(find.byKey(ConfirmationCard.cancelKey), findsOneWidget);
+  });
 }
