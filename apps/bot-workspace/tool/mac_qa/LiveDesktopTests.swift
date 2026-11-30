@@ -750,46 +750,30 @@ final class LiveDesktopTests: XCTestCase {
     /// Uses only the native macOS directory picker's own keyboard actions.
     /// No UserDefaults, store, config, synthetic events or accessibility writes.
     private func chooseProjectDirectory(_ path: String, app: XCUIApplication) throws {
-        // The app opens the real NSOpenPanel from getDirectoryPath() at
-        // lib/ui/workspace_cards.dart:209-215 via "选择项目目录"; the selected
-        // absolute path is rendered as "项目目录：<path>" at line 190.
+        // The app binds the selected directory only after its native picker
+        // returns the chosen path; assert that exact visible value below.
         let manual = "A human must click 选择项目目录 in the real app, choose \(path) in the native macOS directory picker, then continue with 确认设岗."
-        let panelServiceIdentifiers = [
-            "com.apple.appkit.xpc.openAndSavePanelService",
-            "com.apple.openAndSavePanelService",
-        ]
-        var serviceWasRunning: [String: Bool] = [:]
-        for identifier in panelServiceIdentifiers {
-            serviceWasRunning[identifier] = XCUIApplication(bundleIdentifier: identifier).exists
-        }
+        // XCUITest cannot instantiate the private open/save panel XPC service
+        // as an application. Observe a new sheet/window on the app we launched.
         let sheetsBefore = app.sheets.count
+        let windowsBefore = app.windows.count
         try click("选择项目目录", app: app)
 
         let deadline = Date().addingTimeInterval(25)
-        var panel: XCUIApplication?
-        var sheet: XCUIElement?
+        var observedPicker: XCUIElement?
         while Date() < deadline {
-            // The target app's own newly presented sheet is authoritative.
-            if app.sheets.count > sheetsBefore {
-                let candidate = app.sheets.element(boundBy: app.sheets.count - 1)
-                if candidate.exists, candidate.textFields.count > 0 || candidate.buttons.count > 0 {
-                    sheet = candidate
-                    break
-                }
+            let sheets = app.sheets.count
+            let windows = app.windows.count
+            if sheets > sheetsBefore {
+                observedPicker = app.sheets.element(boundBy: sheets - 1)
+            } else if windows > windowsBefore {
+                observedPicker = app.windows.firstMatch
             }
-            // Otherwise accept only a known NSOpenPanel host that was not
-            // running before this action and now owns a picker window.
-            for identifier in panelServiceIdentifiers where serviceWasRunning[identifier] == false {
-                let candidate = XCUIApplication(bundleIdentifier: identifier)
-                if candidate.exists, candidate.windows.count > 0 {
-                    panel = candidate
-                    break
-                }
-            }
-            if panel != nil || sheet != nil { break }
+            if let observedPicker, observedPicker.exists, observedPicker.isHittable { break }
+            observedPicker = nil
             Thread.sleep(forTimeInterval: 0.5)
         }
-        guard panel != nil || sheet != nil else {
+        guard let picker = observedPicker else {
             throw JourneyFailure(
                 stage: stageName,
                 detail: "the native system directory picker was not presented by 选择项目目录 or is not queryable through XCUITest.",
@@ -797,30 +781,14 @@ final class LiveDesktopTests: XCTestCase {
             )
         }
 
-        func pressReturn() {
-            if let panel = panel {
-                panel.typeKey(.return, modifierFlags: [])
-            } else {
-                app.typeKey(.return, modifierFlags: [])
-            }
-        }
-        func panelFields() -> XCUIElementQuery {
-            panel?.textFields ?? app.textFields
-        }
         func panelIsOpen() -> Bool {
-            if let panel = panel { return panel.windows.count > 0 }
-            return sheet?.exists ?? false
+            app.sheets.count > sheetsBefore || app.windows.count > windowsBefore
         }
 
-        if let panel = panel {
-            panel.activate()
-            panel.typeKey("g", modifierFlags: [.command, .shift])
-        } else {
-            app.activate()
-            app.typeKey("g", modifierFlags: [.command, .shift])
-        }
-
-        let goField = panelFields().firstMatch
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        let goFields = picker.descendants(matching: .textField)
+            .matching(NSPredicate(format: "hasKeyboardFocus == true"))
+        let goField = goFields.firstMatch
         guard goField.waitForExistence(timeout: 10) else {
             throw JourneyFailure(
                 stage: stageName,
@@ -832,7 +800,7 @@ final class LiveDesktopTests: XCTestCase {
         goField.typeText(path)
         goField.typeKey(.return, modifierFlags: [])
         Thread.sleep(forTimeInterval: 0.5)
-        pressReturn()
+        app.typeKey(.return, modifierFlags: [])
 
         let closeDeadline = Date().addingTimeInterval(15)
         while panelIsOpen(), Date() < closeDeadline {
@@ -841,7 +809,7 @@ final class LiveDesktopTests: XCTestCase {
         if panelIsOpen() {
             let chooseLabels = ["选取", "打开", "Choose", "Open", "OK"]
             for label in chooseLabels {
-                let buttons = (panel?.buttons ?? app.buttons)
+                let buttons = picker.buttons
                     .matching(NSPredicate(format: "label == %@", label))
                 if let button = buttons.allElementsBoundByIndex.first(where: { $0.exists && $0.isEnabled }) {
                     button.click()
