@@ -724,6 +724,7 @@ final class WorkspaceController extends ChangeNotifier {
               (input.itemId == null || steeringRoute != null) &&
               active.canSteer &&
               !active.steering &&
+              !active.stopRequested &&
               active.input.originBotId == input.originBotId &&
               !active.terminal.isCompleted &&
               active.runtime != null) {
@@ -872,6 +873,8 @@ final class WorkspaceController extends ChangeNotifier {
       }
       execution.inputs.add(input);
       _beginSend(input);
+      execution.sessionSettled = false;
+      execution.latestPromptRequestId = null;
       final response = await execution.runtime!.prompt(
         _envelope(input),
         streamingBehavior: 'steer',
@@ -1134,7 +1137,7 @@ final class WorkspaceController extends ChangeNotifier {
       return;
     }
     execution.results[requestId] = null;
-    execution.sessionSettled = false;
+    execution.latestPromptRequestId = requestId;
     _markDelivered(input);
     final early = execution.earlyResults.remove(requestId);
     if (early != null) _applyPromptResult(execution, requestId, early);
@@ -1151,13 +1154,15 @@ final class WorkspaceController extends ChangeNotifier {
       execution.promptFailure = event.promptFailure ?? execution.promptFailure;
     }
     execution.results[requestId] = status is String ? status : 'unknown';
-    if (result['sessionSettled'] == true) execution.sessionSettled = true;
+    if (result['sessionSettled'] == true &&
+        requestId == execution.latestPromptRequestId) {
+      execution.sessionSettled = true;
+    }
     _checkTerminal(execution);
   }
 
   void _checkTerminal(_Execution execution) {
     if (execution.steering ||
-        !execution.sessionSettled ||
         execution.results.isEmpty ||
         execution.results.values.contains(null))
       return;
@@ -1168,6 +1173,25 @@ final class WorkspaceController extends ChangeNotifier {
     final aborted = stop == null
         ? results.contains('aborted')
         : stop.targets.any((id) => execution.results[id] == 'aborted');
+    if (!execution.sessionSettled) {
+      final itemId = execution.itemId;
+      if (aborted &&
+          execution.abortDispatched &&
+          execution.stopRequested &&
+          itemId != null) {
+        final item = _requireItem(itemId);
+        if (item.status == WorkStatus.running) {
+          _putItem(
+            item.copyWith(
+              status: WorkStatus.uncertain,
+              detail: 'OMP 已报告中止，但尚未确认运行结束。',
+            ),
+          );
+          _changed();
+        }
+      }
+      return;
+    }
     if (aborted && execution.abortDispatched && execution.stopRequested) {
       execution.finish('stopped');
     } else if (results.every((v) => v == 'completed')) {
@@ -2695,6 +2719,7 @@ final class _Execution {
   final earlyResults = <String, OmpEvent>{};
   OmpPromptFailure? promptFailure;
   bool sessionSettled = false;
+  String? latestPromptRequestId;
   bool hasVisibleReply = false;
   final taskParents = <String, Set<String?>>{};
   final tasks = <String, OmpTaskEvidence>{};

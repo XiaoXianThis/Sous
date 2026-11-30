@@ -87,6 +87,19 @@ Future<void> main(List<String> argv) async {
     record('in', frame);
     final type = frame['type'];
     final id = frame['id'];
+    // Optional deterministic ordering: ship an earlier, separate settlement
+    // before the steer command's ACK (and before the host admits that steer).
+    if (type == 'prompt' &&
+        frame['streamingBehavior'] == 'steer' &&
+        script['earlySettlementBeforeSteerAck'] == true) {
+      write(<String, Object?>{
+        'type': 'session_settled',
+        'sessionFile': sessionFile,
+        'sessionId': script['sessionId'] ?? 'research-session-id',
+      });
+      await flushAll();
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
     if (id is String) {
       write(<String, Object?>{
         'type': 'response',
@@ -134,6 +147,29 @@ Future<void> main(List<String> argv) async {
           'id': promptIds[index],
           'status': standaloneAbort || (aborted && last) ? 'aborted' : 'completed',
           if (last) 'sessionSettled': true,
+        });
+      }
+    }
+    // Two-phase hooks: settlement and aborted results are separate frames, so
+    // the host cannot treat an ACK or aborted result alone as a stopped run.
+    if (frame['emitSettled'] == true ||
+        frame['emitSettledThenAborted'] == true) {
+      write(<String, Object?>{
+        'type': 'session_settled',
+        'sessionFile': sessionFile,
+        'sessionId': script['sessionId'] ?? 'research-session-id',
+      });
+    }
+    if (frame['emitAbortedResults'] == true ||
+        frame['emitSettledThenAborted'] == true ||
+        frame['emitCompletedResults'] == true) {
+      for (final id in promptIds) {
+        write(<String, Object?>{
+          'type': 'prompt_result',
+          'id': id,
+          'status': frame['emitCompletedResults'] == true
+              ? 'completed'
+              : 'aborted',
         });
       }
     }

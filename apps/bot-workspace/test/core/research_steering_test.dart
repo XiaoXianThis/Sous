@@ -67,6 +67,7 @@ final class _Harness {
   _Harness(this.executable);
 
   final String executable;
+  final Map<String, Object?> script = <String, Object?>{};
   final List<RuntimeRequest> requests = <RuntimeRequest>[];
   final List<OmpEvent> events = <OmpEvent>[];
   OmpRuntime? researchRuntime;
@@ -81,6 +82,7 @@ final class _Harness {
       jsonEncode(<String, Object?>{
         'sessionFile': p.join(request.sessionDirectory, 'research-session.json'),
         'sessionId': 'research-session-id',
+        ...script,
       }),
     );
     final runtime = await OmpRuntime.start(
@@ -267,6 +269,19 @@ void main() {
     store.close();
   }
 
+  Future<({WorkspaceController controller, _Harness harness, RuntimeRequest request})>
+      openResearch() async {
+    final harness = _Harness(fixtureExecutable);
+    final controller = await WorkspaceController.open(
+      data,
+      startRuntime: harness.start,
+    );
+    addTearDown(controller.close);
+    await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
+    final request = harness.requests.single;
+    await harness.waitInbound(request.workingDirectory, 1, 'prompt');
+    return (controller: controller, harness: harness, request: request);
+  }
   test(
     'a linked supplement steers the one read-only research runtime; only the '
     'consumed exact user words authorize stop',
@@ -453,19 +468,6 @@ void main() {
     },
   );
 
-  Future<({WorkspaceController controller, _Harness harness, RuntimeRequest request})>
-      openResearch() async {
-    final harness = _Harness(fixtureExecutable);
-    final controller = await WorkspaceController.open(
-      data,
-      startRuntime: harness.start,
-    );
-    addTearDown(controller.close);
-    await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
-    final request = harness.requests.single;
-    await harness.waitInbound(request.workingDirectory, 1, 'prompt');
-    return (controller: controller, harness: harness, request: request);
-  }
 
   // A linked, standalone "停" is a host-side stop instruction: it goes through
   // the same native steer as any supplement, then one host abort. Trailing
@@ -513,13 +515,16 @@ void main() {
         expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped),
             reason: 'ACK and the abort command are not a stopped terminal');
         expect(
-          harness.outbound(workDir).where((frame) => frame['type'] == 'host_tool_result'),
+          <Map<String, Object?>>[
+            ...harness.inbound(workDir),
+            ...harness.outbound(workDir),
+          ].where(
+            (frame) =>
+                frame['type'] == 'host_tool_call' ||
+                frame['type'] == 'host_tool_result',
+          ),
           isEmpty,
           reason: 'standalone stop must not be routed through a model tool',
-        );
-        expect(
-          harness.inbound(workDir).where((frame) => frame['type'] == 'host_tool_call'),
-          isEmpty,
         );
 
         await harness.researchRuntime!.command(
@@ -598,6 +603,151 @@ void main() {
       expect(
         harness.inbound(workDir).where((frame) => frame['type'] == 'prompt').length,
         prompts,
+      );
+      expect(harness.abortCount(workDir), 0);
+    },
+  );
+
+  test(
+    'a separate settlement before the final aborted result stops only after '
+    'that result',
+    () async {
+      await seed();
+      final harness = _Harness(fixtureExecutable);
+      final controller = await WorkspaceController.open(
+        data,
+        startRuntime: harness.start,
+      );
+      addTearDown(controller.close);
+      await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
+      final workDir = harness.requests.single.workingDirectory;
+      await harness.waitInbound(workDir, 1, 'prompt');
+
+      await controller.send(_supervisorId, '停', itemId: _itemId);
+      await harness.waitInbound(workDir, 2, 'prompt');
+      await harness.waitInbound(workDir, 1, 'abort');
+      expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped),
+          reason: 'ACK and the abort command alone never stop the item');
+
+      await harness.researchRuntime!.command(
+        'get_session_stats',
+        const <String, Object?>{'emitSettledThenAborted': true},
+      );
+      await _waitFor(
+        () => controller.item(_itemId)?.status == WorkStatus.stopped,
+        'settlement followed by aborted results',
+      );
+      final out = harness.outbound(workDir);
+      expect(
+        out.indexWhere((frame) => frame['type'] == 'session_settled'),
+        lessThan(out.lastIndexWhere((frame) => frame['type'] == 'prompt_result')),
+        reason: 'settlement is a separate frame before the final result',
+      );
+      expect(harness.abortCount(workDir), 1);
+    },
+  );
+
+  test(
+    'aborted results without true settlement stay uncertain until a late '
+    'separate settlement',
+    () async {
+      await seed();
+      final harness = _Harness(fixtureExecutable);
+      final controller = await WorkspaceController.open(
+        data,
+        startRuntime: harness.start,
+      );
+      addTearDown(controller.close);
+      await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
+      final workDir = harness.requests.single.workingDirectory;
+      await harness.waitInbound(workDir, 1, 'prompt');
+
+      await controller.send(_supervisorId, '停', itemId: _itemId);
+      await harness.waitInbound(workDir, 2, 'prompt');
+      await harness.waitInbound(workDir, 1, 'abort');
+      expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped));
+
+      await harness.researchRuntime!.command(
+        'get_session_stats',
+        const <String, Object?>{'emitAbortedResults': true},
+      );
+      await _waitFor(
+        () => harness
+                .outbound(workDir)
+                .where((frame) => frame['type'] == 'prompt_result')
+                .length >=
+            2,
+        'both aborted results on the wire',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(
+        controller.item(_itemId)?.status,
+        WorkStatus.uncertain,
+        reason: 'ACKs plus aborted results without settlement are not a stop',
+      );
+      expect(controller.item(_itemId)?.status, isNot(WorkStatus.stopped));
+
+      await harness.researchRuntime!.command(
+        'get_session_stats',
+        const <String, Object?>{'emitSettled': true},
+      );
+      await _waitFor(
+        () => controller.item(_itemId)?.status == WorkStatus.stopped,
+        'late true settlement',
+      );
+    },
+  );
+
+  test(
+    'a separate settlement shipped before the steer ACK never stops on ACK '
+    'alone',
+    () async {
+      await seed();
+      final harness = _Harness(fixtureExecutable);
+      harness.script['earlySettlementBeforeSteerAck'] = true;
+      final controller = await WorkspaceController.open(
+        data,
+        startRuntime: harness.start,
+      );
+      addTearDown(controller.close);
+      await _waitFor(() => harness.requests.isNotEmpty, 'research launch');
+      final workDir = harness.requests.single.workingDirectory;
+      await harness.waitInbound(workDir, 1, 'prompt');
+
+      await controller.send(
+        _supervisorId,
+        'Please review the read-only scope.',
+        itemId: _itemId,
+      );
+      await harness.waitInbound(workDir, 2, 'prompt');
+      final steerId = harness
+          .inbound(workDir)
+          .where((frame) => frame['type'] == 'prompt')
+          .last['id'];
+      await _waitFor(
+        () => harness.outbound(workDir).any(
+          (frame) => frame['type'] == 'response' && frame['id'] == steerId,
+        ),
+        'delayed steer ACK',
+      );
+      final out = harness.outbound(workDir);
+      expect(
+        out.indexWhere((frame) => frame['type'] == 'session_settled'),
+        lessThan(
+          out.indexWhere(
+            (frame) => frame['type'] == 'response' && frame['id'] == steerId,
+          ),
+        ),
+        reason: 'the child ships settlement before the steer ACK',
+      );
+      expect(controller.item(_itemId)?.status, WorkStatus.running);
+      await harness.researchRuntime!.command(
+        'get_session_stats',
+        const <String, Object?>{'emitCompletedResults': true},
+      );
+      await _waitFor(
+        () => controller.item(_itemId)?.status == WorkStatus.completed,
+        'pre-ACK settlement survives admission and completes after results',
       );
       expect(harness.abortCount(workDir), 0);
     },
