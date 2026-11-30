@@ -10,15 +10,20 @@ opens a desktop window.
 
 Commands (all paths must be absolute):
 
-    python windows_local_model.py plan
-    python windows_local_model.py provision --home <fresh-temp-dir> [--port 11435]
+    python windows_local_model.py plan [--model qwen3-1.7b|qwen3-0.6b]
+    python windows_local_model.py provision --home <fresh-temp-dir> [--model qwen3-0.6b] [--port 11435]
     python windows_local_model.py preflight --home <fresh-temp-dir>
     python windows_local_model.py status --home <fresh-temp-dir>
     python windows_local_model.py teardown --home <fresh-temp-dir>
 
+Exactly two pinned models are accepted (nothing else):
+    qwen3-1.7b (default): ggml-org/Qwen3-1.7B-GGUF @ daeb8e2d528a760970442092f6bf1e55c3b659eb,
+                          Qwen3-1.7B-Q4_K_M.gguf, served as llama-qa/qwen3-1.7b.
+    qwen3-0.6b:           ggml-org/Qwen3-0.6B-GGUF @ afe8ad3577aa22500b3cd1c880f153b3b0e1cae8,
+                          Qwen3-0.6B-Q8_0.gguf, served as llama-qa/qwen3-0.6b.
+Non-provision actions read the provisioned model from state.json; an optional
+--model on them must agree with that state.
 Pinned runtime: ggml-org/llama.cpp release b11132, llama-b11132-bin-win-cpu-x64.zip
-Pinned model:   ggml-org/Qwen3-1.7B-GGUF @ daeb8e2d528a760970442092f6bf1e55c3b659eb,
-                Qwen3-1.7B-Q4_K_M.gguf, served as llama-qa/qwen3-1.7b.
 Server: ctx 8192, one slot, --jinja --metrics --reasoning off and server-level
         chat-template-kwargs so plain OMP requests also get text, not reasoning only.
 The runtime digest comes from the GitHub release asset digest; the model digest
@@ -39,14 +44,13 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 SCHEMA = "bot-workspace/windows-local-model/v1"
 PROVIDER_ID = "llama-qa"
-MODEL_ID = "qwen3-1.7b"
-MODEL_QUALIFIED = f"{PROVIDER_ID}/{MODEL_ID}"
-DISPLAY_NAME = "QA native llama.cpp Qwen3 1.7B"
 DEFAULT_PORT = 11435
 DEFAULT_NUM_CTX = 8192
 NUM_PARALLEL = 1
@@ -64,13 +68,57 @@ RUNTIME_SHA256 = "b13e12c2ca5f9e9d64376121d4aebb13f1b94cf912db640127b994e8e0e8c4
 RUNTIME_SIZE = 18558871
 RUNTIME_API = f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{RELEASE_TAG}"
 
-MODEL_REPO = "ggml-org/Qwen3-1.7B-GGUF"
-MODEL_REVISION = "daeb8e2d528a760970442092f6bf1e55c3b659eb"
-MODEL_FILE = "Qwen3-1.7B-Q4_K_M.gguf"
-MODEL_URL = f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REVISION}/{MODEL_FILE}"
-MODEL_SHA256 = "d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5"
-MODEL_SIZE = 1282439264
-MODEL_API = f"https://huggingface.co/api/models/{MODEL_REPO}/revision/{MODEL_REVISION}?blobs=true"
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """One pinned GGUF build; instances are the only accepted --model values."""
+
+    key: str
+    model_id: str
+    repo: str
+    revision: str
+    file: str
+    sha256: str
+    size: int
+    display_name: str
+
+    @property
+    def qualified(self) -> str:
+        return f"{PROVIDER_ID}/{self.model_id}"
+
+    @property
+    def url(self) -> str:
+        return f"https://huggingface.co/{self.repo}/resolve/{self.revision}/{self.file}"
+
+    @property
+    def api(self) -> str:
+        return f"https://huggingface.co/api/models/{self.repo}/revision/{self.revision}?blobs=true"
+
+
+MODELS: Mapping[str, ModelSpec] = MappingProxyType({
+    "qwen3-1.7b": ModelSpec(
+        key="qwen3-1.7b",
+        model_id="qwen3-1.7b",
+        repo="ggml-org/Qwen3-1.7B-GGUF",
+        revision="daeb8e2d528a760970442092f6bf1e55c3b659eb",
+        file="Qwen3-1.7B-Q4_K_M.gguf",
+        sha256="d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5",
+        size=1282439264,
+        display_name="QA native llama.cpp Qwen3 1.7B",
+    ),
+    "qwen3-0.6b": ModelSpec(
+        key="qwen3-0.6b",
+        model_id="qwen3-0.6b",
+        repo="ggml-org/Qwen3-0.6B-GGUF",
+        revision="afe8ad3577aa22500b3cd1c880f153b3b0e1cae8",
+        file="Qwen3-0.6B-Q8_0.gguf",
+        sha256="361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d",
+        size=804753632,
+        display_name="QA native llama.cpp Qwen3 0.6B",
+    ),
+})
+DEFAULT_MODEL_KEY = "qwen3-1.7b"
+DEFAULT_MODEL = MODELS[DEFAULT_MODEL_KEY]
 
 USER_AGENT = "bot-workspace-qa/1.0"
 HTTP_TIMEOUT = 30
@@ -102,15 +150,19 @@ class QAError(Exception):
         self.payload = make_receipt(phase, status, reason, **extra)
 
 
-def make_receipt(phase: str, status: str, reason: str, **extra: Any) -> dict[str, Any]:
+def make_receipt(
+    phase: str, status: str, reason: str, *, model: ModelSpec | None = None, **extra: Any
+) -> dict[str, Any]:
+    spec = model or DEFAULT_MODEL
     payload: dict[str, Any] = {
         "schema": SCHEMA,
         "phase": phase,
         "status": status,
         "reason": reason,
         "provider": PROVIDER_ID,
-        "model_id": MODEL_ID,
-        "model_qualified": MODEL_QUALIFIED,
+        "model_key": spec.key,
+        "model_id": spec.model_id,
+        "model_qualified": spec.qualified,
         "first_text_marker": FIRST_TEXT_MARKER,
         "tool_capability_claimed": False,
         "context_window": DEFAULT_NUM_CTX,
@@ -123,12 +175,12 @@ def make_receipt(phase: str, status: str, reason: str, **extra: Any) -> dict[str
             "size": RUNTIME_SIZE,
         },
         "model": {
-            "repo": MODEL_REPO,
-            "revision": MODEL_REVISION,
-            "file": MODEL_FILE,
-            "url": MODEL_URL,
-            "sha256": MODEL_SHA256,
-            "size": MODEL_SIZE,
+            "repo": spec.repo,
+            "revision": spec.revision,
+            "file": spec.file,
+            "url": spec.url,
+            "sha256": spec.sha256,
+            "size": spec.size,
         },
     }
     payload.update(extra)
@@ -166,31 +218,31 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_remote_pins() -> dict[str, str]:
+def verify_remote_pins(model: ModelSpec) -> dict[str, str]:
     """Cross-check the pinned constants against the official release APIs."""
     observed: dict[str, str] = {}
     runtime = http_json(RUNTIME_API)
     asset = next((a for a in runtime.get("assets", []) if a.get("name") == RUNTIME_ASSET), None)
     if not asset:
-        raise failed("pin", f"official release {RELEASE_TAG} has no asset {RUNTIME_ASSET}")
+        raise failed("pin", f"official release {RELEASE_TAG} has no asset {RUNTIME_ASSET}", model=model)
     runtime_digest = str(asset.get("digest", "")).removeprefix("sha256:")
     if runtime_digest != RUNTIME_SHA256:
-        raise failed("pin", f"runtime digest differs from pinned value: {runtime_digest}")
+        raise failed("pin", f"runtime digest differs from pinned value: {runtime_digest}", model=model)
     if asset.get("size") is not None and asset["size"] != RUNTIME_SIZE:
-        raise failed("pin", f"runtime size differs from pinned value: {asset['size']}")
+        raise failed("pin", f"runtime size differs from pinned value: {asset['size']}", model=model)
 
-    model = http_json(MODEL_API)
+    listed = http_json(model.api)
     sibling = next(
-        (s for s in model.get("siblings", []) if s.get("rfilename") == MODEL_FILE), None
+        (s for s in listed.get("siblings", []) if s.get("rfilename") == model.file), None
     )
     if not sibling:
-        raise failed("pin", f"official model repo {MODEL_REPO} has no {MODEL_FILE}")
+        raise failed("pin", f"official model repo {model.repo} has no {model.file}", model=model)
     lfs = sibling.get("lfs") or {}
     model_digest = str(lfs.get("sha256", ""))
-    if model_digest != MODEL_SHA256:
-        raise failed("pin", f"model digest differs from pinned value: {model_digest}")
-    if lfs.get("size") is not None and lfs["size"] != MODEL_SIZE:
-        raise failed("pin", f"model size differs from pinned value: {lfs['size']}")
+    if model_digest != model.sha256:
+        raise failed("pin", f"model digest differs from pinned value: {model_digest}", model=model)
+    if lfs.get("size") is not None and lfs["size"] != model.size:
+        raise failed("pin", f"model size differs from pinned value: {lfs['size']}", model=model)
 
     observed["runtime_digest"] = runtime_digest
     observed["model_digest"] = model_digest
@@ -204,6 +256,7 @@ def download_verified(
     expected_size: int,
     timeout: float,
     label: str,
+    model: ModelSpec | None = None,
 ) -> int:
     """Stream to a sibling .part file, verify bytes, then atomically publish."""
     if destination.exists():
@@ -237,33 +290,33 @@ def download_verified(
                     total += len(chunk)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         partial.unlink(missing_ok=True)
-        raise failed("download", f"{label} download failed: {exc}") from exc
+        raise failed("download", f"{label} download failed: {exc}", model=model) from exc
 
     if digest.hexdigest() != expected_sha256:
         partial.unlink(missing_ok=True)
-        raise failed("download", f"{label} SHA-256 mismatch: {digest.hexdigest()}")
+        raise failed("download", f"{label} SHA-256 mismatch: {digest.hexdigest()}", model=model)
     if total != expected_size:
         partial.unlink(missing_ok=True)
-        raise failed("download", f"{label} size mismatch: {total} != {expected_size}")
+        raise failed("download", f"{label} size mismatch: {total} != {expected_size}", model=model)
     os.replace(partial, destination)
     return total
 
 
-def unpack_runtime(runtime_zip: Path, bin_dir: Path) -> Path:
+def unpack_runtime(runtime_zip: Path, bin_dir: Path, model: ModelSpec | None = None) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(runtime_zip) as archive:
         for name in archive.namelist():
             path = Path(name)
             if path.is_absolute() or ".." in path.parts:
-                raise failed("unpack", f"unsafe path in official archive: {name}")
+                raise failed("unpack", f"unsafe path in official archive: {name}", model=model)
             archive.extract(name, bin_dir)
     servers = [p for p in bin_dir.rglob("llama-server.exe") if p.is_file()]
     if len(servers) != 1:
-        raise failed("unpack", f"expected one llama-server.exe, found {len(servers)}")
+        raise failed("unpack", f"expected one llama-server.exe, found {len(servers)}", model=model)
     return servers[0]
 
 
-def render_models_yaml(port: int, num_ctx: int) -> str:
+def render_models_yaml(port: int, num_ctx: int, model: ModelSpec) -> str:
     return (
         "providers:\n"
         f"  {PROVIDER_ID}:\n"
@@ -271,8 +324,8 @@ def render_models_yaml(port: int, num_ctx: int) -> str:
         "    api: openai-completions\n"
         "    auth: none\n"
         "    models:\n"
-        f"      - id: {MODEL_ID}\n"
-        "        name: QA native llama.cpp Qwen3 1.7B\n"
+        f"      - id: {model.model_id}\n"
+        f"        name: {model.display_name}\n"
         "        reasoning: false\n"
         "        input: [text]\n"
         f"        contextWindow: {num_ctx}\n"
@@ -309,12 +362,12 @@ def child_environment(home: Path, port: int) -> dict[str, str]:
     return environment
 
 
-def reserve_port(preferred: int) -> int:
+def reserve_port(preferred: int, model: ModelSpec | None = None) -> int:
     for candidate in (preferred, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind(("127.0.0.1", candidate))
             return int(probe.getsockname()[1])
-    raise failed("port", "could not reserve a loopback port")
+    raise failed("port", "could not reserve a loopback port", model=model)
 
 
 def state_path(home: Path) -> Path:
@@ -340,6 +393,28 @@ def save_state(home: Path, state: dict[str, Any]) -> None:
     )
 
 
+def spec_from_state(state: dict[str, Any]) -> ModelSpec:
+    """Resolve the pinned model recorded at provision time."""
+    key = state.get("model_key", DEFAULT_MODEL_KEY)
+    if key not in MODELS:
+        raise failed("state", f"unrecognised pinned model in state: {key}", home=str(state.get("home", "")))
+    return MODELS[key]
+
+
+def state_model(args: argparse.Namespace, state: dict[str, Any], phase: str) -> ModelSpec:
+    """Use the state model; an explicit --model may only confirm it."""
+    model = spec_from_state(state)
+    requested = getattr(args, "model", None)
+    if requested and requested != model.key:
+        raise blocked(
+            phase,
+            f"--model {requested} does not match provisioned model {model.key}",
+            home=str(args.home),
+            model=model,
+        )
+    return model
+
+
 def log_tail(home: Path, limit: int = 2000) -> str:
     path = home / "server.log"
     if not path.exists():
@@ -347,18 +422,18 @@ def log_tail(home: Path, limit: int = 2000) -> str:
     return path.read_text(encoding="utf-8", errors="replace")[-limit:]
 
 
-def start_server(home: Path, state: dict[str, Any], timeout: float) -> None:
+def start_server(home: Path, state: dict[str, Any], timeout: float, model: ModelSpec) -> None:
     exe = Path(state["exe"])
     model_path = Path(state["model_path"])
     port = int(state["port"])
     if not exe.is_file() or not model_path.is_file():
-        raise failed("server", "provisioned runtime or model file is missing", home=str(home))
+        raise failed("server", "provisioned runtime or model file is missing", home=str(home), model=model)
     argv = [
         str(exe),
         "--model", str(model_path),
         "--host", "127.0.0.1",
         "--port", str(port),
-        "--alias", MODEL_ID,
+        "--alias", model.model_id,
         "--ctx-size", str(state["num_ctx"]),
         "--parallel", str(NUM_PARALLEL),
         "--threads", str(state["threads"]),
@@ -393,11 +468,12 @@ def start_server(home: Path, state: dict[str, Any], timeout: float) -> None:
                 f"llama-server exited {process.returncode}: {log_tail(home)}",
                 home=str(home),
                 port=port,
+                model=model,
             )
         try:
             listed = http_json(f"{base_url}/v1/models", timeout=5)
             ids = [item.get("id") for item in listed.get("data", [])]
-            if MODEL_ID in ids:
+            if model.model_id in ids:
                 return
         except (urllib.error.URLError, ValueError, OSError):
             pass
@@ -407,6 +483,7 @@ def start_server(home: Path, state: dict[str, Any], timeout: float) -> None:
         f"llama-server was not ready within {timeout:.0f}s: {log_tail(home)}",
         home=str(home),
         port=port,
+        model=model,
     )
 
 
@@ -464,11 +541,11 @@ def stop_server(home: Path, state: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def fresh_home(home: Path) -> None:
+def fresh_home(home: Path, model: ModelSpec | None = None) -> None:
     if not home.is_absolute():
-        raise blocked("home", "--home must be an absolute path", home=str(home))
+        raise blocked("home", "--home must be an absolute path", home=str(home), model=model)
     if home == Path.home():
-        raise blocked("home", "refusing to use the user profile as QA home", home=str(home))
+        raise blocked("home", "refusing to use the user profile as QA home", home=str(home), model=model)
     if home.exists():
         unexpected = sorted(p.name for p in home.iterdir() if p.name not in OWNED_HOME_NAMES)
         if unexpected:
@@ -476,28 +553,29 @@ def fresh_home(home: Path) -> None:
                 "home",
                 f"refusing a non-fresh QA home with entries: {', '.join(unexpected[:5])}",
                 home=str(home),
+                model=model,
             )
     home.mkdir(parents=True, exist_ok=True)
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    model = MODELS[args.model or DEFAULT_MODEL_KEY]
     emit(
         make_receipt(
             "plan",
             "ok",
             "pinned contract; no network, process or file mutation",
+            model=model,
             provider_config_relpath=".omp/agent/models.yml",
             default_port=DEFAULT_PORT,
-            fixed_model_id=MODEL_ID,
+            fixed_model_id=model.model_id,
             fixed_provider_id=PROVIDER_ID,
-            model_qualified=MODEL_QUALIFIED,
+            model_qualified=model.qualified,
             context_window=DEFAULT_NUM_CTX,
             parallel_slots=NUM_PARALLEL,
             runtime={"tag": RELEASE_TAG, "asset": RUNTIME_ASSET, "url": RUNTIME_URL,
                      "sha256": RUNTIME_SHA256, "size": RUNTIME_SIZE},
-            model={"repo": MODEL_REPO, "revision": MODEL_REVISION, "file": MODEL_FILE,
-                   "url": MODEL_URL, "sha256": MODEL_SHA256, "size": MODEL_SIZE},
-            models_yaml=render_models_yaml(DEFAULT_PORT, DEFAULT_NUM_CTX),
+            models_yaml=render_models_yaml(DEFAULT_PORT, DEFAULT_NUM_CTX, model),
         ),
         None,
     )
@@ -505,28 +583,40 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_provision(args: argparse.Namespace) -> int:
+    model = MODELS[args.model or DEFAULT_MODEL_KEY]
     if not sys.platform.startswith("win"):
-        raise blocked("provision", "Windows x64 host required", home=str(args.home))
-    fresh_home(args.home)
-    verified = verify_remote_pins() if not args.no_remote_pin_check else {}
+        raise blocked("provision", "Windows x64 host required", home=str(args.home), model=model)
+    fresh_home(args.home, model)
+    verified = verify_remote_pins(model) if not args.no_remote_pin_check else {}
     runtime_zip = args.home / "runtime.zip"
     downloaded_runtime = download_verified(
         RUNTIME_URL, runtime_zip, RUNTIME_SHA256, RUNTIME_SIZE,
-        args.download_timeout, "llama.cpp runtime",
+        args.download_timeout, "llama.cpp runtime", model,
     )
-    exe = unpack_runtime(runtime_zip, args.home / "bin")
-    model_path = args.home / "models" / MODEL_FILE
+    exe = unpack_runtime(runtime_zip, args.home / "bin", model)
+    model_path = args.home / "models" / model.file
     downloaded_model = download_verified(
-        MODEL_URL, model_path, MODEL_SHA256, MODEL_SIZE,
-        args.download_timeout, "Qwen3 GGUF",
+        model.url, model_path, model.sha256, model.size,
+        args.download_timeout, "Qwen3 GGUF", model,
     )
-    port = reserve_port(args.port)
+    port = reserve_port(args.port, model)
     config = args.home / ".omp" / "agent" / "models.yml"
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(render_models_yaml(port, args.num_ctx), encoding="utf-8")
+    config.write_text(render_models_yaml(port, args.num_ctx, model), encoding="utf-8")
     state = {
         "schema": SCHEMA,
         "home": str(args.home),
+        "model_key": model.key,
+        "model_id": model.model_id,
+        "model_qualified": model.qualified,
+        "model": {
+            "repo": model.repo,
+            "revision": model.revision,
+            "file": model.file,
+            "url": model.url,
+            "sha256": model.sha256,
+            "size": model.size,
+        },
         "port": port,
         "num_ctx": args.num_ctx,
         "threads": args.threads,
@@ -536,7 +626,7 @@ def cmd_provision(args: argparse.Namespace) -> int:
     }
     save_state(args.home, state)
     try:
-        start_server(args.home, state, args.server_timeout)
+        start_server(args.home, state, args.server_timeout, model)
     except QAError:
         stop_server(args.home, load_state(args.home))
         raise
@@ -545,6 +635,7 @@ def cmd_provision(args: argparse.Namespace) -> int:
             "provision",
             "ok",
             "pinned runtime and model verified; isolated provider written; private server ready",
+            model=model,
             home=str(args.home),
             port=port,
             base_url=f"http://127.0.0.1:{port}/v1",
@@ -562,11 +653,12 @@ def cmd_provision(args: argparse.Namespace) -> int:
 
 def cmd_preflight(args: argparse.Namespace) -> int:
     state = load_state(args.home)
+    model = state_model(args, state, "preflight")
     if not state.get("pid"):
-        start_server(args.home, state, args.server_timeout)
+        start_server(args.home, state, args.server_timeout, model)
     port = int(state["port"])
     payload = {
-        "model": MODEL_ID,
+        "model": model.model_id,
         "messages": [{"role": "user", "content": f"Reply with exactly {FIRST_TEXT_MARKER}."}],
         "temperature": 0,
         "max_tokens": 64,
@@ -589,6 +681,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             f"first text request failed: {exc}; server log tail: {log_tail(args.home)}",
             home=str(args.home),
             port=port,
+            model=model,
         ) from exc
     choices = reply.get("choices") if isinstance(reply, dict) else None
     content = None
@@ -603,12 +696,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             home=str(args.home),
             port=port,
             http_status=http_status,
+            model=model,
         )
     emit(
         make_receipt(
             "preflight",
             "ok",
             "non-empty first text reply from the private loopback model; no tool capability claim",
+            model=model,
             home=str(args.home),
             port=port,
             base_url=f"http://127.0.0.1:{port}/v1",
@@ -625,6 +720,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     state = load_state(args.home)
+    model = state_model(args, state, "status")
     pid = state.get("pid")
     alive = False
     if pid:
@@ -637,6 +733,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "status",
             "ok",
             "read-only provision state",
+            model=model,
             home=str(args.home),
             port=state.get("port"),
             base_url=f"http://127.0.0.1:{state.get('port')}/v1",
@@ -651,6 +748,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_teardown(args: argparse.Namespace) -> int:
     state = load_state(args.home)
+    model = state_model(args, state, "teardown")
     stop = stop_server(args.home, state)
     clean = stop["stopped"] or "no running process recorded" in stop["reason"] or "not signalling" in stop["reason"]
     state["pid"] = None
@@ -661,6 +759,7 @@ def cmd_teardown(args: argparse.Namespace) -> int:
             "teardown",
             "ok" if clean else "blocked",
             "private QA server cleanup attempted; no user process signalled",
+            model=model,
             home=str(args.home),
             port=state.get("port"),
             stop=stop,
@@ -675,11 +774,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
 
+    def model_flag(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--model", choices=tuple(MODELS), default=None,
+            help="pinned model: qwen3-1.7b (default) or qwen3-0.6b",
+        )
+
     def common(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--home", required=True, type=Path, help="absolute fresh temporary QA HOME")
         sub.add_argument("--status-out", help="absolute path for a JSON receipt")
+        model_flag(sub)
 
     plan = subs.add_parser("plan", help="print the pinned contract without any mutation")
+    model_flag(plan)
     plan.set_defaults(func=cmd_plan)
 
     provision = subs.add_parser("provision", help="verify, unpack, configure and start a private server")

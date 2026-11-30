@@ -274,7 +274,7 @@ jobs:
           @("build_source_sha=$env:SOURCE_SHA", "build_source_run=$env:SOURCE_RUN", "setup_artifact_id=$env:SOURCE_ARTIFACT") |
             Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'bot-workspace-first-chat-evidence.txt') -Encoding utf8
           & apps/bot-workspace/tool/qa/live_windows_first_chat.ps1 -Setup $setups[0].FullName `
-              -Driver visual -ExpectedSetupSha256 $env:EXPECTED_SETUP_SHA256
+              -Driver visual -Model qwen3-0.6b -ExpectedSetupSha256 $env:EXPECTED_SETUP_SHA256
       - uses: actions/upload-artifact@v4
         if: always()
         with:

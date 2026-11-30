@@ -2,12 +2,16 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [ValidateSet('accessibility', 'visual')][string]$Driver = 'accessibility',
+    [ValidateSet('qwen3-1.7b', 'qwen3-0.6b')][string]$Model = 'qwen3-1.7b',
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSetupSha256
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or -not $env:RUNNER_TEMP) {
     throw 'This installer QA gate requires a disposable GitHub-hosted Windows x64 runner.'
+}
+if ($Model -eq 'qwen3-0.6b' -and $Driver -ne 'visual') {
+    throw 'The alternate QA model requires the visual gate with the matched native control.'
 }
 $uninstallKey = 'Microsoft\Windows\CurrentVersion\Uninstall\{49F5C0D7-93F5-4C0E-9F97-9DF75B16C4A1}_is1'
 foreach ($root in @('HKCU:\Software', 'HKLM:\Software', 'HKLM:\Software\WOW6432Node')) {
@@ -29,7 +33,8 @@ function Record([string]$Line) {
     Add-Content -LiteralPath $report -Value $Line -Encoding utf8
 }
 function Run-Model([string]$Action) {
-    $raw = & $python $providerTool $Action --home $ompHome
+    $options = if ($Action -eq 'provision') { @('--model', $Model) } else { @() }
+    $raw = & $python $providerTool $Action --home $ompHome @options
     $code = $LASTEXITCODE
     $receipt = ($raw -join "`n") | ConvertFrom-Json
     Record "provider_$Action`_exit=$code"
@@ -95,10 +100,10 @@ try {
     Record "bundled_omp_sha256=$ompHash"
     $provider = Run-Model 'provision'
     $provisioned = $true
-    if ($provider.provider -cne 'llama-qa' -or $provider.model_id -cne 'qwen3-1.7b') {
-        throw 'Model identity does not match the shared Windows/macOS QA provider.'
+    if ($provider.provider -cne 'llama-qa' -or $provider.model_id -cne $Model) {
+        throw 'Model identity does not match the selected pinned QA provider.'
     }
-    Record 'provider_model=llama-qa/qwen3-1.7b'
+    Record "provider_model=llama-qa/$Model"
     $null = Run-Model 'preflight'
     # Only the provider definition exists here; never copy OMP credentials.
     Get-ChildItem Env: | Where-Object { $_.Name -match '^(OMP|PI|CLAUDE|ANTHROPIC|OPENAI|GOOGLE|GEMINI)_' } |
@@ -111,6 +116,24 @@ try {
     $env:LOCALAPPDATA = Join-Path $ompHome 'local'
     foreach ($kind in @('CACHE', 'CONFIG', 'DATA', 'STATE')) {
         [Environment]::SetEnvironmentVariable("XDG_${kind}_HOME", (Join-Path $ompHome "xdg-$kind"), 'Process')
+    }
+    if ($Model -eq 'qwen3-0.6b') {
+        $probe = Join-Path $PSScriptRoot 'windows_model_control.py'
+        $rawControl = & $python $probe --omp $omp --home $ompHome --port $provider.port --model $Model
+        $controlExit = $LASTEXITCODE
+        Record "native_model_control_exit=$controlExit"
+        $control = ($rawControl -join "`n") | ConvertFrom-Json
+        Record ($control | ConvertTo-Json -Compress -Depth 8)
+        if ($controlExit -ne 0 -or $control.status -cne 'pass') {
+            throw 'Comparable native model control did not pass; GUI first chat was not attempted.'
+        }
+        # Reset the server process to keep long-control KV cache out of first chat.
+        $null = Run-Model 'teardown'
+        $fresh = Run-Model 'preflight'
+        if (-not $fresh.server_pid -or $fresh.server_pid -eq $provider.server_pid -or
+            $fresh.model_id -cne $Model -or $fresh.port -ne $provider.port) {
+            throw 'Alternate model did not restart in a fresh server process on its isolated port.'
+        }
     }
     $env:BOT_WORKSPACE_DATA_DIR = $data
     if (Test-Path -LiteralPath $data) { throw 'GUI first chat requires no prior app data.' }

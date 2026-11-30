@@ -104,6 +104,14 @@ PROMPT = (
 )
 PROMPT_FRAGMENT = "QA_WIN_LOCAL"
 
+def first_chat_fixture(model: str) -> tuple[str, str, str]:
+    if model == "qwen3-0.6b":
+        from windows_model_control import GUI_PROMPT, MARKER as CONTROL_MARKER, PROMPT_FRAGMENT as CONTROL_FRAGMENT
+
+        return GUI_PROMPT, CONTROL_FRAGMENT, CONTROL_MARKER
+    return PROMPT, PROMPT_FRAGMENT, MARKER
+
+
 TITLE = "连接你的第一个模型"
 LOCAL_OMP = "使用本机 OMP 配置"
 PROVIDER_LABEL = "模型服务提供方"
@@ -817,11 +825,11 @@ def require_supervisor_key(data: Path, evidence: dict[str, Any]) -> None:
         failed("supervisor", "SUPERVISOR_KEY_NOT_UNIQUE" if keys else "SUPERVISOR_KEY_MISSING")
 
 
-def db_baseline(data: Path, evidence: dict[str, Any]) -> int:
+def db_baseline(data: Path, marker: str, evidence: dict[str, Any]) -> int:
     rows = read_records(data, "message", evidence, "db_message_rows_baseline")
     markers = [
         seq for seq, body in rows
-        if body.get("author") == "bot" and MARKER in str(body.get("text", ""))
+        if body.get("author") == "bot" and marker in str(body.get("text", ""))
     ]
     evidence["db_baseline_marker_rows"] = len(markers)
     if markers:
@@ -829,13 +837,16 @@ def db_baseline(data: Path, evidence: dict[str, Any]) -> int:
     return max((seq for seq, _ in rows), default=0)
 
 
-def persisted_reply(data: Path, baseline_seq: int, evidence: dict[str, Any]) -> bool:
+def persisted_reply(
+    data: Path, baseline_seq: int, prompt: str, marker: str, evidence: dict[str, Any]
+) -> bool:
     rows = read_records(data, "message", evidence, "db_message_rows_final")
     prompts = [
         seq for seq, body in rows
-        if body.get("author") == "user"
+        if seq > baseline_seq
+        and body.get("author") == "user"
         and body.get("botId") == "supervisor"
-        and PROMPT_FRAGMENT in str(body.get("text", ""))
+        and body.get("text") == prompt
     ]
     replies = [
         seq for seq, body in rows
@@ -843,11 +854,11 @@ def persisted_reply(data: Path, baseline_seq: int, evidence: dict[str, Any]) -> 
         and body.get("author") == "bot"
         and body.get("status") == "complete"
         and body.get("botId") == "supervisor"
-        and body.get("text") == MARKER  # exact persisted marker
+        and body.get("text") == marker
     ]
     evidence["db_prompt_rows"] = len(prompts)
     evidence["db_reply_rows"] = len(replies)
-    return bool(prompts and replies and min(replies) > max(prompts))
+    return len(prompts) == len(replies) == 1 and replies[0] > prompts[0]
 
 
 def read_configuration(data: Path, args: argparse.Namespace) -> None:
@@ -987,22 +998,24 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     read_configuration(resolved_data, args)
     evidence["config_verified"] = 1
     require_supervisor_key(resolved_data, evidence)
+    prompt, prompt_fragment, marker = first_chat_fixture(args.model)
+    marker_normalized = _norm(marker)
 
     # --- baseline with prompt present, before send -------------------------
     click_item(api, hwnd, "composer", frame, OcrItem(COMPOSER_HINT, composer_box, 1.0))
     time.sleep(0.12)
     select_all(api)
-    send_unicode(api, PROMPT)
+    send_unicode(api, prompt)
     time.sleep(0.25)
     baseline_frame = capture(api, hwnd, "baseline")
     baseline_items = read_ocr(engine, baseline_frame, evidence)
     baseline_norm = {item.normalized for item in baseline_items}
     evidence["baseline_boxes"] = len(baseline_items)
-    if any(MARKER.casefold() in text for text in baseline_norm):
+    if any(marker_normalized in text for text in baseline_norm):
         blocked("baseline", "BASELINE_MARKER_PRESENT")
-    if not joined_contains(baseline_items, PROMPT_FRAGMENT):
+    if not joined_contains(baseline_items, prompt_fragment):
         blocked("baseline", "PROMPT_NOT_CONFIRMED")
-    baseline_seq = db_baseline(resolved_data, evidence)
+    baseline_seq = db_baseline(resolved_data, marker, evidence)
     witness = WindowsGuiRuntimeReceipt(resolved_data, args.metrics_port)
     witness.preflight()
 
@@ -1019,7 +1032,7 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     try:
         while time.monotonic() < deadline:
             evidence["runtime"] = witness.sample()
-            persisted = persisted_reply(resolved_data, baseline_seq, evidence)
+            persisted = persisted_reply(resolved_data, baseline_seq, prompt, marker, evidence)
             # Do not run OCR on every poll while local inference is using this CPU.
             # Once the exact completed reply exists, prove it also rendered.
             if persisted:
@@ -1027,7 +1040,7 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
                 items = read_ocr(engine, frame, evidence)
                 fresh = [
                     item for item in items
-                    if MARKER.casefold() in item.normalized
+                    if marker_normalized == item.normalized
                     and item.normalized not in baseline_norm
                     and item.box[3] <= composer_box[1] + 12
                 ]
@@ -1083,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
         "reason": reason,
         "provider": args.provider,
         "model": args.model,
-        "marker": MARKER,
+        "marker": first_chat_fixture(args.model)[2],
         "evidence": evidence,
         "evidence_limits": limits,
     }
