@@ -21,6 +21,8 @@ Windows 普通目录补验：固定 OMP SHA-256 与上表一致，绝对路径�
 
 Windows 宿主断线复验：[独立真模型测试](../../../apps/bot-workspace/tool/qa/windows_chat_recovery_test.dart) `1/1`，固定 OMP 19.3.0 与本机已授权配置。一次受控启动错误在 OMP 子进程创建前令用户气泡失败；手动重发同一消息后，真实 OMP 流与已稳定终局 `completed` 产出匹配回复。另一次真实流收到首个增量后关闭运行时，输入保持送达、Bot 气泡标为中断且仅留两字符；重开和 8 秒静默窗口内，运行启动次数保持 3，输入只有一个气泡，部分文本未变。此为宿主测试，不代签 GUI 交互或副作用去重。
 
+macOS 独立阶段 0 [Ollama 作业](https://github.com/XiaoXianThis/Sous/actions/runs/46329182749/job/141554817970)（macOS 15.8.2 arm64，OMP 19.3.0，`ollama-qa/bot-workspace-qwen3-4b`，上下文 8192）：两个独立进程均收到各自 `p0-a-prompt` / `p0-b-prompt` 的 ACK、`msg-2` 文本增量及对应的精确合成回复，各自关闭 stdin 后退出 `0`。探针旧版误把更早的用户 `msg-1` 采作 Bot 开始帧，报 `stream_id_mismatch` 并未记录 `prompt_result`；这不是 OMP 串线的证据，完整流判定仍未签收。批准、拒绝、不答三例均未出现审批请求，不能判断是否迟到或模型未发起操作。两探针退出码皆为 `2`；五次 HTTP 结果为两次 `200`、三次 `500`，没有逐请求关联，不能据此归因。
+
 ### Windows 0C：六个独立真实对照
 
 复现：`python apps/bot-workspace/tool/qa/rpc_interruptions.py --case <操作>-<generation|tool>`。输入只使用合成文本，长工具是 `sleep 5`。时间为接收端单次进程内相对时间，用于证明顺序，不是产品时延承诺。
