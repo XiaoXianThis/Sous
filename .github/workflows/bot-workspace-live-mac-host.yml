@@ -41,6 +41,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: subosito/flutter-action@v2
+        if: github.event_name != 'push' && !inputs.run_phase0
         with:
           flutter-version: '3.47.1'
           channel: stable
@@ -48,6 +49,7 @@ jobs:
       # Resolve packages with the runner HOME before the probe redirects HOME
       # into the job-local scratch directory and reads PUB_CACHE from there.
       - name: Resolve Dart dependencies before isolating HOME
+        if: github.event_name != 'push' && !inputs.run_phase0
         run: flutter pub get --enforce-lockfile
       - name: Run selected independent QA probe
         env:
