@@ -269,7 +269,8 @@ def assistant_frames(seen: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if frame.get("type") == "message_end"
         and isinstance(frame.get("message"), dict)
         and frame["message"].get("role") == "assistant"
-        and frame["message"].get("messageId")
+        and isinstance(frame.get("messageId"), str)
+        and frame["messageId"]
     ]
 
 
@@ -452,7 +453,7 @@ def prove_complete_reply(
 
         assistant = assistant_frames(session.seen)
         if len(assistant) != 1:
-            mod.fail("model", "assistant_frame_count_mismatch", assistant_messages=len(assistant))
+            mod.fail("model", "assistant_frame_count_mismatch", assistant_messages=len(assistant), prompt_tokens_delta=delta)
         text = message_text(assistant[-1]["message"])
         if not assistant_voice_exact(text):
             mod.fail("model", "assistant_voice_mismatch", assistant_reply_chars=len(text))
@@ -517,7 +518,8 @@ def self_check() -> int:
         {"type": "response", "id": PROMPT_ID, "success": True},
         {
             "type": "message_end",
-            "message": {"role": "assistant", "content": MARKER, "messageId": "synthetic-id"},
+            "messageId": "msg-2",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": MARKER}]},
         },
         {"type": "prompt_result", "id": PROMPT_ID, "status": "completed", "sessionSettled": True},
     ]
@@ -536,6 +538,12 @@ def self_check() -> int:
         and assistant_index < terminal_index
     )
     checks["settled_true"] = terminal_settled(seen[2])
+    checks["native_envelope_identity"] = (
+        message_text(assistant[0]["message"]) == MARKER
+        and not assistant_frames([{"type": "message_end", "message": {
+            "role": "assistant", "messageId": "wrong-location", "content": MARKER,
+        }}])
+    ) if assistant else False
     checks["settled_missing_rejected"] = not terminal_settled(
         {"type": "prompt_result", "id": PROMPT_ID, "status": "completed"}
     )
