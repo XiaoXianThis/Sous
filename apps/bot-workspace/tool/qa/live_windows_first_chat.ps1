@@ -14,7 +14,7 @@ foreach ($root in @('HKCU:\Software', 'HKLM:\Software', 'HKLM:\Software\WOW6432N
 $setupPath = (Get-Item -LiteralPath $Setup).FullName
 $python = (Get-Command python -CommandType Application).Source
 $work = Join-Path $env:RUNNER_TEMP ('bot-workspace-first-chat-' + [guid]::NewGuid().ToString('N'))
-$home = Join-Path $work 'omp-home'
+$ompHome = Join-Path $work 'omp-home'
 $data = Join-Path $work 'app-data'
 $install = Join-Path $work 'install'
 $report = Join-Path $env:RUNNER_TEMP 'bot-workspace-first-chat-evidence.txt'
@@ -25,7 +25,7 @@ function Record([string]$Line) {
     Add-Content -LiteralPath $report -Value $Line -Encoding utf8
 }
 function Run-Model([string]$Action) {
-    $raw = & $python $providerTool $Action --home $home
+    $raw = & $python $providerTool $Action --home $ompHome
     $code = $LASTEXITCODE
     $receipt = ($raw -join "`n") | ConvertFrom-Json
     Record "provider_$Action`_exit=$code"
@@ -63,14 +63,14 @@ try {
     # Only the provider definition exists here; never copy OMP credentials.
     Get-ChildItem Env: | Where-Object { $_.Name -match '^(OMP|PI|CLAUDE|ANTHROPIC|OPENAI|GOOGLE|GEMINI)_' } |
         ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
-    $env:HOME = $home
-    $env:USERPROFILE = $home
-    $env:HOMEDRIVE = [IO.Path]::GetPathRoot($home).TrimEnd('\')
-    $env:HOMEPATH = $home.Substring($env:HOMEDRIVE.Length)
-    $env:APPDATA = Join-Path $home 'roaming'
-    $env:LOCALAPPDATA = Join-Path $home 'local'
+    $env:HOME = $ompHome
+    $env:USERPROFILE = $ompHome
+    $env:HOMEDRIVE = [IO.Path]::GetPathRoot($ompHome).TrimEnd('\')
+    $env:HOMEPATH = $ompHome.Substring($env:HOMEDRIVE.Length)
+    $env:APPDATA = Join-Path $ompHome 'roaming'
+    $env:LOCALAPPDATA = Join-Path $ompHome 'local'
     foreach ($kind in @('CACHE', 'CONFIG', 'DATA', 'STATE')) {
-        [Environment]::SetEnvironmentVariable("XDG_${kind}_HOME", (Join-Path $home "xdg-$kind"), 'Process')
+        [Environment]::SetEnvironmentVariable("XDG_${kind}_HOME", (Join-Path $ompHome "xdg-$kind"), 'Process')
     }
     $env:BOT_WORKSPACE_DATA_DIR = $data
     if (Test-Path -LiteralPath $data) { throw 'GUI first chat requires no prior app data.' }
