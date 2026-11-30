@@ -313,6 +313,7 @@ final class LiveDesktopTests: XCTestCase {
                 label: "模型名称",
                 hint: "填写所用模型的名称",
                 value: Scenario.model,
+                tabFromPreviousField: true,
                 app: app
             )
             try click("我已了解并同意上述数据边界", app: app)
@@ -488,7 +489,10 @@ final class LiveDesktopTests: XCTestCase {
     }
 
 
-    private func fillConfiguration(label: String, hint: String, value: String, app: XCUIApplication) throws {
+    private func fillConfiguration(
+        label: String, hint: String, value: String, tabFromPreviousField: Bool = false,
+        app: XCUIApplication
+    ) throws {
         let manual = "A human must type \(value) into the \(label) field of the real app."
         let predicate = NSPredicate(
             format: "label CONTAINS[c] %@ OR placeholderValue CONTAINS[c] %@ OR value CONTAINS[c] %@",
@@ -529,6 +533,10 @@ final class LiveDesktopTests: XCTestCase {
                 )
             }
             window.coordinate(withNormalizedOffset: candidate).click()
+        } else if tabFromPreviousField {
+            // On the visible local-OMP form the model field immediately follows
+            // the provider. Save and reopen still validate both exact values.
+            app.typeKey(.tab, modifierFlags: [])
         } else {
             throw JourneyFailure(
                 stage: stageName,
