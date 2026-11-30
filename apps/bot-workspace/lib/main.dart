@@ -260,7 +260,13 @@ class _DesktopHost {
           : request.systemPrompt,
       tools: request.researchTeam ? research?.tools ?? const [] : request.tools,
       businessTools: request.researchTeam
-          ? request.businessTools.where((tool) => tool.name == 'workspace_read_project').toList()
+          ? request.businessTools
+                .where(
+                  (tool) =>
+                      tool.name == 'workspace_read_project' ||
+                      tool.name == 'workspace_stop_work',
+                )
+                .toList()
           : request.businessTools,
     );
   }

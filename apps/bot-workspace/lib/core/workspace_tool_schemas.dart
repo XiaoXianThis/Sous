@@ -245,10 +245,12 @@ List<OmpBusinessTool> workspaceTools(
     description:
         'Request stopping the work identified by itemId. The id names an '
         'existing item; free-form prose is not interpreted as a stop command, '
-        'and an ambiguous target must be clarified. A request is not evidence '
-        'of a stop: only a returned termination result may be shown as stopped.',
+        'and an ambiguous target must be clarified. In read-only research, '
+        'use only when the current consumed user input explicitly asks to '
+        'stop this linked item, including the entire user message in evidenceQuote. '
+        'A request is not evidence that the run stopped.',
     parameters: _objectSchema(
-      const {'itemId': _stringProperty},
+      const {'itemId': _stringProperty, 'evidenceQuote': _stringProperty},
       const ['itemId'],
     ),
     executeWithId: (args, toolCallId) =>

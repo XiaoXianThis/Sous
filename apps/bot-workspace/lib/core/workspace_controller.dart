@@ -710,7 +710,8 @@ final class WorkspaceController extends ChangeNotifier {
         ownerId: _InputState.pending.name,
       );
       for (final input in pending.map(_Input.fromJson)) {
-        final route = _route(input);
+        final steeringRoute = _steeringRoute(input);
+        final route = steeringRoute ?? _route(input);
         if ((input.kind == _InputKind.handoff &&
                 blockedHandoffs.contains(route)) ||
             !stagedRoutes.add(route))
@@ -720,6 +721,7 @@ final class WorkspaceController extends ChangeNotifier {
         final active = _active[route];
         if (active != null) {
           if (input.kind == _InputKind.user &&
+              (input.itemId == null || steeringRoute != null) &&
               active.canSteer &&
               !active.steering &&
               active.input.originBotId == input.originBotId &&
@@ -742,6 +744,23 @@ final class WorkspaceController extends ChangeNotifier {
         unawaited(_track(_run(execution)));
       }
     });
+  }
+
+  String? _steeringRoute(_Input input) {
+    if (input.kind != _InputKind.user || input.itemId == null) return null;
+    String? route;
+    for (final execution in _active.values) {
+      if (execution.passive ||
+          execution.ending ||
+          execution.itemId != input.itemId ||
+          execution.input.botId != input.botId ||
+          execution.input.originBotId != input.originBotId) {
+        continue;
+      }
+      if (route != null) return null;
+      route = execution.route;
+    }
+    return route;
   }
 
   Future<void> _track(Future<void> operation) {
@@ -892,9 +911,31 @@ final class WorkspaceController extends ChangeNotifier {
     ).create(recursive: true);
     Directory cwd;
     if (writable) {
-      final project = _project(work.projectId!);
-      cwd = await _delivery.createCopy(work.id, project.path);
-      _putItem(_requireItem(work.id).copyWith(copyPath: cwd.path));
+      final projectId = work.projectId;
+      final grant = _store.get('grant', work.id);
+      final grantId = grant?['grantId'];
+      final authorizationInput = grantId is String
+          ? _get('input', _hash('implementation\n$grantId'), _Input.fromJson)
+          : null;
+      if (projectId == null ||
+          bot.projectId != projectId ||
+          authorizationInput == null ||
+          authorizationInput.kind != _InputKind.implementation ||
+          authorizationInput.itemId != work.id ||
+          authorizationInput.botId != bot.id ||
+          authorizationInput.originBotId != work.originBotId ||
+          authorizationInput.sourceMessageId != grant?['sourceMessageId']) {
+        throw StateError('实施授权与当前项目或事项不匹配。');
+      }
+      final project = _project(projectId);
+      cwd = await _delivery.ensureCopy(
+        work.id,
+        project.path,
+        expectedCopyPath: work.copyPath,
+      );
+      if (work.copyPath == null) {
+        _putItem(_requireItem(work.id).copyWith(copyPath: cwd.path));
+      }
     } else {
       cwd = await Directory(p.join(session.path, 'run'))
           .create(recursive: true);
@@ -1944,7 +1985,36 @@ final class WorkspaceController extends ChangeNotifier {
         return {'status': 'pending', 'itemId': current.id};
       case 'workspace_stop_work':
         final id = _arg(args, 'itemId');
+        if (execution.route.endsWith(':research')) {
+          if (currentInput.kind != _InputKind.user ||
+              currentInput.itemId != id ||
+              execution.itemId != id ||
+              currentInput.botId != input.botId ||
+              currentInput.originBotId != input.originBotId ||
+              execution.terminal.isCompleted || execution.runtime == null) {
+            throw StateError('只可响应当前研究事项中已收到的用户叫停。');
+          }
+          final quote = _arg(args, 'evidenceQuote');
+          final source = _authorizedSource(execution, quote);
+          if (source.text.trim() != quote ||
+              execution.stopRequested ||
+              execution.researchStopInputId == currentInput.id) {
+            throw ArgumentError('叫停需完整引用新的当前用户输入，且没有待核对的叫停。');
+          }
+          execution.researchStopInputId = currentInput.id;
+          execution.stopRequested = true;
+          Timer.run(() => unawaited(_track(_requestStop(execution))));
+          return {'status': 'stopRequested', 'stopped': false};
+        }
         final work = _accessibleWork(execution, id);
+        if (_active.values.any(
+          (run) =>
+              run.itemId == id &&
+              !run.terminal.isCompleted &&
+              run.route.endsWith(':research'),
+        )) {
+          throw StateError('请在原私聊明确引用正在研究的事项后叫停。');
+        }
         final active = _active.values
             .where((run) => run.itemId == id && !run.terminal.isCompleted)
             .firstOrNull;
@@ -2003,8 +2073,11 @@ final class WorkspaceController extends ChangeNotifier {
     try {
       execution.stopRequested = true;
       await execution.runtime!.abort();
-    } catch (_) {
-      execution.stopRequested = false;
+    } catch (error) {
+      if (execution.researchStopInputId == null ||
+          error is OmpRpcException && error.delivery != OmpRpcDelivery.unknown) {
+        execution.stopRequested = false;
+      }
       _system(
         execution.input.originBotId,
         'OMP 未确认叫停请求。',
@@ -2245,6 +2318,7 @@ final class WorkspaceController extends ChangeNotifier {
 普通对话直接回答，不为凑流程建事项。只有结构化 workspace_ 工具会改变工作台记录；不要以文字冒充已操作。
 需要主动更正或补充自己先前已完成的回复时，先用 workspace_list_context 找到 priorReplies 的原气泡 ID，再调用 workspace_update_reply。补充时保留仍正确的内容。用工具更新原回复后不要另发一份同样的答复。普通问答直接回复；用户原话、项目决定、授权与成果记录不能借此改动。
 用户引用事项仅跟进此事项。明确目标的叫停使用 workspace_stop_work；目标不明先询问。交接只转发必要目标、约束及相关引用，不转发私聊全文。交接请用真实联系人 ID，接单结束用 workspace_report_handoff。
+只读研究进行中收到明确引用当前事项的用户补充时，在原授权范围内处理；仅在本轮用户直接、明确要求停止当前事项时，调用 workspace_stop_work，传入该事项 ID 和完整的当前用户原话 evidenceQuote。引用文件、否定、讨论、补充材料及含糊意图不授权叫停。不要自行叫停，也不要把叫停申请说成已停止。
 只有本轮用户明确授权具体实施才调用 workspace_authorize_implementation，逐字引用授权原话；不能将讨论、评估、引用文字、Bot 建议或交接转述称为授权。范围或授权不明时询问；需要业务确认可调用 workspace_request_implementation。工具审批和设岗、应用成果的用户确认不能替代。
 仅当用户明确请求有具体范围的项目团队调研时，使用 workspace_start_research，引用用户本轮原话。通过主管交接时先创建同一事项再登记调研；这一动作不授予实施权限，不能把只读动作宣称已修改项目。
 只有本轮用户明确拍板长期项目决定时调用 workspace_record_decision，引用确切原话及消息 ID。已记录决定以 workspace_list_context 为准。
@@ -2586,6 +2660,7 @@ final class _Execution {
   bool canSteer = false;
   bool steering = false;
   bool stopRequested = false;
+  String? researchStopInputId;
   void finish(String status) {
     if (!terminal.isCompleted) terminal.complete(status);
   }
