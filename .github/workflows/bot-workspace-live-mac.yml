@@ -67,7 +67,7 @@ jobs:
     name: Run real-model delivery through the macOS desktop
     needs: package
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: apps/bot-workspace

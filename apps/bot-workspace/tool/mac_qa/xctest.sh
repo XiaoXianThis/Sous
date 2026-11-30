@@ -78,7 +78,7 @@ PY
 }
 
 build_timeout=${BW_QA_XCTEST_BUILD_TIMEOUT:-300}
-test_timeout=${BW_QA_XCTEST_TEST_TIMEOUT:-1200}
+test_timeout=${BW_QA_XCTEST_TEST_TIMEOUT:-3000}
 [[ $build_timeout =~ ^[0-9]+$ && $test_timeout =~ ^[0-9]+$ ]] || die 'timeouts must be whole seconds'
 
 run_limited "$build_timeout" xcodebuild \

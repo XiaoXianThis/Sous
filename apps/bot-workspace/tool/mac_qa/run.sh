@@ -89,6 +89,7 @@ desktop() {
   trap stop_desktop EXIT
   milestone 'Verify bundled OMP version'
   [[ $(HOME="$work/home" "$omp" --version) == 'omp/19.3.0' ]]
+  sysctl hw.logicalcpu hw.physicalcpu hw.memsize > "$evidence/runner-resources.txt"
   milestone 'Provision the verified arm64 llama.cpp release and pinned Qwen3 weights'
   start_llama "$work"
   llama_metadata > "$evidence/model-provenance.txt"

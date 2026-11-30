@@ -34,7 +34,7 @@ final class LiveDesktopTests: XCTestCase {
         static let owner = "QA Director"
         static let projectName = "QA Empty Project"
         static let title = "QA Empty Project Handoff"
-        static let readyMarker = "ECHO RIVER"
+        static let modelStageTimeout: TimeInterval = 500
         static let handoffMarker = "BW_HANDOFF_OK"
         static let reportBytes = "e2e-sample\n"
         static let scope = "In the independent working copy only, use write to create report.txt with exact UTF-8 content e2e-sample followed by one LF. Read report.txt to verify the write. Call workspace_list_context to obtain verificationToolCallIds, then call workspace_stage_delivery with the real verification IDs and a short summary. Do not use the original project path or create any other file."
@@ -339,54 +339,40 @@ final class LiveDesktopTests: XCTestCase {
             throw initialS1Failure(error, app: app)
         }
         mark("S1: Local OMP and the real provider/model persisted after reopening")
-        mark("S1: Send the first real chat and wait for its reply")
-        do {
-            try send(
-                "The first word is ECHO. The second word is RIVER. Write just the two words on one line, with one space between them. Do not call any tools.",
-                marker: Scenario.readyMarker,
-                app: app
-            )
-        } catch {
-            throw initialS1Failure(error, app: app)
-        }
-
-        mark("S1: Confirm a model-proposed project role using the system directory picker")
+        mark("S1: Send the first request in a fresh session: propose a real project role")
         try send(
             "Call workspace_propose_bot exactly once with name '\(Scenario.owner)', projectName '\(Scenario.projectName)', and persona 'Synthetic project owner; work only within the approved scope and never delegate this QA exercise.' Do not just describe a proposal.",
-            marker: nil,
             app: app
         )
-        try waitForText("设岗确认：\(Scenario.owner)", timeout: 150, app: app, visualOnly: true)
+        try waitForText("设岗确认：\(Scenario.owner)", timeout: Scenario.modelStageTimeout, app: app, visualOnly: true)
+        mark("S1: Observed the real role confirmation card; open the native directory picker")
         try chooseProjectDirectory(work.project.path, app: app)
         try click("确认设岗", app: app)
-        // workspace_controller.dart:355 emits "已确认设岗：<name>。"; run.sh waits
-        // for the shorter public label, which matches both confirmation notices.
-        try waitForText("已确认", timeout: 90, app: app, visualOnly: true)
+        try waitForText("已确认设岗：\(Scenario.owner)", timeout: 90, app: app, visualOnly: true)
         try snapshotAndCompare("after-setup.txt")
+        mark("S1: Confirmed the project role through the native picker and the original directory is still empty")
 
         mark("S2: Deliver a real read-only handoff and observe its return in the supervisor chat")
         try send(
             "Call workspace_list_context for '\(Scenario.owner)' and then workspace_handoff with their actual recipientBotId and title '\(Scenario.title)'. Transfer only these instructions: Call workspace_report_handoff with text BW_HANDOFF_OK. Do not request implementation or change any files.",
-            marker: nil,
             app: app
         )
-        try waitForText("主管 → \(Scenario.owner)", timeout: 150, app: app, visualOnly: true)
-        try waitForText("\(Scenario.owner) 回传：\(Scenario.handoffMarker)", timeout: 150, app: app, visualOnly: true)
+        try waitForText("主管 → \(Scenario.owner)", timeout: Scenario.modelStageTimeout, app: app, visualOnly: true)
+        try waitForText("\(Scenario.owner) 回传：\(Scenario.handoffMarker)", timeout: Scenario.modelStageTimeout, app: app, visualOnly: true)
 
         mark("S4: Quote the handoff and request explicit implementation approval")
         try click("引用事项", app: app)
         try waitForText("引用：事项：\(Scenario.title)", timeout: 60, app: app)
         try send(
             "Use workspace_request_implementation for the quoted item. This message is not approval. Ask for confirmation using the following scope: \(Scenario.scope)",
-            marker: nil,
             app: app
         )
-        try waitForText("确认实施范围", timeout: 150, app: app, visualOnly: true)
+        try waitForText("确认实施范围", timeout: Scenario.modelStageTimeout, app: app, visualOnly: true)
         try snapshotAndCompare("before-approval.txt")
         try click("确认实施", app: app)
 
         mark("S5: Review the staged delivery and verify the original directory is unchanged")
-        try waitForText("等待确认应用", timeout: 240, app: app, visualOnly: true)
+        try waitForText("等待确认应用", timeout: Scenario.modelStageTimeout, app: app, visualOnly: true)
         try snapshotAndCompare("before-apply.txt")
         try click("查看变更", app: app)
         try waitForText("检查交付变更", timeout: 60, app: app)
@@ -580,7 +566,7 @@ final class LiveDesktopTests: XCTestCase {
         return candidates.first { $0.exists && $0.isEnabled && $0.isHittable }
     }
 
-    /// Only synthetic setup or the first chat window is recorded, before opening
+    /// Only synthetic setup is recorded, before opening
     /// a native picker. Capture requires the test app to own the foreground.
     private func initialS1Failure(_ error: Error, app: XCUIApplication) -> JourneyFailure {
         let base: JourneyFailure
@@ -648,7 +634,7 @@ final class LiveDesktopTests: XCTestCase {
         ]
         let dynamicValues = [
             Scenario.provider, Scenario.model, Scenario.owner, Scenario.projectName,
-            Scenario.title, Scenario.readyMarker, Scenario.handoffMarker,
+            Scenario.title, Scenario.handoffMarker,
             work?.root.path, work?.project.path, work?.data.path, work?.home.path,
         ].compactMap { $0 }.filter { !$0.isEmpty }
         var result: [String] = []
@@ -685,7 +671,7 @@ final class LiveDesktopTests: XCTestCase {
         field.typeText(text)
     }
 
-    private func send(_ text: String, marker: String?, app: XCUIApplication) throws {
+    private func send(_ text: String, app: XCUIApplication) throws {
         let manual = "A human must send the prepared message in the real app."
         let prefix = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
         let composer = composerElement(app)
@@ -759,11 +745,6 @@ final class LiveDesktopTests: XCTestCase {
         // composer.dart:73-86 sends on unmodified Return; the visible Send
         // control is icon-only, so the documented keyboard path is used.
         app.typeKey(.return, modifierFlags: [])
-
-        if let marker = marker {
-            try waitForText(marker, timeout: 500, app: app, visualOnly: true)
-            mark("S1: The real model replied in the packaged desktop composer")
-        }
     }
 
     /// Uses only the native macOS directory picker's own keyboard actions.

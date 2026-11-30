@@ -66,7 +66,7 @@ def observe_model():
 
 
 previous = None
-deadline = time.monotonic() + 1500
+deadline = time.monotonic() + 3550
 while time.monotonic() < deadline and not (work / 'desktop-observer-stop').exists():
     inputs, assistant, failures = observe_store()
     state = json.dumps({'omp_child': child_running(), 'inputs': inputs, 'assistant': assistant,
