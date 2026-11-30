@@ -17,6 +17,8 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 
 Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety.py`。审批仅针对合成标记命令，强制询问通过临时配置，不改用户默认。拒绝及禁用 UI 的调用也可能有 `tool_execution_start/end`，判断依据是失败终局和没有副作用，不能用「未出现 tool 帧」代替。0E 故障探针只重开并查询，不主动重发旧动作。
 
+Windows 普通目录补验：固定 OMP SHA-256 与上表一致，绝对路径从含一个合成文件的临时非 Git 目录启动，无工具。`ready → response(qa-ordinary-a, success) → message_start/first_text_delta/message_end(msg-2, assistant) → prompt_result(qa-ordinary-a, completed/settled)`，真实回复包含指定标记。退出码 `0`，原目录只有未改变的 `sentinel.txt`。未使用新的个人凭据，未操作用户正在使用的应用实例。
+
 ### Windows 0C：六个独立真实对照
 
 复现：`python apps/bot-workspace/tool/qa/rpc_interruptions.py --case <操作>-<generation|tool>`。输入只使用合成文本，长工具是 `sleep 5`。时间为接收端单次进程内相对时间，用于证明顺序，不是产品时延承诺。
@@ -29,7 +31,7 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 
 ## 双端可达性与应用端到端
 
-- Windows：本机发现 Flutter、Dart 与 VS 2022 MSVC。原生模型可用不代表安装包内首次配置与凭据接入已通过。
+- Windows：本机有 Flutter、Dart 与 VS 2022 MSVC。[独立 `windows-2022` 安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46319084545/job/141526187881) 使用同次[安装工件](https://github.com/XiaoXianThis/Sous/actions/runs/46319084545/artifacts/15332724228)，通过 x64 安装、包内 OMP 版本及冒烟、隔离数据下原生窗口/SQLite 初始化、第二实例正常退出和关窗隐藏。该作业无凭据、不配置或调用模型，也不是无开发工具的用户设备。
 - macOS：未发现指定 QA Mac，未连接非指定 SSH 主机。[历史包作业 #1](https://github.com/XiaoXianThis/Sous/actions/runs/46303923117/job/141474877047) 因 `--no-codesign` 失败；[历史 #2](https://github.com/XiaoXianThis/Sous/actions/runs/46304372370/job/141476252603) 因 `Pod install` 找不到 `RunnerTests` 失败。[原生 CI #6](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788) 四项作业通过，[macOS arm64 DMG 安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46305791788/job/141482977858) 不使用真实模型。[独立真实模型作业 #5](https://github.com/XiaoXianThis/Sous/actions/runs/46307003792/job/141486419758) 使用同次运行 DMG、未上传个人凭据：安装、包内 OMP 19.3.0 发现 Ollama 模型 `ollama-qa/bot-workspace-qwen3-4b`、真实模型工具调用预检均通过；Apple Xcode 16.4 已编译并签名测试，但解析 `xctestrun` 失败，未进入 GUI。不把模型预检或测试驱动错误当作原生应用端到端结论。
 - 候选 `27c8b3d0fb6d` 的 [macOS arm64 DMG 工件](https://github.com/XiaoXianThis/Sous/actions/runs/46308489119/artifacts/15329500584) 已取得，文件 `BotWorkspace-macOS-arm64.dmg`，SHA-256 `22269cfcb21446f30e65b65658c886b9bcb12fb9bea69728e2f44b294e3e2f26`。[该候选安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46308489119/job/141491463808) 已通过；真实模型原生 GUI 不随安装冒烟签收。
 - 后续[独立 macOS 安装态作业 #9](https://github.com/XiaoXianThis/Sous/actions/runs/46310042053/job/141495791413) 的[脱敏工件](https://github.com/XiaoXianThis/Sous/actions/runs/46310042053/artifacts/15329329312) 证实 arm64 DMG 身份核对、生产应用复制、包内 OMP 版本及真实 Ollama 工具/模型发现预检；Apple Xcode UI 测试阶段退出 `65`，未形成可签收的原生桌面端到端证据。
@@ -78,3 +80,8 @@ Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety
 | S6 确认应用 | Windows 安装包空目录与普通目录通过 C3；实装在普通目录部分写入后强停、重开只读核对、显式继续剩余项及再次重开均通过。 | 普通目录真实文件服务分项通过；安装包确认应用、空目录端到端仍未签收。 |
 | S7 用户冲突 | 新安装包 GUI 通过 C4：检测 README 冲突，保留可审查成果，源逐项等于用户编辑后清单。 | 未验证 |
 | S8 生命周期 | 在途关窗、同一窗口恢复、只读事项强停不重放、已接收真实模型请求的在途托盘退出与零残留进程、部分应用中断后重开核对均已观察。退出修复候选及更新候选的空闲退出为 `0`。 | 未验证 |
+
+### 发布阻挡项
+
+- Windows：实际候选 `835aac3a49f0` 的安装程序摘要见上文，系统 `Get-AuthenticodeSignature` 返回 `NotSigned`；这是测试包，不是已验证签名的公开分发包。干净且不带开发环境的设备上的有效模型首次配置未签收；已有本机 OMP 认证与合成无效密钥不能代签。
+- macOS：现有 CI 产物仅供测试；冒烟中的 `codesign --verify` 不等于 Developer ID 或公证。公开分发需要合法的 **Developer ID Application** 身份和该构建机已配置的 **notarytool Keychain profile**，另验证已盖章 DMG 的实际 Gatekeeper 安装以及干净设备的真实模型应用全链路。不需要上传或提供签名私钥、Apple 密钥或个人 OMP 凭据到对话。
