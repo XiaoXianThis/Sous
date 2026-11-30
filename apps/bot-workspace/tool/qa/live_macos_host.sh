@@ -8,6 +8,11 @@ umask 077
   exit 1
 }
 cd -- "$(dirname -- "$0")/../.."
+phase0=false
+if [[ $# == 1 && $1 == --phase0 ]]; then
+  phase0=true
+  shift
+fi
 if [[ $# == 1 && $1 == --local ]]; then
   scratch=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
   work=$(mktemp -d "$scratch/bot-workspace-live-mac-host.XXXXXXXX")
@@ -19,13 +24,14 @@ elif [[ $# == 0 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == git
   mkdir -- "$work"
   port=11434
 else
-  echo 'Run with --local on Apple Silicon, or without arguments on a hosted arm64 runner.' >&2
+  echo 'Use --local on Apple Silicon; hosted arm64 runners also support --phase0.' >&2
   exit 1
 fi
 home="$work/home"
 evidence="$work/evidence"
 mkdir -- "$home" "$evidence" "$work/fixtures"
 helper=tool/mac_qa/model_ollama.py
+model=ollama-qa/bot-workspace-qwen3-4b
 omp="$work/omp"
 phase=environment
 provisioned=0
@@ -143,15 +149,30 @@ else:
     print('preflight_model_vram_bytes=unknown')
 PY
 
-milestone 'Run real model proposal, confirmation and directional handoff'
-export BOT_WORKSPACE_QA_OMP="$omp"
-export BOT_WORKSPACE_QA_MODEL=ollama-qa/bot-workspace-qwen3-4b
-export BOT_WORKSPACE_QA_SCENARIO=handoff
-export BOT_WORKSPACE_QA_DEADLINE_SECONDS=1200
-export BOT_WORKSPACE_QA_STAGE_SECONDS=480
 # Classify only new job-local server diagnostics; the raw log stays private.
 ollama_log="$home/ollama.log"
 local_log_offset=$(wc -c < "$ollama_log")
+if $phase0; then
+  milestone 'Run independent real OMP stream, exit and approval probes'
+  stream_exit=0 approval_exit=0
+  python3 tool/qa/mac_phase0_probe.py --omp "$omp" --model "$model" \
+    > "$evidence/phase0-stream.json" 2>/dev/null || stream_exit=$?
+  python3 tool/qa/rpc_safety.py --omp "$omp" --model "$model" --timeout 150 \
+    --case approval_allow --case approval_deny --case approval_no_answer \
+    --out "$evidence/phase0-approval.json" >/dev/null 2>&1 || approval_exit=$?
+  python3 tool/qa/ollama_failure_summary.py "$ollama_log" "$local_log_offset" > "$evidence/local-model-requests.txt"
+  printf 'stream_exit=%s\napproval_exit=%s\n' "$stream_exit" "$approval_exit" > "$evidence/phase0-result.txt"
+  (( stream_exit == 0 && approval_exit == 0 )) || exit 1
+  milestone 'PASS: independent real OMP stream and approval samples'
+  exit 0
+fi
+
+milestone 'Run real model proposal, confirmation and directional handoff'
+export BOT_WORKSPACE_QA_OMP="$omp"
+export BOT_WORKSPACE_QA_MODEL="$model"
+export BOT_WORKSPACE_QA_SCENARIO=handoff
+export BOT_WORKSPACE_QA_DEADLINE_SECONDS=1200
+export BOT_WORKSPACE_QA_STAGE_SECONDS=480
 result=0
 flutter test --no-pub --reporter expanded tool/qa/live_delivery_test.dart > "$work/flutter.log" 2>&1 || result=$?
 # Runner output can contain diagnostics or paths. Emit only fixed test stage/tool markers.
