@@ -155,13 +155,17 @@ class _ChatTimelineState extends State<ChatTimeline> {
     }
   }
 
-  void _followEnd() {
+  void _followEnd({bool explicit = false}) {
     _restoringHistory = false;
     if (_followScheduled) return;
     _followScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _followScheduled = false;
       if (!mounted || _explicitNavigation || !_scroll.isAttached) return;
+      if (!explicit && !widget.readingPosition.atEnd) {
+        _historyUpdate.value = true;
+        return;
+      }
       _scroll.jumpTo(index: widget.messages.length, alignment: 0.98);
     });
   }
@@ -211,7 +215,7 @@ class _ChatTimelineState extends State<ChatTimeline> {
             builder: (context, updated, _) => updated
                 ? Center(
                     child: FilledButton.tonalIcon(
-                      onPressed: _followEnd,
+                      onPressed: () => _followEnd(explicit: true),
                       icon: const Icon(Icons.arrow_downward),
                       label: const Text('查看新内容'),
                     ),

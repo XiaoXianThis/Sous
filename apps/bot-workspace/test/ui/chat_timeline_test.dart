@@ -38,6 +38,52 @@ Widget _timeline({
     );
 
 void main() {
+  testWidgets('a new reading anchor wins over queued automatic follow', (tester) async {
+    final reading = ChatReadingPosition();
+    final messages = List.generate(8, (index) => _message('m$index'));
+    await tester.pumpWidget(_timeline(messages: messages, reading: reading));
+    await tester.pumpAndSettle();
+    expect(reading.atEnd, isTrue);
+
+    // The list rebuild still sees the reader at the end, but a navigation
+    // update in the same frame publishes an earlier anchor before follow runs.
+    tester.binding.addPostFrameCallback((_) {
+      reading
+        ..atEnd = false
+        ..messageId = 'm3'
+        ..alignment = 0.06;
+    });
+    await tester.pumpWidget(_timeline(
+      messages: [...messages, _message('m8')], reading: reading,
+    ));
+    await tester.pumpAndSettle();
+    final jump = find.text('查看新内容');
+    expect(reading.atEnd, isFalse);
+    expect(jump, findsOneWidget);
+
+    await tester.tap(jump);
+    await tester.pumpAndSettle();
+    expect(reading.atEnd, isTrue);
+    expect(find.text('msg-m8').hitTestable(), findsOneWidget);
+    expect(jump, findsNothing);
+  });
+
+  testWidgets('append still follows when the reader stays at the end', (tester) async {
+    final reading = ChatReadingPosition();
+    final messages = List.generate(8, (index) => _message('m$index'));
+    await tester.pumpWidget(_timeline(messages: messages, reading: reading));
+    await tester.pumpAndSettle();
+    expect(reading.atEnd, isTrue);
+
+    await tester.pumpWidget(_timeline(
+      messages: [...messages, _message('m8')], reading: reading,
+    ));
+    await tester.pumpAndSettle();
+    expect(reading.atEnd, isTrue);
+    expect(find.text('msg-m8').hitTestable(), findsOneWidget);
+    expect(find.text('查看新内容'), findsNothing);
+  });
+
   testWidgets('append while reading older messages keeps position and offers a new-content jump',
       (tester) async {
     final reading = ChatReadingPosition()
