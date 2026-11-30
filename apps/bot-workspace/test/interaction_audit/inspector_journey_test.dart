@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:bot_workspace/core/workspace_controller.dart';
 import 'package:bot_workspace/core/workspace_store.dart';
+import 'package:bot_workspace/runtime/omp_runtime.dart';
 import 'package:bot_workspace/ui/workspace.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -75,7 +76,12 @@ void main() {
       try {
         final host = await _openFixture(data, (request) async {
           destinations.add(request.sessionKey);
-          throw StateError('No runtime in widget audit');
+          throw const OmpRpcException(
+            type: 'transport',
+            code: 'start_failed',
+            delivery: OmpRpcDelivery.definitelyNotSent,
+            message: 'Runtime unavailable',
+          );
         });
         return (data, host);
       } catch (_) {
@@ -150,10 +156,10 @@ void main() {
 
     await tester.tap(input);
     await tester.runAsync(() async {
-      if (!host.connected) return;
+      if (host.runtimeDisconnected('supervisor')) return;
       final disconnected = Completer<void>();
       void observe() {
-        if (!host.connected && !disconnected.isCompleted) {
+        if (host.runtimeDisconnected('supervisor') && !disconnected.isCompleted) {
           disconnected.complete();
         }
       }

@@ -456,7 +456,7 @@ class _WorkspaceState extends State<Workspace> {
             TextButton(onPressed: widget.onSettings, child: const Text('打开模型设置')),
           ]),
         )
-      else if (!_controller.connected)
+      else if (_controller.runtimeDisconnected(bot.id))
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           child: Row(children: [Icon(Icons.cloud_off, size: 16), SizedBox(width: 8),

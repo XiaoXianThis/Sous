@@ -92,7 +92,12 @@ void main() {
         data,
         startRuntime: (_) async {
           launches++;
-          throw StateError('Runtime unavailable before any child was launched');
+          throw const OmpRpcException(
+            type: 'transport',
+            code: 'start_failed',
+            delivery: OmpRpcDelivery.definitelyNotSent,
+            message: 'Runtime unavailable',
+          );
         },
       );
       addTearDown(host.close);
@@ -116,7 +121,7 @@ void main() {
         original,
         id,
       ]);
-      expect(host.connected, isFalse);
+      expect(host.runtimeDisconnected(bot.id), isTrue);
       expect(launches, 2);
 
       await host.retry(id);

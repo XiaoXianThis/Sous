@@ -107,6 +107,7 @@ Future<_Fixture> _openController(
   String executable,
   Map<String, Object?> script, {
   bool gated = false,
+  String? unavailableChat,
 }) async {
   final gate = Completer<void>();
   if (!gated) gate.complete();
@@ -135,7 +136,16 @@ Future<_Fixture> _openController(
   }
   final controller = await WorkspaceController.open(
     data,
-    startRuntime: (_) async {
+    startRuntime: (request) async {
+      if (unavailableChat != null &&
+          request.sessionKey == '$unavailableChat:chat:read') {
+        throw const OmpRpcException(
+          type: 'transport',
+          code: 'start_failed',
+          delivery: OmpRpcDelivery.definitelyNotSent,
+          message: 'Isolated runtime failed to launch',
+        );
+      }
       await gate.future;
       return runtime;
     },
@@ -331,6 +341,50 @@ void main() {
     expect(tester.widget<TextField>(input).controller!.text, '继续输入 NEEDLE');
 
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a confirmed disconnect only appears in the affected chat', (tester) async {
+    const banner = '与运行时断开连接。仍可输入和发送。';
+    final (data, fixture) = (await tester.runAsync(() async {
+      final data = await Directory.systemTemp.createTemp('chat-connection-');
+      try {
+        return (data, await _openController(
+          data, executable, _ackOnlyScript(), unavailableChat: _supervisorId,
+        ));
+      } catch (_) {
+        await data.delete(recursive: true);
+        rethrow;
+      }
+    }))!;
+    final host = fixture.controller;
+    addTearDown(() => data.delete(recursive: true));
+    addTearDown(() => tester.runAsync(host.close));
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(_host(host));
+    await tester.pumpAndSettle();
+    expect(find.text(banner), findsNothing);
+
+    final input = find.byKey(const Key('composer-input'));
+    final send = find.byKey(const Key('composer-send'));
+    await tester.enterText(input, 'Message to disconnected chat');
+    await _tap(tester, send);
+    await _awaitReal(tester, () => host.runtimeDisconnected(_supervisorId));
+    expect(find.text(banner), findsOneWidget);
+    expect(host.runtimeDisconnected(_directorId), isFalse);
+
+    await _tap(tester, find.widgetWithText(ListTile, _directorName).hitTestable());
+    expect(find.text(banner), findsNothing);
+    await tester.enterText(input, 'Message to connected chat');
+    await _tap(tester, send);
+    await _awaitReal(tester, () => host.awaitingFirstReply(_directorId));
+    expect(host.awaitingFirstReply(_directorId), isTrue);
+    expect(find.text(banner), findsNothing);
+
+    await _tap(tester, find.widgetWithText(ListTile, _supervisorName).hitTestable());
+    expect(find.text(banner), findsOneWidget);
+    expect(host.runtimeDisconnected(_supervisorId), isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

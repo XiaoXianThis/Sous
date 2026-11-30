@@ -83,14 +83,15 @@ final class WorkspaceController extends ChangeNotifier {
   final Map<String, _Approval> _approvals = {};
   final Set<Future<void>> _background = {};
   final Set<String> _failedBots = {};
+  final Map<String, Set<String>> _disconnectedBotsByChat = {};
   final Set<String> _applying = {};
   final _checkedApplications = <String, DeliveryApplicationCheck>{};
-  bool _connected = true;
   bool _closed = false;
   bool _scheduled = false;
   Future<void>? _closing;
 
-  bool get connected => _connected;
+  bool runtimeDisconnected(String chatBotId) =>
+      _disconnectedBotsByChat.containsKey(chatBotId);
 
   /// True only after OMP acknowledges an ordinary private-chat prompt and
   /// before the execution first persists visible assistant output or ends.
@@ -811,8 +812,10 @@ final class WorkspaceController extends ChangeNotifier {
       } else {
         _finishUncertain(execution, 'OMP 回执或回复中断；请先核对。$diagnostic');
       }
-      if (starting || error.delivery == OmpRpcDelivery.unknown) {
-        _connectionFailed(input.botId);
+      if (!_closed && _isConnectionFailure(error)) {
+        _connectionFailed(execution);
+      } else if (starting || error.delivery == OmpRpcDelivery.unknown) {
+        _failedBots.add(input.botId);
       }
     } catch (error) {
       final diagnostic = '诊断：${error.runtimeType}。';
@@ -825,7 +828,7 @@ final class WorkspaceController extends ChangeNotifier {
       } else {
         _finishUncertain(execution, '运行结果待核对。$diagnostic');
       }
-      if (!_closed) _connectionFailed(input.botId);
+      if (!_closed) _failedBots.add(input.botId);
     } finally {
       await _release(execution);
     }
@@ -942,7 +945,10 @@ final class WorkspaceController extends ChangeNotifier {
       throw StateError('应用正在退出。');
     }
     _failedBots.remove(bot.id);
-    _connected = true;
+    final failures = _disconnectedBotsByChat[input.originBotId];
+    if (failures != null && failures.remove(bot.id) && failures.isEmpty) {
+      _disconnectedBotsByChat.remove(input.originBotId);
+    }
     _changed();
     return runtime;
   }
@@ -967,7 +973,7 @@ final class WorkspaceController extends ChangeNotifier {
     try {
       await execution.runtime?.close();
     } catch (_) {
-      if (!_closed) _connectionFailed(execution.input.botId);
+      // Intentional retirement cannot establish a runtime disconnection.
     } finally {
       _active.remove(execution.route);
       _approvals.removeWhere((_, v) => identical(v.execution, execution));
@@ -979,7 +985,7 @@ final class WorkspaceController extends ChangeNotifier {
   void _runtimeLost(_Execution execution) {
     if (execution.ending || _closed) return;
     execution.finish('lost');
-    _connectionFailed(execution.input.botId);
+    _connectionFailed(execution);
   }
 
   void _onEvent(_Execution execution, OmpEvent event) {
@@ -2388,9 +2394,16 @@ ${writable ? '当前运行位于独立工作副本。工作台发来的实施授
 
   String? _sessionFile(String route) =>
       _store.get('session', route)?['file'] as String?;
-  void _connectionFailed(String botId) {
-    _connected = false;
-    _failedBots.add(botId);
+  static bool _isConnectionFailure(OmpRpcException error) => switch (error.code) {
+    'start_failed' || 'process_exit' || 'stream_closed' || 'stdin_error' => true,
+    'timeout' => error.type == 'transport',
+    _ => false,
+  };
+
+  void _connectionFailed(_Execution execution) {
+    final input = execution.input;
+    _failedBots.add(input.botId);
+    (_disconnectedBotsByChat[input.originBotId] ??= <String>{}).add(input.botId);
     _changed();
   }
 

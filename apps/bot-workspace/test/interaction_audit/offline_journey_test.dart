@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:bot_workspace/core/workspace_controller.dart';
+import 'package:bot_workspace/runtime/omp_runtime.dart';
 import 'package:bot_workspace/ui/chat_timeline.dart';
 import 'package:bot_workspace/ui/message_tile.dart';
 import 'package:bot_workspace/ui/search_panel.dart';
@@ -56,7 +57,12 @@ void main() {
             data,
             startRuntime: (_) async {
               launches++;
-              throw StateError('Runtime launcher unavailable in isolated QA');
+              throw const OmpRpcException(
+                type: 'transport',
+                code: 'start_failed',
+                delivery: OmpRpcDelivery.definitelyNotSent,
+                message: 'Runtime unavailable',
+              );
             },
           );
           return (data, host);
@@ -95,7 +101,7 @@ void main() {
         gesture: () => tester.tap(find.byTooltip('发送').hitTestable()),
         reason: 'offline send never reached a definite failed state',
       );
-      expect(host.connected, isFalse);
+      expect(host.runtimeDisconnected('supervisor'), isTrue);
       expect(find.text('与运行时断开连接。仍可输入和发送。'), findsOneWidget);
       expect(find.text(original), findsOneWidget);
       expect(find.text('未送达'), findsOneWidget);
@@ -144,7 +150,7 @@ void main() {
       expect(quoted.replyToMessageId, messageId);
       expect(find.text('引用：${original.trim()}'), findsOneWidget);
       expect(find.text('引用：你：${original.trim()}'), findsNothing);
-      expect(host.connected, isFalse);
+      expect(host.runtimeDisconnected('supervisor'), isTrue);
 
       // 32 + 31: local search finds both bubbles and opens the original by id.
       await tester.tap(find.byTooltip('搜索消息和决定').hitTestable());

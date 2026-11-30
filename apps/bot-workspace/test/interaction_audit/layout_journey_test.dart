@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:bot_workspace/core/workspace_controller.dart';
+import 'package:bot_workspace/runtime/omp_runtime.dart';
 import 'package:bot_workspace/ui/workspace.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -32,8 +33,12 @@ void main() {
       data,
       // No native foreground / real OMP: a failed runtime still persists the
       // user message, which is all this layout journey needs.
-      startRuntime: (_) async =>
-          throw StateError('布局交互审计不启动真实运行时'),
+      startRuntime: (_) async => throw const OmpRpcException(
+        type: 'transport',
+        code: 'start_failed',
+        delivery: OmpRpcDelivery.definitelyNotSent,
+        message: 'Runtime unavailable',
+      ),
     );
     bot = controller.bots.single; // 首次打开只有「主管」(requirements.md:27)
   });
@@ -125,7 +130,7 @@ void main() {
       await tester.runAsync(() async {
         final settled = Completer<void>();
         void listener() {
-          if (!settled.isCompleted && !controller.connected) {
+          if (!settled.isCompleted && controller.runtimeDisconnected(bot.id)) {
             settled.complete();
           }
         }
