@@ -42,10 +42,26 @@ $children = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, 
     Where-Object { $_.Current.ProcessId -eq $ProcessId -and -not $_.Current.IsOffscreen })
 if ($Action -eq 'Tree') {
     $children | ForEach-Object {
+        $toggleState = $null
+        $selected = $null
+        $toggle = $null
+        $selection = $null
+        try {
+            if ($_.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+                $toggleState = $toggle.Current.ToggleState.ToString()
+            }
+            if ($_.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+                $selected = $selection.Current.IsSelected
+            }
+        } catch {
+            # Pattern inspection is advisory; the caller treats missing state as unverified.
+        }
         [PSCustomObject]@{
             name = $_.Current.Name
             role = $_.Current.ControlType.ProgrammaticName
             enabled = $_.Current.IsEnabled
+            toggleState = $toggleState
+            selected = $selected
             patterns = @($_.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
         }
     } | ConvertTo-Json -Depth 4
@@ -60,10 +76,12 @@ if ($Action -eq 'Invoke') {
     $pattern = $null
     if ($control.TryGetCurrentPattern($patternId, [ref]$pattern)) {
         $pattern.Invoke()
+    } elseif ($control.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
     } elseif ($control.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
         $pattern.Toggle()
     } else {
-        throw 'Control has no invoke or toggle action; operate it manually.'
+        throw 'Control has no invoke, selection or toggle action; operate it manually.'
     }
 } else {
     $patternId = [System.Windows.Automation.ValuePattern]::Pattern

@@ -1,11 +1,16 @@
 name: bot-workspace native packages
 
-# Native installer smoke (requirements 37-52, tasks 0F / phase 3). No real
-# model, secrets or personal credentials. The macOS loopback probe checks role
-# authorization only. Smoke cleanup is not a tray-exit or 0F lifecycle proof.
+# Native installer smoke (requirements 37-52, tasks 0F / phase 3) does not
+# call a real model. The opt-in Windows GUI job uses a fixed local QA model.
+# Smoke cleanup is not a tray-exit or 0F lifecycle proof.
 
 on:
   workflow_dispatch:
+    inputs:
+      windows_first_chat:
+        description: Run installed Windows first chat against a credential-free local QA model
+        type: boolean
+        default: false
   push:
     paths:
       - 'apps/bot-workspace/**'
@@ -189,6 +194,33 @@ jobs:
           if ($appProcess.MainWindowHandle -ne 0) { throw 'Window stayed visible after close' }
           Write-Host "Window close hid the GUI; host still alive: pid=$($appProcess.Id)"
           Stop-Process -Id $appProcess.Id -Force
+
+  live-windows-first-chat:
+    name: live - installed Windows first chat (local model)
+    needs: build-windows
+    if: inputs.windows_first_chat || github.ref == 'refs/heads/ci/bot-workspace-windows-first-chat'
+    runs-on: windows-2022
+    timeout-minutes: 24
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with:
+          name: bot-workspace-windows-x64-setup
+          path: build/bot-workspace
+      - name: Install and send a first native GUI chat
+        run: |
+          $setups = @(Get-ChildItem -LiteralPath build/bot-workspace -Filter '*.exe' -File)
+          if ($setups.Count -ne 1) { throw 'Expected one setup artifact from this run' }
+          & apps/bot-workspace/tool/qa/live_windows_first_chat.ps1 -Setup $setups[0].FullName
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-first-chat-evidence
+          path: ${{ runner.temp }}/bot-workspace-first-chat-evidence.txt
+          if-no-files-found: warn
+          retention-days: 7
 
   smoke-macos:
     name: smoke - installed macos dmg (credential-free)
