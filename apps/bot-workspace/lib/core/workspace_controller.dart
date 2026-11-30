@@ -91,6 +91,24 @@ final class WorkspaceController extends ChangeNotifier {
   Future<void>? _closing;
 
   bool get connected => _connected;
+
+  /// True only after OMP acknowledges an ordinary private-chat prompt and
+  /// before the execution first persists visible assistant output or ends.
+  bool awaitingFirstReply(String botId) {
+    final execution = _active['$botId:chat:read'];
+    return !_closed &&
+        execution != null &&
+        execution.input.kind == _InputKind.user &&
+        execution.input.originBotId == botId &&
+        execution.itemId == null &&
+        !execution.passive &&
+        !execution.ending &&
+        !execution.terminal.isCompleted &&
+        !execution.sessionSettled &&
+        execution.results.isNotEmpty &&
+        !execution.hasVisibleReply;
+  }
+
   bool modelAuthenticationRejected(String botId) =>
       _store.get('modelFailure', botId)?['reason'] ==
       OmpPromptFailure.authentication.name;
@@ -960,8 +978,8 @@ final class WorkspaceController extends ChangeNotifier {
 
   void _runtimeLost(_Execution execution) {
     if (execution.ending || _closed) return;
-    _connectionFailed(execution.input.botId);
     execution.finish('lost');
+    _connectionFailed(execution.input.botId);
   }
 
   void _onEvent(_Execution execution, OmpEvent event) {
@@ -1209,6 +1227,7 @@ final class WorkspaceController extends ChangeNotifier {
           );
     if (previous == message) return;
     _putMessage(message);
+    if (message.text.trim().isNotEmpty) execution.hasVisibleReply = true;
     _changed();
   }
 
@@ -2543,6 +2562,7 @@ final class _Execution {
   final earlyResults = <String, OmpEvent>{};
   OmpPromptFailure? promptFailure;
   bool sessionSettled = false;
+  bool hasVisibleReply = false;
   final taskParents = <String, Set<String?>>{};
   final tasks = <String, OmpTaskEvidence>{};
   final taskFindings = <String, String>{};
