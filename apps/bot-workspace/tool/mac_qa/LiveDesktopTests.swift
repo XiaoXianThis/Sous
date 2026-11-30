@@ -299,7 +299,7 @@ final class LiveDesktopTests: XCTestCase {
         // Preserve only the synthetic configuration window, before opening
         // the system picker or sending a message.
         do {
-            try waitForText("模型配置", timeout: 60, app: app)
+            try waitForText("连接你的第一个模型", timeout: 60, app: app)
             // The radio tile has a mixed-script title and a subtitle. Match
             // the whole native control, or an observed phrase on this tile.
             try click("使用本机 OMP 配置", app: app, visualAnchors: ["使用本机", "读取本机"])
@@ -632,7 +632,7 @@ final class LiveDesktopTests: XCTestCase {
     /// from the window can reach the stage result.
     private func sanitizeOCRLines(_ lines: [String], work: Work?) -> [String] {
         let safePhrases = [
-            "模型配置", "使用本机 OMP 配置", "为此应用配置", "模型服务提供方",
+            "连接你的第一个模型", "模型配置", "使用本机 OMP 配置", "为此应用配置", "模型服务提供方",
             "填写所用服务的名称", "模型名称", "填写所用模型的名称", "隐私说明",
             "我已了解并同意上述数据边界", "保存配置", "主管", "发消息…", "发送",
             "选择项目目录", "确认设岗", "引用事项", "确认实施范围", "确认实施",
