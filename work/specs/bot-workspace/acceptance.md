@@ -35,6 +35,13 @@ macOS 独立阶段 0 [共享 llama.cpp 复验](https://github.com/XiaoXianThis/S
 | `follow_up` | 原助手 `msg-2` 首增量 → ACK → `msg-3` 用户和 `msg-4` 助手观察到新标记 → 原请求 `completed`。 | 同一 `toolCallId`：2853 ms 开始 → 2854 ms ACK → 8023 ms `isError: false` 工具终局 → A 才消费唯一标记，原请求 `completed`。 |
 | `abort_and_prompt` | 原 `msg-2` 先有真实文本增量，随后匹配的 `message_end` 仍包含该增量；原请求 `aborted / sessionSettled:false`；替换请求独立 `completed / true` 且以新助手 `msg-4` 回显标记。 | 同一 `toolCallId`：2523 ms 开始 → 2524 ms 终局 `isError:true` → 2536 ms ACK，原请求 `aborted / false`；替换请求独立 `completed / true`。这是协议终局证据，不是控制任意外部进程的保证。 |
 
+#### Windows 宿主：研究中引用叫停
+
+- **自然语言、单负责人只读路径通过（约 7 秒）。** Core `b8573fd5ae`、研究配置 `7f7c64684c`，使用 Windows Release 布局中已核对 SHA-256 的包内 OMP `19.3.0`，以及现有获授权本机 `opencode-go/kimi-k2.7-code` 配置；没有读取或复制密钥。临时夹具从同一私聊的一项只读研究开始，未走设岗或研究提议。一个运行消费原输入和引用叫停补充（两个原生用户消息标记，两个 prompt ACK）。模型以真实事项 ID 和用户全文调用 `workspace_stop_work`；工具只返回 `stopRequested / stopped=false`。随后原生 `abort` ACK、两个匹配请求 ID 的真实 `aborted` 终局及会话收束才让事项成为「已停止」。原私聊的叫停气泡保持送达，原事项卡读取同一事项状态；未观察到独立停止通知。合成源文件及目录清单不变。此为宿主证据，未打开 GUI；本机 OMP 认证走正式单负责人降级路径，不能代签托管原生研究团队。
+- **托管原生研究团队、自然语言路径部分观察。** 相同 Core/研究源码与包内 OMP，通过私有命名配置档使用真实本机回环 `llama-qa/qwen3-0.6b`。一个研究运行实际消费原输入和补充，两个 ACK，原私聊补充保持送达；38 秒内没有叫停工具调用、原生中止或可关联终局，事项仍为运行中，源未改写。仅签同运行实际消费，不签自然语言停止。
+- **托管原生研究团队、引用后单独发送「停」通过（1/1，约 16 秒）。** [控制器](../../../apps/bot-workspace/lib/core/workspace_controller.dart#L856)源码 SHA-256 `35b72a27a27c5903802453b3c5075b1a01a69c51206bc53b6099e1fe63196e25`，研究配置 `7f7c64684c`；同一包内 OMP 与隔离回环真模型 `llama-qa/qwen3-0.6b`。原私聊引用原事项消息后，OMP 在同一个研究运行实际消费原句与「停」，分别给出两个 prompt ACK。没有模型叫停工具调用；宿主向同一运行发出 scoped `abort`。在收到 `abort` ACK 时事项还未停止；两个匹配请求 ID 的原生 `aborted` 终局和会话收束后才成为「已停止」。原消息保留，叫停气泡送达并链接原话与同一事项，合成源文件及清单未变。只签宿主事实，不是 GUI 实测，不把此结果扩展到非精确措辞。
+- **加严停止终局判断后的复核未通过。** 控制器源码 SHA-256 `9e09b75de2e17f63b78b4087521f3d3b59662b8205005d853324e11e1aec492c`。同样的托管模型与包内 OMP，改在实际项目读取工具执行期间发送引用「停」。两次输入均有原生消费标记和各自 ACK；`abort` 取消在途宿主工具，两个匹配请求终局均为 `aborted`、`sessionSettled:false`。约 4.2 秒后同一 OMP 运行再次执行读取；35 秒时 `get_state` 仍为 `isStreaming:true / isCompacting:false / hasPendingAsyncWork:false / isSettled:false`。事项没有误报「已停止」，但此用例不满足停止验收。源项目仍未改写。
+
 ## 双端可达性与应用端到端
 
 - Windows：本机有 Flutter、Dart 与 VS 2022 MSVC。[独立 `windows-2022` 安装冒烟](https://github.com/XiaoXianThis/Sous/actions/runs/46319084545/job/141526187881) 使用同次[安装工件](https://github.com/XiaoXianThis/Sous/actions/runs/46319084545/artifacts/15332724228)，通过 x64 安装、包内 OMP 版本及冒烟、隔离数据下原生窗口/SQLite 初始化、第二实例正常退出和关窗隐藏。该作业无凭据、不配置或调用模型，也不是无开发工具的用户设备。
