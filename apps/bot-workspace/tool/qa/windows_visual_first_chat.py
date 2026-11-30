@@ -999,7 +999,7 @@ def run(args: argparse.Namespace, evidence: dict[str, Any], limits: list[str]) -
     evidence["config_verified"] = 1
     require_supervisor_key(resolved_data, evidence)
     prompt, prompt_fragment, marker = first_chat_fixture(args.model)
-    marker_normalized = _norm(marker)
+    marker_normalized = norm(marker)
 
     # --- baseline with prompt present, before send -------------------------
     click_item(api, hwnd, "composer", frame, OcrItem(COMPOSER_HINT, composer_box, 1.0))
