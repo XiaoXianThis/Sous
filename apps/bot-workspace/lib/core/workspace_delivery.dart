@@ -62,6 +62,17 @@ final class WorkspaceDelivery {
   Future<Directory> createCopy(String itemId, String projectPath) =>
       _service.createWorkspace(workId: itemId, project: Directory(projectPath));
 
+  /// Reuses the same item's authenticated project copy on a startup retry.
+  Future<Directory> ensureCopy(
+    String itemId,
+    String projectPath, {
+    String? expectedCopyPath,
+  }) => _service.ensureWorkspace(
+    workId: itemId,
+    project: Directory(projectPath),
+    expectedCopyPath: expectedCopyPath,
+  );
+
   /// Freezes the reviewed result and records its verification evidence.
   /// An empty [verification] list is not a deliverable.
   Future<Delivery> stage(

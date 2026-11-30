@@ -344,4 +344,310 @@ void main() {
       );
     },
   );
+  group('ensureWorkspace retry', () {
+    Directory workRoot(Directory copy) => copy.parent;
+    File manifest(Directory copy) => file(copy.parent, 'workspace.json');
+    Directory baseline(Directory copy) =>
+        Directory(p.join(copy.parent.path, 'baseline'));
+
+    Future<Map<String, String>> snapshot(Directory root) async {
+      final contents = <String, String>{};
+      await for (final entity
+          in root.list(recursive: true, followLinks: false)) {
+        final relative = p.relative(entity.path, from: root.path);
+        contents[relative] =
+            entity is File ? await entity.readAsString() : '<directory>';
+      }
+      return contents;
+    }
+
+    Future<void> rejects<T>(
+      Future<T> Function() action,
+      Object error,
+    ) async {
+      await expectLater(action(), throwsA(error));
+    }
+
+    test('first ensure creates an independent copy and frozen baseline',
+        () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+
+      expect(await copy.exists(), isTrue);
+      expect(await file(copy, 'a').readAsString(), 'old a');
+      expect(await baseline(copy).exists(), isTrue);
+      expect(await file(baseline(copy), 'a').readAsString(), 'old a');
+      expect(await manifest(copy).exists(), isTrue);
+      final record = jsonDecode(await manifest(copy).readAsString())
+          as Map<String, dynamic>;
+      expect(record['workId'], 'item');
+      expect(
+        await Directory(record['project'] as String).resolveSymbolicLinks(),
+        await project.resolveSymbolicLinks(),
+      );
+      await delivery.prepareDelivery('item');
+      expect((await delivery.readDelivery('item')).changes, isEmpty);
+    });
+
+    test('second ensure after a failed startup keeps edits and baseline',
+        () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      await file(copy, 'work-in-progress').writeAsString('user edit');
+
+      // A new service models the next process start after the failure.
+      final restarted = DeliveryService(storage);
+      final reopened = await restarted.ensureWorkspace(
+        workId: 'item',
+        project: project,
+        expectedCopyPath: copy.path,
+      );
+
+      expect(reopened.path, copy.path);
+      expect(await file(reopened, 'a').readAsString(), 'edited a');
+      expect(
+        await file(reopened, 'work-in-progress').readAsString(),
+        'user edit',
+      );
+      expect(await file(baseline(reopened), 'a').readAsString(), 'old a');
+      expect(await file(baseline(reopened), 'work-in-progress').exists(), isFalse);
+      expect(await file(project, 'a').readAsString(), 'old a');
+      expect(await file(project, 'work-in-progress').exists(), isFalse);
+      final record = jsonDecode(await manifest(reopened).readAsString())
+          as Map<String, dynamic>;
+      expect(record['workId'], 'item');
+      expect(
+        await Directory(record['project'] as String).resolveSymbolicLinks(),
+        await project.resolveSymbolicLinks(),
+      );
+      expect((await storage.list().toList()).whereType<Directory>(), hasLength(1));
+
+      // Reopening without a remembered path is equally non-destructive.
+      final plain = await DeliveryService(storage).ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      expect(plain.path, copy.path);
+      expect(await file(plain, 'a').readAsString(), 'edited a');
+    });
+
+    test('a foreign project origin is refused without touching the copy',
+        () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      final foreign = await Directory(p.join(temp.path, 'foreign')).create();
+      await file(foreign, 'a').writeAsString('foreign a');
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+      final beforeForeign = await snapshot(foreign);
+      final workDirsBefore = (await storage.list().toList()).length;
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: foreign,
+          expectedCopyPath: copy.path,
+        ),
+        isA<StateError>(),
+      );
+
+      expect(await snapshot(work), beforeWork);
+      expect(await snapshot(foreign), beforeForeign);
+      expect((await storage.list().toList()).length, workDirsBefore);
+      expect(await file(project, 'a').readAsString(), 'old a');
+    });
+
+    test('an incomplete or malformed manifest is refused and never repaired',
+        () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      final work = workRoot(copy);
+      for (final corrupt in [
+        jsonEncode({'workId': 'item'}),
+        jsonEncode({'workId': 'item', 'project': project.path}),
+        '{',
+      ]) {
+        await manifest(copy).writeAsString(corrupt, flush: true);
+        final beforeWork = await snapshot(work);
+        await rejects(
+          () => DeliveryService(storage).ensureWorkspace(
+            workId: 'item',
+            project: project,
+            expectedCopyPath: copy.path,
+          ),
+          isA<FormatException>(),
+        );
+        expect(await snapshot(work), beforeWork);
+        expect(await manifest(copy).readAsString(), corrupt);
+        expect(await file(copy, 'a').readAsString(), 'edited a');
+      }
+    });
+
+    test('a missing cwd is refused and never recreated', () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await copy.delete(recursive: true);
+      expect(await copy.exists(), isFalse);
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: project,
+          expectedCopyPath: copy.path,
+        ),
+        isA<UnsafeDeliveryPath>(),
+      );
+
+      expect(await copy.exists(), isFalse);
+      expect(await snapshot(work), beforeWork);
+      expect(await manifest(copy).exists(), isTrue);
+      expect(await file(baseline(copy), 'a').readAsString(), 'old a');
+    });
+
+    test('a missing baseline directory is refused and not recreated', () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      await baseline(copy).delete(recursive: true);
+      expect(await baseline(copy).exists(), isFalse);
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: project,
+          expectedCopyPath: copy.path,
+        ),
+        isA<UnsafeDeliveryPath>(),
+      );
+
+      expect(await baseline(copy).exists(), isFalse);
+      expect(await snapshot(work), beforeWork);
+      expect(await manifest(copy).exists(), isTrue);
+      expect(await file(copy, 'a').readAsString(), 'edited a');
+    });
+
+    test('a damaged baseline member is refused and never repaired', () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      await file(baseline(copy), 'a').writeAsString('tampered');
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: project,
+          expectedCopyPath: copy.path,
+        ),
+        isA<FormatException>(),
+      );
+
+      expect(await snapshot(work), beforeWork);
+      expect(await file(baseline(copy), 'a').readAsString(), 'tampered');
+      expect(await file(copy, 'a').readAsString(), 'edited a');
+    });
+
+    test('a missing manifest file is refused and never recreated', () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      await manifest(copy).delete();
+      expect(await manifest(copy).exists(), isFalse);
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: project,
+          expectedCopyPath: copy.path,
+        ),
+        isA<UnsafeDeliveryPath>(),
+      );
+
+      expect(await manifest(copy).exists(), isFalse);
+      expect(await snapshot(work), beforeWork);
+      expect(await file(copy, 'a').readAsString(), 'edited a');
+      expect(await file(baseline(copy), 'a').readAsString(), 'old a');
+    });
+
+    test('a different expected copy path is refused without recreating',
+        () async {
+      await file(project, 'a').writeAsString('old a');
+      final copy = await delivery.ensureWorkspace(
+        workId: 'item',
+        project: project,
+      );
+      await file(copy, 'a').writeAsString('edited a');
+      final decoy = await Directory(p.join(temp.path, 'decoy-copy')).create();
+      final work = workRoot(copy);
+      final beforeWork = await snapshot(work);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'item',
+          project: project,
+          expectedCopyPath: decoy.path,
+        ),
+        isA<StateError>(),
+      );
+
+      expect(await snapshot(work), beforeWork);
+      expect(await decoy.list().toList(), isEmpty);
+      expect(await file(copy, 'a').readAsString(), 'edited a');
+    });
+
+    test('an expected copy path never creates a missing workspace', () async {
+      final copy = await delivery.ensureWorkspace(
+        workId: 'missing-item',
+        project: project,
+      );
+      await copy.parent.delete(recursive: true);
+      expect(await copy.parent.exists(), isFalse);
+
+      await rejects(
+        () => DeliveryService(storage).ensureWorkspace(
+          workId: 'missing-item',
+          project: project,
+          expectedCopyPath: copy.path,
+        ),
+        isA<StateError>(),
+      );
+
+      expect(await copy.parent.exists(), isFalse);
+      expect((await storage.list().toList()).whereType<Directory>(), isEmpty);
+    });
+  });
 }

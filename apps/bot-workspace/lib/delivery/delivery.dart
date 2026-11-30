@@ -81,6 +81,27 @@ final class DeliveryService {
   Future<Directory> createWorkspace({
     required String workId,
     required Directory project,
+  }) => _enrollWorkspace(workId, project, reuse: false);
+
+  /// Creates a copy only if no workspace exists for this item. An existing
+  /// copy is verified and reopened without replacing its working files.
+  /// Passing a persisted [expectedCopyPath] makes this reopen-only.
+  Future<Directory> ensureWorkspace({
+    required String workId,
+    required Directory project,
+    String? expectedCopyPath,
+  }) => _enrollWorkspace(
+    workId,
+    project,
+    reuse: true,
+    expectedCopyPath: expectedCopyPath,
+  );
+
+  Future<Directory> _enrollWorkspace(
+    String workId,
+    Directory project, {
+    required bool reuse,
+    String? expectedCopyPath,
   }) async {
     final key = _workKey(workId);
     final source = await canonicalDirectory(project);
@@ -91,13 +112,29 @@ final class DeliveryService {
     if (_overlap(source.path, location.path)) {
       throw ArgumentError('Project and delivery storage must not overlap.');
     }
-    await location.create(recursive: true);
-    final storage = await _unchangedDirectory(location);
-    final work = Directory(p.join(storage.path, key));
+    final work = Directory(p.join(location.path, key));
+    final copyPath = p.join(work.path, 'workspace');
+    if (expectedCopyPath != null &&
+        (!p.isAbsolute(expectedCopyPath) ||
+            !p.equals(expectedCopyPath, copyPath))) {
+      throw StateError('The recorded working copy does not match $workId.');
+    }
     return _serialized(work.path, () async {
       if (await _type(work.path) != FileSystemEntityType.notFound) {
-        throw StateError('A delivery workspace already exists for $workId.');
+        if (!reuse) {
+          throw StateError('A delivery workspace already exists for $workId.');
+        }
+        return _openWorkspace(
+          await _unchangedDirectory(work),
+          workId,
+          expectedSource: source,
+        );
       }
+      if (expectedCopyPath != null) {
+        throw StateError('The recorded working copy is missing for $workId.');
+      }
+      await location.create(recursive: true);
+      final storage = await _unchangedDirectory(location);
       final pending = await storage.createTemp('.workspace-');
       try {
         final baseline = Directory(p.join(pending.path, 'baseline'));
@@ -121,7 +158,32 @@ final class DeliveryService {
   }
 
   Future<Directory> openWorkspace(String workId) =>
-      _inWorkspace(workId, (work) => _directory(work, 'workspace'));
+      _inWorkspace(workId, (work) => _openWorkspace(work, workId));
+
+  Future<Directory> _openWorkspace(
+    Directory work,
+    String workId, {
+    Directory? expectedSource,
+  }) async {
+    final original = await _readWorkspace(work, workId);
+    if (expectedSource != null &&
+        !p.equals(expectedSource.path, original.project.path)) {
+      throw StateError(
+        'The working copy belongs to a different project: $workId.',
+      );
+    }
+    final workspace = await _directory(work, 'workspace');
+    final baseline = await _directory(work, 'baseline');
+    // The workspace can contain legitimate edits, but the baseline is frozen.
+    final actual = await snapshotTree(baseline);
+    if (actual.length != original.baseline.length ||
+        original.baseline.entries.any((entry) => actual[entry.key] != entry.value)) {
+      throw FormatException(
+        'The working copy baseline is incomplete or damaged: $workId.',
+      );
+    }
+    return workspace;
+  }
 
   /// Freezes the result before exposing the review; subsequent edits to the cwd
   /// cannot change what the user is reviewing or what application will write.
