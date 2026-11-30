@@ -19,6 +19,7 @@ on:
     paths:
       - '.github/workflows/bot-workspace-live-mac-host.yml'
       - 'apps/bot-workspace/tool/qa/mac_phase0_probe.py'
+      - 'apps/bot-workspace/tool/qa/live_macos_host.sh'
       - 'apps/bot-workspace/tool/qa/rpc_safety.py'
       - 'apps/bot-workspace/tool/omp.lock'
 

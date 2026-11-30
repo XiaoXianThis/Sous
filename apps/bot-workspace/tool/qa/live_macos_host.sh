@@ -9,7 +9,7 @@ umask 077
 }
 cd -- "$(dirname -- "$0")/../.."
 phase0=false
-if [[ $# == 1 && $1 == --phase0 ]]; then
+if [[ ${1:-} == --phase0 ]]; then
   phase0=true
   shift
 fi
@@ -45,15 +45,26 @@ cleanup() {
   local code=$?
   trap - EXIT
   if (( provisioned )); then
-    if ! python3 "$helper" teardown --home "$home" --port "$port" >"$work/teardown.json" 2>&1; then
-      if (( code == 0 )); then phase='Ollama teardown'; code=1; fi
+    if [[ -n ${llama_pid:-} ]]; then
+      kill "$llama_pid" 2>/dev/null || true
+      local attempt
+      for attempt in {1..20}; do
+        kill -0 "$llama_pid" 2>/dev/null || break
+        sleep 0.25
+      done
+      if kill -0 "$llama_pid" 2>/dev/null; then kill -KILL "$llama_pid" 2>/dev/null || true; fi
+      wait "$llama_pid" 2>/dev/null || true
+    elif ! $phase0; then
+      if ! python3 "$helper" teardown --home "$home" --port "$port" >"$work/teardown.json" 2>&1; then
+        if (( code == 0 )); then phase='Ollama teardown'; code=1; fi
+      fi
     fi
   fi
   if (( code != 0 )); then
     printf '::error title=macOS real-model host QA::%s failed (exit %s).\n' "$phase" "$code" >&2
     printf 'FAIL: %s (exit %s)\n' "$phase" "$code" >> "$evidence/milestones.txt"
   fi
-  rm -rf -- "$home" "$work/fixtures" "$omp" "$work/model-raw.json" "$work/provision.log" "$work/flutter.log" "$work/teardown.json"
+  rm -rf -- "$home" "$work/llama" "$work/fixtures" "$omp" "$work/model-raw.json" "$work/provision.log" "$work/flutter.log" "$work/teardown.json"
   printf 'Redacted evidence: %s\n' "$evidence"
   exit "$code"
 }
@@ -85,6 +96,50 @@ done < <(compgen -e)
 unset XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
 [[ $("$omp" --version) == "omp/${version#v}" ]]
 printf 'os=macOS %s\narchitecture=arm64\nomp=%s\nomp_sha256=%s\n' "$(sw_vers -productVersion)" "$version" "$checksum" > "$evidence/environment.txt"
+
+if $phase0; then
+  milestone 'Provision fixed arm64 llama.cpp and isolated OMP model definition'
+  source tool/mac_qa/model_llama.sh
+  LLAMA_PORT="$port"
+  model="llama-qa/$LLAMA_MODEL_ALIAS"
+  python3 - "$port" <<'PY'
+import socket
+import sys
+
+with socket.socket() as port:
+    port.bind(('127.0.0.1', int(sys.argv[1])))
+PY
+  provisioned=1
+  start_llama "$work" > "$work/provision.log" 2>&1
+  llama_metadata > "$evidence/model-provenance.txt"
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$home" "$port" > "$evidence/model-health.json" 2>> "$work/provision.log" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, 'tool/mac_qa')
+import model_llama_probe as probe
+
+probe.PORT = int(sys.argv[2])
+probe.wait_for_health()
+server = probe.verify_server()
+probe.write_models_config(Path(sys.argv[1]))
+print(json.dumps(server, sort_keys=True))
+PY
+  kill -0 "$llama_pid"
+
+  milestone 'Run independent real OMP stream, exit and approval probes'
+  stream_exit=0 approval_exit=0
+  TMPDIR="$work" python3 tool/qa/mac_phase0_probe.py --omp "$omp" --model "$model" \
+    > "$evidence/phase0-stream.json" 2>/dev/null || stream_exit=$?
+  python3 tool/qa/rpc_safety.py --omp "$omp" --model "$model" --timeout 150 \
+    --case approval_allow --case approval_deny --case approval_no_answer \
+    --out "$evidence/phase0-approval.json" >/dev/null 2>&1 || approval_exit=$?
+  printf 'stream_exit=%s\napproval_exit=%s\n' "$stream_exit" "$approval_exit" > "$evidence/phase0-result.txt"
+  (( stream_exit == 0 && approval_exit == 0 )) || exit 1
+  milestone 'PASS: independent real OMP stream and approval samples'
+  exit 0
+fi
 
 milestone 'Verify real Ollama tool call and isolated OMP model discovery'
 provisioned=1
@@ -152,20 +207,6 @@ PY
 # Classify only new job-local server diagnostics; the raw log stays private.
 ollama_log="$home/ollama.log"
 local_log_offset=$(wc -c < "$ollama_log")
-if $phase0; then
-  milestone 'Run independent real OMP stream, exit and approval probes'
-  stream_exit=0 approval_exit=0
-  python3 tool/qa/mac_phase0_probe.py --omp "$omp" --model "$model" \
-    > "$evidence/phase0-stream.json" 2>/dev/null || stream_exit=$?
-  python3 tool/qa/rpc_safety.py --omp "$omp" --model "$model" --timeout 150 \
-    --case approval_allow --case approval_deny --case approval_no_answer \
-    --out "$evidence/phase0-approval.json" >/dev/null 2>&1 || approval_exit=$?
-  python3 tool/qa/ollama_failure_summary.py "$ollama_log" "$local_log_offset" > "$evidence/local-model-requests.txt"
-  printf 'stream_exit=%s\napproval_exit=%s\n' "$stream_exit" "$approval_exit" > "$evidence/phase0-result.txt"
-  (( stream_exit == 0 && approval_exit == 0 )) || exit 1
-  milestone 'PASS: independent real OMP stream and approval samples'
-  exit 0
-fi
 
 milestone 'Run real model proposal, confirmation and directional handoff'
 export BOT_WORKSPACE_QA_OMP="$omp"

@@ -432,7 +432,9 @@ def probe_chat(chat: Chat, provider: str, model_id: str, full_model: str) -> Non
     chat.mark("prompt_ack", received, request_id=ack.get("id"))
 
     received, start = chat.wait(
-        lambda frame: frame.get("type") == "message_start",
+        lambda frame: frame.get("type") == "message_start"
+        and isinstance(frame.get("message"), dict)
+        and frame["message"].get("role") == "assistant",
         PROMPT_TIMEOUT,
         "message_start_unobserved",
     )
@@ -445,7 +447,7 @@ def probe_chat(chat: Chat, provider: str, model_id: str, full_model: str) -> Non
         "text_delta_unobserved",
     )
     delta_id = safe_id(delta.get("messageId"))
-    prefix_match = delta["assistantMessageEvent"]["delta"] in chat.token
+    prefix_match = chat.token.startswith(delta["assistantMessageEvent"]["delta"].lstrip())
     chat.mark(
         "first_text_delta",
         received,
@@ -484,6 +486,10 @@ def probe_chat(chat: Chat, provider: str, model_id: str, full_model: str) -> Non
     status = safe_id(result.get("status"), 40)
     settled = result.get("sessionSettled")
     chat.evidence["terminal_request_id"] = safe_id(result.get("id"))
+    times = [event["ms"] for event in chat.events]
+    times.append(round((received - chat.started) * 1000))
+    if times != sorted(times):
+        raise ProbeError("fail", "stream_event_order_invalid")
     chat.evidence["terminal_status"] = status
     chat.evidence["session_settled"] = settled is True
     chat.mark(
