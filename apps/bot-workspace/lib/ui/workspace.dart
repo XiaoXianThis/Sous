@@ -562,12 +562,14 @@ class _AttachmentTextPreviewState extends State<_AttachmentTextPreview> {
     const limit = 64 * 1024;
     final file = await File(attachment.path).open();
     try {
-      final bytes = await file.read(limit);
-      if (bytes.contains(0)) return null;
-      final partial = attachment.size > bytes.length;
+      // At most three additional bytes can finish a scalar started in the preview.
+      final bytes = await file.read(limit + 3);
+      final partial = bytes.length > limit;
       try {
-        final text = utf8.decode(bytes, allowMalformed: partial);
-        if (text.contains('\uFFFD') && !attachment.mimeType.startsWith('text/')) return null;
+        final end = partial ? _completeUtf8PrefixEnd(bytes, limit) : bytes.length;
+        final prefix = Uint8List.sublistView(bytes, 0, end);
+        if (prefix.contains(0)) return null;
+        final text = utf8.decode(prefix);
         return partial ? '$text\n\n（仅预览前 64 KiB）' : text;
       } on FormatException {
         return null;
@@ -575,6 +577,28 @@ class _AttachmentTextPreviewState extends State<_AttachmentTextPreview> {
     } finally {
       await file.close();
     }
+  }
+
+  // Trim only a valid scalar that the byte budget would split.
+  // The bounded lookahead distinguishes it from a malformed sequence at EOF.
+  static int _completeUtf8PrefixEnd(Uint8List bytes, int end) {
+    var leadIndex = end - 1;
+    while (end - leadIndex < 4 && (bytes[leadIndex] & 0xc0) == 0x80) {
+      leadIndex--;
+    }
+    final lead = bytes[leadIndex];
+    final width = switch (lead) {
+      >= 0xc2 && <= 0xdf => 2,
+      >= 0xe0 && <= 0xef => 3,
+      >= 0xf0 && <= 0xf4 => 4,
+      _ => 1,
+    };
+    final present = end - leadIndex;
+    if (present >= width) return end;
+    final scalarEnd = leadIndex + width;
+    if (scalarEnd > bytes.length) return end;
+    utf8.decode(Uint8List.sublistView(bytes, leadIndex, scalarEnd));
+    return leadIndex;
   }
 
   @override
