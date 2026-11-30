@@ -96,4 +96,26 @@ void main() {
     expect(find.text('未知'), findsNWidgets(2));
     expect(find.text('引用此发现'), findsNothing);
   });
+
+  testWidgets('InspectorPane maps exact 等待决定 to a warning pending mark', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: InspectorPane(
+            title: '发布范围',
+            owner: '项目负责人',
+            tasks: const <InspectorTask>[
+              InspectorTask(id: 'lead', title: '发布组长', status: '等待决定'),
+            ],
+            onClose: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('等待决定'), findsOneWidget);
+    final mark = tester.widget<Icon>(find.byIcon(Icons.error_outline));
+    expect(mark.color, const Color(0xFFB07A17));
+    expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+  });
 }

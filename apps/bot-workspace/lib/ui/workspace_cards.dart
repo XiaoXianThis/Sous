@@ -3,9 +3,15 @@ part of 'workspace.dart';
 class _ChatCards {
   _ChatCards(WorkspaceController core, Bot bot, List<ChatMessage> messages)
     : items = core.items(bot.id),
-      messages = {for (final message in messages) message.id: message},
       proposals = {for (final proposal in core.proposals(bot.id)) proposal.id: proposal},
       requests = {for (final request in core.implementationRequests(bot.id)) request.id: request} {
+    String? previousBotAuthor;
+    for (final message in messages) {
+      this.messages[message.id] = message;
+      final author = message.author == MessageAuthor.bot ? message.authorBotId ?? bot.id : null;
+      if (author != null && author == previousBotAuthor) groupedReplies.add(message.id);
+      previousBotAuthor = author;
+    }
     final ids = <String>{
       if (bot.projectId case final String id) id,
       for (final item in items)
@@ -29,7 +35,8 @@ class _ChatCards {
   }
 
   final List<WorkItem> items;
-  final Map<String, ChatMessage> messages;
+  final messages = <String, ChatMessage>{};
+  final groupedReplies = <String>{};
   final Map<String, BotProposal> proposals;
   final Map<String, ImplementationRequest> requests;
   final deliveries = <String, Delivery>{};
@@ -71,10 +78,17 @@ extension _WorkspaceCards on _WorkspaceState {
       },
       if (message.updated && message.status != MessageStatus.streaming) '已更新',
     ].nonNulls.join(' · ');
+    final grouped = records.groupedReplies.contains(message.id);
     final tile = MessageTile(
       text: message.text,
       fromUser: fromUser,
       author: author,
+      showAuthor: !grouped,
+      authorAvatar: fromUser || grouped ? null : _identityBadge(
+        message.author == MessageAuthor.bot ? message.authorBotId ?? bot.id : '',
+        author,
+        size: 20,
+      ),
       status: status.isEmpty ? null : status,
       onRetry: fromUser && message.status == MessageStatus.failed && !busy
           ? () => _perform(message.id, () => _controller.retry(message.id))
@@ -110,7 +124,7 @@ extension _WorkspaceCards on _WorkspaceState {
         for (final item in items.values) _itemCard(bot, draft, item),
         if (proposal != null) _proposalCard(proposal),
         if (request != null) _implementationCard(request),
-        if (delivery != null) _deliveryCard(delivery),
+        if (delivery != null) _deliveryCard(delivery, showSummary: message.text != delivery.summary),
         for (final decision in recordedDecisions)
           _decisionNote(decision, message, records.superseded.contains(decision.id)),
       ],
@@ -165,7 +179,13 @@ extension _WorkspaceCards on _WorkspaceState {
       title: '${_botName(handoff.fromBotId)} → ${_botName(handoff.toBotId)} · ${_handoffStatus(handoff.status)}',
       detail: [handoff.text, ?handoff.detail].join('\n'),
     )],
-    outcomes: [for (final delivery in _controller.deliveries(item.id)) _deliveryCard(delivery, fromInspector: true)],
+    outcomes: [for (final delivery in _controller.deliveries(item.id))
+      TextButton.icon(
+        onPressed: () => _reviewDelivery(delivery),
+        icon: const Icon(Icons.description_outlined, size: 16),
+        label: Text('查看交付变更 · ${delivery.changes.length} 项'),
+      ),
+    ],
     blocker: switch (item.status) {
       WorkStatus.awaitingDecision || WorkStatus.failed || WorkStatus.uncertain => item.detail ?? _workStatus(item.status),
       _ => null,
@@ -227,7 +247,7 @@ extension _WorkspaceCards on _WorkspaceState {
     );
   }
 
-  Widget _deliveryCard(Delivery delivery, {bool fromInspector = false}) {
+  Widget _deliveryCard(Delivery delivery, {bool showSummary = true}) {
     final counts = <ChangeKind, int>{};
     for (final change in delivery.changes) {
       counts.update(change.kind, (count) => count + 1, ifAbsent: () => 1);
@@ -238,11 +258,13 @@ extension _WorkspaceCards on _WorkspaceState {
     final canContinue = uncertain && check != null && check.canContinue;
     return ConfirmationCard(
       title: '成果交付',
-      summary: delivery.summary,
+      summary: showSummary ? delivery.summary : '',
       details: [
-        [for (final kind in ChangeKind.values) '${_changeLabel(kind)} ${counts[kind] ?? 0} 项'].join(' · '),
-        for (final record in delivery.verification) '验证：$record',
-        if (delivery.verification.isEmpty) '没有提供验证记录。',
+        if (counts.isEmpty) '没有文件变更' else
+          [for (final kind in ChangeKind.values)
+            if (counts[kind] case final int count) '${_changeLabel(kind)} $count 项',
+          ].join(' · '),
+        if (delivery.verification.isNotEmpty) '验证记录 ${delivery.verification.length} 条，可在变更详情查看',
         if (delivery.detail case final String detail when detail.isNotEmpty) detail,
         if (canContinue)
           '已核对：已应用 ${check.appliedPaths.length} 项 · 剩余 ${check.remainingPaths.length} 项',
@@ -262,7 +284,7 @@ extension _WorkspaceCards on _WorkspaceState {
       onCheck: busy ? null : uncertain
           ? () => _checkDeliveryApplication(delivery.id)
           : check == null ? null : () => _showDeliveryCheck(check),
-      onConfirm: fromInspector || busy ? null : switch (delivery.status) {
+      onConfirm: busy ? null : switch (delivery.status) {
         DeliveryStatus.pending => () => _perform(delivery.id, () async {
           await _controller.applyDelivery(delivery.id);
         }),

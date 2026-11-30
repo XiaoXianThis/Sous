@@ -42,9 +42,13 @@ void main() {
 
     expect(find.byKey(const Key('model-settings-cancel')), findsNothing);
     expect(find.byKey(const Key('model-settings-save')), findsOneWidget);
-    expect(find.text('模型配置'), findsOneWidget);
+    expect(find.text('连接你的第一个模型'), findsOneWidget);
+    expect(find.text('连接后就能和主管聊天。所有 Bot 共用这次配置。'), findsOneWidget);
 
-    expect(find.text('请明确选择凭据来源，不会自动回退。'), findsOneWidget);
+    expect(
+      find.text('单独为此应用配置认证，凭据来源不自动回退。'),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('model-settings-api-key')), findsNothing);
 
     await _enterText(
@@ -332,5 +336,35 @@ void main() {
       ).color,
       const Color(0xFFF6F7F9),
     );
+  });
+
+  testWidgets('ModelSettings first-run save CTA and data boundary fit 800x628 without scroll',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 628));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ModelSettings(
+            onSave: (provider, model, apiKey, authSource) async {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final save = tester.getRect(find.byKey(const Key('model-settings-save')));
+    expect(save.top, greaterThanOrEqualTo(0));
+    expect(save.bottom, lessThanOrEqualTo(628));
+    expect(save.left, greaterThanOrEqualTo(0));
+    expect(save.right, lessThanOrEqualTo(800));
+
+    final boundary = tester.getRect(find.text('隐私说明'));
+    expect(boundary.bottom, lessThanOrEqualTo(628));
+    final consent = tester.getRect(
+      find.byKey(const Key('model-settings-privacy-checkbox')),
+    );
+    expect(consent.bottom, lessThanOrEqualTo(628));
   });
 }

@@ -172,7 +172,7 @@ class _ModelSettingsState extends State<ModelSettings> {
 
     return SafeArea(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 440),
@@ -182,14 +182,19 @@ class _ModelSettingsState extends State<ModelSettings> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _productMark(),
-                  const SizedBox(height: 12),
-                  const Text('模型配置', style: titleStyle),
+                  const SizedBox(height: 8),
+                  Text(
+                    firstRun ? '连接你的第一个模型' : '模型配置',
+                    style: titleStyle,
+                  ),
                   const SizedBox(height: 4),
-                  const Text(
-                    '应用内只配置一次，主管、项目负责人和临时子代理共用；设岗时不再配置模型。',
+                  Text(
+                    firstRun
+                        ? '连接后就能和主管聊天。所有 Bot 共用这次配置。'
+                        : '所有 Bot 共用这次配置。',
                     style: purposeStyle,
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 12),
                   RadioGroup<ModelAuthSource>(
                     key: const Key('model-settings-auth-group'),
                     groupValue: _authSource,
@@ -212,7 +217,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                           titleStyle: bodyStyle,
                           subtitleStyle: purposeStyle,
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 4),
                         _authChoice(
                           choiceKey: const Key('model-settings-auth-workspace'),
                           surfaceKey: const Key(
@@ -228,9 +233,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  const Text('请明确选择凭据来源，不会自动回退。', style: purposeStyle),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 12),
                   TextFormField(
                     key: const Key('model-settings-provider'),
                     controller: _providerController,
@@ -251,7 +254,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                         ? '请填写模型服务提供方'
                         : null,
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   TextFormField(
                     key: const Key('model-settings-model'),
                     controller: _modelController,
@@ -271,7 +274,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                         : null,
                   ),
                   if (_authSource == ModelAuthSource.workspace) ...[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     TextFormField(
                       key: const Key('model-settings-api-key'),
                       controller: _apiKeyController,
@@ -313,7 +316,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                               : null,
                     ),
                   ],
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 12),
                   Material(
                     color: _surface,
                     shape: RoundedRectangleBorder(
@@ -322,7 +325,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                     ),
                     clipBehavior: Clip.antiAlias,
                     child: Padding(
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.all(12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -337,6 +340,9 @@ class _ModelSettingsState extends State<ModelSettings> {
                             key: const Key('model-settings-privacy-checkbox'),
                             value: _privacyAccepted,
                             activeColor: _accent,
+                            dense: true,
+                            minTileHeight: 0,
+                            minVerticalPadding: 0,
                             onChanged: _saving
                                 ? null
                                 : (value) {
@@ -373,7 +379,7 @@ class _ModelSettingsState extends State<ModelSettings> {
                       ],
                     ),
                   ],
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 12),
                   if (firstRun)
                     SizedBox(
                       width: double.infinity,
@@ -421,13 +427,13 @@ class _ModelSettingsState extends State<ModelSettings> {
     return Align(
       alignment: Alignment.centerLeft,
       child: SizedBox.square(
-        dimension: 32,
+        dimension: 24,
         child: DecoratedBox(
           decoration: BoxDecoration(
             color: _accentTint,
             borderRadius: BorderRadius.circular(8),
           ),
-          child: const Icon(Icons.account_tree_outlined, size: 18, color: _accent),
+          child: const Icon(Icons.account_tree_outlined, size: 14, color: _accent),
         ),
       ),
     );
@@ -457,9 +463,12 @@ class _ModelSettingsState extends State<ModelSettings> {
         key: choiceKey,
         value: value,
         enabled: !_saving,
+        dense: true,
+        minTileHeight: 0,
+        minVerticalPadding: 0,
         selected: selected,
         activeColor: _accent,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
         title: Text(title, style: titleStyle),
         subtitle: Text(subtitle, style: subtitleStyle),
       ),

@@ -333,7 +333,7 @@ class _WorkspaceState extends State<Workspace> {
         if (!compact)
           const Expanded(child: Padding(
             padding: EdgeInsets.only(left: 16),
-            child: Text('会话', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+            child: Text('会话', style: TextStyle(fontSize: 15, height: 22 / 15, fontWeight: FontWeight.w600)),
           )),
         IconButton(tooltip: '搜索消息和决定', icon: const Icon(Icons.search), onPressed: _openSearch),
       ])),
@@ -342,18 +342,24 @@ class _WorkspaceState extends State<Workspace> {
         itemCount: bots.length,
         itemBuilder: (context, index) {
           final bot = bots[index];
-          final icon = Icon(bot.projectId == null ? Icons.person_outline : Icons.account_tree_outlined, size: 20);
+          final selected = bot.id == active?.id;
           return Tooltip(
             message: bot.name,
             child: ListTile(
               dense: true,
-              contentPadding: EdgeInsets.symmetric(horizontal: compact ? 13 : 10),
+              contentPadding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10),
               minLeadingWidth: 16,
               horizontalTitleGap: 10,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
-              leading: icon,
-              title: compact ? null : Text(bot.name, overflow: TextOverflow.ellipsis),
-              selected: bot.id == active?.id,
+              leading: _identityBadge(bot.id, bot.name, selected: selected, size: compact ? 24 : 28),
+              title: compact ? null : Text(bot.name, overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 14, height: 22 / 14,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400)),
+              subtitle: compact || bot.projectId == null ? null : Text(
+                _projectName(bot.projectId!), overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, height: 1.5, color: Color(0xff616772)),
+              ),
+              selected: selected,
               selectedTileColor: const Color(0xffe6eafb),
               onTap: () => _switchBot(bot.id),
             ),
@@ -368,6 +374,53 @@ class _WorkspaceState extends State<Workspace> {
     ]),
   );
 
+  Widget _identityBadge(String id, String name, {bool selected = false, required double size}) {
+    final supervisor = id == 'supervisor';
+    final initials = name.trim().characters;
+    return SizedBox.square(dimension: size, child: DecoratedBox(
+      decoration: BoxDecoration(
+        color: supervisor ? const Color(0xff405bc3)
+            : selected ? const Color(0xffd9e1fb) : const Color(0xffe8edf2),
+        borderRadius: BorderRadius.circular(size / 4),
+      ),
+      child: Center(child: supervisor
+          ? Icon(Icons.diamond_outlined, size: size * .62, color: Colors.white)
+          : Text(initials.isEmpty ? '·' : initials.first, style: TextStyle(
+              fontSize: size * .5, fontWeight: FontWeight.w600,
+              color: selected ? const Color(0xff405bc3) : const Color(0xff3e4e61),
+            ))),
+    ));
+  }
+
+  Widget _readingColumn(Widget child) => Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 704),
+      child: child,
+    ),
+  );
+
+  Widget _emptyConversation(Bot bot) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        _identityBadge(bot.id, bot.name, size: 48),
+        const SizedBox(height: 16),
+        Text('和${bot.name}聊聊', textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 20, height: 1.4, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 8),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Text(
+            bot.projectId == null ? '说说你想解决的问题，或告诉主管你希望推进哪项工作。' : '可以先问问项目现状，或说说希望推进的下一步。',
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 14, height: 22 / 14, color: Color(0xff616772)),
+          ),
+        ),
+      ]),
+    ),
+  );
+
   Widget _conversation(Bot bot, _Draft draft) {
     final messages = _controller.messages(bot.id);
     final cards = _ChatCards(_controller, bot, messages);
@@ -378,8 +431,10 @@ class _WorkspaceState extends State<Workspace> {
       SizedBox(height: 54, child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
         child: Row(children: [
+          _identityBadge(bot.id, bot.name, size: 28),
+          const SizedBox(width: 12),
           Expanded(child: Text(bot.name, overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700))),
+            style: const TextStyle(fontSize: 15, height: 22 / 15, fontWeight: FontWeight.w600))),
           if (cards.items.isNotEmpty)
             PopupMenuButton<String>(
               tooltip: '查看会话事项',
@@ -407,14 +462,26 @@ class _WorkspaceState extends State<Workspace> {
           child: Row(children: [Icon(Icons.cloud_off, size: 16), SizedBox(width: 8),
             Expanded(child: Text('与运行时断开连接。仍可输入和发送。', style: TextStyle(fontSize: 12)))]),
         ),
-      Expanded(child: ChatTimeline(
+      if (_controller.awaitingFirstReply(bot.id))
+        Semantics(
+          liveRegion: true,
+          child: _readingColumn(const Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              child: Text('消息已送达，等待模型回复',
+                style: TextStyle(fontSize: 12, height: 1.5, color: Color(0xff616772))),
+            ),
+          )),
+        ),
+      Expanded(child: messages.isEmpty ? _emptyConversation(bot) : _readingColumn(ChatTimeline(
         key: ValueKey(bot.id),
         messages: messages,
         readingPosition: draft.reading,
         targetId: target,
         navigation: draft.navigation,
         buildMessage: (context, message) => _messageTile(bot, draft, cards, message),
-      )),
+      ))),
       if (approvals.isNotEmpty)
         ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 180),
@@ -424,8 +491,8 @@ class _WorkspaceState extends State<Workspace> {
             itemBuilder: (context, index) => _approvalCard(approvals[index]),
           ),
         ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      _readingColumn(Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
         child: DropTarget(
           onDragEntered: (_) => setState(() => _dropping = true),
           onDragExited: (_) => setState(() => _dropping = false),
@@ -454,7 +521,7 @@ class _WorkspaceState extends State<Workspace> {
             ),
           ),
         ),
-      ),
+      )),
     ]);
   }
 

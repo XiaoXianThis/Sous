@@ -56,6 +56,10 @@ class _DesktopAppState extends State<_DesktopApp> {
         colorScheme: colors,
         scaffoldBackgroundColor: colors.surface,
         dividerColor: const Color(0xffd5d9df),
+        fontFamilyFallback: [
+          if (Platform.isWindows) ...['Microsoft YaHei UI', 'Microsoft YaHei'],
+          if (Platform.isMacOS) 'PingFang SC',
+        ],
         useMaterial3: true,
       ),
       home: FutureBuilder<_DesktopHost>(

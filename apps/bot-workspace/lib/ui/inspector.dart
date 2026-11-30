@@ -33,7 +33,8 @@ enum _StatusKind { done, pending, failed, uncertain, active, todo }
 _StatusKind _statusKind(String status) {
   final text = status.trim();
   if (text.contains('失败') || text.contains('错误')) return _StatusKind.failed;
-  if (text.contains('待确认') ||
+  if (text == '等待决定' ||
+      text.contains('待确认') ||
       text.contains('待核对') ||
       text.contains('待拍板') ||
       text.contains('阻塞')) {

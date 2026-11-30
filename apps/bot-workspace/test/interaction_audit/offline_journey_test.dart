@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:bot_workspace/core/workspace_controller.dart';
 import 'package:bot_workspace/ui/chat_timeline.dart';
@@ -119,7 +120,11 @@ void main() {
       expect(find.text('与运行时断开连接。仍可输入和发送。'), findsOneWidget);
 
       // 33: quote the original bubble and send the follow-up with Enter.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: tester.getCenter(find.text(original)));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(MessageTile.quoteKey).hitTestable());
+      await mouse.removePointer();
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('composer-reference')), findsOneWidget);
       expect(find.text('引用：你：$original'), findsOneWidget);
