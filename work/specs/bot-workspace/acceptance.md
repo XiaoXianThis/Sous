@@ -12,12 +12,14 @@ Windows 环境 x64（10.0.22631），独立 QA 使用已安装 `omp/19.3.0`，�
 | 0B 身份/流 | **部分。** 两个子进程的回复均可出现 `msg-2`；窗口内 `message_start`、`first_text_delta`、`message_end` 同 ID，另有 `response` / `prompt_result` 用请求 ID。不能用裸 `messageId` 作跨会话主键。适配组 [adapter_smoke.dart](../../../apps/bot-workspace/tool/probe/adapter_smoke.dart) 报告真实结构化宿主工具调用一次、ACK 与终局同请求，以及精确会话文件重开后 4 条持久消息。未签收消费方重复帧和切换私聊。 | **部分。** 独立宿主作业 #2 确认真模型私聊回复、原输入送达与已稳定 `prompt_result: completed`；未签收跨会话流式标识。 |
 | 0C 插话/停止 | **运行时样例通过，产品语义部分。** 见下方六格。独立 B 会话在每个样例完成其自己的合成标记，未收到 A 标记；没有据此验证产品在同一私聊中的事项寻址或自然语言歧义处理。 | 未验证 |
 | 0D 两级任务树 | **部分（适配组）。** [probe_advanced.py](../../../apps/bot-workspace/tool/probe/probe_advanced.py) 在合成角色和深度 2 下，根 `task_0_64aabd54` 对应 lead `GreasyFrog`；lead 的嵌套 `subagent_event` 中 `task_0_b7350851` 对应 member `GreasyFrog.DisturbedQuelea` 的 `parentToolCallId`。顺序为 lead 开始 → member 开始 → member 完成 → lead 完成；同一会话三条同角色并行分支可用 id/边区分。第二私聊同名、失败、在途消息和重启恢复未验证。 | 未验证 |
-| 0E 断线/重发/交接 | **运行时样例部分。** 已保存单次无害副作用，客户端丢弃回执后杀掉自有进程；原 `prompt_result` 尚未观察。新进程 `open_session` 成功，10 条转录条目包含同一合成输入，本次动作计数前后都是 1，无重放工具帧。仅证明此查询式重开未重放；不证明应用 DB 意图对账、原位手动重发或交接去重。 | 未验证 |
+| 0E 断线/重发/交接 | **已验证运行时与宿主分项。** 丢失回执后，查询式 `open_session` 重开同一合成输入，动作计数保持 1、无重放工具帧。另见下方独立宿主真模型：发送前故障可在同一气泡显式重发；真实流中断后重开不自动重发。未据此签收外部副作用对账或交接去重。 | 未验证 |
 | 0F 生命周期 | **Windows 样例通过。** 在途关窗隐藏、托盘恢复同一进程；已接收的真实模型请求在途时经托盘显式退出，返回 0、原宿主及两派生进程退出，重开不重放；另实测只读事项强停和部分应用中断的重开核对。未据此保证任意上游动作的副作用。 | **文件服务分项通过。** 部分应用后强停、只读重开及显式继续已实测；桌面宿主及 OMP 生命周期未验证。 |
 
 Windows 审批与失回执复现：`python apps/bot-workspace/tool/qa/rpc_safety.py`。审批仅针对合成标记命令，强制询问通过临时配置，不改用户默认。拒绝及禁用 UI 的调用也可能有 `tool_execution_start/end`，判断依据是失败终局和没有副作用，不能用「未出现 tool 帧」代替。0E 故障探针只重开并查询，不主动重发旧动作。
 
 Windows 普通目录补验：固定 OMP SHA-256 与上表一致，绝对路径从含一个合成文件的临时非 Git 目录启动，无工具。`ready → response(qa-ordinary-a, success) → message_start/first_text_delta/message_end(msg-2, assistant) → prompt_result(qa-ordinary-a, completed/settled)`，真实回复包含指定标记。退出码 `0`，原目录只有未改变的 `sentinel.txt`。未使用新的个人凭据，未操作用户正在使用的应用实例。
+
+Windows 宿主断线复验：[独立真模型测试](../../../apps/bot-workspace/tool/qa/windows_chat_recovery_test.dart) `1/1`，固定 OMP 19.3.0 与本机已授权配置。一次受控启动错误在 OMP 子进程创建前令用户气泡失败；手动重发同一消息后，真实 OMP 流与已稳定终局 `completed` 产出匹配回复。另一次真实流收到首个增量后关闭运行时，输入保持送达、Bot 气泡标为中断且仅留两字符；重开和 8 秒静默窗口内，运行启动次数保持 3，输入只有一个气泡，部分文本未变。此为宿主测试，不代签 GUI 交互或副作用去重。
 
 ### Windows 0C：六个独立真实对照
 
